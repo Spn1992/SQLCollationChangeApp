@@ -21,6 +21,8 @@
         <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF" />
         <SolidColorBrush x:Key="CardPrimaryTextBrush" Color="#1E293B" />
         <SolidColorBrush x:Key="CardSecondaryTextBrush" Color="#334155" />
+        <SolidColorBrush x:Key="OverlayBackgroundBrush" Color="#E6F8FAFC" />
+        <SolidColorBrush x:Key="OverlayForegroundBrush" Color="#334155" />
 
         <!-- Global Focus Visual Style -->
         <Style x:Key="FocusVisualStyle">
@@ -119,12 +121,24 @@
                 <Trigger Property="IsKeyboardFocused" Value="True">
                     <Setter Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
                 </Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
+                </Trigger>
+                <Trigger Property="IsEditable" Value="True">
+                    <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+                </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
                     <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
                     <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
                 </Trigger>
             </Style.Triggers>
+        </Style>
+
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="MinHeight" Value="24" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
         </Style>
 
         <Style TargetType="Button" x:Key="PrimaryButton">
@@ -181,6 +195,7 @@
 
         <!-- Compact Secondary Button for utility controls (status bar, dialog actions) -->
         <Style TargetType="Button" x:Key="SecondaryButtonSmall" BasedOn="{StaticResource SecondaryButton}">
+            <Setter Property="MinHeight" Value="24" />
             <Setter Property="Padding" Value="8,4" />
             <Setter Property="FontSize" Value="12" />
         </Style>
@@ -206,8 +221,18 @@
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="FontSize" Value="16" />
             <Setter Property="Foreground" Value="#1E293B" />
+            <Setter Property="Padding" Value="0" />
             <Setter Property="Margin" Value="0,0,0,12" />
             <Setter Property="AutomationProperties.HeadingLevel" Value="Level2" />
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}"
+                                   TextWrapping="Wrap"
+                                   Foreground="{Binding RelativeSource={RelativeSource AncestorType=Label}, Path=Foreground}" />
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style TargetType="Label" x:Key="CardHeaderLevel1" BasedOn="{StaticResource CardHeader}">
