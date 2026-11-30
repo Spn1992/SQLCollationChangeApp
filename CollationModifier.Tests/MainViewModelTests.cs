@@ -36,7 +36,11 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
-        public Func<string, string, string, CancellationToken, Task>? OnPreflightCheck { get; set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
+        public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
@@ -165,11 +169,11 @@ namespace CollationModifier.Tests
             return Task.FromResult((total, retained));
         }
 
-        public Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
+        public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
         {
             if (OnPreflightCheck != null)
             {
-                await OnPreflightCheck(databaseName, backupDirectory, targetCollation, cancellationToken);
+                await OnPreflightCheck(cancellationToken);
             }
             cancellationToken.ThrowIfCancellationRequested();
             PreflightCheckCount++;
@@ -485,7 +489,7 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
-        protected override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
+        protected internal override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken = default)
         {
             OpenConnectionTokens.Add(cancellationToken);
             if (OnOpenConnection != null)
@@ -2761,7 +2765,7 @@ namespace CollationModifier.Tests
                     "MetadataPropertyGrid DataTrigger must set Visibility to Visible when HasSelectedDatabase is True");
 
                 var propGridTextBlocks = metadataPropertyGrid.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
-                Assert(propGridTextBlocks.Count == 8, $"MetadataPropertyGrid should contain all 8 label and value TextBlocks, got {propGridTextBlocks.Count}");
+                Assert(propGridTextBlocks.Count == 10, $"MetadataPropertyGrid should contain all 10 label and value TextBlocks across 5 rows, got {propGridTextBlocks.Count}");
 
                 // 2. MetadataEmptyStateContainer sits beside MetadataPropertyGrid inside the metadata Border Grid
                 var metadataEmptyStateContainer = mainDoc.Descendants().FirstOrDefault(e =>
@@ -3936,15 +3940,15 @@ namespace CollationModifier.Tests
                     "Target Configuration section header must expose AutomationProperties.HeadingLevel Level2 directly or via CardHeader style");
 
                 // 3. Input field labels must NOT have heading levels attached
+                var xNameAttr = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
                 var inputLabelNames = new[] { "ServerNameLabel", "AuthTypeLabel", "UsernameLabel", "PasswordLabel", "SelectDatabaseLabel", "TargetCollationLabel", "BackupDirectoryLabel" };
                 foreach (var labelName in inputLabelNames)
                 {
-                    var inputTb = textBlocks.FirstOrDefault(tb => tb.Attribute(System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == labelName);
-                    if (inputTb != null)
-                    {
-                        Assert(inputTb.Attribute("AutomationProperties.HeadingLevel") == null,
-                            $"Input field label '{labelName}' must NOT have AutomationProperties.HeadingLevel specified.");
-                    }
+                    var inputLabelElement = labels.FirstOrDefault(l => l.Attribute(xNameAttr)?.Value == labelName)
+                        ?? textBlocks.FirstOrDefault(tb => tb.Attribute(xNameAttr)?.Value == labelName);
+                    Assert(inputLabelElement != null, $"MainWindow.xaml should declare input field label '{labelName}'.");
+                    Assert(inputLabelElement!.Attribute("AutomationProperties.HeadingLevel") == null,
+                        $"Input field label '{labelName}' must NOT have AutomationProperties.HeadingLevel specified.");
                 }
             });
 
@@ -4864,6 +4868,57 @@ namespace CollationModifier.Tests
                     $"btnCancelConnect must set AutomationProperties.Name to 'Cancel Connection', got '{automationName}'");
             });
 
+            static string? StripWpfAccessKey(string? text)
+            {
+                if (string.IsNullOrEmpty(text)) return text;
+                var sb = new System.Text.StringBuilder(text.Length);
+                bool consumedMnemonic = false;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    if (text[i] == '_')
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == '_')
+                        {
+                            sb.Append('_');
+                            i++;
+                        }
+                        else if (!consumedMnemonic && i + 1 < text.Length)
+                        {
+                            consumedMnemonic = true;
+                        }
+                        else
+                        {
+                            sb.Append('_');
+                        }
+                    }
+                    else
+                    {
+                        sb.Append(text[i]);
+                    }
+                }
+                return sb.ToString();
+            }
+
+            static char? ExtractWpfAccessKey(string? text)
+            {
+                if (string.IsNullOrEmpty(text)) return null;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    if (text[i] == '_')
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == '_')
+                        {
+                            i++;
+                        }
+                        else if (i + 1 < text.Length)
+                        {
+                            return char.ToUpperInvariant(text[i + 1]);
+                        }
+                    }
+                }
+                return null;
+            }
+
             RunSyncTest("ErrorDetailsWindowXaml_ActionButtons_AutomationProperties_Configured", () =>
             {
                 string errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
@@ -4885,12 +4940,13 @@ namespace CollationModifier.Tests
                 var btnCopy = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnCopy"));
                 Assert(btnCopy != null, "ErrorDetailsWindow.xaml must declare btnCopy Button.");
                 var copyContent = btnCopy!.Attribute("Content")?.Value;
+                var copyVisibleLabel = StripWpfAccessKey(copyContent);
                 var copyAutomationName = btnCopy.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
                 var copyHelpText = btnCopy.Attributes().FirstOrDefault(a => (a.Name.LocalName == "HelpText" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.HelpText"))?.Value;
 
-                Assert(copyContent == "Copy Details", $"btnCopy Content should be 'Copy Details', got '{copyContent}'");
+                Assert(copyVisibleLabel == "Copy Details", $"btnCopy visible Content should be 'Copy Details', got '{copyContent}'");
                 Assert(copyAutomationName == "Copy Details", $"btnCopy AutomationProperties.Name must match visible Content 'Copy Details' per WCAG 2.2 SC 2.5.3 (G211), got '{copyAutomationName}'");
-                Assert(copyAutomationName == copyContent, "btnCopy AutomationProperties.Name must match its visible label exactly.");
+                Assert(copyAutomationName == copyVisibleLabel, "btnCopy AutomationProperties.Name must match its visible label without mnemonic underscores.");
                 Assert(!string.IsNullOrWhiteSpace(copyHelpText), "btnCopy must declare valid AutomationProperties.HelpText");
                 Assert(copyHelpText == "Copy error details to clipboard", $"btnCopy AutomationProperties.HelpText should be 'Copy error details to clipboard', got '{copyHelpText}'");
 
@@ -4898,12 +4954,13 @@ namespace CollationModifier.Tests
                 var btnClose = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnClose"));
                 Assert(btnClose != null, "ErrorDetailsWindow.xaml must declare btnClose Button.");
                 var closeContent = btnClose!.Attribute("Content")?.Value;
+                var closeVisibleLabel = StripWpfAccessKey(closeContent);
                 var closeAutomationName = btnClose.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
                 var closeHelpText = btnClose.Attributes().FirstOrDefault(a => (a.Name.LocalName == "HelpText" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.HelpText"))?.Value;
 
-                Assert(closeContent == "Close", $"btnClose Content should be 'Close', got '{closeContent}'");
+                Assert(closeVisibleLabel == "Close", $"btnClose visible Content should be 'Close', got '{closeContent}'");
                 Assert(closeAutomationName == "Close", $"btnClose AutomationProperties.Name must match visible Content 'Close' per WCAG 2.2 SC 2.5.3 (G211), got '{closeAutomationName}'");
-                Assert(closeAutomationName == closeContent, "btnClose AutomationProperties.Name must match its visible label exactly.");
+                Assert(closeAutomationName == closeVisibleLabel, "btnClose AutomationProperties.Name must match its visible label without mnemonic underscores.");
                 Assert(!string.IsNullOrWhiteSpace(closeHelpText), "btnClose must declare valid AutomationProperties.HelpText");
                 Assert(closeHelpText == "Close error details dialog", $"btnClose AutomationProperties.HelpText should be 'Close error details dialog', got '{closeHelpText}'");
             });
@@ -4929,12 +4986,13 @@ namespace CollationModifier.Tests
                 Assert(btnErrorDetails != null, "MainWindow.xaml must declare btnErrorDetails Button.");
 
                 var errorDetailsContent = btnErrorDetails!.Attribute("Content")?.Value;
+                var errorDetailsVisibleLabel = StripWpfAccessKey(errorDetailsContent);
                 var errorDetailsAutomationName = btnErrorDetails.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
                 var errorDetailsHelpText = btnErrorDetails.Attributes().FirstOrDefault(a => (a.Name.LocalName == "HelpText" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.HelpText"))?.Value;
 
-                Assert(errorDetailsContent == "Details...", $"btnErrorDetails Content should be 'Details...', got '{errorDetailsContent}'");
+                Assert(errorDetailsVisibleLabel == "Details...", $"btnErrorDetails visible Content should be 'Details...', got '{errorDetailsContent}'");
                 Assert(errorDetailsAutomationName == "Details...", $"btnErrorDetails AutomationProperties.Name must match visible Content 'Details...' per WCAG 2.2 SC 2.5.3 (G211), got '{errorDetailsAutomationName}'");
-                Assert(errorDetailsAutomationName == errorDetailsContent, "btnErrorDetails AutomationProperties.Name must match its visible label exactly.");
+                Assert(errorDetailsAutomationName == errorDetailsVisibleLabel, "btnErrorDetails AutomationProperties.Name must match its visible label without mnemonic underscores.");
                 Assert(!string.IsNullOrWhiteSpace(errorDetailsHelpText), "btnErrorDetails must declare valid AutomationProperties.HelpText");
                 Assert(errorDetailsHelpText == "View detailed error information", $"btnErrorDetails AutomationProperties.HelpText should be 'View detailed error information', got '{errorDetailsHelpText}'");
             });
@@ -5082,7 +5140,7 @@ namespace CollationModifier.Tests
 
                 var doc = System.Xml.Linq.XDocument.Parse(content);
                 var processButton = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && StripWpfAccessKey(e.Attribute("Content")?.Value) == "Process Collation Change");
                 Assert(processButton != null, "MainWindow.xaml must declare the 'Process Collation Change' Button.");
 
                 string? helpTextAttr = processButton!.Attribute("AutomationProperties.HelpText")?.Value;
@@ -5187,12 +5245,6 @@ namespace CollationModifier.Tests
                         "net8.0-windows assembly must compile WPF ShowDialog and MessageBox.Show handlers under WINDOWS symbol.");
                 }
             });
-
-            Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
-            if (failed > 0)
-            {
-                throw new InvalidOperationException($"MainViewModel tests failed with {failed} failures.");
-            }
 
             await RunAsyncTest("DatabaseService_ExecuteNonQueryAsync_ForwardsCancellationToken_ToSqlCommand", async () =>
             {
@@ -5587,6 +5639,321 @@ namespace CollationModifier.Tests
                 Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+            });
+
+            RunSyncTest("AppXaml_PrimaryButtonRecognizesAccessKey_AndFormFieldLabelStyleConfigured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string appXamlCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
+                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml should exist at {appXamlPath}");
+                Assert(System.IO.File.Exists(appXamlCsPath), $"App.xaml.cs should exist at {appXamlCsPath}");
+
+                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var styles = appDoc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
+
+                var primaryButtonStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "PrimaryButton");
+                Assert(primaryButtonStyle != null, "App.xaml must define PrimaryButton style.");
+                var contentPresenter = primaryButtonStyle!.Descendants().FirstOrDefault(e => e.Name.LocalName == "ContentPresenter");
+                Assert(contentPresenter != null, "PrimaryButton ControlTemplate must contain a ContentPresenter.");
+                Assert(contentPresenter!.Attribute("RecognizesAccessKey")?.Value == "True",
+                    $"PrimaryButton ContentPresenter must set RecognizesAccessKey='True', got '{contentPresenter.Attribute("RecognizesAccessKey")?.Value}'");
+
+                var secondaryButtonStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "SecondaryButton");
+                Assert(secondaryButtonStyle != null, "App.xaml must define SecondaryButton style.");
+                Assert(secondaryButtonStyle!.Attribute("BasedOn")?.Value == "{StaticResource PrimaryButton}",
+                    "SecondaryButton must inherit PrimaryButton via BasedOn.");
+                Assert(!secondaryButtonStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Template"),
+                    "SecondaryButton must inherit PrimaryButton Template so RecognizesAccessKey='True' applies.");
+
+                var secondarySmallStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "SecondaryButtonSmall");
+                Assert(secondarySmallStyle != null, "App.xaml must define SecondaryButtonSmall style.");
+                Assert(secondarySmallStyle!.Attribute("BasedOn")?.Value == "{StaticResource SecondaryButton}",
+                    "SecondaryButtonSmall must inherit SecondaryButton via BasedOn.");
+                Assert(!secondarySmallStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Template"),
+                    "SecondaryButtonSmall must inherit SecondaryButton Template so RecognizesAccessKey='True' applies.");
+
+                var formFieldLabelStyle = styles.FirstOrDefault(s =>
+                    s.Attribute(xNs + "Key")?.Value == "FormFieldLabel" &&
+                    s.Attribute("TargetType")?.Value == "Label");
+                Assert(formFieldLabelStyle != null, "App.xaml must define FormFieldLabel style targeting Label.");
+                var paddingSetter = formFieldLabelStyle!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
+                Assert(paddingSetter?.Attribute("Value")?.Value == "0",
+                    $"FormFieldLabel must set Padding='0', got '{paddingSetter?.Attribute("Value")?.Value}'");
+
+                var eventSetter = formFieldLabelStyle.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "EventSetter" && e.Attribute("Event")?.Value == "MouseLeftButtonDown");
+                Assert(eventSetter != null, "FormFieldLabel must attach a MouseLeftButtonDown EventSetter.");
+                Assert(eventSetter!.Attribute("Handler")?.Value == "FormFieldLabel_MouseLeftButtonDown",
+                    $"FormFieldLabel MouseLeftButtonDown handler must be FormFieldLabel_MouseLeftButtonDown, got '{eventSetter.Attribute("Handler")?.Value}'");
+
+                string appCs = System.IO.File.ReadAllText(appXamlCsPath);
+                Assert(appCs.Contains("FormFieldLabel_MouseLeftButtonDown"), "App.xaml.cs must implement FormFieldLabel_MouseLeftButtonDown.");
+                Assert(appCs.Contains("target.IsEnabled") && appCs.Contains("target.IsVisible"),
+                    "App.xaml.cs label click focus helper must check target.IsEnabled and target.IsVisible before focusing Target.");
+            });
+
+            RunSyncTest("MainWindowXaml_SevenInputLabels_ConvertedToBoundFormFieldLabelsWithMnemonics", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs should exist at {mainWindowCsPath}");
+
+                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+
+                var expectedMappings = new (string LabelName, string ExpectedContent, char ExpectedMnemonic, string TargetInputName, string ExpectedInputTag)[]
+                {
+                    ("ServerNameLabel", "_Server Name", 'S', "ServerNameInput", "TextBox"),
+                    ("AuthTypeLabel", "_Authentication Type", 'A', "AuthTypeInput", "ComboBox"),
+                    ("UsernameLabel", "_Username", 'U', "UsernameInput", "TextBox"),
+                    ("PasswordLabel", "Pass_word", 'W', "PasswordBoxInput", "PasswordBox"),
+                    ("SelectDatabaseLabel", "Select _Database", 'D', "SelectDatabaseInput", "ComboBox"),
+                    ("TargetCollationLabel", "_New Collation Name", 'N', "TargetCollationInput", "ComboBox"),
+                    ("BackupDirectoryLabel", "_Backup Directory (Server Host)", 'B', "BackupDirectoryInput", "TextBox")
+                };
+
+                foreach (var mapping in expectedMappings)
+                {
+                    var strayTextBlock = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == mapping.LabelName);
+                    Assert(strayTextBlock == null, $"Input label '{mapping.LabelName}' must be converted from TextBlock to Label.");
+
+                    var labelElem = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Label" && e.Attribute(xNs + "Name")?.Value == mapping.LabelName);
+                    Assert(labelElem != null, $"MainWindow.xaml must declare <Label x:Name='{mapping.LabelName}'>.");
+                    Assert(labelElem!.Attribute("Style")?.Value == "{StaticResource FormFieldLabel}",
+                        $"Label '{mapping.LabelName}' must apply Style='{{StaticResource FormFieldLabel}}', got '{labelElem.Attribute("Style")?.Value}'");
+                    Assert(labelElem.Attribute("Content")?.Value == mapping.ExpectedContent,
+                        $"Label '{mapping.LabelName}' Content must be '{mapping.ExpectedContent}', got '{labelElem.Attribute("Content")?.Value}'");
+                    Assert(ExtractWpfAccessKey(labelElem.Attribute("Content")?.Value) == mapping.ExpectedMnemonic,
+                        $"Label '{mapping.LabelName}' must expose mnemonic Alt+{mapping.ExpectedMnemonic}.");
+                    Assert(labelElem.Attribute("Target")?.Value == $"{{Binding ElementName={mapping.TargetInputName}}}",
+                        $"Label '{mapping.LabelName}' must bind Target to '{{Binding ElementName={mapping.TargetInputName}}}', got '{labelElem.Attribute("Target")?.Value}'");
+
+                    var inputElem = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == mapping.ExpectedInputTag && e.Attribute(xNs + "Name")?.Value == mapping.TargetInputName);
+                    Assert(inputElem != null, $"MainWindow.xaml must declare <{mapping.ExpectedInputTag} x:Name='{mapping.TargetInputName}'>.");
+                    Assert(inputElem!.Attribute("AutomationProperties.LabeledBy")?.Value == $"{{Binding ElementName={mapping.LabelName}}}",
+                        $"Input '{mapping.TargetInputName}' must preserve AutomationProperties.LabeledBy='{{Binding ElementName={mapping.LabelName}}}'.");
+                }
+
+                // Verify CardHeader section headings remain unchanged without Target or access-key underscores
+                var cardHeaderContents = new[] { "Authentication", "Database Operations", "Target Configuration" };
+                foreach (var headerText in cardHeaderContents)
+                {
+                    var headerLabel = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Label" && e.Attribute("Content")?.Value == headerText);
+                    Assert(headerLabel != null, $"MainWindow.xaml must preserve CardHeader Label '{headerText}'.");
+                    Assert(headerLabel!.Attribute("Target") == null, $"CardHeader Label '{headerText}' must not bind Target.");
+                }
+
+                string mainWindowCs = System.IO.File.ReadAllText(mainWindowCsPath);
+                Assert(mainWindowCs.Contains("TargetCollationInput_Loaded"), "MainWindow.xaml.cs must preserve TargetCollationInput_Loaded.");
+            });
+
+            RunSyncTest("MainWindowAndErrorDetailsXaml_ButtonMnemonics_NonCollidingAndUnderscoreFreeAutomationNames", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var errorDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorDetailsXamlPath));
+
+                // 1. Verify btnConnect toggles between _Connect and Dis_connect via IsConnected while keeping AutomationProperties.Name bound to ConnectButtonText
+                var btnConnect = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnConnect");
+                Assert(btnConnect != null, "MainWindow.xaml must declare btnConnect.");
+                Assert(btnConnect!.Attribute("Content") == null, "btnConnect must set Content through Style setters/triggers so mnemonics toggle cleanly.");
+                Assert(btnConnect.Attribute("AutomationProperties.Name")?.Value == "{Binding ConnectButtonText}",
+                    $"btnConnect AutomationProperties.Name must bind to '{{Binding ConnectButtonText}}', got '{btnConnect.Attribute("AutomationProperties.Name")?.Value}'");
+
+                var btnConnectStyle = btnConnect.Elements().FirstOrDefault(e => e.Name.LocalName == "Button.Style")
+                    ?.Elements().FirstOrDefault(e => e.Name.LocalName == "Style");
+                Assert(btnConnectStyle != null, "btnConnect must declare inline Button.Style.");
+                Assert(btnConnectStyle!.Attribute("BasedOn")?.Value == "{StaticResource SecondaryButton}",
+                    "btnConnect inline Style must be BasedOn '{StaticResource SecondaryButton}'.");
+
+                var defaultConnectContent = btnConnectStyle.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Content")
+                    ?.Attribute("Value")?.Value;
+                Assert(defaultConnectContent == "_Connect", $"btnConnect default Content must be '_Connect', got '{defaultConnectContent}'");
+
+                var connectedTrigger = btnConnectStyle.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "DataTrigger" &&
+                                         e.Attribute("Binding")?.Value == "{Binding IsConnected}" &&
+                                         e.Attribute("Value")?.Value == "True");
+                Assert(connectedTrigger != null, "btnConnect style must define DataTrigger for IsConnected == True.");
+                var connectedContent = connectedTrigger!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Content")
+                    ?.Attribute("Value")?.Value;
+                Assert(connectedContent == "Dis_connect", $"btnConnect connected Content must be 'Dis_connect', got '{connectedContent}'");
+
+                var vm = new MainViewModel(new MockDatabaseService());
+                Assert(vm.ConnectButtonText == "Connect" && !vm.ConnectButtonText.Contains('_'),
+                    $"Disconnected ConnectButtonText must remain 'Connect' without underscores, got '{vm.ConnectButtonText}'");
+                vm.IsConnected = true;
+                Assert(vm.ConnectButtonText == "Disconnect" && !vm.ConnectButtonText.Contains('_'),
+                    $"Connected ConnectButtonText must remain 'Disconnect' without underscores, got '{vm.ConnectButtonText}'");
+
+                // 2. Verify remaining MainWindow buttons
+                var expectedMainButtons = new (string? Name, string ExpectedContent, char ExpectedKey, string ExpectedAutomationName)[]
+                {
+                    ("btnCancelConnect", "Cance_l", 'L', "Cancel Connection"),
+                    (null, "_Process Collation Change", 'P', "Process Collation Change"),
+                    ("btnCancel", "Cance_l", 'L', "Cancel Operation"),
+                    ("btnOpenLog", "_Open Log File", 'O', "Open Log File"),
+                    ("btnErrorDetails", "D_etails...", 'E', "Details...")
+                };
+
+                foreach (var expected in expectedMainButtons)
+                {
+                    var button = expected.Name != null
+                        ? mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == expected.Name)
+                        : mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == expected.ExpectedContent);
+                    Assert(button != null, $"MainWindow.xaml must declare button '{expected.Name ?? expected.ExpectedContent}'.");
+                    Assert(button!.Attribute("Content")?.Value == expected.ExpectedContent,
+                        $"Button '{expected.Name ?? expected.ExpectedContent}' Content must be '{expected.ExpectedContent}', got '{button.Attribute("Content")?.Value}'");
+                    Assert(ExtractWpfAccessKey(button.Attribute("Content")?.Value) == expected.ExpectedKey,
+                        $"Button '{expected.Name ?? expected.ExpectedContent}' must expose mnemonic Alt+{expected.ExpectedKey}.");
+
+                    string? autoName = button.Attribute("AutomationProperties.Name")?.Value;
+                    Assert(autoName == expected.ExpectedAutomationName && !autoName!.Contains('_'),
+                        $"Button '{expected.Name ?? expected.ExpectedContent}' AutomationProperties.Name must be '{expected.ExpectedAutomationName}' without underscores, got '{autoName}'");
+                }
+
+                // 3. Verify ErrorDetailsWindow buttons and zero collisions inside ErrorDetailsWindow
+                var expectedDialogButtons = new (string Name, string ExpectedContent, char ExpectedKey, string ExpectedAutomationName)[]
+                {
+                    ("btnCopy", "_Copy Details", 'C', "Copy Details"),
+                    ("btnClose", "C_lose", 'L', "Close")
+                };
+
+                var dialogKeys = new HashSet<char>();
+                foreach (var expected in expectedDialogButtons)
+                {
+                    var button = errorDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == expected.Name);
+                    Assert(button != null, $"ErrorDetailsWindow.xaml must declare '{expected.Name}'.");
+                    Assert(button!.Attribute("Content")?.Value == expected.ExpectedContent,
+                        $"'{expected.Name}' Content must be '{expected.ExpectedContent}', got '{button.Attribute("Content")?.Value}'");
+                    char? key = ExtractWpfAccessKey(button.Attribute("Content")?.Value);
+                    Assert(key == expected.ExpectedKey, $"'{expected.Name}' must expose mnemonic Alt+{expected.ExpectedKey}.");
+                    Assert(dialogKeys.Add(key!.Value), $"Duplicate mnemonic Alt+{key} in ErrorDetailsWindow.xaml.");
+
+                    string? autoName = button.Attribute("AutomationProperties.Name")?.Value;
+                    Assert(autoName == expected.ExpectedAutomationName && !autoName!.Contains('_'),
+                        $"'{expected.Name}' AutomationProperties.Name must be '{expected.ExpectedAutomationName}' without underscores, got '{autoName}'");
+                }
+
+                // 4. Verify zero mnemonic collisions across simultaneously active states in MainWindow
+                var labelKeys = mainDoc.Descendants()
+                    .Where(e => e.Name.LocalName == "Label" && e.Attribute("Style")?.Value == "{StaticResource FormFieldLabel}")
+                    .Select(l => (Id: l.Attribute(xNs + "Name")?.Value ?? "Label", Key: ExtractWpfAccessKey(l.Attribute("Content")?.Value)))
+                    .ToList();
+                Assert(labelKeys.Count == 7 && labelKeys.All(k => k.Key.HasValue), "All 7 FormFieldLabel controls must define valid mnemonics.");
+
+                // State A: Disconnected / Connecting (Auth labels + _Connect + btnCancelConnect + status bar buttons)
+                var disconnectedStateItems = new (string Id, char Key)[]
+                {
+                    ("ServerNameLabel", 'S'),
+                    ("AuthTypeLabel", 'A'),
+                    ("UsernameLabel", 'U'),
+                    ("PasswordLabel", 'W'),
+                    ("btnConnect(_Connect)", ExtractWpfAccessKey(defaultConnectContent)!.Value),
+                    ("btnCancelConnect", 'L'),
+                    ("btnOpenLog", 'O'),
+                    ("btnErrorDetails", 'E')
+                };
+                var disconnectedKeySet = new HashSet<char>();
+                foreach (var item in disconnectedStateItems)
+                {
+                    Assert(disconnectedKeySet.Add(item.Key), $"Mnemonic collision on Alt+{item.Key} in disconnected/connecting state ({item.Id}).");
+                }
+
+                // State B: Connected / Busy (All 7 labels + Dis_connect + Process + btnCancel + status bar buttons)
+                var connectedKeySet = new HashSet<char>();
+                foreach (var lk in labelKeys)
+                {
+                    Assert(connectedKeySet.Add(lk.Key!.Value), $"Mnemonic collision on Alt+{lk.Key} among MainWindow labels ({lk.Id}).");
+                }
+                var connectedButtons = new (string Id, char Key)[]
+                {
+                    ("btnConnect(Dis_connect)", ExtractWpfAccessKey(connectedContent)!.Value),
+                    ("ProcessButton", 'P'),
+                    ("btnCancel", 'L'),
+                    ("btnOpenLog", 'O'),
+                    ("btnErrorDetails", 'E')
+                };
+                foreach (var btn in connectedButtons)
+                {
+                    Assert(connectedKeySet.Add(btn.Key), $"Mnemonic collision on Alt+{btn.Key} in connected/busy state ({btn.Id}).");
+                }
+
+                // Verify btnCancelConnect and connected btnCancel can never be active simultaneously
+                var exclusivityVm = new MainViewModel(new MockDatabaseService());
+                exclusivityVm.IsConnected = false;
+                exclusivityVm.IsBusy = true;
+                Assert(exclusivityVm.IsConnecting && !(exclusivityVm.IsConnected && exclusivityVm.IsBusy),
+                    "When connecting, IsConnecting is true while connected operations are disabled.");
+                exclusivityVm.IsConnected = true;
+                exclusivityVm.IsBusy = true;
+                Assert(!exclusivityVm.IsConnecting && (exclusivityVm.IsConnected && exclusivityVm.IsBusy),
+                    "When connected and busy, IsConnecting must be false so btnCancelConnect is collapsed.");
+            });
+
+            RunSyncTest("MainWindowXaml_SqlCollationControls_PreserveLiteralUnderscores", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+
+                var selectDbCombo = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ComboBox" && e.Attribute(xNs + "Name")?.Value == "SelectDatabaseInput");
+                var targetCollationCombo = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ComboBox" && e.Attribute(xNs + "Name")?.Value == "TargetCollationInput");
+                Assert(selectDbCombo != null && targetCollationCombo != null, "SelectDatabaseInput and TargetCollationInput must exist.");
+
+                foreach (var combo in new[] { selectDbCombo!, targetCollationCombo! })
+                {
+                    Assert(combo.Attribute("RecognizesAccessKey") == null,
+                        $"ComboBox '{combo.Attribute(xNs + "Name")?.Value}' must not set RecognizesAccessKey.");
+                    Assert(!combo.Descendants().Any(d => d.Name.LocalName == "AccessText" || d.Attribute("RecognizesAccessKey")?.Value == "True"),
+                        $"ComboBox '{combo.Attribute(xNs + "Name")?.Value}' must not enable AccessText mnemonic parsing on SQL identifiers.");
+                }
+
+                Assert(targetCollationCombo!.Attribute("ToolTip")?.Value == "E.g., SQL_Latin1_General_CP1_CI_AS",
+                    "TargetCollationInput ToolTip must preserve literal underscores in SQL_Latin1_General_CP1_CI_AS.");
+
+                // Verify metadata labels and bound value TextBlocks use TextBlock (not Label/AccessText) so SQL_Latin1_General_CP1_CI_AS renders literally
+                var metadataLabelNames = new[]
+                {
+                    "DatabaseDefaultCollationLabel",
+                    "UserCharacterColumnsLabel",
+                    "CompatibilityLevelLabel",
+                    "OwnerLabel",
+                    "SizeLabel"
+                };
+
+                foreach (var metaLabelName in metadataLabelNames)
+                {
+                    var metaTb = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == metaLabelName);
+                    Assert(metaTb != null, $"Metadata label '{metaLabelName}' must remain a TextBlock.");
+                    Assert(metaTb!.Attribute("RecognizesAccessKey") == null,
+                        $"Metadata TextBlock '{metaLabelName}' must not set RecognizesAccessKey.");
+
+                    var valueTb = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "TextBlock" &&
+                        e.Attribute("AutomationProperties.LabeledBy")?.Value == $"{{Binding ElementName={metaLabelName}}}");
+                    Assert(valueTb != null, $"Metadata value for '{metaLabelName}' must remain a TextBlock.");
+                    Assert(valueTb!.Attribute("RecognizesAccessKey") == null,
+                        $"Metadata value TextBlock for '{metaLabelName}' must not set RecognizesAccessKey.");
+                    Assert(!valueTb.Descendants().Any(d => d.Name.LocalName == "AccessText"),
+                        $"Metadata value TextBlock for '{metaLabelName}' must not contain AccessText.");
+                }
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

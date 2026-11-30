@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -40,6 +41,44 @@ namespace CollationModifier
         {
             if (obj == null) throw new ArgumentNullException(nameof(obj));
             obj.SetValue(TrackEditableFocusProperty, value);
+        }
+
+        internal void FormFieldLabel_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e == null)
+            {
+                return;
+            }
+
+            if (TryFocusLabelTarget(sender as Label))
+            {
+                e.Handled = true;
+            }
+        }
+
+        public static bool TryFocusLabelTarget(Label? label)
+        {
+            if (label?.Target is not UIElement target || !target.IsEnabled || !target.IsVisible)
+            {
+                return false;
+            }
+
+            if (target is ComboBox comboBox && comboBox.IsEditable)
+            {
+                comboBox.ApplyTemplate();
+                if (comboBox.Template?.FindName("PART_EditableTextBox", comboBox) is TextBox editableTextBox &&
+                    editableTextBox.IsEnabled &&
+                    editableTextBox.IsVisible)
+                {
+                    editableTextBox.Focus();
+                    Keyboard.Focus(editableTextBox);
+                    return true;
+                }
+            }
+
+            target.Focus();
+            Keyboard.Focus(target);
+            return true;
         }
 
         public LoggerService Logger => _logger;
