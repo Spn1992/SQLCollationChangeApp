@@ -60,33 +60,101 @@ namespace CollationModifier.Services
 
         public void LogInfo(string message)
         {
-            Log("INFO", message);
+            Log("INFO", GlobalExceptionHandler.SanitizeExceptionMessage(message));
         }
 
         public void LogWarning(string message)
         {
-            Log("WARN", message);
+            Log("WARN", GlobalExceptionHandler.SanitizeExceptionMessage(message));
         }
 
         public void LogError(string message, Exception? ex = null)
         {
-            Log("ERROR", $"{message}{(ex != null ? $" Exception: {ex.Message}\nStackTrace: {ex.StackTrace}" : "")}");
+            Log("ERROR", FormatRedactedErrorLog(message, ex));
+        }
+
+        private static string FormatRedactedErrorLog(string message, Exception? ex)
+        {
+            string safeMessage = GlobalExceptionHandler.SanitizeExceptionMessage(message);
+            if (ex == null)
+            {
+                return safeMessage;
+            }
+
+            var sb = new System.Text.StringBuilder();
+            sb.Append(safeMessage);
+            sb.Append(" Exception: ");
+            sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message));
+            sb.Append("\nStackTrace: ");
+            sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(ex.StackTrace));
+
+            AppendInnerExceptionsForLog(sb, ex);
+
+            return GlobalExceptionHandler.SanitizeExceptionMessage(sb.ToString());
+        }
+
+        private static void AppendInnerExceptionsForLog(System.Text.StringBuilder sb, Exception ex)
+        {
+            if (ex is AggregateException aggEx)
+            {
+                var flattened = aggEx.Flatten().InnerExceptions;
+                for (int i = 0; i < flattened.Count; i++)
+                {
+                    var inner = flattened[i];
+                    sb.Append($"\nInnerException[{i + 1}] ({inner.GetType().FullName}): ");
+                    sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message));
+                    if (!string.IsNullOrWhiteSpace(inner.StackTrace))
+                    {
+                        sb.Append("\nInnerStackTrace: ");
+                        sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace));
+                    }
+                    if (inner.InnerException != null)
+                    {
+                        AppendInnerExceptionsForLog(sb, inner);
+                    }
+                }
+            }
+            else if (ex.InnerException != null)
+            {
+                var current = ex.InnerException;
+                int depth = 1;
+                while (current != null && depth <= 10)
+                {
+                    sb.Append($"\nInnerException[{depth}] ({current.GetType().FullName}): ");
+                    sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(current.Message));
+                    if (!string.IsNullOrWhiteSpace(current.StackTrace))
+                    {
+                        sb.Append("\nInnerStackTrace: ");
+                        sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(current.StackTrace));
+                    }
+
+                    if (current is AggregateException nestedAgg)
+                    {
+                        AppendInnerExceptionsForLog(sb, nestedAgg);
+                        break;
+                    }
+
+                    current = current.InnerException;
+                    depth++;
+                }
+            }
         }
 
         private void Log(string level, string message)
         {
+            string safeMessage = GlobalExceptionHandler.SanitizeExceptionMessage(message);
             try
             {
-                var logEntry = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {message}{Environment.NewLine}";
+                var logEntry = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {safeMessage}{Environment.NewLine}";
                 if (!_logChannel.Writer.TryWrite(logEntry))
                 {
-                    System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {message}");
+                    System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {safeMessage}");
                 }
             }
             catch
             {
                 // Fallback for logger failure (e.g., debug output)
-                System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {message}");
+                System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {safeMessage}");
             }
         }
 

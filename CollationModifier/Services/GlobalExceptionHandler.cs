@@ -7,29 +7,87 @@ namespace CollationModifier.Services
 {
     public static class GlobalExceptionHandler
     {
+        private static readonly char[] RedactionTriggerChars = { '=', ':', '\'', '"' };
+
+        private static readonly Regex QuotedEqualsCredentialRegex = new Regex(
+            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*=\s*(?:'(?:''|[^'\r\n])*'|""(?:""""|[^""\r\n])*"")",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex SemicolonDelimitedCredentialRegex = new Regex(
+            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*=\s*(?!\*{8}\s*;)([^;\r\n'""\)]+?)(?=\s*;)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex TrailingEqualsCredentialRegex = new Regex(
+            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*=\s*(?!\*{8}(?:[\s.;,!?)\]}\r\n'""]|$))([^\s;,)\]}\r\n'""]+)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex QuotedColonCredentialRegex = new Regex(
+            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*:\s*(?:'(?:''|[^'\r\n])*'|""(?:""""|[^""\r\n])*"")",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex UnquotedColonCredentialRegex = new Regex(
+            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*:\s*(?!\*{8}(?:[\s.;,!?)\]}\r\n'""]|$))([^,;\r\n'""\)]+)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex SqlLoginFailedUserRegex = new Regex(
+            @"(Login\s+failed\s+for\s+user\s+)(?:'(?!\*{8}')[^'\r\n]*'|""(?!\*{8}"")[^""\r\n]*"")",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex MaskedCredentialMarkerRegex = new Regex(
+            @"(?:(?<![A-Za-z0-9])(?:password|pwd|user\s*id|uid)\s*[=:]\s*\*{8}|Login\s+failed\s+for\s+user\s+['""]\*{8}['""])",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         public static string SanitizeExceptionMessage(string? message)
         {
             if (string.IsNullOrEmpty(message)) return string.Empty;
 
-            // Mask password/pwd parameter in connection strings
-            var sanitized = Regex.Replace(
-                message,
-                @"(?i)(password|pwd)\s*=\s*['""]?([^;'""]+)['""]?",
-                "$1=********");
+            if (message.IndexOfAny(RedactionTriggerChars) < 0)
+            {
+                return message;
+            }
 
-            // Mask password in key-value format (e.g. Password: ...)
-            sanitized = Regex.Replace(
-                sanitized,
-                @"(?i)(password|pwd)\s*:\s*['""]?([^,\r\n'""]+)['""]?",
-                "$1: ********");
+            // 1. Mask quoted password/pwd/user id/uid parameters in connection strings
+            var sanitized = QuotedEqualsCredentialRegex.Replace(message, "$1=********");
 
-            // Mask User ID / UID in connection strings
-            sanitized = Regex.Replace(
-                sanitized,
-                @"(?i)(user\s*id|uid)\s*=\s*['""]?([^;'""]+)['""]?",
-                "$1=********");
+            // 2. Mask semicolon-delimited unquoted connection string credentials (supports spaces inside values)
+            sanitized = SemicolonDelimitedCredentialRegex.Replace(sanitized, "$1=********");
+
+            // 3. Mask trailing or standalone unquoted key=value credentials in messages and stack traces
+            sanitized = TrailingEqualsCredentialRegex.Replace(sanitized, "$1=********");
+
+            // 4. Mask quoted and unquoted key: value credentials (password, pwd, user id, uid)
+            sanitized = QuotedColonCredentialRegex.Replace(sanitized, "$1: ********");
+            sanitized = UnquotedColonCredentialRegex.Replace(sanitized, "$1: ********");
+
+            // 5. Mask SQL Server login failure usernames (e.g., Login failed for user 'sa'.)
+            sanitized = SqlLoginFailedUserRegex.Replace(sanitized, "${1}'********'");
 
             return sanitized;
+        }
+
+        public static bool ContainsSensitiveCredentials(string? message)
+        {
+            if (string.IsNullOrEmpty(message)) return false;
+
+            if (message.IndexOfAny(RedactionTriggerChars) < 0)
+            {
+                return false;
+            }
+
+            string sanitized = SanitizeExceptionMessage(message);
+            return !string.Equals(sanitized, message, StringComparison.Ordinal);
+        }
+
+        public static bool ContainsCredentialMarkers(string? message)
+        {
+            if (string.IsNullOrEmpty(message)) return false;
+
+            if (ContainsSensitiveCredentials(message))
+            {
+                return true;
+            }
+
+            return MaskedCredentialMarkerRegex.IsMatch(message);
         }
 
         public static bool IsFatalException(Exception? ex)

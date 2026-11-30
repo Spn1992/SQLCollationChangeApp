@@ -36,7 +36,11 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
-        public Func<string, string, string, CancellationToken, Task>? OnPreflightCheck { get; set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
+        public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
@@ -165,11 +169,11 @@ namespace CollationModifier.Tests
             return Task.FromResult((total, retained));
         }
 
-        public Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
+        public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
         {
             if (OnPreflightCheck != null)
             {
-                await OnPreflightCheck(databaseName, backupDirectory, targetCollation, cancellationToken);
+                await OnPreflightCheck(cancellationToken);
             }
             cancellationToken.ThrowIfCancellationRequested();
             PreflightCheckCount++;
@@ -437,6 +441,146 @@ namespace CollationModifier.Tests
 
             throw new InvalidOperationException("Unable to construct simulated SqlException via reflection.");
         }
+
+        public static SqlException CreateSimulatedSqlExceptionWithCode(
+            int number,
+            byte state = 1,
+            string server = @"PROD-SQL01\MSSQL2022",
+            string? message = null,
+            Exception? innerException = null)
+        {
+            string effectiveMessage = message ?? $"Simulated SQL error {number} (State {state}).";
+            var errorCollection = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true)!;
+
+            var sqlErrorCtors = typeof(SqlError)
+                .GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                .OrderByDescending(c => c.GetParameters().Length)
+                .ToList();
+
+            object? sqlError = null;
+            foreach (var errCtor in sqlErrorCtors)
+            {
+                var parms = errCtor.GetParameters();
+                if (!parms.Any(p => p.ParameterType == typeof(int)))
+                {
+                    continue;
+                }
+
+                var args = new object?[parms.Length];
+                bool assignedNumber = false;
+                bool assignedState = false;
+                for (int i = 0; i < parms.Length; i++)
+                {
+                    var p = parms[i];
+                    string pName = p.Name ?? string.Empty;
+                    if (p.ParameterType == typeof(int))
+                    {
+                        if (!assignedNumber && (pName.IndexOf("number", StringComparison.OrdinalIgnoreCase) >= 0 || pName.IndexOf("info", StringComparison.OrdinalIgnoreCase) >= 0 || i == 0))
+                        {
+                            args[i] = number;
+                            assignedNumber = true;
+                        }
+                        else if (pName.IndexOf("line", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            args[i] = 1;
+                        }
+                        else
+                        {
+                            args[i] = 0;
+                        }
+                    }
+                    else if (p.ParameterType == typeof(byte))
+                    {
+                        if (!assignedState && (pName.IndexOf("state", StringComparison.OrdinalIgnoreCase) >= 0 || i == 1))
+                        {
+                            args[i] = state;
+                            assignedState = true;
+                        }
+                        else if (pName.IndexOf("class", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            args[i] = (byte)16;
+                        }
+                        else
+                        {
+                            args[i] = (byte)0;
+                        }
+                    }
+                    else if (p.ParameterType == typeof(uint))
+                    {
+                        args[i] = 0u;
+                    }
+                    else if (p.ParameterType == typeof(string))
+                    {
+                        if (pName.IndexOf("server", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            args[i] = server;
+                        }
+                        else if (pName.IndexOf("message", StringComparison.OrdinalIgnoreCase) >= 0 || pName.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            args[i] = effectiveMessage;
+                        }
+                        else
+                        {
+                            args[i] = string.Empty;
+                        }
+                    }
+                    else if (typeof(Exception).IsAssignableFrom(p.ParameterType))
+                    {
+                        args[i] = innerException;
+                    }
+                    else
+                    {
+                        args[i] = p.HasDefaultValue ? p.DefaultValue : null;
+                    }
+                }
+
+                try
+                {
+                    sqlError = errCtor.Invoke(args);
+                    break;
+                }
+                catch
+                {
+                    // Try next constructor overload
+                }
+            }
+
+            if (sqlError == null)
+            {
+                throw new InvalidOperationException("Unable to construct simulated SqlError via reflection.");
+            }
+
+            var addMethod = typeof(SqlErrorCollection).GetMethod(
+                "Add",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            addMethod!.Invoke(errorCollection, new[] { sqlError });
+
+            var sqlExCtor = typeof(SqlException).GetConstructor(
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                binder: null,
+                types: new[] { typeof(string), typeof(SqlErrorCollection), typeof(Exception), typeof(Guid) },
+                modifiers: null);
+
+            if (sqlExCtor != null)
+            {
+                return (SqlException)sqlExCtor.Invoke(new object?[] { effectiveMessage, errorCollection, innerException, Guid.NewGuid() });
+            }
+
+            throw new InvalidOperationException("Unable to construct simulated SqlException with SqlErrorCollection via reflection.");
+        }
+
+        public sealed class SyntheticStackTraceSecretException : Exception
+        {
+            private readonly string _customStackTrace;
+
+            public SyntheticStackTraceSecretException(string message, string customStackTrace, Exception? innerException = null)
+                : base(message, innerException)
+            {
+                _customStackTrace = customStackTrace;
+            }
+
+            public override string? StackTrace => _customStackTrace;
+        }
     }
 
     public class SqlCancellationTestableDatabaseService : DatabaseService
@@ -485,7 +629,7 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
-        protected override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
+        protected internal override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken = default)
         {
             OpenConnectionTokens.Add(cancellationToken);
             if (OnOpenConnection != null)
@@ -496,7 +640,7 @@ namespace CollationModifier.Tests
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        protected override async Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
+        protected internal override async Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
         {
             ExecutedCommands.Add((command.CommandText, command.CommandTimeout, cancellationToken));
             if (OnExecuteCommandNonQuery != null)
@@ -5188,12 +5332,6 @@ namespace CollationModifier.Tests
                 }
             });
 
-            Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
-            if (failed > 0)
-            {
-                throw new InvalidOperationException($"MainViewModel tests failed with {failed} failures.");
-            }
-
             await RunAsyncTest("DatabaseService_ExecuteNonQueryAsync_ForwardsCancellationToken_ToSqlCommand", async () =>
             {
                 using var logger = new LoggerService();
@@ -5587,6 +5725,452 @@ namespace CollationModifier.Tests
                 Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+            });
+
+            RunSyncTest("SecretRedaction_MasksPasswordsAndUserIds_AcrossOuterInnerAggregateAndStackTraces", () =>
+            {
+                var deepestEx = new TestableDatabaseService.SyntheticStackTraceSecretException(
+                    "Login failed for user 'corp_deep_sa'. Connection: Server=sql01;UID='deep_uid_val';PWD=\"DeepSecretPwd!99\"",
+                    "   at Connector.Open(String connStr = \"Server=sql01;User ID=trace_user_id;Password=TraceStackSecret!42;\") in Connector.cs:line 88");
+                var middleEx = new InvalidOperationException(
+                    "Auth handshake rejected (User ID: mid_user_secret, Password: MidPassSecret#7)",
+                    deepestEx);
+                var siblingEx = new TestableDatabaseService.SyntheticStackTraceSecretException(
+                    "Failover connection failed; Uid=sibling_uid_01;Pwd=SiblingPwd$55",
+                    "   at Failover.Retry(String dsn = \"Uid: trace_uid_2; Pwd: TracePwd2!00\") in Failover.cs:line 19");
+                var rootAgg = new AggregateException(
+                    "Cluster connection failure (Server=cluster01;User ID=root_admin;Password=RootSecret!11)",
+                    middleEx,
+                    siblingEx);
+
+                string[] forbiddenSecrets =
+                {
+                    "corp_deep_sa", "deep_uid_val", "DeepSecretPwd!99",
+                    "trace_user_id", "TraceStackSecret!42",
+                    "mid_user_secret", "MidPassSecret#7",
+                    "sibling_uid_01", "SiblingPwd$55",
+                    "trace_uid_2", "TracePwd2!00",
+                    "root_admin", "RootSecret!11"
+                };
+
+                string safeMsg = ErrorFormattingHelper.GetSafeErrorMessage(rootAgg);
+                string detailedTrace = ErrorFormattingHelper.GetDetailedErrorText(rootAgg);
+                var (connStatus, connToolTip, connDetailed) = ErrorFormattingHelper.FormatConnectionError(rootAgg);
+                var (loadStatus, loadToolTip, loadDetailed) = ErrorFormattingHelper.FormatLoadDatabasesError(rootAgg);
+                var (preflightStatus, preflightToolTip, preflightDetailed) = ErrorFormattingHelper.FormatPreflightError(rootAgg, "OrdersDB");
+                var (processStatus, processToolTip, processDetailed) = ErrorFormattingHelper.FormatProcessError(
+                    rootAgg,
+                    backupFile: @"C:\SQLBackups\OrdersDB_pwd=BackupPathSecret99.bak",
+                    restoreEx: deepestEx,
+                    restoreAttempted: true);
+
+                foreach (string output in new[]
+                {
+                    safeMsg, detailedTrace,
+                    connStatus, connToolTip, connDetailed,
+                    loadStatus, loadToolTip, loadDetailed,
+                    preflightStatus, preflightToolTip, preflightDetailed,
+                    processStatus, processToolTip, processDetailed
+                })
+                {
+                    foreach (string secret in forbiddenSecrets.Append("BackupPathSecret99"))
+                    {
+                        Assert(!output.Contains(secret, StringComparison.OrdinalIgnoreCase),
+                            $"Secret '{secret}' leaked in formatted error output:\n{output}");
+                    }
+                }
+
+                Assert(detailedTrace.Contains("********"), "Detailed trace must contain ******** redaction mask.");
+                var parsedConn = ErrorFormattingHelper.ParseErrorDetails(connDetailed);
+                Assert(parsedConn.CredentialsWereMasked, "Parsed connection error must flag CredentialsWereMasked when credentials appeared in exception chain.");
+                Assert(!string.IsNullOrWhiteSpace(parsedConn.MaskingNotice), "Parsed connection error must populate MaskingNotice when credentials were masked.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_MapsCommonSqlExceptionCodes_ToPlainLanguageStatusAndRemediationSteps", () =>
+            {
+                var cases = new (int Code, byte State, string ExpectedStatusPhrase, string ExpectedStepKeyword)[]
+                {
+                    (18456, 8, "SQL login failed (Error 18456)", "Authentication"),
+                    (26, 1, "SQL Server instance not found (Error 26)", "Browser"),
+                    (40, 1, "Could not open a connection to SQL Server (Error 40)", "1433"),
+                    (-1, 1, "Unable to reach SQL Server (Error -1)", "remote connections"),
+                    (-2, 1, "timed out (Error -2)", "latency"),
+                    (4060, 1, "Cannot open the requested database (Error 4060)", "CONNECT permission")
+                };
+
+                foreach (var testCase in cases)
+                {
+                    var sqlEx = TestableDatabaseService.CreateSimulatedSqlExceptionWithCode(
+                        testCase.Code,
+                        testCase.State,
+                        @"SQLPROD\INST01",
+                        testCase.Code == 18456
+                            ? "Login failed for user 'sa_prod_secret'."
+                            : $"SQL transport error {testCase.Code}; User ID=svc_secret;Password=SecretPass!{testCase.Code}");
+
+                    Assert(sqlEx.Number == testCase.Code, $"Simulated SqlException.Number should equal {testCase.Code}, got {sqlEx.Number}.");
+                    Assert(ErrorFormattingHelper.TryGetMappedSqlErrorNumber(sqlEx, out int mappedCode) && mappedCode == testCase.Code,
+                        $"TryGetMappedSqlErrorNumber must recognize SQL error code {testCase.Code}.");
+
+                    var (connStatus, connToolTip, connDetailed) = ErrorFormattingHelper.FormatConnectionError(sqlEx);
+                    Assert(connStatus.Contains(testCase.ExpectedStatusPhrase, StringComparison.OrdinalIgnoreCase),
+                        $"Connection status for SQL {testCase.Code} expected '{testCase.ExpectedStatusPhrase}', got '{connStatus}'.");
+                    Assert(!connStatus.Contains("sa_prod_secret") && !connStatus.Contains("svc_secret") && !connStatus.Contains("SecretPass!") &&
+                           !connToolTip.Contains("sa_prod_secret") && !connToolTip.Contains("svc_secret") && !connToolTip.Contains("SecretPass!"),
+                        $"Connection status and tooltip for SQL {testCase.Code} must not leak credentials.");
+
+                    var parsedConn = ErrorFormattingHelper.ParseErrorDetails(connDetailed);
+                    Assert(!string.IsNullOrWhiteSpace(parsedConn.Summary), $"Parsed summary for SQL {testCase.Code} must be non-empty.");
+                    Assert(parsedConn.Summary.Contains($"SQL Error {testCase.Code}", StringComparison.OrdinalIgnoreCase),
+                        $"Summary for SQL {testCase.Code} must reference error number, got '{parsedConn.Summary}'.");
+                    Assert(parsedConn.SeverityAndProvider.Contains("Microsoft.Data.SqlClient", StringComparison.OrdinalIgnoreCase),
+                        $"Metadata for SQL {testCase.Code} must identify SqlClient provider, got '{parsedConn.SeverityAndProvider}'.");
+                    Assert(parsedConn.RemediationSteps.Count >= 3,
+                        $"SQL {testCase.Code} must provide at least 3 numbered remediation steps, got {parsedConn.RemediationSteps.Count}.");
+                    Assert(parsedConn.RemediationSteps.Any(s => s.Contains(testCase.ExpectedStepKeyword, StringComparison.OrdinalIgnoreCase)),
+                        $"Remediation steps for SQL {testCase.Code} should mention '{testCase.ExpectedStepKeyword}'.");
+                    Assert(!parsedConn.TechnicalTrace.Contains("sa_prod_secret") && !parsedConn.TechnicalTrace.Contains("SecretPass!"),
+                        $"Technical trace for SQL {testCase.Code} must redact credentials.");
+
+                    var (loadStatus, loadToolTip, loadDetailed) = ErrorFormattingHelper.FormatLoadDatabasesError(sqlEx);
+                    Assert(!string.IsNullOrWhiteSpace(loadStatus) && !loadStatus.Contains("SecretPass!") && !loadToolTip.Contains("SecretPass!"),
+                        $"Catalog status for SQL {testCase.Code} must be plain-language and redacted.");
+                    var parsedLoad = ErrorFormattingHelper.ParseErrorDetails(loadDetailed);
+                    Assert(parsedLoad.RemediationSteps.Count >= 3,
+                        $"Catalog error details for SQL {testCase.Code} must include numbered remediation steps.");
+                }
+            });
+
+            await RunAsyncTest("MainViewModel_ConnectAndLoadDatabases_SurfaceMappedSqlRemediationAndRedactSecrets", async () =>
+            {
+                // 1. ConnectAsync with SQL Error 18456 and Login failed for user '...'
+                var sql18456 = TestableDatabaseService.CreateSimulatedSqlExceptionWithCode(
+                    18456,
+                    state: 1,
+                    server: @"CORP-SQL\FINANCE",
+                    message: "Login failed for user 'finance_sa_secret'.");
+                var mockAuthFail = new MockDatabaseService
+                {
+                    GetServerInitializationDataExceptionToThrow = sql18456
+                };
+                var vmAuth = new MainViewModel(mockAuthFail)
+                {
+                    ServerName = @"CORP-SQL\FINANCE",
+                    SelectedAuthenticationType = "SQL Server Authentication",
+                    Username = "finance_sa_secret",
+                    Password = "UltraSecretPassword!123"
+                };
+
+                await vmAuth.ConnectAsync();
+
+                Assert(!vmAuth.IsConnected, "ConnectAsync must remain disconnected when SQL 18456 occurs.");
+                Assert(vmAuth.HasDetailedError, "ConnectAsync must populate HasDetailedError on SQL 18456.");
+                Assert(vmAuth.StatusMessage.Contains("SQL login failed (Error 18456)", StringComparison.OrdinalIgnoreCase),
+                    $"Expected plain-language 18456 status message, got: '{vmAuth.StatusMessage}'.");
+                string authToolTip = vmAuth.EffectiveStatusToolTip ?? string.Empty;
+                string authDetailed = vmAuth.DetailedError ?? string.Empty;
+                Assert(!vmAuth.StatusMessage.Contains("finance_sa_secret") && !authToolTip.Contains("finance_sa_secret"),
+                    "Status bar and tooltip must not contain unredacted login name.");
+                Assert(!authDetailed.Contains("finance_sa_secret") && !authDetailed.Contains("UltraSecretPassword!123"),
+                    "DetailedError must not contain unredacted login or password.");
+
+                var parsed18456 = ErrorFormattingHelper.ParseErrorDetails(authDetailed);
+                Assert(parsed18456.StateBadge == "State 1", $"Expected State 1 badge for SQL 18456, got '{parsed18456.StateBadge}'.");
+                Assert(parsed18456.CredentialsWereMasked, "SQL 18456 Login failed message must display credential masking notice.");
+                Assert(parsed18456.RemediationSteps.Count >= 3, "SQL 18456 DetailedError must provide numbered remediation steps.");
+
+                // 2. LoadDatabasesAsync with SQL Error -2 (timeout) + credentials in inner message
+                var sqlTimeout = TestableDatabaseService.CreateSimulatedSqlExceptionWithCode(
+                    -2,
+                    state: 0,
+                    server: "SLOW-SQL01",
+                    message: "Execution Timeout Expired. Connection: User ID=catalog_reader;Password=CatalogSecret99!;");
+                var mockLoadFail = new MockDatabaseService();
+                var vmLoad = new MainViewModel(mockLoadFail);
+                await vmLoad.ConnectAsync();
+                Assert(vmLoad.IsConnected, "Initial connection should succeed.");
+
+                mockLoadFail.OnGetDatabases = _ => throw sqlTimeout;
+                await vmLoad.LoadDatabasesAsync();
+
+                Assert(vmLoad.HasDetailedError, "LoadDatabasesAsync must expose DetailedError when catalog query times out.");
+                Assert(vmLoad.StatusMessage.Contains("timed out", StringComparison.OrdinalIgnoreCase),
+                    $"Expected plain-language timeout status for SQL -2, got '{vmLoad.StatusMessage}'.");
+                string loadDetailed = vmLoad.DetailedError ?? string.Empty;
+                Assert(!vmLoad.StatusMessage.Contains("catalog_reader") && !loadDetailed.Contains("CatalogSecret99!"),
+                    "LoadDatabasesAsync error surfaces must redact embedded credentials.");
+                var parsedTimeout = ErrorFormattingHelper.ParseErrorDetails(loadDetailed);
+                Assert(parsedTimeout.RemediationSteps.Count >= 3, "SQL -2 catalog timeout must include remediation steps.");
+            });
+
+            await RunAsyncTest("MainViewModel_PreflightAndProcessErrors_ProvideRemediationSteps_AndPreserveLockWarnings", async () =>
+            {
+                // 1. Standalone RunPreflightCheckAsync with blocking report
+                var blockedReport = new PreflightReport
+                {
+                    DatabaseName = "BillingDB",
+                    TargetCollation = "Latin1_General_100_CI_AS"
+                };
+                blockedReport.ActiveSessions.Add(new ActiveSessionInfo
+                {
+                    SessionId = 61,
+                    LoginName = "billing_api",
+                    HostName = "app01",
+                    ProgramName = "BillingService",
+                    Status = "sleeping"
+                });
+                blockedReport.MissingPermissions.Add("BACKUP DATABASE");
+                blockedReport.SchemaDependencies.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "vw_InvoiceTotals",
+                    ObjectType = "VIEW",
+                    Details = "Schema-bound view"
+                });
+
+                var mockPreflight = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "BillingDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    PreflightReportToReturn = blockedReport
+                };
+
+                var vmPreflight = new MainViewModel(mockPreflight);
+                await vmPreflight.ConnectAsync();
+                vmPreflight.SelectedDatabase = vmPreflight.Databases[0];
+                vmPreflight.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vmPreflight.RunPreflightCheckAsync();
+
+                Assert(vmPreflight.HasDetailedError, "Blocked standalone preflight check should populate DetailedError.");
+                var parsedPreflight = ErrorFormattingHelper.ParseErrorDetails(vmPreflight.DetailedError);
+                Assert(parsedPreflight.Summary.Contains("blocking conditions", StringComparison.OrdinalIgnoreCase),
+                    $"Expected plain-language preflight summary, got '{parsedPreflight.Summary}'.");
+                Assert(parsedPreflight.RemediationSteps.Count >= 3,
+                    $"Expected remediation steps for sessions, permissions, and blocking objects, got {parsedPreflight.RemediationSteps.Count}.");
+
+                // 2. ProcessCollationChangeAsync failure leaving database locked in SINGLE_USER mode + secret in error
+                var mockLocked = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "LockedSalesDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    AlterCollationExceptionToThrow = new InvalidOperationException(
+                        "The object 'CK_Orders' is dependent on database collation; Uid=alter_admin;Pwd=AlterSecret!77"),
+                    RestoreExceptionToThrow = new InvalidOperationException(
+                        "Exclusive access could not be obtained because the database is in SINGLE_USER mode; Password=RestoreSecret!88"),
+                    ShouldTrySetMultiUserFail = true
+                };
+
+                var vmLocked = new MainViewModel(mockLocked)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true,
+                    BackupDirectory = "/tmp"
+                };
+                await vmLocked.ConnectAsync();
+                vmLocked.SelectedDatabase = vmLocked.Databases[0];
+                vmLocked.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vmLocked.ProcessCollationChangeAsync();
+
+                Assert(vmLocked.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."),
+                    $"Expected SINGLE_USER lock warning in StatusMessage, got '{vmLocked.StatusMessage}'.");
+                string lockedDetailed = vmLocked.DetailedError ?? string.Empty;
+                Assert(!vmLocked.StatusMessage.Contains("AlterSecret!77") && !lockedDetailed.Contains("RestoreSecret!88") && !lockedDetailed.Contains("alter_admin"),
+                    "Process error surfaces must redact all credentials.");
+
+                var parsedLocked = ErrorFormattingHelper.ParseErrorDetails(lockedDetailed);
+                Assert(string.Equals(parsedLocked.StateBadge, "SINGLE_USER LOCK", StringComparison.OrdinalIgnoreCase),
+                    $"Expected SINGLE_USER LOCK badge, got '{parsedLocked.StateBadge}'.");
+                Assert(parsedLocked.RemediationSteps.Any(s => s.Contains("SET MULTI_USER", StringComparison.OrdinalIgnoreCase)),
+                    "SINGLE_USER lock remediation steps must instruct operator how to restore MULTI_USER access.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_ParseAndClipboardPayload_GatesTechnicalTraceOnExpanderState", () =>
+            {
+                var sqlEx = TestableDatabaseService.CreateSimulatedSqlExceptionWithCode(
+                    18456,
+                    state: 5,
+                    server: @"LAB-SQL\DEV",
+                    message: "Login failed for user 'dev_secret_login'. Password=InlineSecret!456");
+
+                var (_, _, structuredDetails) = ErrorFormattingHelper.FormatConnectionError(sqlEx);
+                var parsed = ErrorFormattingHelper.ParseErrorDetails(structuredDetails);
+
+                string collapsedClipboard = ErrorFormattingHelper.BuildClipboardText(parsed, includeTechnicalTrace: false, parsed.TechnicalTrace);
+                Assert(collapsedClipboard.Contains(parsed.Summary), "Collapsed clipboard payload must include plain-language cause summary.");
+                Assert(collapsedClipboard.Contains(ErrorFormattingHelper.RecommendedStepsSectionHeader, StringComparison.OrdinalIgnoreCase),
+                    "Collapsed clipboard payload must include Recommended Steps header.");
+                Assert(collapsedClipboard.Contains("1. "), "Collapsed clipboard payload must include numbered recovery steps.");
+                Assert(collapsedClipboard.Contains(ErrorFormattingHelper.DefaultMaskingNotice),
+                    "Collapsed clipboard payload must include credential masking notice when secrets were redacted.");
+                Assert(!collapsedClipboard.Contains(ErrorFormattingHelper.TechnicalTraceSectionHeader),
+                    "Collapsed clipboard payload must NOT include technical trace header.");
+                Assert(!collapsedClipboard.Contains("Error Type:"),
+                    "Collapsed clipboard payload must NOT include raw exception trace when expander is collapsed.");
+                Assert(!collapsedClipboard.Contains("dev_secret_login") && !collapsedClipboard.Contains("InlineSecret!456"),
+                    "Collapsed clipboard payload must contain zero unredacted secrets.");
+
+                string expandedClipboard = ErrorFormattingHelper.BuildClipboardText(parsed, includeTechnicalTrace: true, parsed.TechnicalTrace);
+                Assert(expandedClipboard.Contains(parsed.Summary), "Expanded clipboard payload must include plain-language cause summary.");
+                Assert(expandedClipboard.Contains(ErrorFormattingHelper.RecommendedStepsSectionHeader, StringComparison.OrdinalIgnoreCase),
+                    "Expanded clipboard payload must include Recommended Steps.");
+                Assert(expandedClipboard.Contains(ErrorFormattingHelper.TechnicalTraceSectionHeader),
+                    "Expanded clipboard payload must include technical trace section header.");
+                Assert(expandedClipboard.Contains("Login failed for user '********'"),
+                    "Expanded clipboard payload must include redacted technical trace.");
+                Assert(!expandedClipboard.Contains("dev_secret_login") && !expandedClipboard.Contains("InlineSecret!456"),
+                    "Expanded clipboard payload must contain zero unredacted secrets.");
+
+                // Verify unstructured fallback string also parses cleanly and redacts secrets
+                var fallbackParsed = ErrorFormattingHelper.ParseErrorDetails(
+                    "Unexpected raw failure on Server=db99;User ID=raw_uid;Password=RawPass!321\n   at Program.Main()");
+                Assert(!fallbackParsed.Summary.Contains("raw_uid") && !fallbackParsed.Summary.Contains("RawPass!321"),
+                    "Fallback parsed summary must redact secrets.");
+                Assert(fallbackParsed.RemediationSteps.Count >= 2, "Fallback parsed details must still supply actionable remediation steps.");
+                Assert(!fallbackParsed.TechnicalTrace.Contains("RawPass!321"), "Fallback technical trace must redact secrets.");
+            });
+
+            RunSyncTest("ErrorDetailsWindowXaml_RemediationLayout_CollapsedExpanderFocusOrder_AndWcagContrast", () =>
+            {
+                string errorXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                string errorCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+
+                Assert(System.IO.File.Exists(errorXamlPath), $"ErrorDetailsWindow.xaml must exist at {errorXamlPath}");
+                Assert(System.IO.File.Exists(errorCsPath), $"ErrorDetailsWindow.xaml.cs must exist at {errorCsPath}");
+                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml must exist at {appXamlPath}");
+
+                string rawXaml = System.IO.File.ReadAllText(errorXamlPath);
+                Assert(!rawXaml.Contains("#CBD5E1", StringComparison.OrdinalIgnoreCase),
+                    "ErrorDetailsWindow.xaml must never use low-contrast #CBD5E1 border brush.");
+                Assert(!rawXaml.Contains("#16A34A", StringComparison.OrdinalIgnoreCase),
+                    "ErrorDetailsWindow.xaml must never use low-contrast #16A34A foreground.");
+
+                var xamlDoc = System.Xml.Linq.XDocument.Parse(rawXaml);
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var allElements = xamlDoc.Descendants().ToList();
+                int IndexOfNamed(string name) => allElements.FindIndex(e => e.Attribute(xNs + "Name")?.Value == name);
+
+                int idxHeader = IndexOfNamed("lblDialogHeader");
+                int idxSummary = IndexOfNamed("txtErrorSummary");
+                int idxStepsHeader = IndexOfNamed("lblRecommendedStepsHeader");
+                int idxStepsList = IndexOfNamed("lstRemediationSteps");
+                int idxExpander = IndexOfNamed("expTechnicalTrace");
+                int idxTraceTextBox = IndexOfNamed("txtErrorDetails");
+                int idxCopyBtn = IndexOfNamed("btnCopy");
+                int idxCloseBtn = IndexOfNamed("btnClose");
+
+                Assert(idxHeader >= 0, "lblDialogHeader must exist in ErrorDetailsWindow.xaml.");
+                Assert(idxSummary > idxHeader, "Plain-language cause summary (txtErrorSummary) must follow dialog header.");
+                Assert(idxStepsHeader > idxSummary && idxStepsList > idxStepsHeader,
+                    "Numbered remediation steps section must appear below cause summary.");
+                Assert(idxExpander > idxStepsList,
+                    "Technical trace Expander must appear below plain-language summary and remediation steps.");
+                Assert(idxTraceTextBox > idxExpander,
+                    "txtErrorDetails must be hosted inside expTechnicalTrace.");
+                Assert(idxCopyBtn > idxExpander && idxCloseBtn > idxCopyBtn,
+                    "Action buttons (Copy Details -> Close) must follow expTechnicalTrace in logical order.");
+
+                var stepsHeaderEl = allElements[idxStepsHeader];
+                Assert(stepsHeaderEl.Attribute("Text")?.Value == "Recommended steps",
+                    "Remediation section header must display 'Recommended steps'.");
+                Assert(stepsHeaderEl.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
+                    "Recommended steps header must expose AutomationProperties.HeadingLevel=\"Level2\".");
+
+                var expanderEl = allElements[idxExpander];
+                Assert(expanderEl.Name.LocalName == "Expander", "expTechnicalTrace must be a WPF Expander control.");
+                Assert(expanderEl.Attribute("IsExpanded")?.Value == "False",
+                    "expTechnicalTrace must default to collapsed (IsExpanded=\"False\").");
+                Assert(expanderEl.Attribute("FocusVisualStyle")?.Value == "{StaticResource FocusVisualStyle}",
+                    "expTechnicalTrace must apply shared FocusVisualStyle for visible keyboard focus ring.");
+                Assert(expanderEl.Attribute("TabIndex")?.Value == "0", "expTechnicalTrace must have TabIndex=\"0\".");
+                Assert(allElements[idxCopyBtn].Attribute("TabIndex")?.Value == "1", "btnCopy must have TabIndex=\"1\".");
+                Assert(allElements[idxCloseBtn].Attribute("TabIndex")?.Value == "2", "btnClose must have TabIndex=\"2\".");
+
+                var traceBoxEl = allElements[idxTraceTextBox];
+                Assert(traceBoxEl.Attribute("BorderBrush") == null,
+                    "txtErrorDetails must NOT declare a local BorderBrush override.");
+
+                // Verify WCAG 2.2 AA contrast ratios (>= 4.5:1 text, >= 3.0:1 UI boundaries)
+                var appBrushHex = appDoc.Descendants()
+                    .Where(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xNs + "Key") != null && e.Attribute("Color") != null)
+                    .ToDictionary(e => e.Attribute(xNs + "Key")!.Value, e => e.Attribute("Color")!.Value, StringComparer.Ordinal);
+
+                static (double R, double G, double B) ParseHex(string hex)
+                {
+                    string h = hex.Trim().TrimStart('#');
+                    if (h.Length == 8) h = h.Substring(2); // strip alpha for solid colors
+                    int r = Convert.ToInt32(h.Substring(0, 2), 16);
+                    int g = Convert.ToInt32(h.Substring(2, 2), 16);
+                    int b = Convert.ToInt32(h.Substring(4, 2), 16);
+                    return (r / 255.0, g / 255.0, b / 255.0);
+                }
+
+                static double RelLum(string hex)
+                {
+                    var (r, g, b) = ParseHex(hex);
+                    static double Lin(double c) => c <= 0.03928 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+                    return 0.2126 * Lin(r) + 0.7152 * Lin(g) + 0.0722 * Lin(b);
+                }
+
+                static double ContrastRatio(string fgHex, string bgHex)
+                {
+                    double l1 = RelLum(fgHex);
+                    double l2 = RelLum(bgHex);
+                    double lighter = Math.Max(l1, l2);
+                    double darker = Math.Min(l1, l2);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                var textContrastPairs = new (string Label, string Fg, string Bg)[]
+                {
+                    ("Dialog Header (#0F172A on #FFFFFF)", "#0F172A", "#FFFFFF"),
+                    ("Metadata Subtitle (#475569 on #FFFFFF)", "#475569", "#FFFFFF"),
+                    ("Summary Callout Text (#7F1D1D on #FEF2F2)", "#7F1D1D", "#FEF2F2"),
+                    ("State Badge Text (#7F1D1D on #FFFFFF)", "#7F1D1D", "#FFFFFF"),
+                    ("Masking Notice Text (#991B1B on #FEF2F2)", "#991B1B", "#FEF2F2"),
+                    ("Remediation Steps Text (#1E293B on #FFFFFF)", "#1E293B", "#FFFFFF"),
+                    ("Step Badge Number (#1E293B on #F1F5F9)", "#1E293B", "#F1F5F9"),
+                    ("Expander Header Title (#1E293B on #F1F5F9)", "#1E293B", "#F1F5F9"),
+                    ("Expander Clipboard Hint (#475569 on #F1F5F9)", "#475569", "#F1F5F9"),
+                    ("Copied Status Label (StatusSuccessBrush on #FFFFFF)", appBrushHex["StatusSuccessBrush"], "#FFFFFF")
+                };
+
+                foreach (var (label, fg, bg) in textContrastPairs)
+                {
+                    double ratio = ContrastRatio(fg, bg);
+                    Assert(ratio >= 4.5, $"WCAG 2.2 SC 1.4.3 text contrast failed for {label}: {ratio:F2}:1 (minimum 4.5:1).");
+                }
+
+                var nonTextContrastPairs = new (string Label, string BorderHex, string SurfaceHex)[]
+                {
+                    ("Summary Callout Border (StatusErrorBrush on #FFFFFF)", appBrushHex["StatusErrorBrush"], "#FFFFFF"),
+                    ("Summary Callout Border (StatusErrorBrush on #FEF2F2)", appBrushHex["StatusErrorBrush"], "#FEF2F2"),
+                    ("Remediation Card Border (InputRestingBorderBrush on #FFFFFF)", appBrushHex["InputRestingBorderBrush"], "#FFFFFF"),
+                    ("Expander Border (InputRestingBorderBrush on #F1F5F9)", appBrushHex["InputRestingBorderBrush"], "#F1F5F9")
+                };
+
+                foreach (var (label, borderHex, surfaceHex) in nonTextContrastPairs)
+                {
+                    double ratio = ContrastRatio(borderHex, surfaceHex);
+                    Assert(ratio >= 3.0, $"WCAG 2.2 SC 1.4.11 non-text contrast failed for {label}: {ratio:F2}:1 (minimum 3.0:1).");
+                }
+
+                // Verify code-behind clipboard gating and collapsed initialization
+                string codeBehind = System.IO.File.ReadAllText(errorCsPath);
+                Assert(codeBehind.Contains("ErrorFormattingHelper.ParseErrorDetails"),
+                    "ErrorDetailsWindow.xaml.cs must parse structured error details via ErrorFormattingHelper.ParseErrorDetails.");
+                Assert(codeBehind.Contains("expTechnicalTrace.IsExpanded = false;"),
+                    "ErrorDetailsWindow.xaml.cs must initialize expTechnicalTrace.IsExpanded = false.");
+                Assert(codeBehind.Contains("bool includeTechnicalTrace = expTechnicalTrace.IsExpanded;") &&
+                       codeBehind.Contains("ErrorFormattingHelper.BuildClipboardText"),
+                    "BtnCopy_Click must gate technical trace inclusion in clipboard payload on expTechnicalTrace.IsExpanded.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

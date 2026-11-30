@@ -1,4 +1,6 @@
+using CollationModifier.Services;
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Automation.Peers;
 
@@ -6,6 +8,14 @@ namespace CollationModifier
 {
     public partial class ErrorDetailsWindow : Window
     {
+        private sealed class RemediationStepViewItem
+        {
+            public string StepNumber { get; init; } = string.Empty;
+            public string Description { get; init; } = string.Empty;
+        }
+
+        private ErrorRemediationDetails _remediationDetails = ErrorFormattingHelper.ParseErrorDetails(null);
+
         public ErrorDetailsWindow()
         {
             InitializeComponent();
@@ -13,21 +23,88 @@ namespace CollationModifier
 
         public ErrorDetailsWindow(string errorDetails) : this()
         {
-            txtErrorDetails.Text = errorDetails;
+            ApplyErrorDetails(errorDetails);
+        }
+
+        private void ApplyErrorDetails(string? errorDetails)
+        {
+            _remediationDetails = ErrorFormattingHelper.ParseErrorDetails(errorDetails);
+
+            txtErrorSummary.Text = _remediationDetails.Summary;
+            txtErrorMetadata.Text = _remediationDetails.SeverityAndProvider;
+
+            if (!string.IsNullOrWhiteSpace(_remediationDetails.StateBadge))
+            {
+                lblErrorStateBadge.Text = _remediationDetails.StateBadge;
+                bdrStateBadge.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                bdrStateBadge.Visibility = Visibility.Collapsed;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_remediationDetails.MaskingNotice))
+            {
+                txtMaskingNotice.Text = _remediationDetails.MaskingNotice;
+                txtMaskingNotice.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                txtMaskingNotice.Visibility = Visibility.Collapsed;
+            }
+
+            var stepItems = new List<RemediationStepViewItem>(_remediationDetails.RemediationSteps.Count);
+            for (int i = 0; i < _remediationDetails.RemediationSteps.Count; i++)
+            {
+                stepItems.Add(new RemediationStepViewItem
+                {
+                    StepNumber = (i + 1).ToString(),
+                    Description = _remediationDetails.RemediationSteps[i]
+                });
+            }
+            lstRemediationSteps.ItemsSource = stepItems;
+
+            txtErrorDetails.Text = _remediationDetails.TechnicalTrace;
+            expTechnicalTrace.IsExpanded = false;
+            UpdateTraceClipboardHint();
+        }
+
+        private void ExpTechnicalTrace_Changed(object sender, RoutedEventArgs e)
+        {
+            UpdateTraceClipboardHint();
+        }
+
+        private void UpdateTraceClipboardHint()
+        {
+            if (lblTraceClipboardHint == null || expTechnicalTrace == null)
+            {
+                return;
+            }
+
+            lblTraceClipboardHint.Text = expTechnicalTrace.IsExpanded
+                ? "Included in clipboard while expanded"
+                : "Excluded from clipboard while collapsed";
         }
 
         private void BtnCopy_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                Clipboard.SetText(txtErrorDetails.Text);
+                bool includeTechnicalTrace = expTechnicalTrace.IsExpanded;
+                string clipboardPayload = ErrorFormattingHelper.BuildClipboardText(
+                    _remediationDetails,
+                    includeTechnicalTrace,
+                    txtErrorDetails.Text);
+
+                Clipboard.SetText(clipboardPayload);
                 lblCopiedStatus.Visibility = Visibility.Visible;
                 var peer = UIElementAutomationPeer.FromElement(lblCopiedStatus) ?? UIElementAutomationPeer.CreatePeerForElement(lblCopiedStatus);
                 peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Could not copy to clipboard: {ex.Message}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                string safeMsg = GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message);
+                MessageBox.Show($"Could not copy to clipboard: {safeMsg}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
