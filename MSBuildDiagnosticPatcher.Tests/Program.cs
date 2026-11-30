@@ -109,6 +109,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             // 6. ReportGenerator Tests
             RunTest("ReportGenerator_GenerateMarkdownReport_ProducesFormattedMarkdown", Test_ReportGenerator_Markdown);
             RunTest("ReportGenerator_GenerateMarkdownReport_ReplacesLineBreaksInTableCellsAndKeepsDetails", Test_ReportGenerator_Markdown_MultilineTableCellsAndDetails);
+            RunTest("ReportGenerator_GenerateMarkdownReport_EscapesHtmlMarkdownLinksAndInlineBackticks", Test_ReportGenerator_Markdown_EscapesHtmlMarkdownLinksAndInlineBackticks);
+            RunTest("ReportGenerator_GenerateMarkdownReport_UsesDynamicFencesAndHandlesTrailingNewlines", Test_ReportGenerator_Markdown_UsesDynamicFencesAndHandlesTrailingNewlines);
             RunTest("ReportGenerator_GenerateJsonReport_ProducesValidJson", Test_ReportGenerator_Json);
             RunTest("ReportGenerator_PrintConsoleSummary_DisambiguatesFailuresAndAvoidsParserMatches", Test_ReportGenerator_PrintConsoleSummary_DisambiguatesFailuresAndAvoidsParserMatches);
 
@@ -3069,6 +3071,146 @@ public class SyncService : ISyncService
             Assert(detailsSection.Contains(fullStack), "Expected ### Failure Details to retain full multiline StackTrace.");
         }
 
+        static void Test_ReportGenerator_Markdown_EscapesHtmlMarkdownLinksAndInlineBackticks()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"report_escape_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var report = new DiagnosticReport
+                {
+                    SourceLogPath = "/tmp/`evil``log`.txt",
+                    ParseDuration = TimeSpan.FromMilliseconds(9.5),
+                    Diagnostics = new List<CompilerDiagnostic>
+                    {
+                        new CompilerDiagnostic
+                        {
+                            Code = "`CS9999`",
+                            Severity = DiagnosticSeverity.Error,
+                            FilePath = "Dir/Bad`File|Name.cs",
+                            LineNumber = 12,
+                            ColumnNumber = 4,
+                            Message = "Error <script>alert(1)</script> & [click](https://example.invalid) ![img](https://example.invalid/x.png) *bold* _ital_ ~strike~ `span` \\slash | \"double\" 'single'"
+                        }
+                    },
+                    TestFailures = new List<TestFailure>
+                    {
+                        new TestFailure
+                        {
+                            TestClass = "My`Suite|Class",
+                            TestMethod = "`RunTest`(a|b)",
+                            AssertionFailureMessage = "Expected <b>ok</b> & [doc](https://example.invalid) `x`",
+                            StackTrace = "at MySuite.RunTest()"
+                        }
+                    },
+                    CandidatePatches = new List<PatchCandidate>
+                    {
+                        new PatchCandidate
+                        {
+                            PatchFileName = "Fix.patch",
+                            TargetFilePath = "Services/`Target`Service.cs",
+                            InterfaceName = "IRepo``1",
+                            TargetTypeName = "TargetService`",
+                            DiagnosticCode = "CS0535",
+                            Description = "Implement <IRepo> & [spec](https://example.invalid) *now* _safe_ ~old~ `code` | 'TargetService'",
+                            UnifiedDiff = "--- a/Services/TargetService.cs\n+++ b/Services/TargetService.cs\n@@ -1,2 +1,3 @@\n+// raw <tag> & [link](url)\n"
+                        }
+                    }
+                };
+
+                var reporter = new ReportGenerator();
+                string md = reporter.GenerateMarkdownReport(report);
+
+                // 1. Dynamic inline code spans with padding and pipe escaping
+                Assert(md.Contains("- **Source Log**: ```/tmp/`evil``log`.txt```"),
+                    $"Expected SourceLogPath wrapped in 3-backtick code span, got:\n{md}");
+                Assert(md.Contains("| `` `CS9999` `` | `Error` | ``Bad`File\\|Name.cs`` | `12:4` |"),
+                    $"Expected diagnostic code/file wrapped with dynamic backticks, padding, and escaped pipe, got:\n{md}");
+                Assert(md.Contains("| ``My`Suite\\|Class`` | `` `RunTest`(a\\|b) `` |"),
+                    $"Expected TestClass and TestMethod wrapped with dynamic backticks, padding, and escaped pipes, got:\n{md}");
+                Assert(md.Contains("#### ``My`Suite|Class``.`` `RunTest`(a|b) ``"),
+                    $"Expected Failure Details heading to wrap TestClass and TestMethod without table pipe escaping, got:\n{md}");
+                Assert(md.Contains("### Patch: `Fix.patch`"), "Expected PatchFileName inline code span.");
+                Assert(md.Contains("- **Target File**: ``Services/`Target`Service.cs``"), "Expected TargetFilePath wrapped in 2-backtick span.");
+                Assert(md.Contains("- **Interface**: ```IRepo``1```"), "Expected InterfaceName wrapped in 3-backtick span.");
+                Assert(md.Contains("- **Target Type**: `` TargetService` ``"), "Expected trailing-backtick TargetTypeName padded with spaces.");
+
+                // 2. HTML entity replacement and Markdown backslash-escaping in table cells & patch.Description, preserving quotes
+                string expectedDiagMsg = "Error &lt;script&gt;alert\\(1\\)&lt;/script&gt; &amp; \\[click\\]\\(https://example.invalid\\) \\!\\[img\\]\\(https://example.invalid/x.png\\) \\*bold\\* \\_ital\\_ \\~strike\\~ \\`span\\` \\\\slash \\| \"double\" 'single'";
+                Assert(md.Contains(expectedDiagMsg),
+                    $"Expected escaped HTML and Markdown characters with preserved quotes in diagnostic message, got:\n{md}");
+
+                string expectedFailureCell = "Expected &lt;b&gt;ok&lt;/b&gt; &amp; \\[doc\\]\\(https://example.invalid\\) \\`x\\`";
+                Assert(md.Contains(expectedFailureCell),
+                    $"Expected escaped HTML and Markdown characters in failure table cell, got:\n{md}");
+
+                string expectedPatchDesc = "- **Description**: Implement &lt;IRepo&gt; &amp; \\[spec\\]\\(https://example.invalid\\) \\*now\\* \\_safe\\_ \\~old\\~ \\`code\\` \\| 'TargetService'";
+                Assert(md.Contains(expectedPatchDesc),
+                    $"Expected escaped HTML and Markdown characters in patch.Description, got:\n{md}");
+
+                // 3. Blast radius: JSON report and written .patch file remain unescaped
+                reporter.WriteReportFiles(report, tempDir);
+                string json = File.ReadAllText(Path.Combine(tempDir, "diagnostic-report.json"));
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                string? jsonDiagMsg = doc.RootElement.GetProperty("Diagnostics")[0].GetProperty("Message").GetString();
+                Assert(jsonDiagMsg == report.Diagnostics[0].Message,
+                    $"Expected JSON report to preserve raw diagnostic message, got: {jsonDiagMsg}");
+                string rawPatch = File.ReadAllText(Path.Combine(tempDir, "Fix.patch"));
+                Assert(rawPatch == report.CandidatePatches[0].UnifiedDiff, "Expected .patch file to preserve raw UnifiedDiff byte-for-byte.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_ReportGenerator_Markdown_UsesDynamicFencesAndHandlesTrailingNewlines()
+        {
+            string failureWithTripleFence = "Assertion failed on markdown block:\n```csharp\nvar x = 1;\n```\nEnd of assertion";
+            string stackWithQuadFence = "at Parser.Parse(\"````\")\nat Runner.Main()";
+            string diffWithTripleFenceNoTrailingLf = "--- a/Doc.md\n+++ b/Doc.md\n@@ -1,2 +1,5 @@\n+```\n+code\n+```";
+
+            var report = new DiagnosticReport
+            {
+                SourceLogPath = "/tmp/fences.log",
+                ParseDuration = TimeSpan.FromMilliseconds(5.0),
+                TestFailures = new List<TestFailure>
+                {
+                    new TestFailure
+                    {
+                        TestClass = "FenceTests",
+                        TestMethod = "VerifyFences",
+                        AssertionFailureMessage = failureWithTripleFence,
+                        StackTrace = stackWithQuadFence
+                    }
+                },
+                CandidatePatches = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        PatchFileName = "Doc.patch",
+                        TargetFilePath = "Doc.md",
+                        InterfaceName = "IDoc",
+                        TargetTypeName = "Doc",
+                        DiagnosticCode = "CS0535",
+                        Description = "Add fenced block",
+                        UnifiedDiff = diffWithTripleFenceNoTrailingLf
+                    }
+                }
+            };
+
+            var reporter = new ReportGenerator();
+            string md = reporter.GenerateMarkdownReport(report);
+            string normalized = md.Replace("\r\n", "\n");
+
+            Assert(normalized.Contains($"**Assertion / Error:**\n````\n{failureWithTripleFence}\n````\n"),
+                $"Expected 4-backtick fence around AssertionFailureMessage containing ``` lines, got:\n{md}");
+            Assert(normalized.Contains($"**Stack Trace:**\n`````\n{stackWithQuadFence}\n`````\n"),
+                $"Expected 5-backtick fence around StackTrace containing ```` run, got:\n{md}");
+            Assert(normalized.Contains($"````diff\n{diffWithTripleFenceNoTrailingLf}\n````\n"),
+                $"Expected 4-backtick diff fence and automatic newline before closing fence when UnifiedDiff lacks trailing newline, got:\n{md}");
+        }
+
         static void Test_ReportGenerator_Json()
         {
             var report = new DiagnosticReport
@@ -3552,7 +3694,7 @@ Time Elapsed 00:00:01.42
                 string mdContent = File.ReadAllText(mdReportPath);
                 Assert(mdContent.Contains("- **Roslyn Errors**: `1`"), "Expected Markdown report to record 1 Roslyn error");
                 Assert(mdContent.Contains("- **Roslyn Warnings**: `1`"), "Expected Markdown report to record 1 Roslyn warning");
-                int greetRows = mdContent.Split(new[] { "IGreeter.Greet(string)" }, StringSplitOptions.None).Length - 1;
+                int greetRows = mdContent.Split(new[] { "IGreeter.Greet\\(string\\)" }, StringSplitOptions.None).Length - 1;
                 Assert(greetRows == 1, $"Expected 1 diagnostic row for IGreeter.Greet(string) in Markdown report, got {greetRows}");
             });
         }
