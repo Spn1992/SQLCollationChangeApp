@@ -27,7 +27,15 @@ namespace CollationModifier
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Could not copy to clipboard: {ex.Message}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                string errorMessage = $"Could not copy to clipboard: {ex.Message}";
+                if (IsLoaded)
+                {
+                    MessageBox.Show(this, errorMessage, "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else
+                {
+                    MessageBox.Show(errorMessage, "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
 
