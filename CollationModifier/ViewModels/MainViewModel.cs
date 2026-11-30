@@ -1010,8 +1010,7 @@ namespace CollationModifier.ViewModels
                     var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(
                         ex,
                         backupFile,
-                        recoveryEx,
-                        restoreAttempted: backupFile != null);
+                        recoveryEx);
 
                     SetStatus(statusText, toolTipText, detailedError);
                 }
