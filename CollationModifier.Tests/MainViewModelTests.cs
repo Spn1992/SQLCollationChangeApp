@@ -46,7 +46,20 @@ namespace CollationModifier.Tests
         public bool AllowBackupCompletionWhenCancelled { get; set; } = false;
         public Func<CancellationToken, Task<bool>>? OnTestConnection { get; set; }
 
-        public void SetConnectionString(string server, string authType, string username, string password) { }
+        public string? LastServer { get; private set; }
+        public string? LastAuthType { get; private set; }
+        public string? LastUsername { get; private set; }
+        public string? LastPassword { get; private set; }
+        public bool? LastTrustServerCertificate { get; private set; }
+
+        public void SetConnectionString(string server, string authType, string username, string password, bool trustServerCertificate = false)
+        {
+            LastServer = server;
+            LastAuthType = authType;
+            LastUsername = username;
+            LastPassword = password;
+            LastTrustServerCertificate = trustServerCertificate;
+        }
 
         public int GetServerInitializationDataCount { get; set; }
         public string? DefaultBackupDirectoryToReturn { get; set; }
@@ -5690,6 +5703,156 @@ namespace CollationModifier.Tests
                 Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+            });
+
+            RunSyncTest("SetConnectionString_Signature_ExposesOptionalTrustServerCertificateDefaultingToFalse", () =>
+            {
+                var obsoleteInterfaceOverload = typeof(IDatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string) });
+                Assert(obsoleteInterfaceOverload == null,
+                    "IDatabaseService must not expose obsolete four-parameter SetConnectionString overload.");
+
+                var obsoleteServiceOverload = typeof(DatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string) });
+                Assert(obsoleteServiceOverload == null,
+                    "DatabaseService must not expose obsolete four-parameter SetConnectionString overload.");
+
+                var interfaceMethod = typeof(IDatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string), typeof(bool) });
+                Assert(interfaceMethod != null,
+                    "IDatabaseService must expose canonical five-parameter SetConnectionString method.");
+                var interfaceTrustParam = interfaceMethod!.GetParameters()[4];
+                Assert(interfaceTrustParam.Name == "trustServerCertificate",
+                    $"Expected parameter name 'trustServerCertificate', got '{interfaceTrustParam.Name}'.");
+                Assert(interfaceTrustParam.IsOptional && interfaceTrustParam.HasDefaultValue && interfaceTrustParam.DefaultValue is bool ifaceDefault && !ifaceDefault,
+                    "IDatabaseService.SetConnectionString trustServerCertificate parameter must be optional and default to false.");
+
+                var serviceMethod = typeof(DatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string), typeof(bool) });
+                Assert(serviceMethod != null,
+                    "DatabaseService must expose canonical five-parameter SetConnectionString method.");
+                var serviceTrustParam = serviceMethod!.GetParameters()[4];
+                Assert(serviceTrustParam.Name == "trustServerCertificate",
+                    $"Expected parameter name 'trustServerCertificate', got '{serviceTrustParam.Name}'.");
+                Assert(serviceTrustParam.IsOptional && serviceTrustParam.HasDefaultValue && serviceTrustParam.DefaultValue is bool svcDefault && !svcDefault,
+                    "DatabaseService.SetConnectionString trustServerCertificate parameter must be optional and default to false.");
+            });
+
+            await RunAsyncTest("DatabaseService_SetConnectionString_EnforcesMandatoryEncryptionAndCertificateValidationByDefault", async () =>
+            {
+                using var logger = new LoggerService();
+                var connectionStringField = typeof(DatabaseService).GetField(
+                    "_connectionString",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                Assert(connectionStringField != null, "DatabaseService must store _connectionString field.");
+
+                string? capturedLiveConnString = null;
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnOpenConnection = (conn, _) =>
+                    {
+                        capturedLiveConnString = conn.ConnectionString;
+                        throw new InvalidOperationException("Simulated connection probe stop.");
+                    }
+                };
+
+                // 1. Default call with Windows Authentication enforces Encrypt=Mandatory and TrustServerCertificate=False
+                dbService.SetConnectionString("sql-prod.corp.internal", "Windows Authentication", "", "");
+                string winConnStr = (string)connectionStringField!.GetValue(dbService)!;
+                var winBuilder = new SqlConnectionStringBuilder(winConnStr);
+                Assert(winBuilder.DataSource == "sql-prod.corp.internal", $"Expected DataSource 'sql-prod.corp.internal', got '{winBuilder.DataSource}'.");
+                Assert(winBuilder.InitialCatalog == "master", $"Expected InitialCatalog 'master', got '{winBuilder.InitialCatalog}'.");
+                Assert(winBuilder.IntegratedSecurity, "Expected IntegratedSecurity=true for Windows Authentication.");
+                Assert(winBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory by default, got '{winBuilder.Encrypt}'.");
+                Assert(!winBuilder.TrustServerCertificate,
+                    "Expected TrustServerCertificate=False by default.");
+                Assert(winConnStr.Contains("Encrypt=True", StringComparison.OrdinalIgnoreCase) &&
+                       winConnStr.Contains("Trust Server Certificate=False", StringComparison.OrdinalIgnoreCase),
+                    $"Expected serialized connection string to enforce encryption and disable TrustServerCertificate, got '{winConnStr}'.");
+
+                try
+                {
+                    await dbService.GetDatabasesAsync();
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                Assert(!string.IsNullOrEmpty(capturedLiveConnString), "Expected SqlConnection to be passed to OpenConnectionAsync.");
+                var liveBuilder = new SqlConnectionStringBuilder(capturedLiveConnString!);
+                Assert(liveBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected live SqlConnection Encrypt=Mandatory, got '{liveBuilder.Encrypt}'.");
+                Assert(!liveBuilder.TrustServerCertificate,
+                    "Expected live SqlConnection TrustServerCertificate=False by default.");
+
+                // 2. Default call with SQL Server Authentication also enforces Encrypt=Mandatory and TrustServerCertificate=False
+                dbService.SetConnectionString("sql-prod.corp.internal", "SQL Server Authentication", "sqladmin", "S3cret!Pass");
+                string sqlAuthConnStr = (string)connectionStringField.GetValue(dbService)!;
+                var sqlAuthBuilder = new SqlConnectionStringBuilder(sqlAuthConnStr);
+                Assert(!sqlAuthBuilder.IntegratedSecurity, "Expected IntegratedSecurity=false for SQL Server Authentication.");
+                Assert(sqlAuthBuilder.UserID == "sqladmin", $"Expected UserID 'sqladmin', got '{sqlAuthBuilder.UserID}'.");
+                Assert(sqlAuthBuilder.Password == "S3cret!Pass", "Expected Password to match supplied SQL credentials.");
+                Assert(sqlAuthBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory for SQL Server Authentication, got '{sqlAuthBuilder.Encrypt}'.");
+                Assert(!sqlAuthBuilder.TrustServerCertificate,
+                    "Expected TrustServerCertificate=False by default for SQL Server Authentication.");
+
+                // 3. Explicit opt-in trustServerCertificate: true keeps Encrypt=Mandatory while setting TrustServerCertificate=True
+                dbService.SetConnectionString("sql-dev.local", "Windows Authentication", "", "", trustServerCertificate: true);
+                string optInConnStr = (string)connectionStringField.GetValue(dbService)!;
+                var optInBuilder = new SqlConnectionStringBuilder(optInConnStr);
+                Assert(optInBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory when trustServerCertificate=true, got '{optInBuilder.Encrypt}'.");
+                Assert(optInBuilder.TrustServerCertificate,
+                    "Expected TrustServerCertificate=True when explicitly opted in.");
+            });
+
+            await RunAsyncTest("SetConnectionString_ClearsCollationCache_WhenTrustServerCertificateChanges", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger);
+                dbService.SetConnectionString("ServerA", "Windows Authentication", "", "");
+
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected 1 collation fetch for initial connection.");
+
+                // Re-applying identical default (false) preserves cache
+                dbService.SetConnectionString("ServerA", "Windows Authentication", "", "", trustServerCertificate: false);
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected cache to be preserved when trustServerCertificate remains false.");
+
+                // Toggling trustServerCertificate to true changes _connectionString and invalidates cache
+                dbService.SetConnectionString("ServerA", "Windows Authentication", "", "", trustServerCertificate: true);
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 2,
+                    $"Expected collation cache to be invalidated when trustServerCertificate changed, got {dbService.GetSupportedCollationsCallCount}.");
+            });
+
+            await RunAsyncTest("MainViewModel_ConnectAsync_UsesStrictCertificateValidationByDefault", async () =>
+            {
+                var mockDb = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "SampleDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                using var vm = new MainViewModel(mockDb)
+                {
+                    ServerName = "sql-strict.corp.internal"
+                };
+
+                await vm.ConnectAsync();
+
+                Assert(vm.IsConnected, "Expected MainViewModel to connect successfully with mock service.");
+                Assert(mockDb.LastServer == "sql-strict.corp.internal",
+                    $"Expected LastServer 'sql-strict.corp.internal', got '{mockDb.LastServer}'.");
+                Assert(mockDb.LastTrustServerCertificate.HasValue && mockDb.LastTrustServerCertificate.Value == false,
+                    $"Expected MainViewModel.ConnectAsync to pass trustServerCertificate=false by default, got '{mockDb.LastTrustServerCertificate}'.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
