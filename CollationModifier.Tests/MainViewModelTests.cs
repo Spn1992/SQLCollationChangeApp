@@ -2649,8 +2649,43 @@ namespace CollationModifier.Tests
                 Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                Assert(!content.Contains("AutomationProperties.AccessibilityView"),
+                    "MainWindow.xaml must not use UWP-only AutomationProperties.AccessibilityView which fails WPF MC3072 compilation");
+
                 var doc = System.Xml.Linq.XDocument.Parse(content);
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+                var localNs = System.Xml.Linq.XNamespace.Get("clr-namespace:CollationModifier");
                 var textBlocks = doc.Descendants().Where(e => e.Name.LocalName == "TextBlock").ToList();
+
+                // 0. Metadata Labels must use RawViewTextBlock (IsControlElement=false, IsContentElement=false -> UIA Raw View)
+                var expectedLabelNames = new[]
+                {
+                    "DatabaseDefaultCollationLabel",
+                    "UserCharacterColumnsLabel",
+                    "CompatibilityLevelLabel",
+                    "OwnerLabel",
+                    "SizeLabel"
+                };
+
+                foreach (var labelName in expectedLabelNames)
+                {
+                    var labelElem = doc.Descendants().FirstOrDefault(el =>
+                        el.Attribute(xName)?.Value == labelName || el.Attribute("Name")?.Value == labelName);
+                    Assert(labelElem != null, $"Metadata label '{labelName}' should exist in MainWindow.xaml");
+                    Assert(labelElem!.Name == localNs + "RawViewTextBlock",
+                        $"Metadata label '{labelName}' must use local:RawViewTextBlock so its AutomationPeer is placed in UIA Raw View, got '{labelElem.Name}'");
+                }
+
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
+                Assert(csContent.Contains("class RawViewTextBlock : TextBlock"),
+                    "MainWindow.xaml.cs must define RawViewTextBlock : TextBlock");
+                Assert(csContent.Contains("SetResourceReference(StyleProperty, typeof(TextBlock))"),
+                    "RawViewTextBlock must inherit App.xaml implicit TextBlock style via SetResourceReference");
+                Assert(csContent.Contains("OnCreateAutomationPeer()") &&
+                       csContent.Contains("IsControlElementCore() => false") &&
+                       csContent.Contains("IsContentElementCore() => false"),
+                    "RawViewTextBlock must override OnCreateAutomationPeer to return false from IsControlElementCore and IsContentElementCore (UIA Raw View)");
 
                 // 1. Database Default Collation
                 var collationValueTb = textBlocks.FirstOrDefault(tb =>
@@ -2660,8 +2695,7 @@ namespace CollationModifier.Tests
                 Assert(collationNameAttr.Contains("StringFormat='Database Default Collation: {0}'"), "Collation value TextBlock should format with 'Database Default Collation: {0}'");
                 Assert(collationNameAttr.Contains("FallbackValue='Database Default Collation: -'"), "Collation value TextBlock should have FallbackValue='Database Default Collation: -'");
                 Assert(collationNameAttr.Contains("TargetNullValue='Database Default Collation: -'"), "Collation value TextBlock should have TargetNullValue='Database Default Collation: -'");
-                string collationLabeledBy = collationValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(collationLabeledBy.Contains("ElementName=DatabaseDefaultCollationLabel"), "Collation value TextBlock should bind LabeledBy to DatabaseDefaultCollationLabel");
+                Assert(collationValueTb.Attribute("AutomationProperties.LabeledBy") == null, "Collation value TextBlock must omit AutomationProperties.LabeledBy to avoid duplicate spoken labels");
 
                 // 1b. User Character Columns
                 var userColumnsValueTb = textBlocks.FirstOrDefault(tb =>
@@ -2671,8 +2705,7 @@ namespace CollationModifier.Tests
                 Assert(userColumnsNameAttr.Contains("StringFormat='User Character Columns: {0}'"), "User Character Columns value TextBlock should format with 'User Character Columns: {0}'");
                 Assert(userColumnsNameAttr.Contains("FallbackValue='User Character Columns: -'"), "User Character Columns value TextBlock should have FallbackValue='User Character Columns: -'");
                 Assert(userColumnsNameAttr.Contains("TargetNullValue='User Character Columns: -'"), "User Character Columns value TextBlock should have TargetNullValue='User Character Columns: -'");
-                string userColumnsLabeledBy = userColumnsValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(userColumnsLabeledBy.Contains("ElementName=UserCharacterColumnsLabel"), "User Character Columns value TextBlock should bind LabeledBy to UserCharacterColumnsLabel");
+                Assert(userColumnsValueTb.Attribute("AutomationProperties.LabeledBy") == null, "User Character Columns value TextBlock must omit AutomationProperties.LabeledBy to avoid duplicate spoken labels");
 
                 // 2. Compatibility Level
                 var compatValueTb = textBlocks.FirstOrDefault(tb =>
@@ -2682,8 +2715,7 @@ namespace CollationModifier.Tests
                 Assert(compatNameAttr.Contains("StringFormat='Compatibility Level: {0}'"), "Compatibility Level value TextBlock should format with 'Compatibility Level: {0}'");
                 Assert(compatNameAttr.Contains("FallbackValue='Compatibility Level: -'"), "Compatibility Level value TextBlock should have FallbackValue='Compatibility Level: -'");
                 Assert(compatNameAttr.Contains("TargetNullValue='Compatibility Level: -'"), "Compatibility Level value TextBlock should have TargetNullValue='Compatibility Level: -'");
-                string compatLabeledBy = compatValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(compatLabeledBy.Contains("ElementName=CompatibilityLevelLabel"), "Compatibility Level value TextBlock should retain LabeledBy binding to CompatibilityLevelLabel");
+                Assert(compatValueTb.Attribute("AutomationProperties.LabeledBy") == null, "Compatibility Level value TextBlock must omit AutomationProperties.LabeledBy to avoid duplicate spoken labels");
 
                 // 3. Owner
                 var ownerValueTb = textBlocks.FirstOrDefault(tb =>
@@ -2693,8 +2725,7 @@ namespace CollationModifier.Tests
                 Assert(ownerNameAttr.Contains("StringFormat='Owner: {0}'"), "Owner value TextBlock should format with 'Owner: {0}'");
                 Assert(ownerNameAttr.Contains("FallbackValue='Owner: -'"), "Owner value TextBlock should have FallbackValue='Owner: -'");
                 Assert(ownerNameAttr.Contains("TargetNullValue='Owner: -'"), "Owner value TextBlock should have TargetNullValue='Owner: -'");
-                string ownerLabeledBy = ownerValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(ownerLabeledBy.Contains("ElementName=OwnerLabel"), "Owner value TextBlock should retain LabeledBy binding to OwnerLabel");
+                Assert(ownerValueTb.Attribute("AutomationProperties.LabeledBy") == null, "Owner value TextBlock must omit AutomationProperties.LabeledBy to avoid duplicate spoken labels");
 
                 // 4. Size
                 var sizeValueTb = textBlocks.FirstOrDefault(tb =>
@@ -2704,8 +2735,7 @@ namespace CollationModifier.Tests
                 Assert(sizeNameAttr.Contains("StringFormat='Size: {0}'"), "Size value TextBlock should format with 'Size: {0}'");
                 Assert(sizeNameAttr.Contains("FallbackValue='Size: -'"), "Size value TextBlock should have FallbackValue='Size: -'");
                 Assert(sizeNameAttr.Contains("TargetNullValue='Size: -'"), "Size value TextBlock should have TargetNullValue='Size: -'");
-                string sizeLabeledBy = sizeValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(sizeLabeledBy.Contains("ElementName=SizeLabel"), "Size value TextBlock should retain LabeledBy binding to SizeLabel");
+                Assert(sizeValueTb.Attribute("AutomationProperties.LabeledBy") == null, "Size value TextBlock must omit AutomationProperties.LabeledBy to avoid duplicate spoken labels");
             });
 
             RunSyncTest("MainWindowXaml_MetadataEmptyState_BindingsTriggersAndContrast_Configured", () =>
@@ -2990,6 +3020,143 @@ namespace CollationModifier.Tests
                 Assert(statusTextBlock != null, "MainWindow.xaml should define StatusTextBlock TextBlock");
                 var tooltipValue = statusTextBlock!.Attribute("ToolTip")?.Value;
                 Assert(tooltipValue == "{Binding EffectiveStatusToolTip}" || tooltipValue == "{Binding StatusToolTip}", "StatusTextBlock must configure ToolTip binding");
+                Assert(statusTextBlock.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite", "StatusTextBlock must set AutomationProperties.LiveSetting='Polite'");
+                Assert(statusTextBlock.Attribute("AutomationProperties.Name")?.Value == "{Binding StatusMessage}",
+                    $"StatusTextBlock AutomationProperties.Name must bind dynamically to '{{Binding StatusMessage}}', got '{statusTextBlock.Attribute("AutomationProperties.Name")?.Value}'");
+                Assert(!content.Contains("AutomationProperties.Name=\"Status Message\""),
+                    "MainWindow.xaml must not mask StatusMessage with static AutomationProperties.Name=\"Status Message\"");
+            });
+
+            RunSyncTest("MainWindow_StatusBarLiveRegionAndProgressItemStatus_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs file should exist at path {mainWindowCsPath}");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var xNameAttr = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+
+                // 1. Dynamic StatusTextBlock accessible name evaluation across MainViewModel.StatusMessage transitions
+                var statusTextBlock = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" &&
+                    (e.Attribute(xNameAttr)?.Value == "StatusTextBlock" || e.Attribute("Name")?.Value == "StatusTextBlock"));
+                Assert(statusTextBlock != null, "StatusTextBlock must exist in MainWindow.xaml");
+                string statusNameBinding = statusTextBlock!.Attribute("AutomationProperties.Name")?.Value ?? string.Empty;
+                Assert(statusNameBinding == "{Binding StatusMessage}", $"Expected '{{Binding StatusMessage}}', got '{statusNameBinding}'");
+
+                var vm = new MainViewModel(new MockDatabaseService());
+                var statusNotifications = new List<string>();
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (string.IsNullOrEmpty(args.PropertyName) || args.PropertyName == nameof(MainViewModel.StatusMessage))
+                    {
+                        statusNotifications.Add(vm.StatusMessage);
+                    }
+                };
+
+                Assert(vm.StatusMessage == "Ready", $"Initial StatusMessage should be 'Ready', got '{vm.StatusMessage}'");
+                vm.SetStatus("Running pre-flight checks...");
+                vm.StatusMessage = "Backing up database... 45%";
+                vm.SetStatus("Operation cancelled by user.");
+                Assert(statusNotifications.SequenceEqual(new[]
+                {
+                    "Running pre-flight checks...",
+                    "Backing up database... 45%",
+                    "Operation cancelled by user."
+                }), "StatusMessage updates must fire PropertyChanged for each dynamic live region announcement");
+
+                // 2. MainWindow.xaml.cs LiveRegionChanged subscription, Dispatcher marshaling, IsLoaded guard, and Closed cleanup
+                string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
+                Assert(csContent.Contains("DataContextChanged +="), "MainWindow.xaml.cs must subscribe to DataContextChanged");
+                Assert(csContent.Contains("DataContextChanged -="), "MainWindow.xaml.cs must detach DataContextChanged on Closed");
+                Assert(csContent.Contains(".PropertyChanged +="), "MainWindow.xaml.cs must subscribe to MainViewModel.PropertyChanged");
+                Assert(csContent.Contains(".PropertyChanged -="), "MainWindow.xaml.cs must detach MainViewModel.PropertyChanged on DataContextChanged and Closed");
+                Assert(csContent.Contains("nameof(MainViewModel.StatusMessage)"), "MainWindow.xaml.cs must filter PropertyChanged for MainViewModel.StatusMessage");
+                Assert(csContent.Contains("Dispatcher.CheckAccess()") && (csContent.Contains("Dispatcher.BeginInvoke") || csContent.Contains("Dispatcher.InvokeAsync") || csContent.Contains("Dispatcher.Invoke")),
+                    "MainWindow.xaml.cs must marshal off-thread PropertyChanged callbacks onto Dispatcher before accessing StatusTextBlock");
+                Assert(csContent.Contains("IsLoaded"), "MainWindow.xaml.cs must guard LiveRegionChanged behind IsLoaded");
+                Assert(csContent.Contains("UIElementAutomationPeer.FromElement(StatusTextBlock)") &&
+                       csContent.Contains("UIElementAutomationPeer.CreatePeerForElement(StatusTextBlock)"),
+                    "MainWindow.xaml.cs must resolve or create UIElementAutomationPeer for StatusTextBlock");
+                Assert(csContent.Contains("RaiseAutomationEvent(AutomationEvents.LiveRegionChanged)"),
+                    "MainWindow.xaml.cs must raise AutomationEvents.LiveRegionChanged matching ErrorDetailsWindow.xaml.cs");
+
+                // 3. ProgressBar Style with ItemStatus percentage binding and IsIndeterminate Trigger
+                var progressBar = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ProgressBar");
+                Assert(progressBar != null, "MainWindow.xaml must declare status bar ProgressBar");
+                Assert(progressBar!.Attribute("AutomationProperties.Name")?.Value == "Operation Progress",
+                    "ProgressBar must preserve AutomationProperties.Name='Operation Progress'");
+                Assert(progressBar.Attribute("AutomationProperties.ItemStatus") == null,
+                    "ProgressBar must not set a local AutomationProperties.ItemStatus attribute that overrides Style Triggers");
+
+                var progressStyle = progressBar.Elements().FirstOrDefault(e => e.Name.LocalName == "ProgressBar.Style")
+                    ?.Elements().FirstOrDefault(e => e.Name.LocalName == "Style" && e.Attribute("TargetType")?.Value == "ProgressBar");
+                Assert(progressStyle != null, "ProgressBar must define an inline Style with TargetType='ProgressBar'");
+
+                var itemStatusSetter = progressStyle!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.ItemStatus");
+                Assert(itemStatusSetter != null, "ProgressBar Style must define default Setter for AutomationProperties.ItemStatus");
+                Assert(itemStatusSetter!.Attribute("Value")?.Value == "{Binding ProgressPercent, StringFormat='{}{0}%'}",
+                    $"ProgressBar ItemStatus Setter must bind to '{{Binding ProgressPercent, StringFormat='{{}}{{0}}%'}}', got '{itemStatusSetter.Attribute("Value")?.Value}'");
+
+                var indeterminateTrigger = progressStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "IsIndeterminate" &&
+                    e.Attribute("Value")?.Value == "True");
+                Assert(indeterminateTrigger != null, "ProgressBar Style must define a Trigger for IsIndeterminate='True'");
+                var indeterminateSetter = indeterminateTrigger!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.ItemStatus");
+                Assert(indeterminateSetter?.Attribute("Value")?.Value == "Indeterminate",
+                    $"ProgressBar IsIndeterminate='True' Trigger must set AutomationProperties.ItemStatus='Indeterminate', got '{indeterminateSetter?.Attribute("Value")?.Value}'");
+
+                string EvaluateProgressItemStatus(MainViewModel model)
+                {
+                    if (model.IsIndeterminateProgress)
+                    {
+                        return indeterminateSetter!.Attribute("Value")!.Value;
+                    }
+                    return string.Format("{0}%", model.ProgressPercent);
+                }
+
+                // Initial/reset busy state: ProgressPercent=0, IsIndeterminateProgress=true -> "Indeterminate"
+                Assert(vm.ProgressPercent == 0 && vm.IsIndeterminateProgress, "MainViewModel should default to ProgressPercent=0 and IsIndeterminateProgress=true");
+                Assert(EvaluateProgressItemStatus(vm) == "Indeterminate", "Indeterminate busy state must expose ItemStatus='Indeterminate' instead of '0%'");
+
+                // Determinate backup/restore state: ProgressPercent=65, IsIndeterminateProgress=false -> "65%"
+                vm.ProgressPercent = 65;
+                vm.IsIndeterminateProgress = false;
+                Assert(EvaluateProgressItemStatus(vm) == "65%", $"Determinate progress state should expose '65%', got '{EvaluateProgressItemStatus(vm)}'");
+
+                // Alteration / completion reset: ProgressPercent=0, IsIndeterminateProgress=true -> "Indeterminate"
+                vm.ProgressPercent = 0;
+                vm.IsIndeterminateProgress = true;
+                Assert(EvaluateProgressItemStatus(vm) == "Indeterminate", "Resetting to indeterminate progress must restore ItemStatus='Indeterminate'");
+
+                // 4. Inspect compiled net8.0-windows PE metadata when present on disk
+                string winDebugDll = ResolveCollationModifierFilePath("bin", "Debug", "net8.0-windows", "CollationModifier.dll");
+                string winReleaseDll = ResolveCollationModifierFilePath("bin", "Release", "net8.0-windows", "CollationModifier.dll");
+                string? winDllPath = System.IO.File.Exists(winDebugDll) ? winDebugDll : (System.IO.File.Exists(winReleaseDll) ? winReleaseDll : null);
+                if (winDllPath != null)
+                {
+                    using var stream = System.IO.File.OpenRead(winDllPath);
+                    using var peReader = new System.Reflection.PortableExecutable.PEReader(stream);
+                    var metadataReader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(peReader);
+
+                    var typeNames = metadataReader.TypeDefinitions
+                        .Select(h => metadataReader.GetString(metadataReader.GetTypeDefinition(h).Name))
+                        .ToHashSet(StringComparer.Ordinal);
+                    Assert(typeNames.Contains("RawViewTextBlock") && typeNames.Contains("RawViewTextBlockAutomationPeer"),
+                        "net8.0-windows assembly must compile RawViewTextBlock and RawViewTextBlockAutomationPeer");
+
+                    var memberRefs = metadataReader.MemberReferences
+                        .Select(h => metadataReader.GetString(metadataReader.GetMemberReference(h).Name))
+                        .ToHashSet(StringComparer.Ordinal);
+                    Assert(memberRefs.Contains("RaiseAutomationEvent"), "net8.0-windows assembly must reference AutomationPeer.RaiseAutomationEvent");
+                    Assert(memberRefs.Contains("FromProperty") && memberRefs.Contains("AddValueChanged") && memberRefs.Contains("RemoveValueChanged"),
+                        "net8.0-windows assembly must reference DependencyPropertyDescriptor FromProperty/AddValueChanged/RemoveValueChanged");
+                    Assert(memberRefs.Contains("ClearValue"), "net8.0-windows assembly must reference DependencyObject.ClearValue");
+                }
             });
 
             RunSyncTest("MainWindowXaml_StatusBar_UsesConstrainedGridWithTextTrimming", () =>
@@ -3768,9 +3935,33 @@ namespace CollationModifier.Tests
                 Assert(csContent.Contains("TargetCollationInput_Loaded"), "MainWindow.xaml.cs should implement TargetCollationInput_Loaded method");
                 Assert(csContent.Contains("PART_EditableTextBox"), "TargetCollationInput_Loaded should locate PART_EditableTextBox");
                 Assert(csContent.Contains("Template.FindName") || csContent.Contains("Template?.FindName"), "TargetCollationInput_Loaded should use Template.FindName");
+                Assert(csContent.Contains("AutomationProperties.GetName(TargetCollationInput)"), "MainWindow.xaml.cs should cache AutomationProperties.Name from TargetCollationInput");
+                Assert(csContent.Contains("AutomationProperties.GetLabeledBy(TargetCollationInput)"), "MainWindow.xaml.cs should cache AutomationProperties.LabeledBy from TargetCollationInput");
+                Assert(csContent.Contains("AutomationProperties.GetHelpText(TargetCollationInput)"), "MainWindow.xaml.cs should cache AutomationProperties.HelpText from TargetCollationInput");
                 Assert(csContent.Contains("AutomationProperties.SetName"), "TargetCollationInput_Loaded should forward AutomationProperties.Name");
                 Assert(csContent.Contains("AutomationProperties.SetLabeledBy"), "TargetCollationInput_Loaded should forward AutomationProperties.LabeledBy");
                 Assert(csContent.Contains("AutomationProperties.SetHelpText"), "TargetCollationInput_Loaded should forward AutomationProperties.HelpText");
+                Assert(csContent.Contains("TargetCollationInput.ClearValue(AutomationProperties.NameProperty)"),
+                    "MainWindow.xaml.cs must clear AutomationProperties.NameProperty on TargetCollationInput after forwarding");
+                Assert(csContent.Contains("TargetCollationInput.ClearValue(AutomationProperties.LabeledByProperty)"),
+                    "MainWindow.xaml.cs must clear AutomationProperties.LabeledByProperty on TargetCollationInput after forwarding");
+                Assert(csContent.Contains("TargetCollationInput.ClearValue(AutomationProperties.HelpTextProperty)"),
+                    "MainWindow.xaml.cs must clear AutomationProperties.HelpTextProperty on TargetCollationInput after forwarding");
+
+                int getNameIdx = csContent.IndexOf("AutomationProperties.GetName(TargetCollationInput)", StringComparison.Ordinal);
+                int getLabeledByIdx = csContent.IndexOf("AutomationProperties.GetLabeledBy(TargetCollationInput)", StringComparison.Ordinal);
+                int getHelpTextIdx = csContent.IndexOf("AutomationProperties.GetHelpText(TargetCollationInput)", StringComparison.Ordinal);
+                int clearNameIdx = csContent.IndexOf("TargetCollationInput.ClearValue(AutomationProperties.NameProperty)", StringComparison.Ordinal);
+                Assert(getNameIdx >= 0 && getNameIdx < clearNameIdx, "TargetCollationInput Name must be cached before calling ClearValue");
+                Assert(getLabeledByIdx >= 0 && getLabeledByIdx < clearNameIdx, "TargetCollationInput LabeledBy must be cached before calling ClearValue");
+                Assert(getHelpTextIdx >= 0 && getHelpTextIdx < clearNameIdx, "TargetCollationInput HelpText must be cached before calling ClearValue");
+
+                Assert(csContent.Contains("DependencyPropertyDescriptor.FromProperty(Control.TemplateProperty"),
+                    "MainWindow.xaml.cs must register a DependencyPropertyDescriptor for Control.TemplateProperty");
+                Assert(csContent.Contains(".AddValueChanged(TargetCollationInput,"),
+                    "MainWindow.xaml.cs must attach Control.TemplateProperty value-changed handler to TargetCollationInput");
+                Assert(csContent.Contains(".RemoveValueChanged(TargetCollationInput,"),
+                    "MainWindow.xaml.cs must remove Control.TemplateProperty value-changed handler on Closed");
             });
 
             RunSyncTest("DatabaseService_IsValidCollationName_AcceptsValidCollations", () =>
@@ -5097,6 +5288,14 @@ namespace CollationModifier.Tests
                 Assert(lblWarning != null, "MainWindow.xaml must preserve lblWarning TextBlock.");
                 Assert(lblWarning!.Attribute("Text")?.Value.Contains("SINGLE_USER") == true,
                     "lblWarning TextBlock must preserve SINGLE_USER warning text.");
+                Assert(lblWarning.Attribute("AutomationProperties.LiveSetting") == null,
+                    "lblWarning must omit AutomationProperties.LiveSetting so static warning text does not interrupt assertively.");
+                Assert(!content.Contains("AutomationProperties.LiveSetting=\"Assertive\""),
+                    "MainWindow.xaml must not contain static AutomationProperties.LiveSetting=\"Assertive\".");
+                Assert(lblWarning.Attribute("AutomationProperties.Name") == null,
+                    "lblWarning must omit duplicate static AutomationProperties.Name.");
+                Assert(!string.IsNullOrWhiteSpace(lblWarning.Attribute("AutomationProperties.HelpText")?.Value),
+                    "lblWarning must preserve AutomationProperties.HelpText.");
             });
 
             RunSyncTest("MainViewModel_PreprocessorGuards_IncludeWindowsForRequeryAndModalDialogs", () =>
