@@ -807,7 +807,7 @@ namespace CollationModifier.ViewModels
 
             string dbName = SelectedDatabase.Name;
             _logger.LogInfo($"Running standalone pre-flight check for database: {dbName}");
-            StatusMessage = $"Running pre-flight checks for '{dbName}'...";
+            SetStatus($"Running pre-flight checks for '{dbName}'...");
             ProgressPercent = 0;
             IsIndeterminateProgress = true;
 
@@ -872,6 +872,7 @@ namespace CollationModifier.ViewModels
 
             _logger.LogInfo($"Starting collation change process for database: {SelectedDatabase.Name} to {TargetCollation}");
             string? backupFile = null;
+            bool enteredDestructivePhase = false;
             bool alterPhaseStarted = false;
 
             ProgressPercent = 0;
@@ -926,6 +927,7 @@ namespace CollationModifier.ViewModels
                 }
 
                 token.ThrowIfCancellationRequested();
+                enteredDestructivePhase = true;
 
                 // 3. Automated Backup
                 if (!IsCancelling && !token.IsCancellationRequested)
@@ -966,65 +968,76 @@ namespace CollationModifier.ViewModels
             {
                 _logger.LogInfo("Process collation change was cancelled by user.");
 
-                Exception? restoreEx = null;
-                Exception? resetEx = null;
-
-                if (backupFile != null && SelectedDatabase != null)
+                if (!alterPhaseStarted)
                 {
-                    try
+                    if (!string.IsNullOrEmpty(backupFile))
                     {
-                        var restoreProgress = new Progress<int>(percent =>
-                        {
-                            ProgressPercent = percent;
-                            IsIndeterminateProgress = false;
-                            StatusMessage = $"Restoring database... {percent}%";
-                        });
-                        await _databaseService.RestoreDatabaseAsync(SelectedDatabase.Name, backupFile, restoreProgress, CancellationToken.None);
+                        _logger.LogInfo($"Skipping database restore because collation alteration had not started. Unused backup file retained at: {backupFile}");
                     }
-                    catch (Exception rex)
-                    {
-                        restoreEx = rex;
-                        _logger.LogError("Rollback/Restore failed after cancellation.", restoreEx);
-                    }
-                }
-
-                if (alterPhaseStarted && SelectedDatabase != null)
-                {
-                    try
-                    {
-                        await _databaseService.TrySetMultiUserAsync(SelectedDatabase.Name, CancellationToken.None);
-                    }
-                    catch (Exception rex)
-                    {
-                        resetEx = rex;
-                        _logger.LogError($"Emergency MULTI_USER reset failed during cancellation on {SelectedDatabase.Name}", resetEx);
-                    }
-                }
-
-                if (restoreEx != null || resetEx != null)
-                {
-                    Exception recoveryEx = (restoreEx != null && resetEx != null)
-                        ? new AggregateException(restoreEx, resetEx)
-                        : (restoreEx ?? resetEx)!;
-
-                    var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(
-                        ex,
-                        backupFile,
-                        recoveryEx,
-                        restoreAttempted: backupFile != null);
-
-                    SetStatus(statusText, toolTipText, detailedError);
-                }
-                else
-                {
                     SetStatus("Operation cancelled by user.");
+                }
+
+                if (enteredDestructivePhase && SelectedDatabase != null)
+                {
+                    Exception? restoreEx = null;
+                    Exception? resetEx = null;
+
+                    if (backupFile != null && SelectedDatabase != null)
+                    {
+                        try
+                        {
+                            var restoreProgress = new Progress<int>(percent =>
+                            {
+                                ProgressPercent = percent;
+                                IsIndeterminateProgress = false;
+                                StatusMessage = $"Restoring database... {percent}%";
+                            });
+                            await _databaseService.RestoreDatabaseAsync(SelectedDatabase.Name, backupFile, restoreProgress, CancellationToken.None);
+                        }
+                        catch (Exception rex)
+                        {
+                            restoreEx = rex;
+                            _logger.LogError("Rollback/Restore failed after cancellation.", restoreEx);
+                        }
+                    }
+
+                    if ((alterPhaseStarted || restoreEx != null) && SelectedDatabase != null)
+                    {
+                        try
+                        {
+                            await _databaseService.TrySetMultiUserAsync(SelectedDatabase.Name, CancellationToken.None);
+                        }
+                        catch (Exception rex)
+                        {
+                            resetEx = rex;
+                            _logger.LogError($"Emergency MULTI_USER reset failed during cancellation on {SelectedDatabase.Name}", resetEx);
+                        }
+                    }
+
+                    if (restoreEx != null || resetEx != null)
+                    {
+                        Exception recoveryEx = (restoreEx != null && resetEx != null)
+                            ? new AggregateException(restoreEx, resetEx)
+                            : (restoreEx ?? resetEx)!;
+
+                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(
+                            ex,
+                            backupFile,
+                            recoveryEx);
+
+                        SetStatus(statusText, toolTipText, detailedError);
+                    }
+                    else
+                    {
+                        SetStatus("Operation cancelled by user.");
+                    }
                 }
             }
             catch (Exception ex)
             {
                 _logger.LogError("Process collation change failed.", ex);
 
-                if (backupFile != null)
+                if (alterPhaseStarted && backupFile != null)
                 {
                     try
                     {
@@ -1041,6 +1054,10 @@ namespace CollationModifier.ViewModels
                 }
                 else
                 {
+                    if (!string.IsNullOrEmpty(backupFile))
+                    {
+                        _logger.LogInfo($"Skipping database restore because collation alteration had not started. Unused backup file retained at: {backupFile}");
+                    }
                     var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, null);
                     SetStatus(statusText, toolTipText, detailedError);
                 }
