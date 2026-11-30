@@ -114,21 +114,25 @@ namespace MSBuildDiagnosticPatcher
             {
                 Console.WriteLine("\n[INFO] Applying candidate remediation patches...");
                 var applicator = new PatchApplicator();
-                var originalFileContents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var originalFileBytes = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
 
                 foreach (var patch in patchCandidates)
                 {
                     if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) && File.Exists(patch.TargetFilePath))
                     {
                         string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
-                        if (!originalFileContents.ContainsKey(fullTargetPath))
+                        if (!originalFileBytes.ContainsKey(fullTargetPath))
                         {
-                            originalFileContents[fullTargetPath] = File.ReadAllText(fullTargetPath);
+                            originalFileBytes[fullTargetPath] = File.ReadAllBytes(fullTargetPath);
                         }
                     }
 
                     applicator.ApplyPatch(patch, requireConfirmation: !autoConfirm);
                 }
+
+                string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot)
+                    ? Path.GetFullPath(projectRoot!)
+                    : Directory.GetCurrentDirectory();
 
                 var appliedByProject = new Dictionary<string, List<PatchCandidate>>(StringComparer.OrdinalIgnoreCase);
                 foreach (var patch in patchCandidates)
@@ -138,16 +142,16 @@ namespace MSBuildDiagnosticPatcher
                         continue;
                     }
 
-                    string? enclosingCsproj = PatchApplicator.FindEnclosingProject(patch.TargetFilePath);
-                    if (string.IsNullOrEmpty(enclosingCsproj))
+                    string? verificationCsproj = ResolveVerificationProject(patch, effectiveRoot);
+                    if (string.IsNullOrEmpty(verificationCsproj))
                     {
                         continue;
                     }
 
-                    if (!appliedByProject.TryGetValue(enclosingCsproj, out var projectPatches))
+                    if (!appliedByProject.TryGetValue(verificationCsproj, out var projectPatches))
                     {
                         projectPatches = new List<PatchCandidate>();
-                        appliedByProject[enclosingCsproj] = projectPatches;
+                        appliedByProject[verificationCsproj] = projectPatches;
                     }
                     projectPatches.Add(patch);
                 }
@@ -157,10 +161,41 @@ namespace MSBuildDiagnosticPatcher
                     string csprojPath = kvp.Key;
                     var projectPatches = kvp.Value;
 
-                    Console.WriteLine($"[INFO] Verifying compilation for '{csprojPath}'...");
-                    if (applicator.VerifyProjectBuild(csprojPath, out string buildOutput))
+                    var distinctTfms = CollectDistinctTargetFrameworks(projectPatches);
+                    bool verificationSucceeded = true;
+
+                    if (distinctTfms.Count == 0)
                     {
-                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{csprojPath}'.");
+                        Console.WriteLine($"[INFO] Verifying compilation for '{csprojPath}'...");
+                        if (applicator.VerifyProjectBuild(csprojPath, out string buildOutput))
+                        {
+                            Console.WriteLine($"[SUCCESS] Build verification succeeded for '{csprojPath}'.");
+                        }
+                        else
+                        {
+                            verificationSucceeded = false;
+                            LogVerificationFailureOutput(buildOutput);
+                        }
+                    }
+                    else
+                    {
+                        foreach (string tfm in distinctTfms)
+                        {
+                            Console.WriteLine($"[INFO] Verifying compilation for '{csprojPath}' ({tfm})...");
+                            if (applicator.VerifyProjectBuild(csprojPath, tfm, out string buildOutput))
+                            {
+                                Console.WriteLine($"[SUCCESS] Build verification succeeded for '{csprojPath}' ({tfm}).");
+                            }
+                            else
+                            {
+                                verificationSucceeded = false;
+                                LogVerificationFailureOutput(buildOutput);
+                            }
+                        }
+                    }
+
+                    if (verificationSucceeded)
+                    {
                         continue;
                     }
 
@@ -173,9 +208,9 @@ namespace MSBuildDiagnosticPatcher
                         {
                             string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
                             if (restoredFiles.Add(fullTargetPath) &&
-                                originalFileContents.TryGetValue(fullTargetPath, out var originalText))
+                                originalFileBytes.TryGetValue(fullTargetPath, out var originalBytes))
                             {
-                                File.WriteAllText(fullTargetPath, originalText);
+                                File.WriteAllBytes(fullTargetPath, originalBytes);
                                 Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
                             }
                         }
@@ -188,6 +223,69 @@ namespace MSBuildDiagnosticPatcher
 
             // Return non-zero if errors or failures were found
             return (report.UnresolvedErrorCount > 0 || report.FailureCount > 0) ? 1 : 0;
+        }
+
+        private static string? ResolveVerificationProject(PatchCandidate patch, string root)
+        {
+            string? candidateProject = PatchGenerator.ResolveProjectFilePath(patch.ProjectPath, root);
+            if (!string.IsNullOrWhiteSpace(candidateProject) &&
+                !PatchApplicator.IsWpfTempProject(candidateProject) &&
+                File.Exists(candidateProject))
+            {
+                return candidateProject;
+            }
+
+            return PatchApplicator.FindEnclosingProject(patch.TargetFilePath);
+        }
+
+        private static List<string> CollectDistinctTargetFrameworks(List<PatchCandidate> patches)
+        {
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var patch in patches)
+            {
+                if (patch.TargetFrameworks != null)
+                {
+                    foreach (string tfm in patch.TargetFrameworks)
+                    {
+                        if (!string.IsNullOrWhiteSpace(tfm) && seen.Add(tfm.Trim()))
+                        {
+                            result.Add(tfm.Trim());
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(patch.TargetFramework) && seen.Add(patch.TargetFramework.Trim()))
+                {
+                    result.Add(patch.TargetFramework.Trim());
+                }
+
+                var (_, parsedTfm) = PatchGenerator.ParseProjectPathMetadata(patch.ProjectPath);
+                if (!string.IsNullOrWhiteSpace(parsedTfm) && seen.Add(parsedTfm!.Trim()))
+                {
+                    result.Add(parsedTfm!.Trim());
+                }
+            }
+
+            return result;
+        }
+
+        private static void LogVerificationFailureOutput(string? buildOutput)
+        {
+            if (string.IsNullOrWhiteSpace(buildOutput))
+            {
+                return;
+            }
+
+            foreach (string rawLine in buildOutput.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None))
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.Length > 0)
+                {
+                    Console.WriteLine($"  [VERIFY] {trimmed}");
+                }
+            }
         }
 
         private static void PrintHelp()

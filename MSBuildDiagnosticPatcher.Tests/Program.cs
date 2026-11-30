@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -77,6 +78,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("InterfaceDefinitionResolver_Caching_ReadsFileOnce", Test_InterfaceDefinitionResolver_Caching_ReadsFileOnce);
             RunTest("InterfaceDefinitionResolver_NegativeCaching_PreventsRepetitiveSearches", Test_InterfaceDefinitionResolver_NegativeCaching_PreventsRepetitiveSearches);
             RunTest("InterfaceDefinitionResolver_ClearCache_InvalidatesFileAndContentCache", Test_InterfaceDefinitionResolver_ClearCache_InvalidatesFileAndContentCache);
+            RunTest("InterfaceDefinitionResolver_ExtractMember_IgnoresDefaultCallsAndComments", Test_InterfaceDefinitionResolver_ExtractMember_IgnoresDefaultCallsAndComments);
+            RunTest("InterfaceDefinitionResolver_ExtractMember_OverloadsPrecedenceAndSameNameReturnType", Test_InterfaceDefinitionResolver_ExtractMember_OverloadsPrecedenceAndSameNameReturnType);
+            RunTest("InterfaceDefinitionResolver_ClearCache_InvalidatesCachedBodyOffsets", Test_InterfaceDefinitionResolver_ClearCache_InvalidatesCachedBodyOffsets);
             RunTest("InterfaceDefinitionResolver_ExtractsMembersWithLineXmlAndBlockComments", Test_InterfaceDefinitionResolver_ExtractsMembersWithLineXmlAndBlockComments);
             RunTest("InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes", Test_InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes);
             RunTest("InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads", Test_InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads);
@@ -94,6 +98,10 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("PatchGenerator_GenerateUnifiedDiff_GitApplyEofAndMissingTrailingNewline", Test_PatchGenerator_GenerateUnifiedDiff_GitApplyEofAndMissingTrailingNewline);
             RunTest("PatchGenerator_GeneratePatches_GitApplyPreservesUtf8BomAndCrlf", Test_PatchGenerator_GeneratePatches_GitApplyPreservesUtf8BomAndCrlf);
             RunTest("PatchGenerator_RepeatedMemberLookups_UseCacheAndGenerateCorrectStubs", Test_PatchGenerator_RepeatedMemberLookups_UseCacheAndGenerateCorrectStubs);
+            RunTest("PatchGenerator_ProjectRelativePaths_ResolvesViaProjectPathAndSearchRoot", Test_PatchGenerator_ProjectRelativePaths_ResolvesViaProjectPathAndSearchRoot);
+            RunTest("PatchGenerator_MultiProjectLogs_ResolvesDistinctFilesWithSameRelativePath", Test_PatchGenerator_MultiProjectLogs_ResolvesDistinctFilesWithSameRelativePath);
+            RunTest("PatchGenerator_RootRelativeFallback_WhenProjectPathEmptyOrCandidateMissing", Test_PatchGenerator_RootRelativeFallback_WhenProjectPathEmptyOrCandidateMissing);
+            RunTest("Launcher_OutsideRootAndFlagOverrides_PreservesRepoRootHelpAndExplicitFlags", Test_Launcher_OutsideRootAndFlagOverrides_PreservesRepoRootHelpAndExplicitFlags);
             RunTest("PatchGenerator_OmitsVirtualForSealedClassesAndStructs_KeepsVirtualForUnsealed", Test_PatchGenerator_OmitsVirtualForSealedClassesAndStructs_KeepsVirtualForUnsealed);
             RunTest("PatchGenerator_FindClassInsertionPoint_WalksNestedScopesAndIgnoresLiteralBraces", Test_PatchGenerator_FindClassInsertionPoint_WalksNestedScopesAndIgnoresLiteralBraces);
             RunTest("PatchGenerator_MultiClassFile_GroupsByTypeWithUniquePatchNamesAndAppliesCleanly", Test_PatchGenerator_MultiClassFile_GroupsByTypeWithUniquePatchNamesAndAppliesCleanly);
@@ -127,8 +135,15 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Program_Main_ReturnsOne_WhenBothErrorsAndFailuresPresent", Test_Program_Main_ReturnsOne_WhenBothErrorsAndFailuresPresent);
             RunTest("Program_Main_ReturnsExitCode0_WhenPatchesRemediateAllCompilerDiagnostics", Test_Program_Main_ReturnsExitCode0_WhenPatchesRemediateAllCompilerDiagnostics);
             RunTest("Program_Main_ReturnsOne_WhenInputFileNotFound", Test_Program_Main_ReturnsOne_WhenInputFileNotFound);
+            RunTest("InvokePatcherMain_CapturesOutputAndRestoresConsoleStreams", Test_InvokePatcherMain_CapturesOutputAndRestoresConsoleStreams);
+            RunTest("InvokePatcherMain_RestoresConsoleStreams_WhenExceptionThrown", Test_InvokePatcherMain_RestoresConsoleStreams_WhenExceptionThrown);
             RunTest("Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches", Test_Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches);
             RunTest("Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne", Test_Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne);
+            RunTest("CSharpLexer_PreprocessorDirectives_MasksLeadingDirectivesAndPreservesMidLineAndStrings", Test_CSharpLexer_PreprocessorDirectives_MasksLeadingDirectivesAndPreservesMidLineAndStrings);
+            RunTest("CSharpLexer_InterpolationFormatSpecifiers_SkipsTokenLexingAcrossStringFormsAndDepths", Test_CSharpLexer_InterpolationFormatSpecifiers_SkipsTokenLexingAcrossStringFormsAndDepths);
+            RunTest("PatchApplicator_FindEnclosingProject_ExcludesWpfTempProjects", Test_PatchApplicator_FindEnclosingProject_ExcludesWpfTempProjects);
+            RunTest("PatchGenerator_And_VerifyProjectBuild_TargetFrameworkExtractionAndForwarding", Test_PatchGenerator_And_VerifyProjectBuild_TargetFrameworkExtractionAndForwarding);
+            RunTest("Program_Main_FailedVerificationLogsVerifyPrefixAndRestoresExactUtf8BomBytes", Test_Program_Main_FailedVerificationLogsVerifyPrefixAndRestoresExactUtf8BomBytes);
 
             // 9. CI Workflow Configuration Tests
             RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
@@ -3290,6 +3305,90 @@ public class Greeter : IGreeter
             Assert(report.UnresolvedErrorCount == 0, $"Expected UnresolvedErrorCount 0, got {report.UnresolvedErrorCount}");
         }
 
+        static void Test_DiagnosticReport_SeverityCounts_TrackInfoWarningErrorMutations()
+        {
+            var report = new DiagnosticReport
+            {
+                Diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic { Severity = DiagnosticSeverity.Info, Code = "MSB1001" },
+                    new CompilerDiagnostic { Severity = DiagnosticSeverity.Warning, Code = "CS0168" },
+                    new CompilerDiagnostic { Severity = DiagnosticSeverity.Error, Code = "CS0535" }
+                }
+            };
+
+            Assert(report.ErrorCount == 1, $"Expected initial ErrorCount 1, got {report.ErrorCount}");
+            Assert(report.WarningCount == 1, $"Expected initial WarningCount 1, got {report.WarningCount}");
+
+            report.Diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Info, Code = "MSB1002" });
+            Assert(report.ErrorCount == 1, $"Expected ErrorCount 1 after adding Info, got {report.ErrorCount}");
+            Assert(report.WarningCount == 1, $"Expected WarningCount 1 after adding Info, got {report.WarningCount}");
+
+            report.Diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Warning, Code = "CS0219" });
+            report.Diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Error, Code = "CS0103" });
+            Assert(report.ErrorCount == 2, $"Expected ErrorCount 2 after adding Error, got {report.ErrorCount}");
+            Assert(report.WarningCount == 2, $"Expected WarningCount 2 after adding Warning, got {report.WarningCount}");
+
+            report.Diagnostics[2].Severity = DiagnosticSeverity.Warning;
+            Assert(report.ErrorCount == 1, $"Expected ErrorCount 1 after mutating Error to Warning, got {report.ErrorCount}");
+            Assert(report.WarningCount == 3, $"Expected WarningCount 3 after mutating Error to Warning, got {report.WarningCount}");
+
+            report.Diagnostics.RemoveAt(1);
+            Assert(report.WarningCount == 2, $"Expected WarningCount 2 after RemoveAt, got {report.WarningCount}");
+
+            report.Diagnostics.Clear();
+            Assert(report.ErrorCount == 0, $"Expected ErrorCount 0 after Clear, got {report.ErrorCount}");
+            Assert(report.WarningCount == 0, $"Expected WarningCount 0 after Clear, got {report.WarningCount}");
+        }
+
+        static void Test_DiagnosticReport_ErrorAndWarningCounts_ZeroAllocations()
+        {
+            var diagnostics = new List<CompilerDiagnostic>(128);
+            for (int i = 0; i < 50; i++)
+            {
+                diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Error, Code = "CS0535" });
+            }
+            for (int i = 0; i < 40; i++)
+            {
+                diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Warning, Code = "CS0168" });
+            }
+            for (int i = 0; i < 30; i++)
+            {
+                diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Info, Code = "MSB1001" });
+            }
+
+            var report = new DiagnosticReport { Diagnostics = diagnostics };
+
+            // Warm up JIT tiers before measuring current-thread heap allocations
+            int warmupTotal = 0;
+            for (int i = 0; i < 100; i++)
+            {
+                warmupTotal += report.ErrorCount + report.WarningCount;
+            }
+
+            long beforeError = GC.GetAllocatedBytesForCurrentThread();
+            int errorSum = 0;
+            for (int i = 0; i < 50; i++)
+            {
+                errorSum += report.ErrorCount;
+            }
+            long errorAllocated = GC.GetAllocatedBytesForCurrentThread() - beforeError;
+
+            long beforeWarning = GC.GetAllocatedBytesForCurrentThread();
+            int warningSum = 0;
+            for (int i = 0; i < 50; i++)
+            {
+                warningSum += report.WarningCount;
+            }
+            long warningAllocated = GC.GetAllocatedBytesForCurrentThread() - beforeWarning;
+
+            GC.KeepAlive(warmupTotal);
+            Assert(errorSum == 50 * 50, $"Expected errorSum 2500, got {errorSum}");
+            Assert(warningSum == 50 * 40, $"Expected warningSum 2000, got {warningSum}");
+            Assert(errorAllocated == 0, $"Expected 0 bytes allocated reading ErrorCount, got {errorAllocated}");
+            Assert(warningAllocated == 0, $"Expected 0 bytes allocated reading WarningCount, got {warningAllocated}");
+        }
+
         private static int InvokePatcherMain(string[] args, out string stdout, out string stderr)
         {
             TextWriter originalOut = Console.Out;
@@ -4301,6 +4400,474 @@ namespace RollbackLib
                 string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
                 Assert(jsonReport.Contains("\"IsApplied\": false"), "Expected IsApplied: false in diagnostic-report.json after rollback.");
                 Assert(!jsonReport.Contains("\"UnresolvedErrorCount\": 0"), "Expected non-zero UnresolvedErrorCount after rollback.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_CSharpLexer_PreprocessorDirectives_MasksLeadingDirectivesAndPreservesMidLineAndStrings()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"lexer_directives_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string sourceWithDirectives = string.Join("\r\n", new[]
+                {
+                    "\uFEFF#nullable enable",
+                    "#pragma warning disable CS1591",
+                    "#region Contracts and Implementations",
+                    "namespace DirectiveSample",
+                    "{",
+                    "    #if NET8_0_OR_GREATER",
+                    "    public interface IDirectiveContract",
+                    "    {",
+                    "        #region Operations",
+                    "        string Transform(string input);",
+                    "        #endregion",
+                    "    }",
+                    "",
+                    "    #nullable restore",
+                    "    #pragma warning restore CS1591",
+                    "    public class DirectiveClassImpl : IDirectiveContract",
+                    "    {",
+                    "        private const string HashInString = \"#region FakeClass {\";",
+                    "        private const string HashInVerbatim = @\"",
+                    "#if FAKE_DIRECTIVE_IN_STRING",
+                    "}\";",
+                    "        // #region CommentedDirective {",
+                    "    }",
+                    "",
+                    "    #region ValueTypes",
+                    "    public struct DirectiveStructImpl : IDirectiveContract",
+                    "    {",
+                    "    }",
+                    "",
+                    "    #pragma warning disable CS0618",
+                    "    public sealed record DirectiveRecordImpl : IDirectiveContract",
+                    "    {",
+                    "    }",
+                    "    #endregion",
+                    "    #endif",
+                    "}",
+                    "#endregion",
+                    ""
+                });
+
+                var scanned = CSharpLexer.Scan(sourceWithDirectives);
+                Assert(scanned.CommentStripped.Length == sourceWithDirectives.Length, "CommentStripped must preserve exact source length.");
+                Assert(scanned.CommentsAndLiteralsMasked.Length == sourceWithDirectives.Length, "CommentsAndLiteralsMasked must preserve exact source length.");
+                Assert(!scanned.CommentStripped.Contains("#nullable"), "Expected #nullable directive to be masked in CommentStripped.");
+                Assert(!scanned.CommentStripped.Contains("#pragma"), "Expected #pragma directive to be masked in CommentStripped.");
+                Assert(!scanned.CommentStripped.Contains("#if NET8_0_OR_GREATER"), "Expected #if directive to be masked in CommentStripped.");
+                Assert(scanned.CommentStripped.Contains("\"#region FakeClass {\""), "Expected '#' inside string literal to remain unmasked in CommentStripped.");
+                Assert(scanned.CommentStripped.Contains("#if FAKE_DIRECTIVE_IN_STRING"), "Expected '#' on new line inside verbatim string literal to remain unmasked in CommentStripped.");
+
+                // Mid-line '#' token must not be treated as a leading directive
+                string midLineHash = "int x = 1; #pragma warning disable\r\npublic class AfterMidLineHash { }\r\n";
+                var midScanned = CSharpLexer.Scan(midLineHash);
+                int hashIdx = midLineHash.IndexOf('#');
+                Assert(midScanned.CommentStripped[hashIdx] == '#', "Mid-line '#' should not be masked as a leading preprocessor directive.");
+
+                Assert(CSharpLexer.TryFindTypeScope(sourceWithDirectives, "DirectiveClassImpl", out var classScope) && !classScope.IsSealed && !classScope.IsStruct,
+                    "Expected CSharpLexer to resolve class after #nullable and #pragma directives.");
+                Assert(CSharpLexer.TryFindTypeScope(sourceWithDirectives, "DirectiveStructImpl", out var structScope) && structScope.IsStruct,
+                    "Expected CSharpLexer to resolve struct after #region directive.");
+                Assert(CSharpLexer.TryFindTypeScope(sourceWithDirectives, "DirectiveRecordImpl", out var recordScope) && recordScope.IsSealed,
+                    "Expected CSharpLexer to resolve sealed record after #pragma directive.");
+
+                string filePath = Path.Combine(tempDir, "DirectiveTypes.cs");
+                File.WriteAllText(filePath, sourceWithDirectives, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        FilePath = filePath,
+                        LineNumber = 20,
+                        ColumnNumber = 18,
+                        Severity = DiagnosticSeverity.Error,
+                        Code = "CS0535",
+                        Message = "'DirectiveClassImpl' does not implement interface member 'IDirectiveContract.Transform(string)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        FilePath = filePath,
+                        LineNumber = 29,
+                        ColumnNumber = 19,
+                        Severity = DiagnosticSeverity.Error,
+                        Code = "CS0535",
+                        Message = "'DirectiveStructImpl' does not implement interface member 'IDirectiveContract.Transform(string)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        FilePath = filePath,
+                        LineNumber = 34,
+                        ColumnNumber = 26,
+                        Severity = DiagnosticSeverity.Error,
+                        Code = "CS0535",
+                        Message = "'DirectiveRecordImpl' does not implement interface member 'IDirectiveContract.Transform(string)'"
+                    }
+                };
+
+                var generator = new PatchGenerator();
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+                Assert(patches.Count == 3, $"Expected 3 patches for class, struct, and record after directives, got {patches.Count}");
+                Assert(patches.All(p => p.GeneratedCode.Contains("string Transform(string input)")), "Expected all 3 generated stubs to contain Transform(string input).");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_CSharpLexer_InterpolationFormatSpecifiers_SkipsTokenLexingAcrossStringFormsAndDepths()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"lexer_interp_fmt_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "InterpFormatLib.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                string sourceFile = Path.Combine(tempDir, "FormattedService.cs");
+                File.WriteAllText(sourceFile, """""""
+using System;
+
+namespace InterpFormatLib;
+
+public interface IFormattedService
+{
+    string RenderSummary(int count);
+}
+
+public class FormattedService : IFormattedService
+{
+    private static string Helper(string prefix = "") => prefix;
+
+    public string ExistingFormats(DateTime dt, decimal amount, bool flag, string[] items)
+    {
+        string reg1 = $"regular: {dt:yyyy-MM-dd // not a comment ' /* \"!} end";
+        string reg2 = $"escaped-backslash: {amount, -10:0.00\\} after";
+        string verb1 = $@"verbatim1: {dt:yyyy"" /* ' // \} done";
+        string verb2 = @$"verbatim2: {amount:0.00 'unclosed /* ""!} done";
+        string raw1 = $"""raw1: {dt:yyyy-MM-dd 'at' HH:mm // /* \!} done""";
+        string raw2 = $$"""raw2: {{dt:yyyy-MM-dd 'unclosed // /* \!}} done""";
+        string aliasAndDepths = $"depths: {(global::System.DateTime.UtcNow):O '// /*!} | {(flag ? "a}" : "b}"):/* fmt */} | {Helper(prefix: "}:"):'/*} | {items[0]:00 '//}" ;
+        return string.Concat(reg1, reg2, verb1, verb2, raw1, raw2, aliasAndDepths);
+    }
+}
+""""""");
+
+                // Direct lexer check for embedded quote runs (< rawQuoteCount) and unparenthesized global:: before ':' inside format specifiers
+                string rawQuoteRunSnippet = """""""
+public class RawQuoteRunHolder
+{
+    public string Sample(int x) => $$"""prefix {{x:00 "" " ' // /* }} suffix""";
+    public string AliasFormat() => $"{global::System.DateTime.UtcNow:O '// /* }";
+}
+""""""";
+                Assert(PatchGenerator.FindClassInsertionPoint(rawQuoteRunSnippet, "RawQuoteRunHolder") > 0,
+                    "Expected CSharpLexer to respect quote runs shorter than raw string delimiter inside format specifiers.");
+
+                string sourceText = File.ReadAllText(sourceFile);
+                int insertPos = PatchGenerator.FindClassInsertionPoint(sourceText, "FormattedService");
+                Assert(insertPos > 0, "Expected FindClassInsertionPoint to locate closing brace of FormattedService despite format specifiers.");
+
+                var applicator = new PatchApplicator();
+                bool preBuildOk = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
+                Assert(!preBuildOk, "Expected unpatched project to fail with CS0535.");
+
+                string logPath = Path.Combine(tempDir, "build.log");
+                File.WriteAllText(logPath, buildLog);
+                string outDir = Path.Combine(tempDir, "out");
+
+                int exitCode = InvokePatcherMain(new[] { logPath, "-o", outDir, "-p", tempDir, "-a", "-y" }, out string patcherStdout, out string patcherStderr);
+                Assert(exitCode == 0, $"Expected exit code 0 after patching FormattedService, got {exitCode}.\nPatcher stdout:\n{patcherStdout}\nPatcher stderr:\n{patcherStderr}\nBuild log:\n{buildLog}");
+
+                bool postBuildOk = applicator.VerifyProjectBuild(csprojPath, out string postBuildLog);
+                Assert(postBuildOk, $"Expected patched FormattedService to compile cleanly:\n{postBuildLog}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchApplicator_FindEnclosingProject_ExcludesWpfTempProjects()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"wpftmp_filter_{Guid.NewGuid():N}");
+            string subDir = Path.Combine(tempDir, "SubModule");
+            Directory.CreateDirectory(subDir);
+            try
+            {
+                // Alphabetically before RealProject.csproj so it would have shadowed RealProject.csproj without filtering
+                string wpfTmpInRoot = Path.Combine(tempDir, "A_Shadow_wpftmp.csproj");
+                string realRootProj = Path.Combine(tempDir, "RealProject.csproj");
+                File.WriteAllText(wpfTmpInRoot, "<Project />");
+                File.WriteAllText(realRootProj, "<Project />");
+
+                string rootSource = Path.Combine(tempDir, "Service.cs");
+                File.WriteAllText(rootSource, "class Service {}");
+
+                string? foundInRoot = PatchApplicator.FindEnclosingProject(rootSource);
+                Assert(string.Equals(foundInRoot, realRootProj, StringComparison.OrdinalIgnoreCase),
+                    $"Expected FindEnclosingProject to ignore *_wpftmp.csproj and return '{realRootProj}', got '{foundInRoot}'");
+
+                // Subdirectory containing ONLY a *_WPFTMP.CSPROJ must walk up to RealProject.csproj
+                string wpfTmpUpperInSub = Path.Combine(subDir, "CollationModifier_ab12cd34_WPFTMP.CSPROJ");
+                File.WriteAllText(wpfTmpUpperInSub, "<Project />");
+                string subSource = Path.Combine(subDir, "ViewModel.cs");
+                File.WriteAllText(subSource, "class ViewModel {}");
+
+                string? foundFromSub = PatchApplicator.FindEnclosingProject(subSource);
+                Assert(string.Equals(foundFromSub, realRootProj, StringComparison.OrdinalIgnoreCase),
+                    $"Expected FindEnclosingProject to skip subdirectory *_WPFTMP.CSPROJ and walk up to '{realRootProj}', got '{foundFromSub}'");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_And_VerifyProjectBuild_TargetFrameworkExtractionAndForwarding()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"multi_tfm_verify_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // Multi-targeted project where net8.0-windows has an unrelated non-C# target failure (MC3000) before CoreCompile,
+                // while net8.0 compiles C# cleanly once CS0535 is patched.
+                string csprojPath = Path.Combine(tempDir, "MultiTargetApp.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net8.0-windows</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <Target Name=""SimulateBrokenXamlOnWindowsTfm"" BeforeTargets=""CoreCompile"" Condition=""'$(TargetFramework)' == 'net8.0-windows'"">
+    <Error Code=""MC3000"" Text=""Simulated XAML parse failure on net8.0-windows"" />
+  </Target>
+</Project>
+");
+
+                // Also place a leftover *_wpftmp.csproj file in the same directory to test fallback & filtering together
+                string leftoverWpfTmp = Path.Combine(tempDir, "A_MultiTargetApp_1234_wpftmp.csproj");
+                File.WriteAllText(leftoverWpfTmp, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>INVALID_TFM</TargetFramework></PropertyGroup></Project>");
+
+                string sourceFile = Path.Combine(tempDir, "WorkerService.cs");
+                File.WriteAllText(sourceFile, @"namespace MultiTargetApp;
+
+public interface IWorkerService
+{
+    int Compute(int input);
+}
+
+public class WorkerService : IWorkerService
+{
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        FilePath = "WorkerService.cs",
+                        LineNumber = 8,
+                        ColumnNumber = 14,
+                        Severity = DiagnosticSeverity.Error,
+                        Code = "CS0535",
+                        Message = "'WorkerService' does not implement interface member 'IWorkerService.Compute(int)'",
+                        ProjectPath = $"{csprojPath}::TargetFramework=net8.0"
+                    }
+                };
+
+                var generator = new PatchGenerator();
+                var candidates = generator.GeneratePatches(diagnostics, tempDir);
+                Assert(candidates.Count == 1, $"Expected 1 patch candidate, got {candidates.Count}");
+                Assert(string.Equals(candidates[0].ProjectPath, csprojPath, StringComparison.OrdinalIgnoreCase),
+                    $"Expected ProjectPath '{csprojPath}', got '{candidates[0].ProjectPath}'");
+                Assert(candidates[0].TargetFramework == "net8.0",
+                    $"Expected TargetFramework 'net8.0', got '{candidates[0].TargetFramework}'");
+                Assert(candidates[0].TargetFrameworks.SequenceEqual(new[] { "net8.0" }),
+                    $"Expected TargetFrameworks ['net8.0'], got [{string.Join(", ", candidates[0].TargetFrameworks)}]");
+
+                // Also verify fallback metadata extraction when ProjectPath references a missing or *_wpftmp.csproj file
+                var wpfDiag = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        FilePath = sourceFile,
+                        LineNumber = 8,
+                        ColumnNumber = 14,
+                        Severity = DiagnosticSeverity.Error,
+                        Code = "CS0535",
+                        Message = "'WorkerService' does not implement interface member 'IWorkerService.Compute(int)'",
+                        ProjectPath = $"{leftoverWpfTmp}::TargetFramework=net8.0"
+                    }
+                };
+                var wpfCandidates = generator.GeneratePatches(wpfDiag, tempDir);
+                Assert(wpfCandidates.Count == 1 && wpfCandidates[0].TargetFramework == "net8.0",
+                    "Expected TargetFramework metadata to be preserved even when ProjectPath points to *_wpftmp.csproj.");
+
+                // Run Program.Main with a log whose CS0535 diagnostic came from *_wpftmp.csproj::TargetFramework=net8.0:
+                // Program.Main must ignore *_wpftmp.csproj, fall back to FindEnclosingProject (MultiTargetApp.csproj),
+                // and forward -f net8.0 so the net8.0-windows MC3000 target failure does not roll back the valid net8.0 patch.
+                string logPath = Path.Combine(tempDir, "net8_only_cs0535.log");
+                File.WriteAllText(logPath,
+                    $"{sourceFile}(8,14): error CS0535: 'WorkerService' does not implement interface member 'IWorkerService.Compute(int)' [{leftoverWpfTmp}::TargetFramework=net8.0]\n");
+                string outDir = Path.Combine(tempDir, "out");
+
+                int exitCode = InvokePatcherMain(new[] { logPath, "-o", outDir, "-p", tempDir, "-a", "-y" }, out string stdout, out _);
+                Assert(exitCode == 0, $"Expected exit code 0 when verifying -f net8.0 only, got {exitCode}.\nStdout:\n{stdout}");
+                Assert(stdout.Contains("(net8.0)"), $"Expected verification log to mention (net8.0), got:\n{stdout}");
+
+                // Confirm two-arg VerifyProjectBuild still builds all TFMs (failing on net8.0-windows MC3000),
+                // while three-arg VerifyProjectBuild with "net8.0" succeeds!
+                var applicator = new PatchApplicator();
+                bool allTfmOk = applicator.VerifyProjectBuild(csprojPath, out string allTfmOutput);
+                Assert(!allTfmOk && allTfmOutput.Contains("MC3000"),
+                    $"Expected two-argument VerifyProjectBuild to build all TFMs and hit MC3000, got ok={allTfmOk}:\n{allTfmOutput}");
+
+                bool net8OnlyOk = applicator.VerifyProjectBuild(csprojPath, "net8.0", out string net8Output);
+                Assert(net8OnlyOk, $"Expected VerifyProjectBuild with targetFramework='net8.0' to succeed:\n{net8Output}");
+
+                // Now reset WorkerService.cs and pass diagnostics for BOTH net8.0 and net8.0-windows:
+                // Program.Main must verify both distinct TFMs, log MC3000 with '  [VERIFY] ', and roll back WorkerService.cs!
+                string unpatchedWorker = @"namespace MultiTargetApp;
+
+public interface IWorkerService
+{
+    int Compute(int input);
+}
+
+public class WorkerService : IWorkerService
+{
+}
+";
+                File.WriteAllText(sourceFile, unpatchedWorker);
+                string bothTfmLogPath = Path.Combine(tempDir, "both_tfm_cs0535.log");
+                File.WriteAllText(bothTfmLogPath,
+                    $"{sourceFile}(8,14): error CS0535: 'WorkerService' does not implement interface member 'IWorkerService.Compute(int)' [{csprojPath}::TargetFramework=net8.0]\n" +
+                    $"{sourceFile}(8,14): error CS0535: 'WorkerService' does not implement interface member 'IWorkerService.Compute(int)' [{csprojPath}::TargetFramework=net8.0-windows]\n");
+                string bothOutDir = Path.Combine(tempDir, "out-both");
+
+                int bothExitCode = InvokePatcherMain(new[] { bothTfmLogPath, "-o", bothOutDir, "-p", tempDir, "-a", "-y" }, out string bothStdout, out _);
+                Assert(bothExitCode == 1, $"Expected exit code 1 when net8.0-windows TFM fails verification, got {bothExitCode}.\nStdout:\n{bothStdout}");
+                Assert(bothStdout.Contains("(net8.0)") && bothStdout.Contains("(net8.0-windows)"),
+                    $"Expected both distinct TFMs to be verified, got:\n{bothStdout}");
+                Assert(bothStdout.Contains("  [VERIFY] ") && bothStdout.Contains("MC3000"),
+                    $"Expected MC3000 failure logged with '  [VERIFY] ', got:\n{bothStdout}");
+                Assert(File.ReadAllText(sourceFile) == unpatchedWorker,
+                    "Expected WorkerService.cs to be rolled back when net8.0-windows verification fails.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_Program_Main_FailedVerificationLogsVerifyPrefixAndRestoresExactUtf8BomBytes()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"bom_rollback_verify_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "BomRollbackLib.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                string sourceFile = Path.Combine(tempDir, "BomRecordImpl.cs");
+                string sourceContent = string.Join("\r\n", new[]
+                {
+                    "#nullable enable",
+                    "using System;",
+                    "using System.Data;",
+                    "",
+                    "namespace BomRollbackLib",
+                    "{",
+                    "    public sealed class BomRecordImpl : IDataRecord",
+                    "    {",
+                    "        public int FieldCount => 0;",
+                    "        public object this[int i] => throw new NotImplementedException();",
+                    "        public object this[string name] => throw new NotImplementedException();",
+                    "        public bool GetBoolean(int i) => throw new NotImplementedException();",
+                    "        public byte GetByte(int i) => throw new NotImplementedException();",
+                    "        public long GetBytes(int i, long fieldOffset, byte[]? buffer, int bufferoffset, int length) => throw new NotImplementedException();",
+                    "        public char GetChar(int i) => throw new NotImplementedException();",
+                    "        public long GetChars(int i, long fieldoffset, char[]? buffer, int bufferoffset, int length) => throw new NotImplementedException();",
+                    "        public IDataReader GetData(int i) => throw new NotImplementedException();",
+                    "        public string GetDataTypeName(int i) => throw new NotImplementedException();",
+                    "        public DateTime GetDateTime(int i) => throw new NotImplementedException();",
+                    "        public decimal GetDecimal(int i) => throw new NotImplementedException();",
+                    "        public double GetDouble(int i) => throw new NotImplementedException();",
+                    "        public Type GetFieldType(int i) => throw new NotImplementedException();",
+                    "        public float GetFloat(int i) => throw new NotImplementedException();",
+                    "        public Guid GetGuid(int i) => throw new NotImplementedException();",
+                    "        public short GetInt16(int i) => throw new NotImplementedException();",
+                    "        public long GetInt64(int i) => throw new NotImplementedException();",
+                    "        public string GetName(int i) => throw new NotImplementedException();",
+                    "        public int GetOrdinal(string name) => throw new NotImplementedException();",
+                    "        public string GetString(int i) => throw new NotImplementedException();",
+                    "        public object GetValue(int i) => throw new NotImplementedException();",
+                    "        public int GetValues(object[] values) => throw new NotImplementedException();",
+                    "        public bool IsDBNull(int i) => throw new NotImplementedException();",
+                    "    }",
+                    "}"
+                });
+
+                byte[] utf8Bom = new byte[] { 0xEF, 0xBB, 0xBF };
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(sourceContent);
+                byte[] expectedOriginalBytes = new byte[utf8Bom.Length + bodyBytes.Length];
+                Buffer.BlockCopy(utf8Bom, 0, expectedOriginalBytes, 0, utf8Bom.Length);
+                Buffer.BlockCopy(bodyBytes, 0, expectedOriginalBytes, utf8Bom.Length, bodyBytes.Length);
+                File.WriteAllBytes(sourceFile, expectedOriginalBytes);
+
+                var applicator = new PatchApplicator();
+                bool preBuildOk = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
+                Assert(!preBuildOk, "Expected initial build to fail with CS0535 for missing GetInt32(int).");
+
+                // Use a missing ProjectPath in the diagnostic log to also exercise fallback to FindEnclosingProject
+                string missingProjPath = Path.Combine(tempDir, "DeletedGhost.csproj");
+                string rewrittenLog = $"{sourceFile}(7,25): error CS0535: 'BomRecordImpl' does not implement interface member 'IDataRecord.GetInt32(int)' [{missingProjPath}::TargetFramework=net8.0]\r\n";
+                string logFile = Path.Combine(tempDir, "bom_rollback.log");
+                File.WriteAllText(logFile, rewrittenLog);
+                string outputDir = Path.Combine(tempDir, "bom-out");
+
+                int exitCode = InvokePatcherMain(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    out string stdout,
+                    out _);
+
+                Assert(exitCode == 1, $"Expected exit code 1 after failed verification rollback, got {exitCode}");
+                Assert(stdout.Contains("  [VERIFY] ") && stdout.Contains("CS0738"),
+                    $"Expected failed verification buildOutput lines prefixed with '  [VERIFY] ' and containing CS0738, got:\n{stdout}");
+
+                // Ensure '  [VERIFY] ' output lines are not parsed as duplicate top-level diagnostics or test failures
+                var reparsedDiags = new MSBuildLogParser().ParseText(stdout);
+                var reparsedFailures = new TestExecutionLogParser().ParseText(stdout);
+                Assert(reparsedDiags.Count == 0, $"Expected 0 diagnostics when re-parsing patcher console stdout, got {reparsedDiags.Count}");
+                Assert(reparsedFailures.Count == 0, $"Expected 0 test failures when re-parsing patcher console stdout, got {reparsedFailures.Count}");
+
+                byte[] restoredBytes = File.ReadAllBytes(sourceFile);
+                Assert(restoredBytes.Length >= 3 && restoredBytes[0] == 0xEF && restoredBytes[1] == 0xBB && restoredBytes[2] == 0xBF,
+                    "Expected 3-byte UTF-8 BOM (EF BB BF) to be preserved on rollback.");
+                Assert(restoredBytes.SequenceEqual(expectedOriginalBytes),
+                    $"Expected exact byte-for-byte restoration ({expectedOriginalBytes.Length} bytes), got {restoredBytes.Length} bytes.");
             }
             finally
             {

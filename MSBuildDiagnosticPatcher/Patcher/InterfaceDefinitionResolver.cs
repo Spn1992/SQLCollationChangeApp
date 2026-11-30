@@ -40,7 +40,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _rootSearchCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, (int Start, int Length)> _interfaceBodyOffsetsCache = new Dictionary<string, (int Start, int Length)>(StringComparer.OrdinalIgnoreCase);
 
         public void ClearCache()
         {
@@ -49,7 +48,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 _filePathCache.Clear();
                 _rootSearchCache.Clear();
                 _fileContentCache.Clear();
-                _interfaceBodyOffsetsCache.Clear();
             }
         }
 
@@ -173,29 +171,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
         {
             var segments = CSharpLexer.SplitQualifiedTypeSegments(interfaceName);
             return segments.Count > 0 ? segments[segments.Count - 1].TrimStart('@') : CSharpLexer.StripGenericArity(interfaceName).TrimStart('@');
-        }
-
-        private (int Start, int Length) GetOrComputeInterfaceBodyOffsets(string filePath, string interfaceName, string content)
-        {
-            string cacheKey = $"{filePath}|{interfaceName}";
-            lock (_cacheLock)
-            {
-                if (_interfaceBodyOffsetsCache.TryGetValue(cacheKey, out var cached) &&
-                    cached.Start >= 0 &&
-                    cached.Length >= 0 &&
-                    cached.Start + cached.Length <= content.Length)
-                {
-                    return cached;
-                }
-            }
-
-            var computed = FindInterfaceBodyOffsets(content.AsSpan(), interfaceName);
-            lock (_cacheLock)
-            {
-                _interfaceBodyOffsetsCache[cacheKey] = computed;
-            }
-
-            return computed;
         }
 
         private string? GetOrReadFileContent(string filePath)
@@ -482,8 +457,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            // Exclude default expression-bodied end if '=>' exists at top level
+            // Ignore expression-bodied default interface member implementations ('=>')
             int sigEnd = FindTopLevelArrowOrEnd(declMasked, pos, declMasked.Length - 1);
+            if (sigEnd < declMasked.Length - 1)
+            {
+                return false;
+            }
 
             // Collect all top-level (...) groups in [pos .. sigEnd)
             var parenGroups = new List<(int Open, int Close)>();
@@ -597,7 +576,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
+            string returnType = NormalizeReturnTypeWhitespace(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -713,7 +692,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
+            string returnType = NormalizeReturnTypeWhitespace(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -738,6 +717,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 FullSignature = $"{returnType} {parsedName} {{ {access} }}"
             };
             return true;
+        }
+
+        private static string NormalizeReturnTypeWhitespace(string rawReturnType)
+        {
+            string collapsed = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
+            if (string.IsNullOrEmpty(collapsed))
+            {
+                return collapsed;
+            }
+
+            collapsed = Regex.Replace(collapsed, @"([<\[\(])\s+", "$1");
+            collapsed = Regex.Replace(collapsed, @"\s+([>\]\),\?])", "$1");
+            return collapsed;
         }
 
         private static bool IsBalancedTypeTokens(string typeText)

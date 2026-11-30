@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
-    internal readonly struct ScannedSource
+    public readonly struct ScannedSource
     {
         public string Original { get; }
         public string CommentStripped { get; }
@@ -25,7 +25,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal readonly struct TypeScopeInfo
+    public readonly struct TypeScopeInfo
     {
         public string Name { get; }
         public string Kind { get; }
@@ -51,7 +51,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal static class CSharpLexer
+    public static class CSharpLexer
     {
         private static readonly HashSet<string> TypeModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -67,6 +67,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "readonly", "ref", "unsafe", "partial", "void", "return", "in", "out"
         };
 
+        private enum InterpolationKind
+        {
+            None,
+            Regular,
+            Verbatim,
+            Raw
+        }
+
         public static ScannedSource Scan(string source)
         {
             if (string.IsNullOrEmpty(source))
@@ -78,7 +86,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
             char[] masked = source.ToCharArray();
             bool[] literalMask = new bool[source.Length];
 
-            ScanRange(source, stripped, masked, literalMask, 0, source.Length, closingBraceRunRequired: 0, out _);
+            ScanRange(
+                source,
+                stripped,
+                masked,
+                literalMask,
+                0,
+                source.Length,
+                closingBraceRunRequired: 0,
+                InterpolationKind.None,
+                rawQuoteCount: 0,
+                out _);
 
             return new ScannedSource(source, new string(stripped), new string(masked), literalMask);
         }
@@ -101,18 +119,86 @@ namespace MSBuildDiagnosticPatcher.Patcher
             int start,
             int end,
             int closingBraceRunRequired,
+            InterpolationKind interpolationKind,
+            int rawQuoteCount,
             out int nextIndex)
         {
             int i = start;
             int holeBraceDepth = 0;
+            int parenDepth = 0;
+            int bracketDepth = 0;
+            bool inFormatSpecifier = false;
 
             while (i < end)
             {
                 char c = src[i];
 
-                // Handle interpolation hole brace tracking when inside an interpolated hole
+                // Handle interpolation hole tracking when inside an interpolated hole
                 if (closingBraceRunRequired > 0)
                 {
+                    if (inFormatSpecifier)
+                    {
+                        if (interpolationKind == InterpolationKind.Regular)
+                        {
+                            if (c == '\\' && i + 1 < end && src[i + 1] != '\r' && src[i + 1] != '\n')
+                            {
+                                i += 2;
+                                continue;
+                            }
+
+                            if (c == '"' || c == '\r' || c == '\n')
+                            {
+                                nextIndex = i;
+                                return;
+                            }
+                        }
+                        else if (interpolationKind == InterpolationKind.Verbatim)
+                        {
+                            if (c == '"')
+                            {
+                                if (i + 1 < end && src[i + 1] == '"')
+                                {
+                                    i += 2;
+                                    continue;
+                                }
+
+                                nextIndex = i;
+                                return;
+                            }
+                        }
+                        else if (interpolationKind == InterpolationKind.Raw)
+                        {
+                            if (c == '"')
+                            {
+                                int qRun = CountCharRun(src, i, end, '"');
+                                if (qRun >= rawQuoteCount)
+                                {
+                                    nextIndex = i;
+                                    return;
+                                }
+
+                                i += qRun;
+                                continue;
+                            }
+                        }
+
+                        if (c == '}')
+                        {
+                            int closeRun = CountCharRun(src, i, end, '}');
+                            if (closeRun >= closingBraceRunRequired)
+                            {
+                                nextIndex = i + closingBraceRunRequired;
+                                return;
+                            }
+
+                            i += closeRun;
+                            continue;
+                        }
+
+                        i++;
+                        continue;
+                    }
+
                     if (c == '{')
                     {
                         holeBraceDepth++;
@@ -138,6 +224,69 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         i++;
                         continue;
                     }
+
+                    if (c == '(')
+                    {
+                        parenDepth++;
+                        i++;
+                        continue;
+                    }
+
+                    if (c == ')')
+                    {
+                        if (parenDepth > 0)
+                        {
+                            parenDepth--;
+                        }
+                        i++;
+                        continue;
+                    }
+
+                    if (c == '[')
+                    {
+                        bracketDepth++;
+                        i++;
+                        continue;
+                    }
+
+                    if (c == ']')
+                    {
+                        if (bracketDepth > 0)
+                        {
+                            bracketDepth--;
+                        }
+                        i++;
+                        continue;
+                    }
+
+                    if (c == ':')
+                    {
+                        if (i + 1 < end && src[i + 1] == ':')
+                        {
+                            i += 2;
+                            continue;
+                        }
+
+                        if (holeBraceDepth == 0 && parenDepth == 0 && bracketDepth == 0)
+                        {
+                            inFormatSpecifier = true;
+                        }
+
+                        i++;
+                        continue;
+                    }
+                }
+
+                // 0. Preprocessor directive #... when '#' is the first non-whitespace token on the line
+                if (c == '#' && IsFirstNonWhitespaceOnLine(stripped, i))
+                {
+                    while (i < end && src[i] != '\r' && src[i] != '\n')
+                    {
+                        stripped[i] = ' ';
+                        masked[i] = ' ';
+                        i++;
+                    }
+                    continue;
                 }
 
                 // 1. Single-line comment // or ///
@@ -227,7 +376,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         if (src[i] == '{')
                         {
-                            ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i);
+                            ScanRange(
+                                src,
+                                stripped,
+                                masked,
+                                literalMask,
+                                i + 1,
+                                end,
+                                closingBraceRunRequired: 1,
+                                InterpolationKind.Verbatim,
+                                rawQuoteCount: 0,
+                                out i);
                             continue;
                         }
                         if (src[i] == '"')
@@ -296,7 +455,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                 if (openBraces >= dollarCount)
                                 {
                                     i += openBraces;
-                                    ScanRange(src, stripped, masked, literalMask, i, end, closingBraceRunRequired: dollarCount, out i);
+                                    ScanRange(
+                                        src,
+                                        stripped,
+                                        masked,
+                                        literalMask,
+                                        i,
+                                        end,
+                                        closingBraceRunRequired: dollarCount,
+                                        InterpolationKind.Raw,
+                                        rawQuoteCount: quoteCount,
+                                        out i);
                                     continue;
                                 }
                                 i += openBraces;
@@ -329,7 +498,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             }
                             if (src[i] == '{')
                             {
-                                ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i);
+                                ScanRange(
+                                    src,
+                                    stripped,
+                                    masked,
+                                    literalMask,
+                                    i + 1,
+                                    end,
+                                    closingBraceRunRequired: 1,
+                                    InterpolationKind.Regular,
+                                    rawQuoteCount: 0,
+                                    out i);
                                 continue;
                             }
                             if (src[i] == '"')
@@ -371,6 +550,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             nextIndex = end;
+        }
+
+        private static bool IsFirstNonWhitespaceOnLine(char[] stripped, int index)
+        {
+            for (int k = index - 1; k >= 0; k--)
+            {
+                char prev = stripped[k];
+                if (prev == '\n' || prev == '\r')
+                {
+                    return true;
+                }
+                if (!char.IsWhiteSpace(prev) && prev != '\uFEFF')
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static void MaskLiteralSpan(
@@ -1058,7 +1254,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static int SkipWhitespace(string text, int pos, int end)
         {
-            while (pos < end && char.IsWhiteSpace(text[pos]))
+            while (pos < end && (char.IsWhiteSpace(text[pos]) || text[pos] == '\uFEFF'))
             {
                 pos++;
             }

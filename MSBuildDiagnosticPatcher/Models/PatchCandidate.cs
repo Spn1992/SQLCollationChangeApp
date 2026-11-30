@@ -28,5 +28,8 @@ namespace MSBuildDiagnosticPatcher.Models
         public bool IsApplied { get; set; }
         public int ResolvedErrorCount { get; set; }
         public string Description { get; set; } = string.Empty;
+        public string ProjectPath { get; set; } = string.Empty;
+        public string? TargetFramework { get; set; }
+        public List<string> TargetFrameworks { get; set; } = new();
     }
 }
