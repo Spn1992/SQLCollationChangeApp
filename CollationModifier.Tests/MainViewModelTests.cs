@@ -36,7 +36,7 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
-        public Func<string, string, string, CancellationToken, Task>? OnPreflightCheck { get; set; }
+        public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
@@ -165,11 +165,16 @@ namespace CollationModifier.Tests
             return Task.FromResult((total, retained));
         }
 
-        public Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
+
+        public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
         {
             if (OnPreflightCheck != null)
             {
-                await OnPreflightCheck(databaseName, backupDirectory, targetCollation, cancellationToken);
+                await OnPreflightCheck(cancellationToken);
             }
             cancellationToken.ThrowIfCancellationRequested();
             PreflightCheckCount++;
@@ -301,6 +306,11 @@ namespace CollationModifier.Tests
         public bool WasCancellationRequestedAtEntry { get; }
         public SqlParameter[] Parameters { get; }
 
+        public string EffectiveSqlText =>
+            string.Equals(CommandText, "sp_executesql", StringComparison.OrdinalIgnoreCase)
+                ? (Parameters.FirstOrDefault(p => string.Equals(p.ParameterName, "@stmt", StringComparison.OrdinalIgnoreCase))?.Value as string ?? CommandText)
+                : CommandText;
+
         public RecordedSqlCommand(
             string commandText,
             int timeoutSeconds,
@@ -420,6 +430,18 @@ namespace CollationModifier.Tests
                 parameters ?? Array.Empty<SqlParameter>());
         }
 
+        public static string GetEffectiveSqlText(SqlCommand cmd)
+        {
+            if (string.Equals(cmd.CommandText, "sp_executesql", StringComparison.OrdinalIgnoreCase)
+                && cmd.Parameters.Contains("@stmt")
+                && cmd.Parameters["@stmt"].Value is string stmt)
+            {
+                return stmt;
+            }
+
+            return cmd.CommandText;
+        }
+
         public static SqlException CreateSimulatedSqlException(
             string message = "A severe error occurred on the current command.  The results, if any, should be discarded.")
         {
@@ -485,7 +507,7 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
-        protected override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
+        protected internal override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken = default)
         {
             OpenConnectionTokens.Add(cancellationToken);
             if (OnOpenConnection != null)
@@ -5188,6 +5210,253 @@ namespace CollationModifier.Tests
                 }
             });
 
+            RunSyncTest("MainWindowXaml_ValidXmlNamespacesOperationsScrollViewerAndUniqueElementNames", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                var root = doc.Root;
+                Assert(root != null && root.Name.LocalName == "Window", "MainWindow.xaml root element must be Window.");
+
+                var viewmodelsNsAttr = root!.Attributes()
+                    .FirstOrDefault(a => a.IsNamespaceDeclaration && a.Name.LocalName == "viewmodels");
+                Assert(viewmodelsNsAttr != null && viewmodelsNsAttr.Value == "clr-namespace:CollationModifier.ViewModels",
+                    "Window must declare xmlns:viewmodels='clr-namespace:CollationModifier.ViewModels'.");
+
+                var vmElement = root.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "MainViewModel" && e.Name.NamespaceName == "clr-namespace:CollationModifier.ViewModels");
+                Assert(vmElement != null, "Window.DataContext must instantiate viewmodels:MainViewModel with resolved namespace.");
+
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var namedElements = doc.Descendants()
+                    .Select(e => e.Attribute(xNs + "Name")?.Value)
+                    .Where(name => !string.IsNullOrEmpty(name))
+                    .ToList();
+                var duplicateNames = namedElements
+                    .GroupBy(n => n, StringComparer.Ordinal)
+                    .Where(g => g.Count() > 1)
+                    .Select(g => g.Key)
+                    .ToList();
+                Assert(duplicateNames.Count == 0,
+                    $"MainWindow.xaml must not contain duplicate x:Name values, found: {string.Join(", ", duplicateNames)}");
+
+                var scrollViewer = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(scrollViewer != null, "MainWindow.xaml must contain a closed ScrollViewer named OperationsScrollViewer.");
+                Assert(scrollViewer!.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
+                    "OperationsScrollViewer must set VerticalScrollBarVisibility='Auto'.");
+                Assert(scrollViewer.Attribute("HorizontalScrollBarVisibility")?.Value == "Disabled",
+                    "OperationsScrollViewer must set HorizontalScrollBarVisibility='Disabled'.");
+
+                var opsStackPanel = scrollViewer.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
+                Assert(opsStackPanel != null && opsStackPanel.Attribute("AutomationProperties.Name")?.Value == "Database Operations",
+                    "OperationsScrollViewer must wrap the Database Operations StackPanel.");
+                Assert(!scrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "StatusTextBlock"),
+                    "OperationsScrollViewer must close before the bottom status bar.");
+            });
+
+            RunSyncTest("MainWindowXaml_HeadingHierarchyAndDocumentOrder_FollowsWcagG141", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var windowHeader = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Label" && e.Attribute(xNs + "Name")?.Value == "WindowHeaderLabel");
+                Assert(windowHeader != null, "MainWindow.xaml must declare WindowHeaderLabel at the top of the window.");
+                Assert(windowHeader!.Attribute("Content")?.Value == "Collation Modifier Utility",
+                    "WindowHeaderLabel must display 'Collation Modifier Utility'.");
+                Assert(windowHeader.Attribute("Style")?.Value == "{StaticResource CardHeaderLevel1}",
+                    "WindowHeaderLabel must use CardHeaderLevel1 style.");
+                Assert(windowHeader.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level1",
+                    "WindowHeaderLabel must set AutomationProperties.HeadingLevel='Level1'.");
+
+                var headingLabels = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Label" && e.Attribute("AutomationProperties.HeadingLevel") != null)
+                    .Select(e => (
+                        Content: e.Attribute("Content")?.Value ?? "",
+                        Level: e.Attribute("AutomationProperties.HeadingLevel")!.Value,
+                        Style: e.Attribute("Style")?.Value ?? ""
+                    ))
+                    .ToList();
+
+                Assert(headingLabels.Count == 5,
+                    $"Expected 5 section heading Labels in MainWindow.xaml, found {headingLabels.Count}: {string.Join(", ", headingLabels.Select(h => $"{h.Content} ({h.Level})"))}");
+
+                Assert(headingLabels[0].Content == "Collation Modifier Utility" && headingLabels[0].Level == "Level1",
+                    "First heading in document order must be Level1 'Collation Modifier Utility' before Authentication.");
+                Assert(headingLabels[1].Content == "Authentication" && headingLabels[1].Level == "Level2" && headingLabels[1].Style == "{StaticResource CardHeader}",
+                    "Second heading in document order must be Level2 'Authentication' with CardHeader style.");
+                Assert(headingLabels[2].Content == "Database Operations" && headingLabels[2].Level == "Level1" && headingLabels[2].Style == "{StaticResource CardHeaderLevel1}",
+                    "Third heading in document order must be Level1 'Database Operations' with CardHeaderLevel1 style.");
+                Assert(headingLabels[3].Content == "Target Configuration" && headingLabels[3].Level == "Level2" && headingLabels[3].Style == "{StaticResource CardHeader}",
+                    "Fourth heading in document order must be Level2 'Target Configuration' with CardHeader style.");
+                Assert(headingLabels[4].Content == "Pre-flight Readiness" && headingLabels[4].Level == "Level2" && headingLabels[4].Style == "{StaticResource CardHeader}",
+                    "Fifth heading in document order must be Level2 'Pre-flight Readiness' with CardHeader style.");
+
+                int prevRank = 0;
+                foreach (var h in headingLabels)
+                {
+                    int rank = int.Parse(h.Level.Replace("Level", "", StringComparison.Ordinal));
+                    if (prevRank == 0)
+                    {
+                        Assert(rank == 1, $"First heading must be Level1 per WCAG G141, got Level{rank}");
+                    }
+                    else
+                    {
+                        Assert(rank <= prevRank + 1, $"Heading '{h.Content}' skipped from Level{prevRank} to Level{rank}");
+                    }
+                    prevRank = rank;
+                }
+            });
+
+            RunSyncTest("MainWindowXaml_DeduplicatedActionRowAndPreflightReadinessCard_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+
+                var preflightButtons = buttons.Where(b => b.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck" || b.Attribute("Content")?.Value == "Run Pre-flight Check").ToList();
+                Assert(preflightButtons.Count == 1, $"Expected exactly 1 'Run Pre-flight Check' button, found {preflightButtons.Count}");
+                Assert(preflightButtons[0].Attribute("Command")?.Value == "{Binding RunPreflightCheckCommand}",
+                    "btnRunPreflightCheck must bind Command to RunPreflightCheckCommand.");
+                Assert(preflightButtons[0].Attribute("Style")?.Value == "{StaticResource SecondaryButton}",
+                    "btnRunPreflightCheck must use SecondaryButton style.");
+
+                var processButtons = buttons.Where(b => b.Attribute("Content")?.Value == "Process Collation Change" || b.Attribute("Command")?.Value == "{Binding ProcessCommand}").ToList();
+                Assert(processButtons.Count == 1, $"Expected exactly 1 'Process Collation Change' button (no duplicate action row), found {processButtons.Count}");
+                Assert(processButtons[0].Attribute(xNs + "Name")?.Value == "btnProcessCollationChange",
+                    "Process Collation Change button must have x:Name='btnProcessCollationChange'.");
+                Assert(processButtons[0].Attribute("Style")?.Value == "{StaticResource PrimaryButton}",
+                    "btnProcessCollationChange must use PrimaryButton style.");
+
+                var opCancelButtons = buttons.Where(b => b.Attribute(xNs + "Name")?.Value == "btnCancel").ToList();
+                Assert(opCancelButtons.Count == 1, $"Expected exactly 1 operation btnCancel button, found {opCancelButtons.Count}");
+                Assert(opCancelButtons[0].Attribute("Command")?.Value == "{Binding CancelCommand}",
+                    "btnCancel must bind Command to CancelCommand.");
+
+                var actionPanel = preflightButtons[0].Parent;
+                Assert(actionPanel != null && actionPanel.Name.LocalName == "StackPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
+                    "Action buttons must share a single horizontal StackPanel.");
+                var actionRowButtonNames = actionPanel!.Elements()
+                    .Where(e => e.Name.LocalName == "Button")
+                    .Select(e => e.Attribute(xNs + "Name")?.Value)
+                    .ToList();
+                Assert(actionRowButtonNames.SequenceEqual(new[] { "btnRunPreflightCheck", "btnProcessCollationChange", "btnCancel" }),
+                    $"Action row button order must be [btnRunPreflightCheck, btnProcessCollationChange, btnCancel], got [{string.Join(", ", actionRowButtonNames)}]");
+
+                var preflightCard = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
+                Assert(preflightCard != null, "MainWindow.xaml must include PreflightReadinessCard.");
+                Assert(preflightCard!.Attribute("Visibility")?.Value == "{Binding HasPreflightReport, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "PreflightReadinessCard Visibility must bind to HasPreflightReport.");
+                Assert(preflightCard.Attribute("Background")?.Value == "{StaticResource CardBackgroundBrush}",
+                    "PreflightReadinessCard must use shared CardBackgroundBrush.");
+                Assert(preflightCard.Attribute("BorderBrush")?.Value == "{StaticResource InputRestingBorderBrush}",
+                    "PreflightReadinessCard must use shared InputRestingBorderBrush.");
+
+                string cardXml = preflightCard.ToString();
+                foreach (var expectedToken in new[]
+                {
+                    "StatusSuccessBrush",
+                    "StatusErrorBrush",
+                    "CardPrimaryTextBrush",
+                    "CardSecondaryTextBrush",
+                    "CurrentPreflightReport.SummaryMessage",
+                    "CurrentPreflightReport.PassedChecks",
+                    "CurrentPreflightReport.ActiveSessions",
+                    "CurrentPreflightReport.SchemaDependencies",
+                    "CurrentPreflightReport.MissingPermissions",
+                    "CurrentPreflightReport.ValidationErrors"
+                })
+                {
+                    Assert(cardXml.Contains(expectedToken, StringComparison.Ordinal),
+                        $"PreflightReadinessCard must reference '{expectedToken}'.");
+                }
+            });
+
+            RunSyncTest("MainWindowCodeBehind_Constructor_DisposesInitialXamlDataContextBeforeOverwrite", () =>
+            {
+                string codeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(codeBehindPath), $"MainWindow.xaml.cs should exist at {codeBehindPath}");
+
+                string code = System.IO.File.ReadAllText(codeBehindPath);
+                int ctorIdx = code.IndexOf("public MainWindow(LoggerService? logger)", StringComparison.Ordinal);
+                Assert(ctorIdx >= 0, "MainWindow.xaml.cs must define MainWindow(LoggerService? logger) constructor.");
+
+                int initIdx = code.IndexOf("InitializeComponent();", ctorIdx, StringComparison.Ordinal);
+                int disposeInitialIdx = code.IndexOf("(DataContext as IDisposable)?.Dispose();", initIdx + 1, StringComparison.Ordinal);
+                int overwriteIdx = code.IndexOf("DataContext = new MainViewModel(logger: logger);", ctorIdx, StringComparison.Ordinal);
+                int closedDisposeIdx = code.IndexOf("Closed +=", overwriteIdx + 1, StringComparison.Ordinal);
+
+                Assert(initIdx > ctorIdx, "Constructor must call InitializeComponent().");
+                Assert(disposeInitialIdx > initIdx && disposeInitialIdx < overwriteIdx,
+                    "Constructor must dispose the XAML-instantiated DataContext after InitializeComponent() and before overwriting DataContext.");
+                Assert(closedDisposeIdx > overwriteIdx,
+                    "Constructor must also register Closed disposal handler for the runtime DataContext.");
+            });
+
+            await RunAsyncTest("RunPreflightCheckCommand_StandaloneExecutionAndInvalidation_UpdatesPreflightReadinessState", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "SalesDb", Collation = "SQL_Latin1_General_CP1_CI_AS", UserCharacterColumnCount = 12 };
+                var db2 = new DatabaseInfo { Name = "ArchiveDb", Collation = "SQL_Latin1_General_CP1_CI_AS", UserCharacterColumnCount = 4 };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1, db2 }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                Assert(!vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be disabled before connecting.");
+
+                await vm.ConnectAsync();
+                Assert(!vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be disabled when SelectedDatabase is null.");
+
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "";
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be enabled once connected with a SelectedDatabase (even before entering TargetCollation).");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/var/opt/mssql/backup";
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must remain enabled when TargetCollation and BackupDirectory are set.");
+
+                await vm.RunPreflightCheckAsync();
+                Assert(mockService.PreflightCheckCount == 1, $"Expected PreflightCheckCount == 1, got {mockService.PreflightCheckCount}");
+                Assert(mockService.BackupCount == 0 && mockService.AlterCollationCount == 0,
+                    "Standalone RunPreflightCheckAsync must be strictly read-only with zero backups or collation alterations.");
+                Assert(mockService.LastPreflightDatabase == "SalesDb", $"Expected LastPreflightDatabase 'SalesDb', got '{mockService.LastPreflightDatabase}'");
+                Assert(mockService.LastPreflightBackupDirectory == "/var/opt/mssql/backup", $"Expected LastPreflightBackupDirectory '/var/opt/mssql/backup', got '{mockService.LastPreflightBackupDirectory}'");
+                Assert(mockService.LastPreflightTargetCollation == "Latin1_General_100_CI_AS", $"Expected LastPreflightTargetCollation 'Latin1_General_100_CI_AS', got '{mockService.LastPreflightTargetCollation}'");
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid && vm.CurrentPreflightReport.PassedChecks.Count == 4,
+                    "Passed pre-flight check must expose CurrentPreflightReport with HasPreflightReport == true and default PassedChecks.");
+
+                // Changing TargetCollation invalidates stale pre-flight report
+                vm.TargetCollation = "Latin1_General_100_BIN2";
+                Assert(!vm.HasPreflightReport && vm.CurrentPreflightReport == null,
+                    "Changing TargetCollation must clear stale CurrentPreflightReport.");
+
+                // Re-run with blocking active session and verify inline report
+                mockService.PreflightReportToReturn = new PreflightReport { DatabaseName = "SalesDb" };
+                mockService.PreflightReportToReturn.ActiveSessions.Add(new ActiveSessionInfo { SessionId = 61, LoginName = "app_worker", HostName = "web01", Status = "running" });
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.HasBlockingConditions,
+                    "Blocked pre-flight check must populate CurrentPreflightReport with HasBlockingConditions == true.");
+
+                // Changing BackupDirectory, SelectedDatabase, or disconnecting clears report
+                vm.BackupDirectory = "/var/opt/mssql/backup2";
+                Assert(!vm.HasPreflightReport, "Changing BackupDirectory must clear CurrentPreflightReport.");
+
+                mockService.PreflightReportToReturn = new PreflightReport { DatabaseName = "SalesDb" };
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport, "Pre-flight report should repopulate.");
+                vm.SelectedDatabase = vm.Databases[1];
+                Assert(!vm.HasPreflightReport, "Changing SelectedDatabase must clear CurrentPreflightReport.");
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             if (failed > 0)
             {
@@ -5328,35 +5597,80 @@ namespace CollationModifier.Tests
                 Assert(dbService.ExecutedCommands[0].CommandText.Contains("BACKUP DATABASE [WorkflowDB]"), "Expected BACKUP DATABASE command.");
                 Assert(dbService.ExecutedCommands[0].CancellationToken == backupCts.Token, "BackupDatabaseAsync must forward cancellationToken to BACKUP DATABASE.");
 
-                // 2. RestoreDatabaseAsync
+                // 2. RestoreDatabaseAsync (single sp_executesql RPC + permission-denied sequential fallback)
                 dbService.ExecutedCommands.Clear();
                 dbService.RecordedOpenTokens.Clear();
                 using var restoreCts = new CancellationTokenSource();
                 await dbService.RestoreDatabaseAsync("WorkflowDB", backupPath, null, restoreCts.Token);
                 Assert(dbService.RecordedOpenTokens.Single() == restoreCts.Token, "RestoreDatabaseAsync must pass cancellationToken to OpenConnectionAsync.");
-                Assert(dbService.ExecutedCommands.Count == 4, $"Expected 4 restore commands, got {dbService.ExecutedCommands.Count}.");
-                Assert(dbService.ExecutedCommands[0].CommandText == "USE [master];" && dbService.ExecutedCommands[0].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to USE [master].");
-                Assert(dbService.ExecutedCommands[1].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[1].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to SINGLE_USER.");
-                Assert(dbService.ExecutedCommands[2].CommandText.Contains("RESTORE DATABASE [WorkflowDB]") && dbService.ExecutedCommands[2].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to RESTORE DATABASE.");
-                Assert(dbService.ExecutedCommands[3].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[3].CancellationToken == CancellationToken.None,
-                    "RestoreDatabaseAsync must execute MULTI_USER with CancellationToken.None.");
+                Assert(dbService.ExecutedCommands.Count == 1, $"Expected 1 encapsulated sp_executesql restore RPC, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[0].CommandText == "sp_executesql" && dbService.ExecutedCommands[0].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync must forward cancellationToken to sp_executesql.");
+                Assert(dbService.ExecutedCommands[0].EffectiveSqlText.Contains("USE [master];")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET SINGLE_USER")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("RESTORE DATABASE [WorkflowDB]")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET MULTI_USER"),
+                    "RestoreDatabaseAsync sp_executesql script must encapsulate USE [master], SINGLE_USER, RESTORE DATABASE, and MULTI_USER.");
 
-                // 3. AlterCollationAsync
+                var permDeniedEx = TestableDatabaseService.CreateSimulatedSqlException(
+                    "The EXECUTE permission was denied on the object 'sp_executesql', database 'mssqlsystemresource', schema 'sys'.");
+                dbService.OnExecuteCommand = (cmd, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (cmd.CommandText == "sp_executesql")
+                    {
+                        throw permDeniedEx;
+                    }
+                    return Task.FromResult(0);
+                };
+                dbService.ExecutedCommands.Clear();
+                dbService.RecordedOpenTokens.Clear();
+                await dbService.RestoreDatabaseAsync("WorkflowDB", backupPath, null, restoreCts.Token);
+                Assert(dbService.ExecutedCommands.Count == 5, $"Expected 1 failed RPC + 4 sequential fallback restore commands, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[1].CommandText == "USE [master];" && dbService.ExecutedCommands[1].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync fallback must forward cancellationToken to USE [master].");
+                Assert(dbService.ExecutedCommands[2].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[2].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync fallback must forward cancellationToken to SINGLE_USER.");
+                Assert(dbService.ExecutedCommands[3].CommandText.Contains("RESTORE DATABASE [WorkflowDB]") && dbService.ExecutedCommands[3].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync fallback must forward cancellationToken to RESTORE DATABASE.");
+                Assert(dbService.ExecutedCommands[4].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[4].CancellationToken == CancellationToken.None,
+                    "RestoreDatabaseAsync fallback must execute MULTI_USER with CancellationToken.None.");
+
+                // 3. AlterCollationAsync (single sp_executesql RPC + permission-denied sequential fallback)
+                dbService.OnExecuteCommand = null;
                 dbService.ExecutedCommands.Clear();
                 dbService.RecordedOpenTokens.Clear();
                 using var alterCts = new CancellationTokenSource();
                 await dbService.AlterCollationAsync("WorkflowDB", "Latin1_General_100_CI_AS", alterCts.Token);
                 Assert(dbService.RecordedOpenTokens.Single() == alterCts.Token, "AlterCollationAsync must pass cancellationToken to OpenConnectionAsync.");
-                Assert(dbService.ExecutedCommands.Count == 3, $"Expected 3 alter commands, got {dbService.ExecutedCommands.Count}.");
-                Assert(dbService.ExecutedCommands[0].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[0].CancellationToken == alterCts.Token,
-                    "AlterCollationAsync must forward cancellationToken to SINGLE_USER.");
-                Assert(dbService.ExecutedCommands[1].CommandText.Contains("ALTER DATABASE [WorkflowDB] COLLATE Latin1_General_100_CI_AS") && dbService.ExecutedCommands[1].CancellationToken == alterCts.Token,
-                    "AlterCollationAsync must forward cancellationToken to ALTER DATABASE COLLATE.");
-                Assert(dbService.ExecutedCommands[2].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[2].CancellationToken == CancellationToken.None,
-                    "AlterCollationAsync must execute MULTI_USER with CancellationToken.None.");
+                Assert(dbService.ExecutedCommands.Count == 1, $"Expected 1 encapsulated sp_executesql alter RPC, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[0].CommandText == "sp_executesql" && dbService.ExecutedCommands[0].CancellationToken == alterCts.Token,
+                    "AlterCollationAsync must forward cancellationToken to sp_executesql.");
+                Assert(dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET SINGLE_USER")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("ALTER DATABASE [WorkflowDB] COLLATE Latin1_General_100_CI_AS")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET MULTI_USER"),
+                    "AlterCollationAsync sp_executesql script must encapsulate SINGLE_USER, ALTER DATABASE COLLATE, and MULTI_USER.");
+
+                dbService.OnExecuteCommand = (cmd, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (cmd.CommandText == "sp_executesql")
+                    {
+                        throw permDeniedEx;
+                    }
+                    return Task.FromResult(0);
+                };
+                dbService.ExecutedCommands.Clear();
+                dbService.RecordedOpenTokens.Clear();
+                await dbService.AlterCollationAsync("WorkflowDB", "Latin1_General_100_CI_AS", alterCts.Token);
+                Assert(dbService.ExecutedCommands.Count == 4, $"Expected 1 failed RPC + 3 sequential fallback alter commands, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[1].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[1].CancellationToken == alterCts.Token,
+                    "AlterCollationAsync fallback must forward cancellationToken to SINGLE_USER.");
+                Assert(dbService.ExecutedCommands[2].CommandText.Contains("ALTER DATABASE [WorkflowDB] COLLATE Latin1_General_100_CI_AS") && dbService.ExecutedCommands[2].CancellationToken == alterCts.Token,
+                    "AlterCollationAsync fallback must forward cancellationToken to ALTER DATABASE COLLATE.");
+                Assert(dbService.ExecutedCommands[3].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[3].CancellationToken == CancellationToken.None,
+                    "AlterCollationAsync fallback must execute MULTI_USER with CancellationToken.None.");
+                dbService.OnExecuteCommand = null;
 
                 // 4. TrySetMultiUserAsync ignores cancelled token
                 dbService.ExecutedCommands.Clear();
@@ -5417,7 +5731,7 @@ namespace CollationModifier.Tests
                 dbService.ExecutedCommands.Clear();
                 dbService.OnExecuteCommand = async (cmd, ct) =>
                 {
-                    if (cmd.CommandText.Contains("COLLATE"))
+                    if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("COLLATE"))
                     {
                         await Task.Delay(TimeSpan.FromSeconds(30), ct);
                     }
@@ -5449,7 +5763,7 @@ namespace CollationModifier.Tests
                 dbService.ExecutedCommands.Clear();
                 dbService.OnExecuteCommand = async (cmd, ct) =>
                 {
-                    if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                    if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("RESTORE DATABASE"))
                     {
                         await Task.Delay(TimeSpan.FromSeconds(30), ct);
                     }
@@ -5537,7 +5851,7 @@ namespace CollationModifier.Tests
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "AttentionCancelDB" },
                     OnExecuteCommand = async (cmd, ct) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE"))
+                        if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("COLLATE"))
                         {
                             alterStarted.TrySetResult(true);
                             try
@@ -5578,7 +5892,7 @@ namespace CollationModifier.Tests
                 Assert(dbInfo.Collation == "SQL_Latin1_General_CP1_CI_AS",
                     "In-memory database collation must remain unchanged when alteration is cancelled.");
 
-                var restoreCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("RESTORE DATABASE")).ToList();
+                var restoreCommands = dbService.ExecutedCommands.Where(c => c.EffectiveSqlText.Contains("RESTORE DATABASE")).ToList();
                 Assert(restoreCommands.Count == 1, $"Expected 1 backup rollback RESTORE DATABASE command, got {restoreCommands.Count}.");
                 Assert(restoreCommands[0].CancellationToken == CancellationToken.None,
                     "Rollback RESTORE DATABASE command must execute with CancellationToken.None.");

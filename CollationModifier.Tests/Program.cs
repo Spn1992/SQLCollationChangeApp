@@ -492,7 +492,7 @@ namespace CollationModifier.Tests
             var dbInfo = DatabaseService.MapDatabaseInfo(record);
 
             Assert(dbInfo != null, "MapDatabaseInfo returned null.");
-            Assert(dbInfo.Name == "TestDatabase", $"Expected Name 'TestDatabase', got '{dbInfo.Name}'.");
+            Assert(dbInfo!.Name == "TestDatabase", $"Expected Name 'TestDatabase', got '{dbInfo.Name}'.");
             Assert(dbInfo.Collation == "Latin1_General_CI_AS", $"Expected Collation 'Latin1_General_CI_AS', got '{dbInfo.Collation}'.");
             Assert(dbInfo.CompatibilityLevel == "150", $"Expected CompatibilityLevel '150', got '{dbInfo.CompatibilityLevel}'.");
             Assert(dbInfo.Owner == "dbo", $"Expected Owner 'dbo', got '{dbInfo.Owner}'.");
@@ -505,7 +505,7 @@ namespace CollationModifier.Tests
             var dbInfo = DatabaseService.MapDatabaseInfo(record);
 
             Assert(dbInfo != null, "MapDatabaseInfo returned null.");
-            Assert(dbInfo.Name == "TestDatabaseNulls", $"Expected Name 'TestDatabaseNulls', got '{dbInfo.Name}'.");
+            Assert(dbInfo!.Name == "TestDatabaseNulls", $"Expected Name 'TestDatabaseNulls', got '{dbInfo.Name}'.");
             Assert(dbInfo.Collation == "Unknown", $"Expected Collation 'Unknown', got '{dbInfo.Collation}'.");
             Assert(dbInfo.CompatibilityLevel == "140", $"Expected CompatibilityLevel '140', got '{dbInfo.CompatibilityLevel}'.");
             Assert(dbInfo.Owner == "Unknown", $"Expected Owner 'Unknown', got '{dbInfo.Owner}'.");
@@ -717,7 +717,7 @@ namespace CollationModifier.Tests
                 return Task.CompletedTask;
             }
 
-            protected internal override Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, System.Threading.CancellationToken cancellationToken = default)
+            protected override Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, System.Threading.CancellationToken cancellationToken = default)
             {
                 Calls.Add((command.CommandText, command.CommandType, cancellationToken));
                 cancellationToken.ThrowIfCancellationRequested();

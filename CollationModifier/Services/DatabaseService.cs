@@ -1042,7 +1042,6 @@ END CATCH;";
                 {
                     AttachProgressHandler(connection, progress);
                     await OpenConnectionAsync(connection, cancellationToken);
-
                     try
                     {
                         var restoreScript = BuildRestoreDatabaseScript(databaseName);
@@ -1129,7 +1128,6 @@ END CATCH;";
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
-
                     try
                     {
                         var alterScript = BuildAlterCollationScript(databaseName, newCollation);
@@ -1186,7 +1184,14 @@ END CATCH;";
             }
             catch (Exception ex)
             {
-                _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
+                if (ex is OperationCanceledException)
+                {
+                    _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
+                }
+                else
+                {
+                    _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
+                }
                 // Attempt to put it back to multi-user if it failed mid-way
                 try
                 {
@@ -1234,7 +1239,7 @@ END CATCH;";
             return connection.OpenAsync(cancellationToken);
         }
 
-        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(
+        protected virtual Task<int> ExecuteCommandNonQueryAsync(
             SqlCommand command,
             CancellationToken cancellationToken = default)
         {
@@ -1266,6 +1271,11 @@ END CATCH;";
                 }
                 try
                 {
+                    if (NonQueryCommandExecutor != null)
+                    {
+                        return await NonQueryCommandExecutor(command, cancellationToken);
+                    }
+
                     return await ExecuteCommandNonQueryAsync(command, cancellationToken);
                 }
                 catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
