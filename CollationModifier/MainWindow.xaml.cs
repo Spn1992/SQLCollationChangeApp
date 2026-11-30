@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -9,6 +10,14 @@ namespace CollationModifier
 {
     public partial class MainWindow : Window
     {
+        private TextBox? _editableCollationTextBox;
+        private MainViewModel? _attachedViewModel;
+        private bool _preserveEditableStateOnReset;
+        private bool _isRestoringEditableState;
+        private string _pendingPreservedText = string.Empty;
+        private int _pendingSelectionStart;
+        private int _pendingSelectionLength;
+
         public MainWindow()
             : this((Application.Current as App)?.Logger)
         {
@@ -17,8 +26,59 @@ namespace CollationModifier
         public MainWindow(LoggerService? logger)
         {
             InitializeComponent();
+            DataContextChanged += MainWindow_DataContextChanged;
             DataContext = new MainViewModel(logger: logger);
-            Closed += (s, e) => (DataContext as IDisposable)?.Dispose();
+            AttachViewModel(DataContext as MainViewModel);
+            Closed += MainWindow_Closed;
+        }
+
+        private void MainWindow_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            AttachViewModel(e.NewValue as MainViewModel);
+        }
+
+        private void MainWindow_Closed(object? sender, EventArgs e)
+        {
+            DetachEditableCollationTextBox();
+            var vm = _attachedViewModel ?? (DataContext as MainViewModel);
+            AttachViewModel(null);
+            (vm as IDisposable)?.Dispose();
+        }
+
+        private void AttachViewModel(MainViewModel? viewModel)
+        {
+            if (ReferenceEquals(_attachedViewModel, viewModel))
+            {
+                return;
+            }
+
+            if (_attachedViewModel != null)
+            {
+                _attachedViewModel.UpdatingFilteredCollations -= OnViewModelUpdatingFilteredCollations;
+                _attachedViewModel.UpdatedFilteredCollations -= OnViewModelUpdatedFilteredCollations;
+                _attachedViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            }
+
+            _attachedViewModel = viewModel;
+
+            if (_attachedViewModel != null)
+            {
+                _attachedViewModel.UpdatingFilteredCollations += OnViewModelUpdatingFilteredCollations;
+                _attachedViewModel.UpdatedFilteredCollations += OnViewModelUpdatedFilteredCollations;
+                _attachedViewModel.PropertyChanged += OnViewModelPropertyChanged;
+            }
+        }
+
+        private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (_editableCollationTextBox != null &&
+                TargetCollationInput != null &&
+                (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CollationValidationMessage)))
+            {
+                AutomationProperties.SetHelpText(
+                    _editableCollationTextBox,
+                    AutomationProperties.GetHelpText(TargetCollationInput));
+            }
         }
 
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
@@ -40,6 +100,158 @@ namespace CollationModifier
                     AutomationProperties.SetName(textBox, AutomationProperties.GetName(TargetCollationInput));
                     AutomationProperties.SetLabeledBy(textBox, AutomationProperties.GetLabeledBy(TargetCollationInput));
                     AutomationProperties.SetHelpText(textBox, AutomationProperties.GetHelpText(TargetCollationInput));
+                    AttachEditableCollationTextBox(textBox);
+                }
+            }
+        }
+
+        private void AttachEditableCollationTextBox(TextBox textBox)
+        {
+            if (ReferenceEquals(_editableCollationTextBox, textBox))
+            {
+                return;
+            }
+
+            DetachEditableCollationTextBox();
+            _editableCollationTextBox = textBox;
+            _editableCollationTextBox.TextChanged += EditableCollationTextBox_TextChanged;
+        }
+
+        private void DetachEditableCollationTextBox()
+        {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+        }
+
+        private void EditableCollationTextBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (_isRestoringEditableState || sender is not TextBox textBox || !textBox.IsKeyboardFocusWithin)
+            {
+                return;
+            }
+
+            var (clampedStart, clampedLength) = MainViewModel.ClampEditableSelection(
+                textBox.Text,
+                textBox.SelectionStart,
+                textBox.SelectionLength);
+
+            _pendingPreservedText = textBox.Text ?? string.Empty;
+            _pendingSelectionStart = clampedStart;
+            _pendingSelectionLength = clampedLength;
+
+            if (_attachedViewModel != null && TargetCollationInput != null)
+            {
+                string trimmed = _pendingPreservedText.Trim();
+                if (trimmed.Length > 0 && _attachedViewModel.FilteredCollations.Count > 0)
+                {
+                    bool isSingleExactMatch = _attachedViewModel.FilteredCollations.Count == 1 &&
+                        string.Equals(_attachedViewModel.FilteredCollations[0], trimmed, StringComparison.OrdinalIgnoreCase);
+                    if (!isSingleExactMatch && !TargetCollationInput.IsDropDownOpen)
+                    {
+                        TargetCollationInput.IsDropDownOpen = true;
+                        RestoreEditableTextBoxState(textBox, TargetCollationInput, _pendingPreservedText, _pendingSelectionStart, _pendingSelectionLength);
+                    }
+                }
+            }
+        }
+
+        private void OnViewModelUpdatingFilteredCollations(object? sender, EventArgs e)
+        {
+            if (_isRestoringEditableState || _editableCollationTextBox == null || !_editableCollationTextBox.IsKeyboardFocusWithin)
+            {
+                return;
+            }
+
+            string currentText = _editableCollationTextBox.Text ?? string.Empty;
+            var (clampedStart, clampedLength) = MainViewModel.ClampEditableSelection(
+                currentText,
+                _editableCollationTextBox.SelectionStart,
+                _editableCollationTextBox.SelectionLength);
+
+            _pendingPreservedText = currentText;
+            _pendingSelectionStart = clampedStart;
+            _pendingSelectionLength = clampedLength;
+            _preserveEditableStateOnReset = true;
+        }
+
+        private void OnViewModelUpdatedFilteredCollations(object? sender, EventArgs e)
+        {
+            if (!_preserveEditableStateOnReset || _editableCollationTextBox == null || TargetCollationInput == null)
+            {
+                return;
+            }
+
+            _preserveEditableStateOnReset = false;
+            RestoreEditableTextBoxState(
+                _editableCollationTextBox,
+                TargetCollationInput,
+                _pendingPreservedText,
+                _pendingSelectionStart,
+                _pendingSelectionLength);
+        }
+
+        private void RestoreEditableTextBoxState(
+            TextBox textBox,
+            ComboBox comboBox,
+            string desiredText,
+            int desiredSelectionStart,
+            int desiredSelectionLength)
+        {
+            _isRestoringEditableState = true;
+            try
+            {
+                if (!string.Equals(comboBox.Text, desiredText, StringComparison.Ordinal))
+                {
+                    comboBox.Text = desiredText;
+                }
+
+                if (!string.Equals(textBox.Text, desiredText, StringComparison.Ordinal))
+                {
+                    textBox.Text = desiredText;
+                }
+
+                var (clampedStart, clampedLength) = MainViewModel.ClampEditableSelection(
+                    desiredText,
+                    desiredSelectionStart,
+                    desiredSelectionLength);
+
+                if (textBox.SelectionStart != clampedStart || textBox.SelectionLength != clampedLength)
+                {
+                    textBox.Select(clampedStart, clampedLength);
+                }
+            }
+            finally
+            {
+                _isRestoringEditableState = false;
+            }
+        }
+
+        private void TargetCollationInput_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isRestoringEditableState || _preserveEditableStateOnReset || TargetCollationInput == null)
+            {
+                return;
+            }
+
+            if (TargetCollationInput.SelectedItem is string selectedCollation && !string.IsNullOrEmpty(selectedCollation))
+            {
+                if (_attachedViewModel != null &&
+                    !string.Equals(_attachedViewModel.TargetCollation, selectedCollation, StringComparison.Ordinal))
+                {
+                    _attachedViewModel.TargetCollation = selectedCollation;
+                }
+
+                if (_editableCollationTextBox != null && _editableCollationTextBox.IsKeyboardFocusWithin)
+                {
+                    RestoreEditableTextBoxState(
+                        _editableCollationTextBox,
+                        TargetCollationInput,
+                        selectedCollation,
+                        selectedCollation.Length,
+                        0);
                 }
             }
         }

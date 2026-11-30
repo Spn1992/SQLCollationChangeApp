@@ -23,8 +23,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return new List<CompilerDiagnostic>();
             }
 
-            var seenKeys = new HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>();
-
             using var reader = new StringReader(logContent);
             return ParseStream(reader);
         }
@@ -33,17 +31,13 @@ namespace MSBuildDiagnosticPatcher.Parsers
         {
             if (reader == null)
             {
-                var diag = ParseLine(line);
-                if (diag != null && seenKeys.Add(CreateDiagnosticKey(diag)))
-                {
-                    results.Add(diag);
-                }
+                throw new ArgumentNullException(nameof(reader));
             }
 
             return LogStreamParser.Parse(reader, this, testParser: null).Diagnostics;
         }
 
-        private static (string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath) CreateDiagnosticKey(CompilerDiagnostic diagnostic)
+        internal static (string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath) CreateDiagnosticKey(CompilerDiagnostic diagnostic)
         {
             return (
                 NormalizePath(diagnostic.FilePath),
@@ -98,6 +92,63 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             return null;
+        }
+
+        private static bool HasMSBuildDiagnosticCode(string line)
+        {
+            int searchFrom = 0;
+            while (searchFrom < line.Length)
+            {
+                int colonIdx = line.IndexOf(':', searchFrom);
+                if (colonIdx < 0)
+                {
+                    return false;
+                }
+
+                if (IsLikelyDiagnosticCodeBeforeColon(line, colonIdx))
+                {
+                    return true;
+                }
+
+                searchFrom = colonIdx + 1;
+            }
+
+            return false;
+        }
+
+        private static bool IsLikelyDiagnosticCodeBeforeColon(string line, int colonIdx)
+        {
+            int p = colonIdx - 1;
+            if (p <= 0)
+            {
+                return false;
+            }
+
+            if (char.IsLetter(line[p]))
+            {
+                p--;
+            }
+
+            int digits = 0;
+            while (p >= 0 && char.IsDigit(line[p]))
+            {
+                digits++;
+                p--;
+            }
+
+            if (digits < 3 || digits > 5)
+            {
+                return false;
+            }
+
+            int letters = 0;
+            while (p >= 0 && char.IsLetter(line[p]))
+            {
+                letters++;
+                p--;
+            }
+
+            return letters >= 2 && letters <= 8 && p >= 0 && char.IsWhiteSpace(line[p]);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)

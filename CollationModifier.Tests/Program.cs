@@ -87,6 +87,7 @@ namespace CollationModifier.Tests
             failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_FieldExtraction), TestMapDatabaseInfo_FieldExtraction);
             failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_NullFieldFallbacks), TestMapDatabaseInfo_NullFieldFallbacks);
             failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_NullArgumentValidation), TestMapDatabaseInfo_NullArgumentValidation);
+            failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks), TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks);
 
             Console.WriteLine("\n=== Running Test Runner Isolation & SynchronizationContext Hardening Tests ===");
             failed += await RunProgramAsyncTest(nameof(TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests), TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests);
@@ -124,29 +125,8 @@ namespace CollationModifier.Tests
         {
             try
             {
-                TestMapDatabaseInfo_NullArgumentValidation();
-                Console.WriteLine("PASS: TestMapDatabaseInfo_NullArgumentValidation");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: TestMapDatabaseInfo_NullArgumentValidation - {ex}");
-                failed++;
-            }
-
-            try
-            {
-                TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks();
-                Console.WriteLine("PASS: TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks - {ex}");
-                failed++;
-            }
-
-            if (failed == 0)
-            {
-                Console.WriteLine("\nALL TESTS PASSED SUCCESSFULLY!");
+                testAction();
+                Console.WriteLine($"PASS: {methodName}");
                 return 0;
             }
             catch (Exception ex)
@@ -489,7 +469,7 @@ namespace CollationModifier.Tests
             }
         }
 
-        static void Assert(bool condition, string message)
+        static void Assert([System.Diagnostics.CodeAnalysis.DoesNotReturnIf(false)] bool condition, string message)
         {
             if (!condition)
             {
@@ -557,6 +537,126 @@ namespace CollationModifier.Tests
             Assert(dbWithNullCount.UserCharacterColumns == "Unknown", $"Expected UserCharacterColumns 'Unknown' for DBNull, got '{dbWithNullCount.UserCharacterColumns}'.");
         }
 
+        static async Task TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests()
+        {
+            const string firstMethod = "Test_DispatcherUnhandledException_LogsToLoggerService_AndContinuesWhenUserChoosesYes";
+            var originalOut = Console.Out;
+            using var captured = new StringWriter();
+            int failures;
+            try
+            {
+                Console.SetOut(captured);
+                failures = await GlobalExceptionHandlerTests.RunAllTestsAsync(methodName =>
+                {
+                    if (methodName == firstMethod)
+                    {
+                        throw new InvalidOperationException("Simulated failure in first GlobalExceptionHandlerTests method");
+                    }
+                });
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+            }
+
+            string log = captured.ToString();
+            Assert(failures == 1, $"Expected exactly 1 failure when first test fails, got {failures}.");
+            Assert(log.Contains($"[FAIL] GlobalExceptionHandlerTests.{firstMethod} - System.InvalidOperationException: Simulated failure in first GlobalExceptionHandlerTests method"),
+                "Expected failure output to include GlobalExceptionHandlerTests.<TestMethod> and exception message.");
+            Assert(log.Contains("at CollationModifier.Tests."), "Expected failure output to include stack trace.");
+
+            int passCount = log.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries)
+                .Count(l => l.TrimStart().StartsWith("PASS: ", StringComparison.Ordinal));
+            Assert(passCount == 6, $"Expected remaining 6 tests to execute and pass, got {passCount} PASS lines.");
+        }
+
+        static async Task TestSynchronousSynchronizationContext_CatchesPostedAndAsyncVoidExceptions()
+        {
+            var originalOut = Console.Out;
+            using var captured = new StringWriter();
+            int postedFailures;
+            int asyncVoidFailures;
+            bool subsequentTestRan = false;
+
+            try
+            {
+                Console.SetOut(captured);
+
+                // 1. Direct SynchronizationContext.Post unhandled exception
+                postedFailures = MainViewModelTestsRunner.ExecuteSyncTest("PostedUnhandledCallbackTest", () =>
+                {
+                    System.Threading.SynchronizationContext.Current!.Post(_ =>
+                    {
+                        throw new InvalidOperationException("Unhandled exception from SynchronizationContext.Post");
+                    }, null);
+                });
+
+                // 2. async void unhandled exception across await boundary
+                asyncVoidFailures = await MainViewModelTestsRunner.ExecuteAsyncTestAsync("AsyncVoidUnhandledCrashTest", async () =>
+                {
+                    TriggerFaultingAsyncVoid();
+                    await Task.Delay(20);
+                });
+
+                // 3. Verify subsequent test still runs normally without host abort
+                int passResult = MainViewModelTestsRunner.ExecuteSyncTest("SubsequentHealthyTest", () =>
+                {
+                    subsequentTestRan = true;
+                });
+                Assert(passResult == 0, "Expected subsequent healthy test to return 0 failures.");
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+            }
+
+            string log = captured.ToString();
+            Assert(postedFailures == 1, $"Expected 1 failure for posted callback exception, got {postedFailures}.");
+            Assert(asyncVoidFailures == 1, $"Expected 1 failure for async void exception, got {asyncVoidFailures}.");
+            Assert(subsequentTestRan, "Expected subsequent test to run after SynchronizationContext unhandled exceptions.");
+            Assert(log.Contains("[FAIL] MainViewModelTests.PostedUnhandledCallbackTest - System.InvalidOperationException: Unhandled exception from SynchronizationContext.Post"),
+                "Expected MainViewModelTests.PostedUnhandledCallbackTest failure entry.");
+            Assert(log.Contains("[FAIL] MainViewModelTests.AsyncVoidUnhandledCrashTest - System.InvalidOperationException: Unhandled async void crash after yield"),
+                "Expected MainViewModelTests.AsyncVoidUnhandledCrashTest failure entry.");
+            Assert(log.Contains("TriggerFaultingAsyncVoid"), "Expected original async void stack frame to be preserved.");
+        }
+
+        private static async void TriggerFaultingAsyncVoid()
+        {
+            await Task.Yield();
+            throw new InvalidOperationException("Unhandled async void crash after yield");
+        }
+
+        static async Task TestMainViewModelTestsRunner_FormatsSingleFailureWithClassMethodAndStackTrace()
+        {
+            var originalOut = Console.Out;
+            using var captured = new StringWriter();
+            int failures;
+            try
+            {
+                Console.SetOut(captured);
+                failures = await MainViewModelTestsRunner.ExecuteAsyncTestAsync("SampleFailingViewModelTest", async () =>
+                {
+                    await Task.Yield();
+                    throw new InvalidOperationException("Assertion failed: Expected Ready\nActual: Busy");
+                });
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+            }
+
+            string log = captured.ToString();
+            Assert(failures == 1, $"Expected integer failure count 1, got {failures}.");
+            int failLines = log.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries)
+                .Count(l => l.TrimStart().StartsWith("[FAIL]", StringComparison.Ordinal));
+            Assert(failLines == 1, $"Expected exactly 1 [FAIL] line without duplicate wrapper entry, got {failLines}.");
+            Assert(log.Contains("[FAIL] MainViewModelTests.SampleFailingViewModelTest - System.InvalidOperationException: Assertion failed: Expected Ready"),
+                "Expected ClassName.MethodName failure header.");
+            Assert(log.Contains("Actual: Busy"), "Expected multiline failure message preserved.");
+            Assert(log.Contains("at CollationModifier.Tests.Program"), "Expected stack trace preserved.");
+        }
+
         private sealed class MockDataRecord : IDataRecord
         {
             private readonly object?[] _values;
@@ -569,7 +669,7 @@ namespace CollationModifier.Tests
             public bool IsDBNull(int i) => _values[i] == null || _values[i] == DBNull.Value;
             public string GetString(int i) => (string)_values[i]!;
             public byte GetByte(int i) => (byte)_values[i]!;
-            public long GetInt64(int i) => (long)_values[i]!;
+            public long GetInt64(int i) => Convert.ToInt64(_values[i]!);
 
             public int FieldCount => _values.Length;
             public string GetName(int i) => throw new NotImplementedException();
@@ -579,7 +679,7 @@ namespace CollationModifier.Tests
             public char GetChar(int i) => throw new NotImplementedException();
             public Guid GetGuid(int i) => throw new NotImplementedException();
             public short GetInt16(int i) => throw new NotImplementedException();
-            public int GetInt32(int i) => throw new NotImplementedException();
+            public int GetInt32(int i) => Convert.ToInt32(_values[i]!);
             public float GetFloat(int i) => throw new NotImplementedException();
             public double GetDouble(int i) => throw new NotImplementedException();
             public decimal GetDecimal(int i) => throw new NotImplementedException();
