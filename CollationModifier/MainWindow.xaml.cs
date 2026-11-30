@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -9,6 +10,9 @@ namespace CollationModifier
 {
     public partial class MainWindow : Window
     {
+        private bool _isSyncingPassword;
+        private INotifyPropertyChanged? _subscribedViewModel;
+
         public MainWindow()
             : this((Application.Current as App)?.Logger)
         {
@@ -17,16 +21,93 @@ namespace CollationModifier
         public MainWindow(LoggerService? logger)
         {
             InitializeComponent();
-            (DataContext as IDisposable)?.Dispose();
+            DataContextChanged += MainWindow_DataContextChanged;
             DataContext = new MainViewModel(logger: logger);
-            Closed += (s, e) => (DataContext as IDisposable)?.Dispose();
+            Closed += MainWindow_Closed;
+        }
+
+        private void MainWindow_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (_subscribedViewModel != null)
+            {
+                _subscribedViewModel.PropertyChanged -= ViewModel_PropertyChanged;
+                _subscribedViewModel = null;
+            }
+
+            if (e.NewValue is MainViewModel viewModel)
+            {
+                _subscribedViewModel = viewModel;
+                _subscribedViewModel.PropertyChanged += ViewModel_PropertyChanged;
+                SyncPasswordBoxFromViewModel(viewModel);
+            }
+        }
+
+        private void MainWindow_Closed(object? sender, EventArgs e)
+        {
+            if (_subscribedViewModel != null)
+            {
+                _subscribedViewModel.PropertyChanged -= ViewModel_PropertyChanged;
+                _subscribedViewModel = null;
+            }
+
+            (DataContext as IDisposable)?.Dispose();
+        }
+
+        private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (sender is MainViewModel viewModel &&
+                (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.Password)))
+            {
+                SyncPasswordBoxFromViewModel(viewModel);
+            }
+        }
+
+        private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
+        {
+            if (_isSyncingPassword || PasswordBoxInput == null)
+            {
+                return;
+            }
+
+            string targetPassword = viewModel.Password ?? string.Empty;
+            if (PasswordBoxInput.Password == targetPassword)
+            {
+                return;
+            }
+
+            try
+            {
+                _isSyncingPassword = true;
+                PasswordBoxInput.Password = targetPassword;
+            }
+            finally
+            {
+                _isSyncingPassword = false;
+            }
         }
 
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
         {
-            if (this.DataContext is ViewModels.MainViewModel viewModel)
+            if (_isSyncingPassword)
             {
-                viewModel.Password = ((System.Windows.Controls.PasswordBox)sender).Password;
+                return;
+            }
+
+            if (this.DataContext is ViewModels.MainViewModel viewModel &&
+                sender is System.Windows.Controls.PasswordBox passwordBox)
+            {
+                try
+                {
+                    _isSyncingPassword = true;
+                    if (viewModel.Password != passwordBox.Password)
+                    {
+                        viewModel.Password = passwordBox.Password;
+                    }
+                }
+                finally
+                {
+                    _isSyncingPassword = false;
+                }
             }
         }
 
