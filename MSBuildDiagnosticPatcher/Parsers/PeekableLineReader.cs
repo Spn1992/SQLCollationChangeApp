@@ -10,32 +10,37 @@ namespace MSBuildDiagnosticPatcher.Parsers
         private readonly TextReader _reader;
         private readonly MSBuildLogParser? _msbuildParser;
         private readonly List<CompilerDiagnostic>? _diagnostics;
-        private bool _hasPeeked;
-        private string _peekRaw;
-        private string _peekClean;
+        private readonly HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>? _seenDiagnosticKeys;
+        private List<(string Raw, string Clean)>? _lookahead;
+        private int _lookaheadHead;
 
         public PeekableLineReader(
             TextReader reader,
             MSBuildLogParser? msbuildParser = null,
-            List<CompilerDiagnostic>? diagnostics = null)
+            List<CompilerDiagnostic>? diagnostics = null,
+            HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>? seenDiagnosticKeys = null)
         {
             _reader = reader;
             _msbuildParser = msbuildParser;
             _diagnostics = diagnostics;
-            _hasPeeked = false;
-            _peekRaw = string.Empty;
-            _peekClean = string.Empty;
+            _seenDiagnosticKeys = seenDiagnosticKeys;
+            _lookahead = null;
+            _lookaheadHead = 0;
         }
 
         public bool TryRead(out string rawLine, out string cleanLine)
         {
-            if (_hasPeeked)
+            if (_lookahead != null && _lookaheadHead < _lookahead.Count)
             {
-                rawLine = _peekRaw;
-                cleanLine = _peekClean;
-                _hasPeeked = false;
-                _peekRaw = string.Empty;
-                _peekClean = string.Empty;
+                var entry = _lookahead[_lookaheadHead++];
+                if (_lookaheadHead >= _lookahead.Count)
+                {
+                    _lookahead.Clear();
+                    _lookaheadHead = 0;
+                }
+
+                rawLine = entry.Raw;
+                cleanLine = entry.Clean;
                 return true;
             }
 
@@ -44,28 +49,60 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
         public bool TryPeek(out string rawLine, out string cleanLine)
         {
-            if (!_hasPeeked)
+            return TryPeekAt(0, out rawLine, out cleanLine);
+        }
+
+        public bool TryPeekAt(int offset, out string rawLine, out string cleanLine)
+        {
+            if (offset < 0)
             {
-                if (!ReadNextFromUnderlying(out _peekRaw, out _peekClean))
+                rawLine = string.Empty;
+                cleanLine = string.Empty;
+                return false;
+            }
+
+            _lookahead ??= new List<(string Raw, string Clean)>();
+            int targetIndex = _lookaheadHead + offset;
+            while (_lookahead.Count <= targetIndex)
+            {
+                if (!ReadNextFromUnderlying(out string nextRaw, out string nextClean))
                 {
                     rawLine = string.Empty;
                     cleanLine = string.Empty;
                     return false;
                 }
 
-                _hasPeeked = true;
+                _lookahead.Add((nextRaw, nextClean));
             }
 
-            rawLine = _peekRaw;
-            cleanLine = _peekClean;
+            var item = _lookahead[targetIndex];
+            rawLine = item.Raw;
+            cleanLine = item.Clean;
             return true;
         }
 
         public void ConsumePeeked()
         {
-            _hasPeeked = false;
-            _peekRaw = string.Empty;
-            _peekClean = string.Empty;
+            Consume(1);
+        }
+
+        public void Consume(int count)
+        {
+            if (count <= 0 || _lookahead == null)
+            {
+                return;
+            }
+
+            int available = _lookahead.Count - _lookaheadHead;
+            if (count >= available)
+            {
+                _lookahead.Clear();
+                _lookaheadHead = 0;
+            }
+            else
+            {
+                _lookaheadHead += count;
+            }
         }
 
         private bool ReadNextFromUnderlying(out string rawLine, out string cleanLine)
@@ -84,7 +121,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             if (_msbuildParser != null && _diagnostics != null && cleanLine.Length > 0)
             {
                 var diag = _msbuildParser.ParseCleanedLine(rawLine, cleanLine);
-                if (diag != null)
+                if (diag != null && (_seenDiagnosticKeys == null || _seenDiagnosticKeys.Add(MSBuildLogParser.CreateDiagnosticKey(diag))))
                 {
                     _diagnostics.Add(diag);
                 }
@@ -108,11 +145,15 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             var diagnostics = new List<CompilerDiagnostic>();
             var testFailures = new List<TestFailure>();
+            var seenDiagnosticKeys = msbuildParser != null
+                ? new HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>()
+                : null;
 
             var lineReader = new PeekableLineReader(
                 reader,
                 msbuildParser,
-                msbuildParser != null ? diagnostics : null);
+                msbuildParser != null ? diagnostics : null,
+                seenDiagnosticKeys);
 
             if (testParser != null)
             {
