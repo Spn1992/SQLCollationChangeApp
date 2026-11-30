@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -49,6 +50,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("MSBuildLogParser_ParseLine_McCaAndSyslibCodes", Test_MSBuildLogParser_ParseLine_McCaAndSyslibCodes);
             RunTest("MSBuildLogParser_ParseLine_SubcategoryWarningsAndErrors", Test_MSBuildLogParser_ParseLine_SubcategoryWarningsAndErrors);
             RunTest("MSBuildLogParser_ParsePerformance_Under10Seconds", Test_MSBuildLogParser_ParsePerformance_Under10Seconds);
+            RunTest("MSBuildLogParser_SpacePadded100KbLines_SubSecond", Test_MSBuildLogParser_SpacePadded100KbLines_SubSecond);
+            RunTest("MSBuildLogParser_UnclosedProjectBrackets_PreservesLiteralBracketInSubSecond", Test_MSBuildLogParser_UnclosedProjectBrackets_PreservesLiteralBracketInSubSecond);
+            RunTest("PatchGenerator_CommentPaddedMethods_SubSecond", Test_PatchGenerator_CommentPaddedMethods_SubSecond);
             RunTest("MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings", Test_MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings);
             RunTest("MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes", Test_MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes);
             RunTest("MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics", Test_MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics);
@@ -707,6 +711,137 @@ namespace MSBuildDiagnosticPatcher.Tests
             Console.WriteLine($"    Parsed 20,000 lines in {sw.ElapsedMilliseconds} ms (Extracted {parsed.Count} diagnostics).");
             Assert(sw.Elapsed.TotalSeconds < 10.0, $"Expected parse duration under 10 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
             Assert(parsed.Count == 1200, $"Expected 1200 diagnostics, got {parsed.Count}.");
+        }
+
+        static void Test_MSBuildLogParser_SpacePadded100KbLines_SubSecond()
+        {
+            var parser = new MSBuildLogParser();
+            string pad100Kb = new string(' ', 100 * 1024);
+
+            string malformedCoordFree = @"C:\Program Files (x86)\App\App.csproj" + pad100Kb + ": not_a_valid_diagnostic error";
+            string malformedCoords = "Services/DatabaseService.cs" + pad100Kb + "(11,36): unrecognized error";
+            string validInteriorSpaceAndPad = @"C:\Program Files (x86)\App\App.csproj" + pad100Kb + @": error MSB4018: The ""ResolvePackageAssets"" task failed unexpectedly. [C:\Program Files (x86)\App\App.csproj]";
+
+            var sw = Stopwatch.StartNew();
+            var nullDiag1 = parser.ParseLine(malformedCoordFree);
+            var nullDiag2 = parser.ParseLine(malformedCoords);
+            var validDiag = parser.ParseLine(validInteriorSpaceAndPad);
+            sw.Stop();
+
+            Assert(sw.Elapsed.TotalSeconds < 1.0,
+                $"Expected 100 KB space-padded lines to parse in under 1 second, got {sw.Elapsed.TotalSeconds:F3}s.");
+            Assert(nullDiag1 == null, "Expected malformed 100 KB colon line to return null.");
+            Assert(nullDiag2 == null, "Expected malformed 100 KB coordinate line to return null.");
+            Assert(validDiag != null, "Expected valid interior-space path with 100 KB padding before colon to parse.");
+            Assert(validDiag!.FilePath == @"C:\Program Files (x86)\App\App.csproj",
+                $"Expected interior-space FilePath preserved without trailing spaces, got '{validDiag.FilePath}'");
+            Assert(validDiag.Code == "MSB4018", $"Expected MSB4018, got '{validDiag.Code}'");
+            Assert(validDiag.ProjectPath == @"C:\Program Files (x86)\App\App.csproj",
+                $"Expected ProjectPath preserved, got '{validDiag.ProjectPath}'");
+        }
+
+        static void Test_MSBuildLogParser_UnclosedProjectBrackets_PreservesLiteralBracketInSubSecond()
+        {
+            var parser = new MSBuildLogParser();
+            string pad100Kb = new string(' ', 100 * 1024);
+
+            string unclosedRoslynLine = "Services/Parser.cs(42,17): error CS0021: Cannot apply indexing with [unclosed bracket to type 'int'";
+            string paddedUnclosedLine = "Services/Parser.cs(10,5): error CS1002: ; expected " + pad100Kb + "[/app/UnclosedProject.csproj";
+            string messageBracketWithClosedProject = "Services/Parser.cs(15,9): error CS0029: Cannot convert element at [0] to string [CollationModifier.csproj]";
+
+            var sw = Stopwatch.StartNew();
+            var diagUnclosed = parser.ParseLine(unclosedRoslynLine);
+            var diagPaddedUnclosed = parser.ParseLine(paddedUnclosedLine);
+            var diagBoth = parser.ParseLine(messageBracketWithClosedProject);
+            sw.Stop();
+
+            Assert(sw.Elapsed.TotalSeconds < 1.0,
+                $"Expected unclosed project bracket lines to parse in under 1 second, got {sw.Elapsed.TotalSeconds:F3}s.");
+
+            Assert(diagUnclosed != null, "Expected diagnostic with unclosed bracket to parse.");
+            Assert(string.IsNullOrEmpty(diagUnclosed!.ProjectPath),
+                $"Expected empty ProjectPath when closing bracket is absent, got '{diagUnclosed.ProjectPath}'");
+            Assert(diagUnclosed.Message == "Cannot apply indexing with [unclosed bracket to type 'int'",
+                $"Expected literal '[' preserved in Message, got '{diagUnclosed.Message}'");
+
+            Assert(diagPaddedUnclosed != null, "Expected 100 KB padded unclosed bracket line to parse.");
+            Assert(string.IsNullOrEmpty(diagPaddedUnclosed!.ProjectPath),
+                $"Expected empty ProjectPath for 100 KB unclosed bracket line, got '{diagPaddedUnclosed.ProjectPath}'");
+            Assert(diagPaddedUnclosed.Message.StartsWith("; expected", StringComparison.Ordinal) &&
+                   diagPaddedUnclosed.Message.EndsWith("[/app/UnclosedProject.csproj", StringComparison.Ordinal),
+                "Expected literal trailing '[' segment to remain in Message when unclosed.");
+
+            Assert(diagBoth != null, "Expected diagnostic with interior '[0]' and trailing '[CollationModifier.csproj]' to parse.");
+            Assert(diagBoth!.ProjectPath == "CollationModifier.csproj",
+                $"Expected ProjectPath 'CollationModifier.csproj', got '{diagBoth.ProjectPath}'");
+            Assert(diagBoth.Message == "Cannot convert element at [0] to string",
+                $"Expected interior '[0]' preserved in Message, got '{diagBoth.Message}'");
+        }
+
+        static void Test_PatchGenerator_CommentPaddedMethods_SubSecond()
+        {
+            var generator = new PatchGenerator();
+            var sb = new StringBuilder(128 * 1024);
+            sb.AppendLine("namespace CollationModifier.Services");
+            sb.AppendLine("{");
+            sb.AppendLine("    public class DatabaseService : IDatabaseService");
+            sb.AppendLine("    {");
+
+            // Add comment-padded and whitespace-padded declarations (~100 KB) that previously caused polynomial regex backtracking
+            string blockCommentPad = "/*" + new string('*', 2048) + "*/";
+            for (int i = 0; i < 40; i++)
+            {
+                sb.Append("        public virtual Task<Dictionary<string, List<(int Id, string Name)>>> ")
+                  .Append(blockCommentPad)
+                  .Append(' ', 512)
+                  .Append("BackupDatabaseAsync(string databaseName); // non-body declaration ")
+                  .AppendLine(i.ToString());
+            }
+
+            sb.AppendLine("        #region Interface Implementations");
+            sb.Append("        public virtual ")
+              .Append(blockCommentPad)
+              .Append(" async Task<string> ")
+              .Append(blockCommentPad)
+              .Append(" BackupDatabaseAsync(string /* db */ databaseName, string /* dir */ backupDirectory, IProgress<int>? progress = null, CancellationToken cancellationToken = default)");
+            sb.AppendLine();
+            sb.AppendLine("        {");
+            sb.AppendLine("            return \"ok.bak\";");
+            sb.AppendLine("        }");
+            sb.AppendLine("        #endregion");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+
+            string paddedClassSource = sb.ToString();
+            var missingMember = new InterfaceMemberInfo
+            {
+                InterfaceName = "IDatabaseService",
+                MemberName = "BackupDatabaseAsync",
+                ReturnType = "Task<string>",
+                ParameterList = "string databaseName, string backupDirectory, CancellationToken cancellationToken = default"
+            };
+
+            string pad100Kb = new string(' ', 100 * 1024);
+            string unclosedAnsi100Kb = "\u001b[" + new string('1', 100 * 1024);
+            string paddedTestLog = "[FAIL] Suite.Test" + pad100Kb + "\nFailed Suite.Other" + pad100Kb + "[not-a-duration";
+            string paddedCs0535 = "'MyClass' " + pad100Kb + "does not implement interface member 'IService.Run()'";
+
+            var sw = Stopwatch.StartNew();
+            string stub = generator.GenerateMemberStub(missingMember, paddedClassSource, "DatabaseService");
+            string cleanedAnsi = AnsiCleaner.Clean(unclosedAnsi100Kb);
+            var testFailures = new TestExecutionLogParser().ParseText(paddedTestLog);
+            var parsedCs0535 = InterfaceDefinitionResolver.ParseCs0535Message(paddedCs0535);
+            sw.Stop();
+
+            Assert(sw.Elapsed.TotalSeconds < 1.0,
+                $"Expected GenerateMemberStub and hardened parsers on 100 KB inputs to finish in under 1 second, got {sw.Elapsed.TotalSeconds:F3}s.");
+            Assert(stub.Contains("return BackupDatabaseAsync(databaseName, backupDirectory, null, cancellationToken);"),
+                $"Expected delegation call to existing comment-padded overload, got:\n{stub}");
+            Assert(cleanedAnsi.Length == unclosedAnsi100Kb.Length, "Expected unclosed ANSI sequence to be preserved without backtracking.");
+            Assert(testFailures.Count == 1 && testFailures[0].TestClass == "Suite" && testFailures[0].TestMethod == "Test",
+                "Expected TestExecutionLogParser to parse 100 KB padded failure line cleanly.");
+            Assert(parsedCs0535 != null && parsedCs0535.Value.ClassName == "MyClass" && parsedCs0535.Value.MemberName == "Run",
+                "Expected ParseCs0535Message to parse 100 KB space-padded message cleanly.");
         }
 
         static void Test_MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings()
@@ -3288,6 +3423,90 @@ public class Greeter : IGreeter
 
             report.CandidatePatches[1].IsApplied = true;
             Assert(report.UnresolvedErrorCount == 0, $"Expected UnresolvedErrorCount 0, got {report.UnresolvedErrorCount}");
+        }
+
+        static void Test_DiagnosticReport_SeverityCounts_TrackInfoWarningErrorMutations()
+        {
+            var report = new DiagnosticReport
+            {
+                Diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic { Severity = DiagnosticSeverity.Info, Code = "MSB1001" },
+                    new CompilerDiagnostic { Severity = DiagnosticSeverity.Warning, Code = "CS0168" },
+                    new CompilerDiagnostic { Severity = DiagnosticSeverity.Error, Code = "CS0535" }
+                }
+            };
+
+            Assert(report.ErrorCount == 1, $"Expected initial ErrorCount 1, got {report.ErrorCount}");
+            Assert(report.WarningCount == 1, $"Expected initial WarningCount 1, got {report.WarningCount}");
+
+            report.Diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Info, Code = "MSB1002" });
+            Assert(report.ErrorCount == 1, $"Expected ErrorCount 1 after adding Info, got {report.ErrorCount}");
+            Assert(report.WarningCount == 1, $"Expected WarningCount 1 after adding Info, got {report.WarningCount}");
+
+            report.Diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Warning, Code = "CS0219" });
+            report.Diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Error, Code = "CS0103" });
+            Assert(report.ErrorCount == 2, $"Expected ErrorCount 2 after adding Error, got {report.ErrorCount}");
+            Assert(report.WarningCount == 2, $"Expected WarningCount 2 after adding Warning, got {report.WarningCount}");
+
+            report.Diagnostics[2].Severity = DiagnosticSeverity.Warning;
+            Assert(report.ErrorCount == 1, $"Expected ErrorCount 1 after mutating Error to Warning, got {report.ErrorCount}");
+            Assert(report.WarningCount == 3, $"Expected WarningCount 3 after mutating Error to Warning, got {report.WarningCount}");
+
+            report.Diagnostics.RemoveAt(1);
+            Assert(report.WarningCount == 2, $"Expected WarningCount 2 after RemoveAt, got {report.WarningCount}");
+
+            report.Diagnostics.Clear();
+            Assert(report.ErrorCount == 0, $"Expected ErrorCount 0 after Clear, got {report.ErrorCount}");
+            Assert(report.WarningCount == 0, $"Expected WarningCount 0 after Clear, got {report.WarningCount}");
+        }
+
+        static void Test_DiagnosticReport_ErrorAndWarningCounts_ZeroAllocations()
+        {
+            var diagnostics = new List<CompilerDiagnostic>(128);
+            for (int i = 0; i < 50; i++)
+            {
+                diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Error, Code = "CS0535" });
+            }
+            for (int i = 0; i < 40; i++)
+            {
+                diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Warning, Code = "CS0168" });
+            }
+            for (int i = 0; i < 30; i++)
+            {
+                diagnostics.Add(new CompilerDiagnostic { Severity = DiagnosticSeverity.Info, Code = "MSB1001" });
+            }
+
+            var report = new DiagnosticReport { Diagnostics = diagnostics };
+
+            // Warm up JIT tiers before measuring current-thread heap allocations
+            int warmupTotal = 0;
+            for (int i = 0; i < 100; i++)
+            {
+                warmupTotal += report.ErrorCount + report.WarningCount;
+            }
+
+            long beforeError = GC.GetAllocatedBytesForCurrentThread();
+            int errorSum = 0;
+            for (int i = 0; i < 50; i++)
+            {
+                errorSum += report.ErrorCount;
+            }
+            long errorAllocated = GC.GetAllocatedBytesForCurrentThread() - beforeError;
+
+            long beforeWarning = GC.GetAllocatedBytesForCurrentThread();
+            int warningSum = 0;
+            for (int i = 0; i < 50; i++)
+            {
+                warningSum += report.WarningCount;
+            }
+            long warningAllocated = GC.GetAllocatedBytesForCurrentThread() - beforeWarning;
+
+            GC.KeepAlive(warmupTotal);
+            Assert(errorSum == 50 * 50, $"Expected errorSum 2500, got {errorSum}");
+            Assert(warningSum == 50 * 40, $"Expected warningSum 2000, got {warningSum}");
+            Assert(errorAllocated == 0, $"Expected 0 bytes allocated reading ErrorCount, got {errorAllocated}");
+            Assert(warningAllocated == 0, $"Expected 0 bytes allocated reading WarningCount, got {warningAllocated}");
         }
 
         private static int InvokePatcherMain(string[] args, out string stdout, out string stderr)

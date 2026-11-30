@@ -21,9 +21,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
     public class InterfaceDefinitionResolver
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
         private static readonly Regex Cs0535OuterRegex = new Regex(
             @"^'(?<class>[^']+)'\s+does not implement interface member\s+'(?<memberSpec>[^']+)'",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking,
+            RegexTimeout);
 
         private static readonly HashSet<string> MemberLeadingModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -40,7 +43,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _rootSearchCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, (int Start, int Length)> _interfaceBodyOffsetsCache = new Dictionary<string, (int Start, int Length)>(StringComparer.OrdinalIgnoreCase);
 
         public void ClearCache()
         {
@@ -49,13 +51,26 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 _filePathCache.Clear();
                 _rootSearchCache.Clear();
                 _fileContentCache.Clear();
-                _interfaceBodyOffsetsCache.Clear();
             }
         }
 
         public static (string ClassName, string InterfaceName, string MemberName, string ExpectedParamTypes)? ParseCs0535Message(string message)
         {
-            var match = Cs0535OuterRegex.Match(message.Trim());
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return null;
+            }
+
+            Match match;
+            try
+            {
+                match = Cs0535OuterRegex.Match(message.Trim());
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return null;
+            }
+
             if (!match.Success)
             {
                 return null;
@@ -166,36 +181,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string masked = CSharpLexer.MaskCommentsAndLiterals(sourceCode);
-            return Regex.IsMatch(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
+            return Regex.IsMatch(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b", RegexOptions.NonBacktracking, RegexTimeout);
         }
 
         private static string GetShortInterfaceName(string interfaceName)
         {
             var segments = CSharpLexer.SplitQualifiedTypeSegments(interfaceName);
             return segments.Count > 0 ? segments[segments.Count - 1].TrimStart('@') : CSharpLexer.StripGenericArity(interfaceName).TrimStart('@');
-        }
-
-        private (int Start, int Length) GetOrComputeInterfaceBodyOffsets(string filePath, string interfaceName, string content)
-        {
-            string cacheKey = $"{filePath}|{interfaceName}";
-            lock (_cacheLock)
-            {
-                if (_interfaceBodyOffsetsCache.TryGetValue(cacheKey, out var cached) &&
-                    cached.Start >= 0 &&
-                    cached.Length >= 0 &&
-                    cached.Start + cached.Length <= content.Length)
-                {
-                    return cached;
-                }
-            }
-
-            var computed = FindInterfaceBodyOffsets(content.AsSpan(), interfaceName);
-            lock (_cacheLock)
-            {
-                _interfaceBodyOffsetsCache[cacheKey] = computed;
-            }
-
-            return computed;
         }
 
         private string? GetOrReadFileContent(string filePath)
@@ -549,7 +541,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 int prevClose = parenGroups[paramGroupIdx - 1].Close;
                 int thisOpen = parenGroups[paramGroupIdx].Open;
                 string between = declMasked.Substring(prevClose + 1, thisOpen - prevClose - 1);
-                if (Regex.IsMatch(between, @"\bwhere\b"))
+                if (Regex.IsMatch(between, @"\bwhere\b", RegexOptions.NonBacktracking, RegexTimeout))
                 {
                     paramGroupIdx--;
                 }
@@ -733,8 +725,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 MemberName = parsedName,
                 ReturnType = returnType,
                 IsProperty = true,
-                HasGetter = Regex.IsMatch(access, @"\bget\b"),
-                HasSetter = Regex.IsMatch(access, @"\bset\b"),
+                HasGetter = Regex.IsMatch(access, @"\bget\b", RegexOptions.NonBacktracking, RegexTimeout),
+                HasSetter = Regex.IsMatch(access, @"\bset\b", RegexOptions.NonBacktracking, RegexTimeout),
                 FullSignature = $"{returnType} {parsedName} {{ {access} }}"
             };
             return true;
@@ -1092,7 +1084,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return (stripped, masked, null);
             }
 
-            var ifaceMatch = Regex.Match(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
+            var ifaceMatch = Regex.Match(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b", RegexOptions.NonBacktracking, RegexTimeout);
             if (!ifaceMatch.Success)
             {
                 return (stripped, masked, null);
@@ -1112,7 +1104,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     foreach (var tp in CSharpLexer.SplitTopLevelCommas(rawParams))
                     {
                         // Strip variance modifiers 'in' / 'out'
-                        string cleanTp = Regex.Replace(tp.Trim(), @"^(?:in|out)\s+", "");
+                        string cleanTp = Regex.Replace(tp.Trim(), @"^(?:in|out)\s+", "", RegexOptions.NonBacktracking, RegexTimeout);
                         if (cleanTp.Length > 0) declaredTypeParams.Add(cleanTp);
                     }
                 }
@@ -1197,7 +1189,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string result = text;
             foreach (var kvp in typeParamMap)
             {
-                result = Regex.Replace(result, $@"\b{Regex.Escape(kvp.Key)}\b", kvp.Value);
+                result = Regex.Replace(result, $@"\b{Regex.Escape(kvp.Key)}\b", kvp.Value, RegexOptions.NonBacktracking, RegexTimeout);
             }
             return result;
         }

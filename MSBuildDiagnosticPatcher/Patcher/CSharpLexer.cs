@@ -763,55 +763,68 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return false;
         }
 
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
+        private static readonly Regex NamespaceRegex = new Regex(
+            @"\bnamespace\s+(?<ns>[A-Za-z_@\w\.]+)\s*(?<term>[{;])",
+            RegexOptions.Compiled | RegexOptions.NonBacktracking,
+            RegexTimeout);
+
         private static int ConsumeMatchingNamespacePrefix(
             string masked,
             List<string> segments,
             ref int searchStart,
             ref int searchEnd)
         {
-            var nsRegex = new Regex(@"\bnamespace\s+(?<ns>[A-Za-z_@\w\.]*)\s*(?<term>[{;])");
-            var matches = nsRegex.Matches(masked, searchStart);
-
-            foreach (Match m in matches)
+            try
             {
-                if (m.Index >= searchEnd) break;
-                string nsName = m.Groups["ns"].Value.Trim();
-                var nsParts = nsName.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
-                if (nsParts.Length == 0 || nsParts.Length >= segments.Count)
-                {
-                    continue;
-                }
+                var matches = NamespaceRegex.Matches(masked, searchStart);
 
-                bool prefixMatch = true;
-                for (int k = 0; k < nsParts.Length; k++)
+                foreach (Match m in matches)
                 {
-                    if (!nsParts[k].Equals(segments[k], StringComparison.Ordinal))
+                    if (m.Index >= searchEnd) break;
+                    string nsName = m.Groups["ns"].Value.Trim();
+                    var nsParts = nsName.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (nsParts.Length == 0 || nsParts.Length >= segments.Count)
                     {
-                        prefixMatch = false;
-                        break;
+                        continue;
                     }
-                }
 
-                if (prefixMatch)
-                {
-                    string term = m.Groups["term"].Value;
-                    int termIdx = m.Groups["term"].Index;
-                    if (term == "{")
+                    bool prefixMatch = true;
+                    for (int k = 0; k < nsParts.Length; k++)
                     {
-                        int closeBrace = FindMatchingBrace(masked, termIdx, searchEnd);
-                        if (closeBrace > termIdx)
+                        if (!nsParts[k].Equals(segments[k], StringComparison.Ordinal))
+                        {
+                            prefixMatch = false;
+                            break;
+                        }
+                    }
+
+                    if (prefixMatch)
+                    {
+                        string term = m.Groups["term"].Value;
+                        int termIdx = m.Groups["term"].Index;
+                        if (term == "{")
+                        {
+                            int closeBrace = FindMatchingBrace(masked, termIdx, searchEnd);
+                            if (closeBrace > termIdx)
+                            {
+                                searchStart = termIdx + 1;
+                                searchEnd = closeBrace;
+                                return nsParts.Length;
+                            }
+                        }
+                        else
                         {
                             searchStart = termIdx + 1;
-                            searchEnd = closeBrace;
                             return nsParts.Length;
                         }
                     }
-                    else
-                    {
-                        searchStart = termIdx + 1;
-                        return nsParts.Length;
-                    }
                 }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return 0;
             }
 
             return 0;
