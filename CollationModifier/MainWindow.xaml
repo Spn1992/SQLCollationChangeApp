@@ -19,8 +19,23 @@
     </Window.DataContext>
 
     <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Window Header -->
+        <Border Grid.Row="0" Background="{StaticResource CardBackgroundBrush}" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="24,12">
+            <Label x:Name="WindowHeaderLabel"
+                   Content="Collation Modifier Utility"
+                   Style="{StaticResource CardHeaderLevel1}"
+                   AutomationProperties.HeadingLevel="Level1"
+                   Margin="0"
+                   Padding="0" />
+        </Border>
+
         <!-- Main Content Area -->
-        <Grid Margin="0,0,0,30">
+        <Grid Grid.Row="1" Margin="0,0,0,30">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="350" />
                 <ColumnDefinition Width="*" />
@@ -94,7 +109,7 @@
                         <StackPanel IsEnabled="{Binding IsConnected}"
                                     Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                     AutomationProperties.Name="Database Operations">
-                            <Label Content="Database Operations" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level1" FontSize="20" Margin="0,0,0,24" />
+                            <Label Content="Database Operations" Style="{StaticResource CardHeaderLevel1}" AutomationProperties.HeadingLevel="Level1" FontSize="20" Margin="0,0,0,24" />
 
                             <!-- Database Selector -->
                             <TextBlock x:Name="SelectDatabaseLabel" Text="Select Database" Margin="0,0,0,8" FontWeight="SemiBold" />
@@ -127,8 +142,9 @@
                                 <Border.Effect>
                                     <DropShadowEffect Color="#CBD5E1" BlurRadius="10" ShadowDepth="2" Opacity="0.3" />
                                 </Border.Effect>
-                                <Grid>
-                                    <Grid x:Name="MetadataPropertyGrid" Grid.IsSharedSizeScope="True">
+                                <Grid Grid.IsSharedSizeScope="True">
+                                    <!-- Property Grid (Visible when a database is selected) -->
+                                    <Grid x:Name="MetadataPropertyGrid">
                                         <Grid.Style>
                                             <Style TargetType="Grid">
                                                 <Setter Property="Visibility" Value="Collapsed" />
@@ -182,10 +198,8 @@
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Size, StringFormat='Size: {0}', FallbackValue='Size: -', TargetNullValue='Size: -'}" />
                                     </Grid>
 
-                                    <StackPanel x:Name="MetadataEmptyStateContainer"
-                                                Margin="12"
-                                                HorizontalAlignment="Center"
-                                                VerticalAlignment="Center">
+                                    <!-- Empty State Guidance Panel (Visible when no database is selected) -->
+                                    <StackPanel x:Name="MetadataEmptyStateContainer" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="12">
                                         <StackPanel.Style>
                                             <Style TargetType="StackPanel">
                                                 <Setter Property="Visibility" Value="Visible" />
@@ -262,7 +276,10 @@
                                         Margin="0,0,12,0"
                                         AutomationProperties.Name="Process Collation Change"
                                         AutomationProperties.HelpText="{Binding ElementName=lblWarning, Path=Text, FallbackValue='Warning: Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections.'}" />
-                                <Button x:Name="btnCancel" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}"
+                                <Button x:Name="btnCancel"
+                                        Content="Cancel"
+                                        Command="{Binding CancelCommand}"
+                                        Style="{StaticResource SecondaryButton}"
                                         MinHeight="36"
                                         Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}"
                                         AutomationProperties.Name="Cancel Operation" />
@@ -273,7 +290,7 @@
                                        AutomationProperties.Name="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
                                        AutomationProperties.HelpText="Database default collation scope and single user mode warning message."
                                        AutomationProperties.LiveSetting="Assertive"
-                                       Foreground="#B91C1C" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
+                                       Foreground="{StaticResource StatusErrorBrush}" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
 
                             <!-- Inline Pre-flight Readiness Card -->
                             <Border x:Name="PreflightReadinessCard"
@@ -447,7 +464,7 @@
         </Grid>
 
         <!-- Status Bar at the bottom -->
-        <Border Background="#E2E8F0" Height="30" VerticalAlignment="Bottom" Grid.ZIndex="10">
+        <Border Background="#E2E8F0" Grid.Row="1" Height="30" VerticalAlignment="Bottom" Grid.ZIndex="10">
             <DockPanel Margin="10,0">
                 <Button x:Name="btnOpenLog" Content="Open Log File" Command="{Binding OpenLogCommand}"
                         Style="{StaticResource SecondaryButtonSmall}"
