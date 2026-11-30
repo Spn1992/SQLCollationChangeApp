@@ -5205,6 +5205,253 @@ namespace CollationModifier.Tests
                 }
             });
 
+            RunSyncTest("MainWindowXaml_ValidXmlNamespacesOperationsScrollViewerAndUniqueElementNames", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                var root = doc.Root;
+                Assert(root != null && root.Name.LocalName == "Window", "MainWindow.xaml root element must be Window.");
+
+                var viewmodelsNsAttr = root!.Attributes()
+                    .FirstOrDefault(a => a.IsNamespaceDeclaration && a.Name.LocalName == "viewmodels");
+                Assert(viewmodelsNsAttr != null && viewmodelsNsAttr.Value == "clr-namespace:CollationModifier.ViewModels",
+                    "Window must declare xmlns:viewmodels='clr-namespace:CollationModifier.ViewModels'.");
+
+                var vmElement = root.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "MainViewModel" && e.Name.NamespaceName == "clr-namespace:CollationModifier.ViewModels");
+                Assert(vmElement != null, "Window.DataContext must instantiate viewmodels:MainViewModel with resolved namespace.");
+
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var namedElements = doc.Descendants()
+                    .Select(e => e.Attribute(xNs + "Name")?.Value)
+                    .Where(name => !string.IsNullOrEmpty(name))
+                    .ToList();
+                var duplicateNames = namedElements
+                    .GroupBy(n => n, StringComparer.Ordinal)
+                    .Where(g => g.Count() > 1)
+                    .Select(g => g.Key)
+                    .ToList();
+                Assert(duplicateNames.Count == 0,
+                    $"MainWindow.xaml must not contain duplicate x:Name values, found: {string.Join(", ", duplicateNames)}");
+
+                var scrollViewer = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(scrollViewer != null, "MainWindow.xaml must contain a closed ScrollViewer named OperationsScrollViewer.");
+                Assert(scrollViewer!.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
+                    "OperationsScrollViewer must set VerticalScrollBarVisibility='Auto'.");
+                Assert(scrollViewer.Attribute("HorizontalScrollBarVisibility")?.Value == "Disabled",
+                    "OperationsScrollViewer must set HorizontalScrollBarVisibility='Disabled'.");
+
+                var opsStackPanel = scrollViewer.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
+                Assert(opsStackPanel != null && opsStackPanel.Attribute("AutomationProperties.Name")?.Value == "Database Operations",
+                    "OperationsScrollViewer must wrap the Database Operations StackPanel.");
+                Assert(!scrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "StatusTextBlock"),
+                    "OperationsScrollViewer must close before the bottom status bar.");
+            });
+
+            RunSyncTest("MainWindowXaml_HeadingHierarchyAndDocumentOrder_FollowsWcagG141", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var windowHeader = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Label" && e.Attribute(xNs + "Name")?.Value == "WindowHeaderLabel");
+                Assert(windowHeader != null, "MainWindow.xaml must declare WindowHeaderLabel at the top of the window.");
+                Assert(windowHeader!.Attribute("Content")?.Value == "Collation Modifier Utility",
+                    "WindowHeaderLabel must display 'Collation Modifier Utility'.");
+                Assert(windowHeader.Attribute("Style")?.Value == "{StaticResource CardHeaderLevel1}",
+                    "WindowHeaderLabel must use CardHeaderLevel1 style.");
+                Assert(windowHeader.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level1",
+                    "WindowHeaderLabel must set AutomationProperties.HeadingLevel='Level1'.");
+
+                var headingLabels = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Label" && e.Attribute("AutomationProperties.HeadingLevel") != null)
+                    .Select(e => (
+                        Content: e.Attribute("Content")?.Value ?? "",
+                        Level: e.Attribute("AutomationProperties.HeadingLevel")!.Value,
+                        Style: e.Attribute("Style")?.Value ?? ""
+                    ))
+                    .ToList();
+
+                Assert(headingLabels.Count == 5,
+                    $"Expected 5 section heading Labels in MainWindow.xaml, found {headingLabels.Count}: {string.Join(", ", headingLabels.Select(h => $"{h.Content} ({h.Level})"))}");
+
+                Assert(headingLabels[0].Content == "Collation Modifier Utility" && headingLabels[0].Level == "Level1",
+                    "First heading in document order must be Level1 'Collation Modifier Utility' before Authentication.");
+                Assert(headingLabels[1].Content == "Authentication" && headingLabels[1].Level == "Level2" && headingLabels[1].Style == "{StaticResource CardHeader}",
+                    "Second heading in document order must be Level2 'Authentication' with CardHeader style.");
+                Assert(headingLabels[2].Content == "Database Operations" && headingLabels[2].Level == "Level1" && headingLabels[2].Style == "{StaticResource CardHeaderLevel1}",
+                    "Third heading in document order must be Level1 'Database Operations' with CardHeaderLevel1 style.");
+                Assert(headingLabels[3].Content == "Target Configuration" && headingLabels[3].Level == "Level2" && headingLabels[3].Style == "{StaticResource CardHeader}",
+                    "Fourth heading in document order must be Level2 'Target Configuration' with CardHeader style.");
+                Assert(headingLabels[4].Content == "Pre-flight Readiness" && headingLabels[4].Level == "Level2" && headingLabels[4].Style == "{StaticResource CardHeader}",
+                    "Fifth heading in document order must be Level2 'Pre-flight Readiness' with CardHeader style.");
+
+                int prevRank = 0;
+                foreach (var h in headingLabels)
+                {
+                    int rank = int.Parse(h.Level.Replace("Level", "", StringComparison.Ordinal));
+                    if (prevRank == 0)
+                    {
+                        Assert(rank == 1, $"First heading must be Level1 per WCAG G141, got Level{rank}");
+                    }
+                    else
+                    {
+                        Assert(rank <= prevRank + 1, $"Heading '{h.Content}' skipped from Level{prevRank} to Level{rank}");
+                    }
+                    prevRank = rank;
+                }
+            });
+
+            RunSyncTest("MainWindowXaml_DeduplicatedActionRowAndPreflightReadinessCard_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+
+                var preflightButtons = buttons.Where(b => b.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck" || b.Attribute("Content")?.Value == "Run Pre-flight Check").ToList();
+                Assert(preflightButtons.Count == 1, $"Expected exactly 1 'Run Pre-flight Check' button, found {preflightButtons.Count}");
+                Assert(preflightButtons[0].Attribute("Command")?.Value == "{Binding RunPreflightCheckCommand}",
+                    "btnRunPreflightCheck must bind Command to RunPreflightCheckCommand.");
+                Assert(preflightButtons[0].Attribute("Style")?.Value == "{StaticResource SecondaryButton}",
+                    "btnRunPreflightCheck must use SecondaryButton style.");
+
+                var processButtons = buttons.Where(b => b.Attribute("Content")?.Value == "Process Collation Change" || b.Attribute("Command")?.Value == "{Binding ProcessCommand}").ToList();
+                Assert(processButtons.Count == 1, $"Expected exactly 1 'Process Collation Change' button (no duplicate action row), found {processButtons.Count}");
+                Assert(processButtons[0].Attribute(xNs + "Name")?.Value == "btnProcessCollationChange",
+                    "Process Collation Change button must have x:Name='btnProcessCollationChange'.");
+                Assert(processButtons[0].Attribute("Style")?.Value == "{StaticResource PrimaryButton}",
+                    "btnProcessCollationChange must use PrimaryButton style.");
+
+                var opCancelButtons = buttons.Where(b => b.Attribute(xNs + "Name")?.Value == "btnCancel").ToList();
+                Assert(opCancelButtons.Count == 1, $"Expected exactly 1 operation btnCancel button, found {opCancelButtons.Count}");
+                Assert(opCancelButtons[0].Attribute("Command")?.Value == "{Binding CancelCommand}",
+                    "btnCancel must bind Command to CancelCommand.");
+
+                var actionPanel = preflightButtons[0].Parent;
+                Assert(actionPanel != null && actionPanel.Name.LocalName == "StackPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
+                    "Action buttons must share a single horizontal StackPanel.");
+                var actionRowButtonNames = actionPanel!.Elements()
+                    .Where(e => e.Name.LocalName == "Button")
+                    .Select(e => e.Attribute(xNs + "Name")?.Value)
+                    .ToList();
+                Assert(actionRowButtonNames.SequenceEqual(new[] { "btnRunPreflightCheck", "btnProcessCollationChange", "btnCancel" }),
+                    $"Action row button order must be [btnRunPreflightCheck, btnProcessCollationChange, btnCancel], got [{string.Join(", ", actionRowButtonNames)}]");
+
+                var preflightCard = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
+                Assert(preflightCard != null, "MainWindow.xaml must include PreflightReadinessCard.");
+                Assert(preflightCard!.Attribute("Visibility")?.Value == "{Binding HasPreflightReport, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "PreflightReadinessCard Visibility must bind to HasPreflightReport.");
+                Assert(preflightCard.Attribute("Background")?.Value == "{StaticResource CardBackgroundBrush}",
+                    "PreflightReadinessCard must use shared CardBackgroundBrush.");
+                Assert(preflightCard.Attribute("BorderBrush")?.Value == "{StaticResource InputRestingBorderBrush}",
+                    "PreflightReadinessCard must use shared InputRestingBorderBrush.");
+
+                string cardXml = preflightCard.ToString();
+                foreach (var expectedToken in new[]
+                {
+                    "StatusSuccessBrush",
+                    "StatusErrorBrush",
+                    "CardPrimaryTextBrush",
+                    "CardSecondaryTextBrush",
+                    "CurrentPreflightReport.SummaryMessage",
+                    "CurrentPreflightReport.PassedChecks",
+                    "CurrentPreflightReport.ActiveSessions",
+                    "CurrentPreflightReport.SchemaDependencies",
+                    "CurrentPreflightReport.MissingPermissions",
+                    "CurrentPreflightReport.ValidationErrors"
+                })
+                {
+                    Assert(cardXml.Contains(expectedToken, StringComparison.Ordinal),
+                        $"PreflightReadinessCard must reference '{expectedToken}'.");
+                }
+            });
+
+            RunSyncTest("MainWindowCodeBehind_Constructor_DisposesInitialXamlDataContextBeforeOverwrite", () =>
+            {
+                string codeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(codeBehindPath), $"MainWindow.xaml.cs should exist at {codeBehindPath}");
+
+                string code = System.IO.File.ReadAllText(codeBehindPath);
+                int ctorIdx = code.IndexOf("public MainWindow(LoggerService? logger)", StringComparison.Ordinal);
+                Assert(ctorIdx >= 0, "MainWindow.xaml.cs must define MainWindow(LoggerService? logger) constructor.");
+
+                int initIdx = code.IndexOf("InitializeComponent();", ctorIdx, StringComparison.Ordinal);
+                int disposeInitialIdx = code.IndexOf("(DataContext as IDisposable)?.Dispose();", initIdx + 1, StringComparison.Ordinal);
+                int overwriteIdx = code.IndexOf("DataContext = new MainViewModel(logger: logger);", ctorIdx, StringComparison.Ordinal);
+                int closedDisposeIdx = code.IndexOf("Closed +=", overwriteIdx + 1, StringComparison.Ordinal);
+
+                Assert(initIdx > ctorIdx, "Constructor must call InitializeComponent().");
+                Assert(disposeInitialIdx > initIdx && disposeInitialIdx < overwriteIdx,
+                    "Constructor must dispose the XAML-instantiated DataContext after InitializeComponent() and before overwriting DataContext.");
+                Assert(closedDisposeIdx > overwriteIdx,
+                    "Constructor must also register Closed disposal handler for the runtime DataContext.");
+            });
+
+            await RunAsyncTest("RunPreflightCheckCommand_StandaloneExecutionAndInvalidation_UpdatesPreflightReadinessState", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "SalesDb", Collation = "SQL_Latin1_General_CP1_CI_AS", UserCharacterColumnCount = 12 };
+                var db2 = new DatabaseInfo { Name = "ArchiveDb", Collation = "SQL_Latin1_General_CP1_CI_AS", UserCharacterColumnCount = 4 };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1, db2 }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                Assert(!vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be disabled before connecting.");
+
+                await vm.ConnectAsync();
+                Assert(!vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be disabled when SelectedDatabase is null.");
+
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "";
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be enabled once connected with a SelectedDatabase (even before entering TargetCollation).");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/var/opt/mssql/backup";
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must remain enabled when TargetCollation and BackupDirectory are set.");
+
+                await vm.RunPreflightCheckAsync();
+                Assert(mockService.PreflightCheckCount == 1, $"Expected PreflightCheckCount == 1, got {mockService.PreflightCheckCount}");
+                Assert(mockService.BackupCount == 0 && mockService.AlterCollationCount == 0,
+                    "Standalone RunPreflightCheckAsync must be strictly read-only with zero backups or collation alterations.");
+                Assert(mockService.LastPreflightDatabase == "SalesDb", $"Expected LastPreflightDatabase 'SalesDb', got '{mockService.LastPreflightDatabase}'");
+                Assert(mockService.LastPreflightBackupDirectory == "/var/opt/mssql/backup", $"Expected LastPreflightBackupDirectory '/var/opt/mssql/backup', got '{mockService.LastPreflightBackupDirectory}'");
+                Assert(mockService.LastPreflightTargetCollation == "Latin1_General_100_CI_AS", $"Expected LastPreflightTargetCollation 'Latin1_General_100_CI_AS', got '{mockService.LastPreflightTargetCollation}'");
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid && vm.CurrentPreflightReport.PassedChecks.Count == 4,
+                    "Passed pre-flight check must expose CurrentPreflightReport with HasPreflightReport == true and default PassedChecks.");
+
+                // Changing TargetCollation invalidates stale pre-flight report
+                vm.TargetCollation = "Latin1_General_100_BIN2";
+                Assert(!vm.HasPreflightReport && vm.CurrentPreflightReport == null,
+                    "Changing TargetCollation must clear stale CurrentPreflightReport.");
+
+                // Re-run with blocking active session and verify inline report
+                mockService.PreflightReportToReturn = new PreflightReport { DatabaseName = "SalesDb" };
+                mockService.PreflightReportToReturn.ActiveSessions.Add(new ActiveSessionInfo { SessionId = 61, LoginName = "app_worker", HostName = "web01", Status = "running" });
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.HasBlockingConditions,
+                    "Blocked pre-flight check must populate CurrentPreflightReport with HasBlockingConditions == true.");
+
+                // Changing BackupDirectory, SelectedDatabase, or disconnecting clears report
+                vm.BackupDirectory = "/var/opt/mssql/backup2";
+                Assert(!vm.HasPreflightReport, "Changing BackupDirectory must clear CurrentPreflightReport.");
+
+                mockService.PreflightReportToReturn = new PreflightReport { DatabaseName = "SalesDb" };
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport, "Pre-flight report should repopulate.");
+                vm.SelectedDatabase = vm.Databases[1];
+                Assert(!vm.HasPreflightReport, "Changing SelectedDatabase must clear CurrentPreflightReport.");
+            });
+
             await RunAsyncTest("DatabaseService_ExecuteNonQueryAsync_ForwardsCancellationToken_ToSqlCommand", async () =>
             {
                 using var logger = new LoggerService();
