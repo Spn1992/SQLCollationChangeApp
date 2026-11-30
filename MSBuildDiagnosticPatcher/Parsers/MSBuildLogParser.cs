@@ -142,7 +142,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
-            // Match CS, BC, FS, NU, MC, CA, MSB, NETSDK, and SYSLIB code prefixes case-insensitively
+            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, and SYSLIB code prefixes case-insensitively
             ReadOnlySpan<char> prefixSpan = line.AsSpan(0, p + 1);
             int codeStart;
             if (prefixSpan.EndsWith("CS", StringComparison.OrdinalIgnoreCase) ||
@@ -169,17 +169,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             int ws = codeStart - 1;
-            if (ws <= 0 || !char.IsWhiteSpace(line[ws]))
-            {
-                return false;
-            }
-
-            while (ws > 0 && char.IsWhiteSpace(line[ws]))
-            {
-                ws--;
-            }
-
-            return ws >= 0 && char.IsLetter(line[ws]);
+            return ws > 0 && char.IsWhiteSpace(line[ws]);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)

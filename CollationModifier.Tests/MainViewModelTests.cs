@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Data;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -74,7 +75,7 @@ namespace CollationModifier.Tests
             }
             var dbs = await GetDatabasesAsync(cancellationToken);
             var collations = await GetSupportedCollationsAsync(cancellationToken);
-            var backupDir = DefaultBackupDirectoryToReturn ?? await GetDefaultBackupDirectoryAsync(cancellationToken);
+            var backupDir = DefaultBackupDirectoryToReturn;
 
             return new ServerInitializationData
             {
@@ -83,18 +84,6 @@ namespace CollationModifier.Tests
                 SupportedCollations = new List<string>(collations)
             };
         }
-
-        public virtual async Task<bool> TestConnectionAsync(CancellationToken cancellationToken = default)
-        {
-            if (OnTestConnection != null)
-            {
-                return await OnTestConnection(cancellationToken);
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            return true;
-        }
-
-        public Task<string?> GetDefaultBackupDirectoryAsync(CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
 
         public async Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default)
         {
@@ -289,8 +278,6 @@ namespace CollationModifier.Tests
 
     public class FailingMockDatabaseService : MockDatabaseService
     {
-        public override Task<bool> TestConnectionAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
-
         public override Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
         {
             throw new InvalidOperationException("Connection failed: Unable to connect to the specified SQL Server host. Please verify server name and credentials.");
@@ -624,6 +611,24 @@ namespace CollationModifier.Tests
     public static class MainViewModelTestsRunner
     {
         private const string SuiteClassName = "MainViewModelTests";
+
+        internal static string ResolveCollationModifierFilePath(string fileName)
+        {
+            string resolvedPath = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", fileName));
+            if (!File.Exists(resolvedPath))
+            {
+                resolvedPath = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "CollationModifier", fileName));
+            }
+            if (!File.Exists(resolvedPath))
+            {
+                resolvedPath = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "CollationModifier", fileName));
+            }
+            if (!File.Exists(resolvedPath))
+            {
+                throw new InvalidOperationException($"Assertion failed: {fileName} file should exist at path {resolvedPath}");
+            }
+            return resolvedPath;
+        }
 
         public static Task<int> RunAllTestsAsync() => RunTestsAsync();
 
@@ -1267,16 +1272,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_RefreshDatabasesButton_LayoutAndAccessibility_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -2370,16 +2366,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_FocusVisualStyle_ImplicitStyles_Configured", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
 
@@ -2397,16 +2384,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_ComboBoxStyle_EditableFocusIndicatorAndAdorner_Configured", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string appXamlContent = System.IO.File.ReadAllText(appXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(appXamlContent);
@@ -2499,30 +2477,12 @@ namespace CollationModifier.Tests
 
             RunSyncTest("ErrorDetailsWindowXaml_CopyStatus_UsesAccessibleStatusSuccessBrush", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string appContent = System.IO.File.ReadAllText(appXamlPath);
                 Assert(appContent.Contains("x:Key=\"StatusSuccessBrush\" Color=\"#047857\""), "App.xaml should define StatusSuccessBrush with #047857");
 
-                string errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml file should exist at path {errorDetailsXamlPath}");
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
 
                 string errorDetailsContent = System.IO.File.ReadAllText(errorDetailsXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(errorDetailsContent);
@@ -2559,16 +2519,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_InputRestingBorderBrush_HighContrastConfiguration", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
 
@@ -2590,16 +2541,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_DisabledInputStyleTriggers_Configured", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -2642,16 +2584,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_MetadataValues_AutomationProperties_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -2715,27 +2648,9 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_MetadataEmptyState_BindingsTriggersAndContrast_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
                 var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
@@ -2856,16 +2771,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainViewModel_SelectedDatabase_MetadataAccessibleNames_EvaluatesCompositeStrings", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -2972,16 +2878,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_StatusBarTextBlock_ConfiguredWithPoliteLiveSetting", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
 
@@ -2999,16 +2896,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_StatusBar_UsesConstrainedGridWithTextTrimming", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
 
@@ -3075,16 +2963,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_ButtonControlTemplates_IncorporateFocusVisualBorderAndTrigger", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
 
@@ -3100,6 +2979,16 @@ namespace CollationModifier.Tests
                 var method = typeof(IDatabaseService).GetMethod("GetServerInitializationDataAsync", new[] { typeof(CancellationToken) });
                 Assert(method != null, "IDatabaseService must declare GetServerInitializationDataAsync(CancellationToken).");
                 Assert(method!.ReturnType == typeof(Task<ServerInitializationData>), "GetServerInitializationDataAsync must return Task<ServerInitializationData>.");
+
+                var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static;
+                Assert(typeof(IDatabaseService).GetMethods(flags).All(m => m.Name != "TestConnectionAsync"),
+                    "IDatabaseService must not declare TestConnectionAsync.");
+                Assert(typeof(IDatabaseService).GetMethods(flags).All(m => m.Name != "GetDefaultBackupDirectoryAsync"),
+                    "IDatabaseService must not declare GetDefaultBackupDirectoryAsync.");
+                Assert(typeof(DatabaseService).GetMethods(flags).All(m => m.Name != "TestConnectionAsync"),
+                    "DatabaseService must not declare TestConnectionAsync.");
+                Assert(typeof(DatabaseService).GetMethods(flags).All(m => m.Name != "GetDefaultBackupDirectoryAsync"),
+                    "DatabaseService must not declare GetDefaultBackupDirectoryAsync.");
             });
 
             RunSyncTest("ServerInitializationData_DoesNotExposeObsoletePropertyShims", () =>
@@ -3546,11 +3435,50 @@ namespace CollationModifier.Tests
                 var primaryEx = new Exception("Table schema alter failed");
                 var restoreEx = new Exception("Connection reset failed during emergency MULTI_USER reset");
 
-                var (status, toolTip, detailed) = ErrorFormattingHelper.FormatProcessError(primaryEx, "C:\\backup.bak", restoreEx, true);
+                var (status, toolTip, detailed) = ErrorFormattingHelper.FormatProcessError(primaryEx, "C:\\backup.bak", restoreEx);
 
                 Assert(status.Contains("WARNING: Database remains locked in SINGLE_USER mode."), "Status text should contain SINGLE_USER lock warning.");
                 Assert(toolTip.Contains("WARNING: Database remains locked in SINGLE_USER mode."), "ToolTip text should contain SINGLE_USER lock warning.");
                 Assert(detailed.Contains("WARNING: Database remains locked in SINGLE_USER mode."), "Detailed text should contain SINGLE_USER lock warning.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_FormatProcessError_PreservesActiveBranchesWithoutRestoreAttempted", () =>
+            {
+                var method = typeof(ErrorFormattingHelper).GetMethod(nameof(ErrorFormattingHelper.FormatProcessError));
+                Assert(method != null, "FormatProcessError method should exist.");
+                var parameters = method!.GetParameters();
+                Assert(parameters.Length == 3, $"FormatProcessError should have 3 parameters after removing restoreAttempted, got {parameters.Length}.");
+                Assert(!parameters.Any(p => p.Name == "restoreAttempted"), "FormatProcessError must not declare dead restoreAttempted parameter.");
+
+                // 1. Pre-backup failure (including cancellation before backup when TrySetMultiUserAsync fails)
+                var cancelEx = new OperationCanceledException("The operation was canceled.");
+                var resetEx = new Exception("Emergency MULTI_USER reset failed");
+                var (preBackupStatus, preBackupToolTip, preBackupDetailed) = ErrorFormattingHelper.FormatProcessError(cancelEx, null, resetEx);
+                Assert(preBackupStatus == "Process failed before backup: The operation was canceled.. WARNING: Database remains locked in SINGLE_USER mode.",
+                    $"Unexpected pre-backup cancellation recovery status: '{preBackupStatus}'");
+                Assert(preBackupToolTip == preBackupStatus, "Pre-backup tooltip should match status.");
+                Assert(preBackupDetailed.Contains("Process failed before backup: The operation was canceled.") &&
+                       preBackupDetailed.Contains("WARNING: Database remains locked in SINGLE_USER mode."),
+                    $"Unexpected pre-backup detailed text: '{preBackupDetailed}'");
+
+                // 2. Restore success when backupFile != null, restoreEx == null, and not locked
+                var alterEx = new Exception("Alter collation syntax error");
+                var (restoredStatus, restoredToolTip, restoredDetailed) = ErrorFormattingHelper.FormatProcessError(alterEx, "C:\\backup.bak");
+                Assert(restoredStatus == "Process failed: Alter collation syntax error. Database restored to MULTI_USER mode successfully.",
+                    $"Unexpected restore success status: '{restoredStatus}'");
+                Assert(restoredToolTip == restoredStatus, "Restore success tooltip should match status.");
+                Assert(restoredDetailed.Contains("Database was restored to MULTI_USER mode successfully from backup: C:\\backup.bak"),
+                    $"Unexpected restore success detailed text: '{restoredDetailed}'");
+
+                // 3. SINGLE_USER lock warning selected over restore message when backupFile != null and restoreEx == null
+                var lockedPrimaryEx = new Exception("Failed while database remained in SINGLE_USER mode");
+                var (lockedStatus, lockedToolTip, lockedDetailed) = ErrorFormattingHelper.FormatProcessError(lockedPrimaryEx, "C:\\backup.bak", restoreEx: null);
+                Assert(lockedStatus == "Process failed: Failed while database remained in SINGLE_USER mode. WARNING: Database remains locked in SINGLE_USER mode.",
+                    $"Expected SINGLE_USER lock warning status over restore message, got: '{lockedStatus}'");
+                Assert(lockedToolTip == lockedStatus, "Locked tooltip should match status.");
+                Assert(lockedDetailed.Contains("WARNING: Database remains locked in SINGLE_USER mode.") &&
+                       !lockedDetailed.Contains("Database was restored to MULTI_USER mode successfully"),
+                    $"Expected SINGLE_USER lock warning in detailed text without restore success message, got: '{lockedDetailed}'");
             });
 
             RunSyncTest("CancelCommand_ExposesICommand_AndCanExecuteEvaluatesTrueOnlyWhenIsBusyIsTrue", () =>
@@ -3647,16 +3575,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_ComboBox_VirtualizationSetters_Configured", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
 
@@ -3669,16 +3588,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_ComboBoxStyle_Virtualization_Configured", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
 
@@ -3691,16 +3601,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_TargetCollationInput_VirtualizationProperties_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
 
@@ -3715,16 +3616,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_TargetCollationInput_Virtualization_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
 
@@ -3736,16 +3628,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_TargetCollationInput_AutomationPropertiesForwarding_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string xamlContent = System.IO.File.ReadAllText(mainWindowXamlPath);
                 Assert(xamlContent.Contains("x:Name=\"TargetCollationInput\""), "MainWindow.xaml should define TargetCollationInput ComboBox");
@@ -3758,16 +3641,7 @@ namespace CollationModifier.Tests
                 Assert(comboBox != null, "TargetCollationInput ComboBox element should exist in MainWindow.xaml");
                 Assert(comboBox!.Attribute("Loaded")?.Value == "TargetCollationInput_Loaded", "TargetCollationInput must declare Loaded='TargetCollationInput_Loaded'");
 
-                string mainWindowCsPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml.cs"));
-                if (!System.IO.File.Exists(mainWindowCsPath))
-                {
-                    mainWindowCsPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml.cs"));
-                }
-                if (!System.IO.File.Exists(mainWindowCsPath))
-                {
-                    mainWindowCsPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml.cs"));
-                }
-                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs file should exist at path {mainWindowCsPath}");
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
 
                 string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
                 Assert(csContent.Contains("TargetCollationInput_Loaded"), "MainWindow.xaml.cs should implement TargetCollationInput_Loaded method");
@@ -3866,16 +3740,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_HeadingLevelStyles_DeclaredAndConfigured", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -3905,16 +3770,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_HeadingLevels_ConfiguredCorrectly", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -3955,16 +3811,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("ErrorDetailsWindowXaml_DialogHeader_ExposesHeadingLevel1", () =>
             {
-                string errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml file should exist at path {errorDetailsXamlPath}");
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(errorDetailsXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -3978,16 +3825,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("AppXaml_SuccessForegroundBrush_HighContrastConfiguration", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
                 Assert(content.Contains("x:Key=\"SuccessForegroundBrush\" Color=\"#15803D\""),
@@ -4023,27 +3861,9 @@ namespace CollationModifier.Tests
 
             RunSyncTest("DisconnectedOverlay_SharedBrushes_NoContainerOpacity_AndHighContrast", () =>
             {
-                string appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml"));
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml"));
-                }
-                if (!System.IO.File.Exists(appXamlPath))
-                {
-                    appXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml"));
-                }
-                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml file should exist at path {appXamlPath}");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string appContent = System.IO.File.ReadAllText(appXamlPath);
                 var appDoc = System.Xml.Linq.XDocument.Parse(appContent);
@@ -4125,16 +3945,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("ErrorDetailsWindowXaml_TxtErrorDetails_NoLocalBorderBrushOverride", () =>
             {
-                string errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml file should exist at path {errorDetailsXamlPath}");
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(errorDetailsXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4172,16 +3983,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("ErrorDetailsWindowXaml_CopiedStatusLabel_UsesSuccessForegroundBrush", () =>
             {
-                string errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml file should exist at path {errorDetailsXamlPath}");
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(errorDetailsXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4198,16 +4000,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_StatusBarBorder_PlacedAfterMainContentGridInVisualTree", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
 
@@ -4241,16 +4034,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_OverlayAndOperationsPanel_LiveSetting_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
 
@@ -4279,7 +4063,16 @@ namespace CollationModifier.Tests
                     e.Attributes().Any(a => a.Name.LocalName == "Key" && a.Value == "BooleanToVisibilityConverter")),
                     "<Window.Resources> must define BooleanToVisibilityConverter with x:Key='BooleanToVisibilityConverter'");
 
-                // Verify Database Operations StackPanel binds Visibility to IsConnected via BooleanToVisibilityConverter while preserving IsEnabled
+                // Verify OperationsScrollViewer and Database Operations StackPanel bind Visibility to IsConnected via BooleanToVisibilityConverter while preserving IsEnabled
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" &&
+                    e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(operationsScrollViewer != null, "MainWindow.xaml must contain OperationsScrollViewer");
+                string? scrollViewerVisibility = operationsScrollViewer!.Attribute("Visibility")?.Value;
+                Assert(scrollViewerVisibility == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    $"OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter, got '{scrollViewerVisibility}'");
+
                 var operationsPanel = doc.Descendants().FirstOrDefault(e =>
                     e.Name.LocalName == "StackPanel" &&
                     e.Attribute("AutomationProperties.Name")?.Value == "Database Operations");
@@ -4291,16 +4084,7 @@ namespace CollationModifier.Tests
                     $"Database Operations StackPanel must bind Visibility to IsConnected via BooleanToVisibilityConverter, got '{opsVisibility}'");
 
                 // Verify TargetCollationInput_Loaded calls ApplyTemplate before checking Template and calling Template.FindName
-                string mainWindowCsPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml.cs"));
-                if (!System.IO.File.Exists(mainWindowCsPath))
-                {
-                    mainWindowCsPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml.cs"));
-                }
-                if (!System.IO.File.Exists(mainWindowCsPath))
-                {
-                    mainWindowCsPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml.cs"));
-                }
-                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs file should exist at path {mainWindowCsPath}");
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
 
                 string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
                 int loadedMethodIndex = csContent.IndexOf("TargetCollationInput_Loaded");
@@ -4326,16 +4110,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_DashboardOperationsPanel_WrappedInScrollViewer", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4644,16 +4419,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_TargetConfiguration_StackedVertically_AndFullWidthBackupDirectory", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4827,16 +4593,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_ConnectionPanel_CancelButton_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4871,16 +4628,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("ErrorDetailsWindowXaml_ActionButtons_AutomationProperties_Configured", () =>
             {
-                string errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(errorDetailsXamlPath))
-                {
-                    errorDetailsXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "ErrorDetailsWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml file should exist at path {errorDetailsXamlPath}");
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(errorDetailsXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4915,16 +4663,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_ErrorDetailsButton_AutomationProperties_Configured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4946,16 +4685,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("MainWindowXaml_ConnectionPanel_ConnectButton_DefaultConfigured", () =>
             {
-                string mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "MainWindow.xaml"));
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier", "MainWindow.xaml"));
-                }
-                if (!System.IO.File.Exists(mainWindowXamlPath))
-                {
-                    mainWindowXamlPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier", "MainWindow.xaml"));
-                }
-                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
@@ -4971,26 +4701,43 @@ namespace CollationModifier.Tests
                     $"btnConnect IsDefault attribute must bind to CanEditConnectionParameters, got '{isDefaultAttr}'");
             });
 
-            string ResolveCollationModifierFilePath(params string[] relativeSegments)
+            RunSyncTest("ResolveCollationModifierFilePath_ResolvesExistingFiles_AndThrowsForMissingFile", () =>
             {
-                var baseCandidates = new[]
+                string[] existingFiles = new[]
                 {
-                    System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier"),
-                    System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "CollationModifier"),
-                    System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "..", "CollationModifier")
+                    "App.xaml",
+                    "App.xaml.cs",
+                    "MainWindow.xaml",
+                    "MainWindow.xaml.cs",
+                    "ErrorDetailsWindow.xaml"
                 };
 
-                foreach (var baseDir in baseCandidates)
+                foreach (string fileName in existingFiles)
                 {
-                    string candidate = System.IO.Path.GetFullPath(System.IO.Path.Combine(new[] { baseDir }.Concat(relativeSegments).ToArray()));
-                    if (System.IO.File.Exists(candidate))
-                    {
-                        return candidate;
-                    }
+                    string resolvedPath = MainViewModelTestsRunner.ResolveCollationModifierFilePath(fileName);
+                    Assert(!string.IsNullOrWhiteSpace(resolvedPath), $"Resolved path for {fileName} should not be empty.");
+                    Assert(Path.IsPathRooted(resolvedPath), $"Resolved path for {fileName} should be rooted: {resolvedPath}");
+                    Assert(resolvedPath == Path.GetFullPath(resolvedPath), $"Resolved path for {fileName} should be normalized: {resolvedPath}");
+                    Assert(File.Exists(resolvedPath), $"Resolved file {fileName} should exist on disk at {resolvedPath}");
+                    Assert(string.Equals(Path.GetFileName(resolvedPath), fileName, StringComparison.Ordinal), $"Resolved file name should match {fileName}, got {Path.GetFileName(resolvedPath)}");
                 }
 
-                return System.IO.Path.GetFullPath(System.IO.Path.Combine(new[] { baseCandidates[0] }.Concat(relativeSegments).ToArray()));
-            }
+                string missingFileName = $"MissingFile_{Guid.NewGuid():N}.xaml";
+                string expectedLastCandidate = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "CollationModifier", missingFileName));
+                InvalidOperationException? caughtException = null;
+                try
+                {
+                    MainViewModelTestsRunner.ResolveCollationModifierFilePath(missingFileName);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    caughtException = ex;
+                }
+
+                Assert(caughtException != null, "ResolveCollationModifierFilePath must throw InvalidOperationException when target file does not exist.");
+                Assert(caughtException!.Message == $"Assertion failed: {missingFileName} file should exist at path {expectedLastCandidate}",
+                    $"Unexpected exception message: '{caughtException.Message}'");
+            });
 
             RunSyncTest("CollationModifierCsproj_MultiTargetsNet80AndNet80Windows_WithEnableWindowsTargeting", () =>
             {
@@ -5061,10 +4808,9 @@ namespace CollationModifier.Tests
                 int gridElemIndex = rootChildren.FindIndex(e => e.Name.LocalName == "Grid");
 
                 Assert(resourcesElemIndex >= 0, "MainWindow.xaml must declare <Window.Resources>.");
-                Assert(dataContextElemIndex >= 0, "MainWindow.xaml must declare <Window.DataContext>.");
+                Assert(dataContextElemIndex < 0, "MainWindow.xaml must omit declarative <Window.DataContext> so DataContext is injected once in code-behind.");
                 Assert(gridElemIndex >= 0, "MainWindow.xaml must declare root <Grid>.");
-                Assert(resourcesElemIndex < dataContextElemIndex, "<Window.Resources> must appear before <Window.DataContext>.");
-                Assert(dataContextElemIndex < gridElemIndex, "<Window.DataContext> must appear before <Grid>.");
+                Assert(resourcesElemIndex < gridElemIndex, "<Window.Resources> must appear before <Grid>.");
 
                 var converterElem = rootChildren[resourcesElemIndex].Elements()
                     .FirstOrDefault(e => e.Name.LocalName == "BooleanToVisibilityConverter");
@@ -5104,9 +4850,106 @@ namespace CollationModifier.Tests
                     "lblWarning TextBlock must preserve SINGLE_USER warning text.");
             });
 
+            RunSyncTest("MainWindowXaml_OperationsScrollViewer_FocusIsolationVisibilityAndDeduplicatedControls", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. Verify Window omits declarative DataContext and unused xmlns:viewmodels so code-behind injects a single MainViewModel
+                Assert(doc.Root!.Attributes().All(a => !(a.IsNamespaceDeclaration && a.Name.LocalName == "viewmodels")),
+                    "MainWindow.xaml root Window must omit unused xmlns:viewmodels namespace.");
+                var dataContextElem = doc.Root.Elements().FirstOrDefault(e => e.Name.LocalName == "Window.DataContext");
+                Assert(dataContextElem == null, "MainWindow.xaml must omit declarative <Window.DataContext>.");
+
+                // 2. Verify OperationsScrollViewer focus isolation, IsEnabled, Visibility, and proper XML closure
+                var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(operationsScrollViewer != null, "MainWindow.xaml must declare OperationsScrollViewer.");
+                Assert(operationsScrollViewer!.Attribute("Focusable")?.Value == "False",
+                    "OperationsScrollViewer must set Focusable=\"False\" so the scroll container cannot capture keyboard focus when disconnected.");
+                Assert(operationsScrollViewer.Attribute("IsEnabled")?.Value == "{Binding IsConnected}",
+                    "OperationsScrollViewer must bind IsEnabled=\"{Binding IsConnected}\".");
+                Assert(operationsScrollViewer.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
+
+                var operationsStackPanel = operationsScrollViewer.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "StackPanel" && e.Attribute("AutomationProperties.Name")?.Value == "Database Operations");
+                Assert(operationsStackPanel != null, "OperationsScrollViewer must wrap the Database Operations StackPanel.");
+                Assert(operationsStackPanel!.Attribute("IsEnabled")?.Value == "{Binding IsConnected}",
+                    "Database Operations StackPanel must bind IsEnabled=\"{Binding IsConnected}\".");
+                Assert(operationsStackPanel.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "Database Operations StackPanel must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
+
+                // 3. Verify deduplicated action buttons
+                var processButtons = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change")
+                    .ToList();
+                Assert(processButtons.Count == 1, $"Expected exactly 1 'Process Collation Change' Button, found {processButtons.Count}.");
+
+                var cancelButtons = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel")
+                    .ToList();
+                Assert(cancelButtons.Count == 1, $"Expected exactly 1 'btnCancel' Button, found {cancelButtons.Count}.");
+                Assert(cancelButtons[0].Attribute("MinHeight")?.Value == "36",
+                    "btnCancel must preserve MinHeight=\"36\".");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_DisposesInitialDataContextBeforeOverwriting_AndReleasesOwnedLogger", () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs should exist at {mainWindowCsPath}");
+
+                string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
+                int ctorStart = csContent.IndexOf("public MainWindow(LoggerService? logger)", StringComparison.Ordinal);
+                Assert(ctorStart >= 0, "MainWindow.xaml.cs must declare public MainWindow(LoggerService? logger).");
+
+                int ctorBodyOpen = csContent.IndexOf('{', ctorStart);
+                int ctorBodyClose = csContent.IndexOf('}', ctorBodyOpen);
+                Assert(ctorBodyOpen >= 0 && ctorBodyClose > ctorBodyOpen, "MainWindow constructor body must be well-formed.");
+                string ctorBody = csContent.Substring(ctorBodyOpen, ctorBodyClose - ctorBodyOpen + 1);
+
+                int initIndex = ctorBody.IndexOf("InitializeComponent();", StringComparison.Ordinal);
+                int disposeInitialIndex = ctorBody.IndexOf("(DataContext as IDisposable)?.Dispose();", StringComparison.Ordinal);
+                int assignNewVmIndex = ctorBody.IndexOf("DataContext = new MainViewModel(logger: logger);", StringComparison.Ordinal);
+                int closedHookIndex = ctorBody.IndexOf("Closed +=", StringComparison.Ordinal);
+
+                Assert(initIndex >= 0, "MainWindow constructor must call InitializeComponent().");
+                Assert(disposeInitialIndex > initIndex,
+                    "MainWindow constructor must dispose initial XAML DataContext after InitializeComponent().");
+                Assert(assignNewVmIndex > disposeInitialIndex,
+                    "MainWindow constructor must dispose initial XAML DataContext before overwriting DataContext with new MainViewModel(logger: logger).");
+                Assert(closedHookIndex > assignNewVmIndex,
+                    "MainWindow constructor must retain Closed handler disposing final DataContext.");
+
+                // Exercise runtime disposal lifecycle matching InitializeComponent() -> overwrite -> Closed
+                var loggerField = typeof(MainViewModel).GetField("_logger", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert(loggerField != null, "MainViewModel should define private _logger field.");
+
+                object? dataContext = new MainViewModel();
+                var ownedLogger = loggerField!.GetValue(dataContext) as LoggerService;
+                Assert(ownedLogger != null && !ownedLogger.IsDisposed,
+                    "Initial XAML-created MainViewModel must own an active LoggerService prior to disposal.");
+
+                (dataContext as IDisposable)?.Dispose();
+                Assert(ownedLogger!.IsDisposed,
+                    "Disposing initial XAML-created DataContext before overwriting must dispose its owned LoggerService.");
+
+                using var sharedAppLogger = new LoggerService();
+                dataContext = new MainViewModel(logger: sharedAppLogger);
+                Assert(!sharedAppLogger.IsDisposed, "Shared App LoggerService must remain active on replacement MainViewModel.");
+
+                (dataContext as IDisposable)?.Dispose();
+                Assert(!sharedAppLogger.IsDisposed,
+                    "Disposing replacement MainViewModel on Window.Closed must not prematurely dispose injected shared LoggerService.");
+            });
+
             RunSyncTest("MainViewModel_PreprocessorGuards_IncludeWindowsForRequeryAndModalDialogs", () =>
             {
-                string vmPath = ResolveCollationModifierFilePath("ViewModels", "MainViewModel.cs");
+                string vmPath = ResolveCollationModifierFilePath(Path.Combine("ViewModels", "MainViewModel.cs"));
                 Assert(System.IO.File.Exists(vmPath), $"MainViewModel.cs should exist at {vmPath}");
 
                 string code = System.IO.File.ReadAllText(vmPath);
@@ -5124,7 +4967,7 @@ namespace CollationModifier.Tests
 
             RunSyncTest("RelayCommand_CanExecuteChanged_IncludesWindowsInPreprocessorGuards", () =>
             {
-                string rcPath = ResolveCollationModifierFilePath("ViewModels", "RelayCommand.cs");
+                string rcPath = ResolveCollationModifierFilePath(Path.Combine("ViewModels", "RelayCommand.cs"));
                 Assert(System.IO.File.Exists(rcPath), $"RelayCommand.cs should exist at {rcPath}");
 
                 string code = System.IO.File.ReadAllText(rcPath);
@@ -5151,8 +4994,9 @@ namespace CollationModifier.Tests
                     "Headless net8.0 CollationModifier assembly must exclude MainWindow WPF view.");
 
                 // 2. When net8.0-windows output is built on disk, inspect its PE/CLI metadata without loading PresentationCore
-                string winDebugDll = ResolveCollationModifierFilePath("bin", "Debug", "net8.0-windows", "CollationModifier.dll");
-                string winReleaseDll = ResolveCollationModifierFilePath("bin", "Release", "net8.0-windows", "CollationModifier.dll");
+                string collationModifierDir = Path.GetDirectoryName(ResolveCollationModifierFilePath("CollationModifier.csproj"))!;
+                string winDebugDll = Path.Combine(collationModifierDir, "bin", "Debug", "net8.0-windows", "CollationModifier.dll");
+                string winReleaseDll = Path.Combine(collationModifierDir, "bin", "Release", "net8.0-windows", "CollationModifier.dll");
                 string? winDllPath = System.IO.File.Exists(winDebugDll) ? winDebugDll : (System.IO.File.Exists(winReleaseDll) ? winReleaseDll : null);
 
                 if (winDllPath != null)
@@ -5205,12 +5049,13 @@ namespace CollationModifier.Tests
 
                 var viewmodelsNsAttr = root!.Attributes()
                     .FirstOrDefault(a => a.IsNamespaceDeclaration && a.Name.LocalName == "viewmodels");
-                Assert(viewmodelsNsAttr != null && viewmodelsNsAttr.Value == "clr-namespace:CollationModifier.ViewModels",
-                    "Window must declare xmlns:viewmodels='clr-namespace:CollationModifier.ViewModels'.");
+                Assert(viewmodelsNsAttr == null,
+                    "Window must not declare unused xmlns:viewmodels namespace.");
 
-                var vmElement = root.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "MainViewModel" && e.Name.NamespaceName == "clr-namespace:CollationModifier.ViewModels");
-                Assert(vmElement != null, "Window.DataContext must instantiate viewmodels:MainViewModel with resolved namespace.");
+                Assert(!root.Elements().Any(e => e.Name.LocalName == "Window.DataContext"),
+                    "MainWindow.xaml must omit declarative Window.DataContext so code-behind injects a single logger-backed MainViewModel.");
+                Assert(!root.Descendants().Any(e => e.Name.LocalName == "MainViewModel"),
+                    "MainWindow.xaml must not instantiate MainViewModel declaratively in XAML.");
 
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
                 var namedElements = doc.Descendants()
@@ -5232,6 +5077,8 @@ namespace CollationModifier.Tests
                     "OperationsScrollViewer must set VerticalScrollBarVisibility='Auto'.");
                 Assert(scrollViewer.Attribute("HorizontalScrollBarVisibility")?.Value == "Disabled",
                     "OperationsScrollViewer must set HorizontalScrollBarVisibility='Disabled'.");
+                Assert(scrollViewer.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
 
                 var opsStackPanel = scrollViewer.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
                 Assert(opsStackPanel != null && opsStackPanel.Attribute("AutomationProperties.Name")?.Value == "Database Operations",

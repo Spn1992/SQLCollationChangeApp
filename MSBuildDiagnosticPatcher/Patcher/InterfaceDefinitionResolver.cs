@@ -8,15 +8,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 {
     public class InterfaceMemberInfo
     {
-        public string InterfaceName { get; set; } = string.Empty;
         public string MemberName { get; set; } = string.Empty;
         public string ReturnType { get; set; } = "void";
         public string ParameterList { get; set; } = string.Empty;
         public bool IsProperty { get; set; }
         public bool HasGetter { get; set; } = true;
         public bool HasSetter { get; set; }
-        public string FullSignature { get; set; } = string.Empty;
-        public string InterfaceFilePath { get; set; } = string.Empty;
     }
 
     public class InterfaceDefinitionResolver
@@ -40,8 +37,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _rootSearchCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, (string BodyStripped, string BodyMasked, Dictionary<string, string>? TypeParamMap)> _interfaceBodyCache =
-            new Dictionary<string, (string, string, Dictionary<string, string>?)>(StringComparer.OrdinalIgnoreCase);
 
         public void ClearCache()
         {
@@ -50,7 +45,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 _filePathCache.Clear();
                 _rootSearchCache.Clear();
                 _fileContentCache.Clear();
-                _interfaceBodyCache.Clear();
             }
         }
 
@@ -130,15 +124,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string? content = GetOrReadFileContent(interfaceFile);
                 if (content != null)
                 {
-                    var memberInfo = ExtractMemberFromInterfaceSourceCore(
-                        content,
-                        interfaceName,
-                        memberName,
-                        expectedParamTypes,
-                        cacheKey: $"{interfaceFile}|{interfaceName}");
+                    var memberInfo = ExtractMemberFromInterfaceSource(content, interfaceName, memberName, expectedParamTypes);
                     if (memberInfo != null)
                     {
-                        memberInfo.InterfaceFilePath = interfaceFile;
                         return memberInfo;
                     }
                 }
@@ -150,22 +138,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string? contextContent = GetOrReadFileContent(contextFilePath);
                 if (contextContent != null && ContainsInterfaceDeclaration(contextContent, interfaceName))
                 {
-                    var contextMember = ExtractMemberFromInterfaceSourceCore(
-                        contextContent,
-                        interfaceName,
-                        memberName,
-                        expectedParamTypes,
-                        cacheKey: $"{contextFilePath}|{interfaceName}");
+                    var contextMember = ExtractMemberFromInterfaceSource(contextContent, interfaceName, memberName, expectedParamTypes);
                     if (contextMember != null)
                     {
-                        contextMember.InterfaceFilePath = contextFilePath;
                         return contextMember;
                     }
                 }
             }
 
             // Fallback: construct signature directly from diagnostic error if interface definition is not found
-            return FallbackMemberInfo(interfaceName, memberName, expectedParamTypes, interfaceFile);
+            return FallbackMemberInfo(memberName, expectedParamTypes);
         }
 
         private static bool ContainsInterfaceDeclaration(string sourceCode, string interfaceName)
@@ -295,51 +277,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string memberName,
             string expectedParamTypes)
         {
-            return ExtractMemberFromInterfaceSourceCore(sourceCode, interfaceName, memberName, expectedParamTypes, cacheKey: null);
-        }
-
-        private InterfaceMemberInfo? ExtractMemberFromInterfaceSourceCore(
-            string sourceCode,
-            string interfaceName,
-            string memberName,
-            string expectedParamTypes,
-            string? cacheKey)
-        {
             if (string.IsNullOrWhiteSpace(sourceCode) || string.IsNullOrWhiteSpace(memberName))
             {
                 return null;
             }
 
-            (string bodyStripped, string bodyMasked, Dictionary<string, string>? typeParamMap) bodySlices =
-                (string.Empty, string.Empty, null);
-            bool foundCached = false;
-
-            if (!string.IsNullOrEmpty(cacheKey))
-            {
-                lock (_cacheLock)
-                {
-                    if (_interfaceBodyCache.TryGetValue(cacheKey, out var cachedSlices))
-                    {
-                        bodySlices = cachedSlices;
-                        foundCached = true;
-                    }
-                }
-            }
-
-            if (!foundCached)
-            {
-                var scanned = CSharpLexer.Scan(sourceCode);
-                bodySlices = ExtractInterfaceBodySlices(scanned, interfaceName);
-                if (!string.IsNullOrEmpty(cacheKey))
-                {
-                    lock (_cacheLock)
-                    {
-                        _interfaceBodyCache[cacheKey] = bodySlices;
-                    }
-                }
-            }
-
-            var (bodyStripped, bodyMasked, typeParamMap) = bodySlices;
+            var scanned = CSharpLexer.Scan(sourceCode);
+            var (bodyStripped, bodyMasked, typeParamMap) = ExtractInterfaceBodySlices(scanned, interfaceName);
 
             var declarations = SplitInterfaceDeclarations(bodyStripped, bodyMasked);
             string targetBaseMemberName = CSharpLexer.StripGenericArity(memberName).TrimStart('@');
@@ -348,7 +292,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             foreach (var (declStripped, declMasked) in declarations)
             {
-                if (TryParseMethodDeclaration(declStripped, declMasked, interfaceName, targetBaseMemberName, typeParamMap, out var methodInfo))
+                if (TryParseMethodDeclaration(declStripped, declMasked, targetBaseMemberName, typeParamMap, out var methodInfo))
                 {
                     if (MatchesParameterTypes(methodInfo.ParameterList, expectedParamTypes))
                     {
@@ -365,7 +309,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             foreach (var (declStripped, declMasked) in declarations)
             {
-                if (TryParsePropertyDeclaration(declStripped, declMasked, interfaceName, targetBaseMemberName, typeParamMap, out var propInfo))
+                if (TryParsePropertyDeclaration(declStripped, declMasked, targetBaseMemberName, typeParamMap, out var propInfo))
                 {
                     return propInfo;
                 }
@@ -491,7 +435,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private static bool TryParseMethodDeclaration(
             string declStripped,
             string declMasked,
-            string interfaceName,
             string targetBaseMemberName,
             Dictionary<string, string>? typeParamMap,
             out InterfaceMemberInfo info)
@@ -508,7 +451,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            // Reject expression-bodied default interface methods ('=> ...;')
+            // Skip expression-bodied default interface members ('=>')
             int sigEnd = FindTopLevelArrowOrEnd(declMasked, pos, declMasked.Length - 1);
             if (sigEnd < declMasked.Length - 1)
             {
@@ -627,7 +570,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = FormatReturnType(rawReturnType);
+            string returnType = NormalizeReturnType(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -648,12 +591,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             info = new InterfaceMemberInfo
             {
-                InterfaceName = interfaceName,
                 MemberName = emittedMemberName,
                 ReturnType = returnType,
                 ParameterList = paramList,
-                IsProperty = false,
-                FullSignature = $"{returnType} {emittedMemberName}({paramList})"
+                IsProperty = false
             };
             return true;
         }
@@ -661,7 +602,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private static bool TryParsePropertyDeclaration(
             string declStripped,
             string declMasked,
-            string interfaceName,
             string targetBaseMemberName,
             Dictionary<string, string>? typeParamMap,
             out InterfaceMemberInfo info)
@@ -743,7 +683,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = FormatReturnType(rawReturnType);
+            string returnType = NormalizeReturnType(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -752,14 +692,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string access = CSharpLexer.CollapseWhitespacePreservingLiterals(
                 declStripped.Substring(openBrace + 1, closeBrace - openBrace - 1));
 
-            bool hasGetter = Regex.IsMatch(access, @"\bget\b");
-            bool hasSetter = Regex.IsMatch(access, @"\bset\b");
-            bool hasInit = Regex.IsMatch(access, @"\binit\b");
-            if (!hasGetter && !hasSetter && !hasInit)
-            {
-                return false;
-            }
-
             if (typeParamMap != null && typeParamMap.Count > 0)
             {
                 returnType = SubstituteTypeParameters(returnType, typeParamMap);
@@ -767,41 +699,53 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             info = new InterfaceMemberInfo
             {
-                InterfaceName = interfaceName,
                 MemberName = parsedName,
                 ReturnType = returnType,
                 IsProperty = true,
-                HasGetter = hasGetter,
-                HasSetter = hasSetter || hasInit,
-                FullSignature = $"{returnType} {parsedName} {{ {access} }}"
+                HasGetter = Regex.IsMatch(access, @"\bget\b"),
+                HasSetter = Regex.IsMatch(access, @"\bset\b")
             };
             return true;
         }
 
-        private static string FormatReturnType(string rawReturnType)
+        private static string NormalizeReturnType(string rawReturnType)
         {
-            string collapsed = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
-            if (string.IsNullOrEmpty(collapsed))
+            ReadOnlySpan<char> span = rawReturnType.AsSpan().Trim();
+            if (span.IsEmpty)
             {
-                return collapsed;
+                return string.Empty;
             }
 
-            var sb = new StringBuilder(collapsed.Length);
-            for (int i = 0; i < collapsed.Length; i++)
+            if (span.IndexOfAny('\r', '\n') < 0)
             {
-                char c = collapsed[i];
-                if (c == ' ')
-                {
-                    char prev = sb.Length > 0 ? sb[sb.Length - 1] : '\0';
-                    char next = i + 1 < collapsed.Length ? collapsed[i + 1] : '\0';
-                    if (prev == '<' || prev == '(' || prev == '[' || prev == '.' ||
-                        next == '>' || next == ')' || next == ']' || next == ',' || next == '[' || next == '?')
-                    {
-                        continue;
-                    }
-                }
-                sb.Append(c);
+                return CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
             }
+
+            var sb = new System.Text.StringBuilder(span.Length);
+            bool inWhitespace = false;
+            for (int i = 0; i < span.Length; i++)
+            {
+                char c = span[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    inWhitespace = true;
+                }
+                else
+                {
+                    if (inWhitespace && sb.Length > 0)
+                    {
+                        char prev = sb[sb.Length - 1];
+                        if (prev != '<' && prev != '(' && prev != '.' &&
+                            c != '>' && c != ')' && c != ',' && c != '?' && c != '[')
+                        {
+                            sb.Append(' ');
+                        }
+                    }
+                    sb.Append(c);
+                    inWhitespace = false;
+                }
+            }
+
             return sb.ToString();
         }
 
@@ -1103,10 +1047,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
 
         private static InterfaceMemberInfo FallbackMemberInfo(
-            string interfaceName,
             string memberName,
-            string expectedParamTypes,
-            string? interfaceFile = null)
+            string expectedParamTypes)
         {
             bool isAsync = memberName.EndsWith("Async", StringComparison.OrdinalIgnoreCase);
             string returnType = isAsync ? "Task" : "void";
@@ -1134,13 +1076,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string paramList = string.Join(", ", paramsWithNames);
             return new InterfaceMemberInfo
             {
-                InterfaceName = interfaceName,
                 MemberName = memberName,
                 ReturnType = returnType,
                 ParameterList = paramList,
-                IsProperty = false,
-                FullSignature = $"{returnType} {memberName}({paramList})",
-                InterfaceFilePath = interfaceFile ?? string.Empty
+                IsProperty = false
             };
         }
 
