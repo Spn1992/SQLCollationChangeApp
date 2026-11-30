@@ -17,14 +17,18 @@
                    AutomationProperties.HeadingLevel="Level1"
                    FontWeight="SemiBold" Margin="0,0,0,8" Foreground="#334155" />
 
-        <TextBox x:Name="txtErrorDetails" Grid.Row="1" IsReadOnly="True" VerticalScrollBarVisibility="Auto"
+        <TextBox x:Name="txtErrorDetails" Grid.Row="1" IsReadOnly="True" IsReadOnlyCaretVisible="True"
+                 GotKeyboardFocus="TxtErrorDetails_GotKeyboardFocus"
+                 LostKeyboardFocus="TxtErrorDetails_LostKeyboardFocus"
+                 IsKeyboardFocusWithinChanged="TxtErrorDetails_IsKeyboardFocusWithinChanged"
+                 VerticalScrollBarVisibility="Auto"
                  HorizontalScrollBarVisibility="Auto" TextWrapping="Wrap" FontFamily="Consolas, Monospace"
                  Margin="0,0,0,12" Padding="8" Background="#F8FAFC"
                  AutomationProperties.Name="Error Details Text" />
 
         <DockPanel Grid.Row="2">
             <Button x:Name="btnCopy" Content="Copy Details" Click="BtnCopy_Click" DockPanel.Dock="Left"
-                    Style="{StaticResource SecondaryButtonSmall}"
+                    Style="{StaticResource OutlinedButtonSmall}"
                     Width="110" Height="28" Padding="8,4"
                     AutomationProperties.Name="Copy Details"
                     AutomationProperties.HelpText="Copy error details to clipboard"
@@ -35,7 +39,7 @@
                            AutomationProperties.LiveSetting="Polite"
                            AutomationProperties.Name="Copied to clipboard!" />
                 <Button x:Name="btnClose" Content="Close" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
-                        Style="{StaticResource SecondaryButtonSmall}"
+                        Style="{StaticResource OutlinedButtonSmall}"
                         Width="80" Height="28" Padding="8,4"
                         AutomationProperties.Name="Close"
                         AutomationProperties.HelpText="Close error details dialog" />

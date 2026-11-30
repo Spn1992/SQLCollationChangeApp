@@ -8,26 +8,48 @@
         <SolidColorBrush x:Key="DisabledBackgroundBrush" Color="#E2E8F0" />
         <SolidColorBrush x:Key="DisabledForegroundBrush" Color="#475569" />
         <SolidColorBrush x:Key="FocusBorderBrush" Color="#0284C7" />
+        <SolidColorBrush x:Key="FocusRingGapBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="InputBackgroundBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="InputForegroundBrush" Color="#0F172A" />
         <SolidColorBrush x:Key="InputRestingBorderBrush" Color="#64748B" />
+        <SolidColorBrush x:Key="InputHoverBorderBrush" Color="#334155" />
         <SolidColorBrush x:Key="StatusSuccessBrush" Color="#047857" />
         <SolidColorBrush x:Key="PrimaryButtonBackgroundBrush" Color="#047857" />
         <SolidColorBrush x:Key="PrimaryButtonHoverBackgroundBrush" Color="#065F46" />
         <SolidColorBrush x:Key="PrimaryButtonHoverBrush" Color="#065F46" />
+        <SolidColorBrush x:Key="PrimaryButtonPressedBackgroundBrush" Color="#064E3B" />
         <SolidColorBrush x:Key="SecondaryButtonBackgroundBrush" Color="#1D4ED8" />
         <SolidColorBrush x:Key="SecondaryButtonHoverBackgroundBrush" Color="#1E40AF" />
         <SolidColorBrush x:Key="SecondaryButtonHoverBrush" Color="#1E40AF" />
+        <SolidColorBrush x:Key="SecondaryButtonPressedBackgroundBrush" Color="#1E3A8A" />
+        <SolidColorBrush x:Key="OutlinedButtonBackgroundBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="OutlinedButtonForegroundBrush" Color="#1E293B" />
+        <SolidColorBrush x:Key="OutlinedButtonBorderBrush" Color="#64748B" />
+        <SolidColorBrush x:Key="OutlinedButtonHoverBackgroundBrush" Color="#F1F5F9" />
+        <SolidColorBrush x:Key="OutlinedButtonHoverBorderBrush" Color="#334155" />
+        <SolidColorBrush x:Key="OutlinedButtonPressedBackgroundBrush" Color="#E2E8F0" />
+        <SolidColorBrush x:Key="ProgressBarTrackBackgroundBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="ProgressBarBorderBrush" Color="#64748B" />
+        <SolidColorBrush x:Key="ProgressBarIndicatorBrush" Color="#0284C7" />
+        <SolidColorBrush x:Key="ComboBoxPopupBackgroundBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="ComboBoxItemHoverBackgroundBrush" Color="#E0F2FE" />
+        <SolidColorBrush x:Key="ComboBoxItemHoverForegroundBrush" Color="#0F172A" />
+        <SolidColorBrush x:Key="ComboBoxItemSelectedBackgroundBrush" Color="#0284C7" />
+        <SolidColorBrush x:Key="ComboBoxItemSelectedForegroundBrush" Color="#FFFFFF" />
         <SolidColorBrush x:Key="SuccessForegroundBrush" Color="#15803D" />
         <SolidColorBrush x:Key="StatusErrorBrush" Color="#B91C1C" />
         <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF" />
         <SolidColorBrush x:Key="CardPrimaryTextBrush" Color="#1E293B" />
         <SolidColorBrush x:Key="CardSecondaryTextBrush" Color="#334155" />
+        <SolidColorBrush x:Key="OverlayBackgroundBrush" Color="#E6F8FAFC" />
+        <SolidColorBrush x:Key="OverlayForegroundBrush" Color="#334155" />
 
         <!-- Global Focus Visual Style -->
         <Style x:Key="FocusVisualStyle">
             <Setter Property="Control.Template">
                 <Setter.Value>
                     <ControlTemplate>
-                        <Rectangle Margin="-2" Stroke="{StaticResource FocusBorderBrush}" StrokeThickness="2" SnapsToDevicePixels="True" />
+                        <Rectangle Margin="-2" Stroke="{DynamicResource FocusBorderBrush}" StrokeThickness="2" RadiusX="4" RadiusY="4" SnapsToDevicePixels="True" />
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -50,19 +72,36 @@
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
         </Style>
 
+        <!-- Tokenized TextBox Style & Template -->
         <Style TargetType="TextBox">
             <Setter Property="Padding" Value="8,6" />
             <Setter Property="BorderBrush" Value="{StaticResource InputRestingBorderBrush}" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Background" Value="White" />
             <Setter Property="Foreground" Value="#0F172A" />
+            <Setter Property="CaretBrush" Value="{DynamicResource InputForegroundBrush}" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
-            <Style.Resources>
-                <Style TargetType="Border">
-                    <Setter Property="CornerRadius" Value="4" />
-                </Style>
-            </Style.Resources>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="inputBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                SnapsToDevicePixels="True">
+                            <ScrollViewer x:Name="PART_ContentHost"
+                                          Focusable="False"
+                                          HorizontalScrollBarVisibility="Hidden"
+                                          VerticalScrollBarVisibility="Hidden" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
             <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource InputHoverBorderBrush}" />
+                </Trigger>
                 <Trigger Property="IsKeyboardFocused" Value="True">
                     <Setter Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
                 </Trigger>
@@ -71,22 +110,67 @@
                     <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
                     <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
                 </Trigger>
+                <DataTrigger Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource InputForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource InputRestingBorderBrush}" />
+                </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="BorderBrush" Value="{DynamicResource InputHoverBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsKeyboardFocused, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource DisabledBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource DisabledForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource DisabledForegroundBrush}" />
+                </MultiDataTrigger>
             </Style.Triggers>
         </Style>
 
+        <!-- Tokenized PasswordBox Style & Template -->
         <Style TargetType="PasswordBox">
             <Setter Property="Padding" Value="8,6" />
             <Setter Property="BorderBrush" Value="{StaticResource InputRestingBorderBrush}" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Background" Value="White" />
             <Setter Property="Foreground" Value="#0F172A" />
+            <Setter Property="CaretBrush" Value="{DynamicResource InputForegroundBrush}" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
-            <Style.Resources>
-                <Style TargetType="Border">
-                    <Setter Property="CornerRadius" Value="4" />
-                </Style>
-            </Style.Resources>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="PasswordBox">
+                        <Border x:Name="inputBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                SnapsToDevicePixels="True">
+                            <ScrollViewer x:Name="PART_ContentHost"
+                                          Focusable="False"
+                                          HorizontalScrollBarVisibility="Hidden"
+                                          VerticalScrollBarVisibility="Hidden" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
             <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource InputHoverBorderBrush}" />
+                </Trigger>
                 <Trigger Property="IsKeyboardFocused" Value="True">
                     <Setter Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
                 </Trigger>
@@ -95,14 +179,80 @@
                     <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
                     <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
                 </Trigger>
+                <DataTrigger Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource InputForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource InputRestingBorderBrush}" />
+                </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="BorderBrush" Value="{DynamicResource InputHoverBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsKeyboardFocused, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource DisabledBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource DisabledForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource DisabledForegroundBrush}" />
+                </MultiDataTrigger>
             </Style.Triggers>
         </Style>
 
+        <!-- Tokenized ComboBoxItem Style -->
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Padding" Value="8,6" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource InputForegroundBrush}" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="itemBorder"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="itemBorder" Property="Background" Value="{DynamicResource ComboBoxItemHoverBackgroundBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource ComboBoxItemHoverForegroundBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="itemBorder" Property="Background" Value="{DynamicResource ComboBoxItemSelectedBackgroundBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource ComboBoxItemSelectedForegroundBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Tokenized ComboBox Style & Template (editable + non-editable, virtualized, High Contrast ready) -->
         <Style TargetType="ComboBox">
             <Setter Property="Padding" Value="8,6" />
             <Setter Property="BorderBrush" Value="{StaticResource InputRestingBorderBrush}" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Background" Value="White" />
+            <Setter Property="Foreground" Value="#0F172A" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
             <Setter Property="local:App.TrackEditableFocus" Value="True" />
             <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True" />
@@ -115,39 +265,275 @@
                     </ItemsPanelTemplate>
                 </Setter.Value>
             </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid x:Name="templateRoot" SnapsToDevicePixels="True">
+                            <Border x:Name="comboBorder"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="4"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="30" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <ToggleButton x:Name="toggleButton"
+                                                  Grid.Column="0"
+                                                  Grid.ColumnSpan="2"
+                                                  Focusable="False"
+                                                  ClickMode="Press"
+                                                  IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                        <ToggleButton.Template>
+                                            <ControlTemplate TargetType="ToggleButton">
+                                                <Border Background="Transparent" BorderThickness="0">
+                                                    <Border HorizontalAlignment="Right"
+                                                            Width="30"
+                                                            Background="Transparent">
+                                                        <Path x:Name="arrowGlyph"
+                                                              Data="M 0 0 L 4 4 L 8 0"
+                                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                              StrokeThickness="1.5"
+                                                              HorizontalAlignment="Center"
+                                                              VerticalAlignment="Center" />
+                                                    </Border>
+                                                </Border>
+                                            </ControlTemplate>
+                                        </ToggleButton.Template>
+                                    </ToggleButton>
+
+                                    <ContentPresenter x:Name="contentSite"
+                                                      Grid.Column="0"
+                                                      IsHitTestVisible="False"
+                                                      Content="{TemplateBinding SelectionBoxItem}"
+                                                      ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                                      ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                                                      ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"
+                                                      Margin="{TemplateBinding Padding}"
+                                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                      SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+
+                                    <TextBox x:Name="PART_EditableTextBox"
+                                             Grid.Column="0"
+                                             Style="{x:Null}"
+                                             Focusable="True"
+                                             Visibility="Hidden"
+                                             IsReadOnly="{TemplateBinding IsReadOnly}"
+                                             Background="Transparent"
+                                             Foreground="{TemplateBinding Foreground}"
+                                             CaretBrush="{TemplateBinding Foreground}"
+                                             BorderThickness="0"
+                                             Padding="{TemplateBinding Padding}"
+                                             VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                             HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                             FocusVisualStyle="{x:Null}">
+                                        <TextBox.Template>
+                                            <ControlTemplate TargetType="TextBox">
+                                                <Border x:Name="PART_EditableBorder" Background="Transparent" BorderThickness="0">
+                                                    <ScrollViewer x:Name="PART_ContentHost"
+                                                                  Focusable="False"
+                                                                  HorizontalScrollBarVisibility="Hidden"
+                                                                  VerticalScrollBarVisibility="Hidden"
+                                                                  Background="Transparent" />
+                                                </Border>
+                                            </ControlTemplate>
+                                        </TextBox.Template>
+                                    </TextBox>
+                                </Grid>
+                            </Border>
+
+                            <Popup x:Name="PART_Popup"
+                                   AllowsTransparency="True"
+                                   Focusable="False"
+                                   IsOpen="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                   Placement="Bottom"
+                                   PopupAnimation="{DynamicResource {x:Static SystemParameters.ComboBoxPopupAnimationKey}}">
+                                <Border x:Name="dropDownBorder"
+                                        MinWidth="{Binding ActualWidth, ElementName=templateRoot}"
+                                        MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                        Background="{DynamicResource ComboBoxPopupBackgroundBrush}"
+                                        BorderBrush="{DynamicResource InputRestingBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Margin="0,2,0,0"
+                                        SnapsToDevicePixels="True">
+                                    <ScrollViewer x:Name="DropDownScrollViewer" CanContentScroll="True">
+                                        <ItemsPresenter x:Name="ItemsPresenter"
+                                                        KeyboardNavigation.DirectionalNavigation="Contained"
+                                                        SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsEditable" Value="True">
+                                <Setter Property="IsTabStop" Value="False" />
+                                <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="contentSite" Property="Visibility" Value="Hidden" />
+                                <Setter TargetName="toggleButton" Property="Grid.Column" Value="1" />
+                                <Setter TargetName="toggleButton" Property="Grid.ColumnSpan" Value="1" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
             <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource InputHoverBorderBrush}" />
+                </Trigger>
                 <Trigger Property="IsKeyboardFocused" Value="True">
                     <Setter Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
+                </Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
+                </Trigger>
+                <Trigger Property="IsEditable" Value="True">
+                    <Setter Property="FocusVisualStyle" Value="{x:Null}" />
                 </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
                     <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
                     <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
                 </Trigger>
+                <DataTrigger Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource InputForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource InputRestingBorderBrush}" />
+                </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="BorderBrush" Value="{DynamicResource InputHoverBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsKeyboardFocused, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsKeyboardFocusWithin, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource DisabledBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource DisabledForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource DisabledForegroundBrush}" />
+                </MultiDataTrigger>
             </Style.Triggers>
         </Style>
 
+        <!-- Tokenized ProgressBar Style & Template -->
+        <Style TargetType="ProgressBar">
+            <Setter Property="Background" Value="{StaticResource ProgressBarTrackBackgroundBrush}" />
+            <Setter Property="Foreground" Value="{StaticResource ProgressBarIndicatorBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource ProgressBarBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ProgressBar">
+                        <Grid x:Name="TemplateRoot" SnapsToDevicePixels="True">
+                            <Border x:Name="PART_Track"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="4" />
+                            <Border x:Name="PART_Indicator"
+                                    HorizontalAlignment="Left"
+                                    Background="{TemplateBinding Foreground}"
+                                    CornerRadius="3"
+                                    Margin="1" />
+                            <Border x:Name="IndeterminateOverlay"
+                                    Visibility="Collapsed"
+                                    Background="{TemplateBinding Foreground}"
+                                    CornerRadius="3"
+                                    Margin="1"
+                                    Opacity="0.85" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsIndeterminate" Value="True">
+                                <Setter TargetName="PART_Indicator" Property="Visibility" Value="Collapsed" />
+                                <Setter TargetName="IndeterminateOverlay" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource ProgressBarTrackBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource ProgressBarIndicatorBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource ProgressBarBorderBrush}" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Primary Button with 2px #FFFFFF Focus Ring Gap + 2px #0284C7 Outer Ring & IsPressed Trigger -->
         <Style TargetType="Button" x:Key="PrimaryButton">
             <Setter Property="Background" Value="{StaticResource PrimaryButtonBackgroundBrush}" />
             <Setter Property="Foreground" Value="#FFFFFF" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
             <Setter Property="Padding" Value="16,10" />
             <Setter Property="MinHeight" Value="36" />
-            <Setter Property="BorderThickness" Value="0" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Cursor" Value="Hand" />
-            <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="buttonBorder" Background="{TemplateBinding Background}"
-                                Padding="{TemplateBinding Padding}"
-                                BorderBrush="Transparent" BorderThickness="2" CornerRadius="6">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
+                        <Grid SnapsToDevicePixels="True">
+                            <Border x:Name="buttonBorder"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    Padding="{TemplateBinding Padding}"
+                                    CornerRadius="6"
+                                    SnapsToDevicePixels="True">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True" />
+                            </Border>
+                            <Border x:Name="focusGapBorder"
+                                    Margin="-2"
+                                    BorderBrush="Transparent"
+                                    BorderThickness="2"
+                                    CornerRadius="8"
+                                    IsHitTestVisible="False"
+                                    SnapsToDevicePixels="True" />
+                            <Border x:Name="focusRingBorder"
+                                    Margin="-4"
+                                    BorderBrush="Transparent"
+                                    BorderThickness="2"
+                                    CornerRadius="10"
+                                    IsHitTestVisible="False"
+                                    SnapsToDevicePixels="True" />
+                        </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="buttonBorder" Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
+                                <Setter TargetName="focusGapBorder" Property="BorderBrush" Value="{DynamicResource FocusRingGapBrush}" />
+                                <Setter TargetName="focusRingBorder" Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
                             </Trigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding IsKeyboardFocused, RelativeSource={RelativeSource Self}}" Value="True" />
+                                    <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                                </MultiDataTrigger.Conditions>
+                                <Setter TargetName="focusGapBorder" Property="BorderBrush" Value="{DynamicResource FocusRingGapBrush}" />
+                                <Setter TargetName="focusRingBorder" Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
+                            </MultiDataTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -156,6 +542,9 @@
                 <Trigger Property="IsMouseOver" Value="True">
                     <Setter Property="Background" Value="{StaticResource PrimaryButtonHoverBackgroundBrush}" />
                 </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{StaticResource PrimaryButtonPressedBackgroundBrush}" />
+                </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
                     <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
@@ -163,15 +552,17 @@
             </Style.Triggers>
         </Style>
 
-        <!-- Secondary Button (e.g. for connect if needed to distinguish) -->
+        <!-- Secondary Button (Connect, Refresh) -->
         <Style TargetType="Button" x:Key="SecondaryButton" BasedOn="{StaticResource PrimaryButton}">
             <Setter Property="Background" Value="{StaticResource SecondaryButtonBackgroundBrush}" />
             <Setter Property="Foreground" Value="#FFFFFF" />
-            <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
                     <Setter Property="Background" Value="{StaticResource SecondaryButtonHoverBackgroundBrush}" />
                 </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{StaticResource SecondaryButtonPressedBackgroundBrush}" />
+                </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
                     <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
@@ -179,9 +570,120 @@
             </Style.Triggers>
         </Style>
 
-        <!-- Compact Secondary Button for utility controls (status bar, dialog actions) -->
+        <!-- Compact Secondary Button -->
         <Style TargetType="Button" x:Key="SecondaryButtonSmall" BasedOn="{StaticResource SecondaryButton}">
             <Setter Property="Padding" Value="8,4" />
+            <Setter Property="MinHeight" Value="24" />
+            <Setter Property="FontSize" Value="12" />
+        </Style>
+
+        <!-- Neutral Outlined Button (#FFFFFF fill, #64748B border, #1E293B text) for Cancel actions -->
+        <Style TargetType="Button" x:Key="OutlinedButton" BasedOn="{StaticResource PrimaryButton}">
+            <Setter Property="Background" Value="{StaticResource OutlinedButtonBackgroundBrush}" />
+            <Setter Property="Foreground" Value="{StaticResource OutlinedButtonForegroundBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{StaticResource OutlinedButtonHoverBackgroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonHoverBorderBrush}" />
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{StaticResource OutlinedButtonPressedBackgroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonHoverBorderBrush}" />
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
+                </Trigger>
+                <DataTrigger Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource OutlinedButtonBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource OutlinedButtonForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource OutlinedButtonBorderBrush}" />
+                </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource OutlinedButtonHoverBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource ComboBoxItemHoverForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource OutlinedButtonHoverBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsPressed, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource OutlinedButtonPressedBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource ComboBoxItemHoverForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource OutlinedButtonHoverBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                        <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource DisabledBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource DisabledForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource DisabledForegroundBrush}" />
+                </MultiDataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Connect / Disconnect Button: SecondaryButton when disconnected, Neutral Outlined when connected -->
+        <Style TargetType="Button" x:Key="ConnectDisconnectButton" BasedOn="{StaticResource SecondaryButton}">
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{StaticResource SecondaryButtonHoverBackgroundBrush}" />
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{StaticResource SecondaryButtonPressedBackgroundBrush}" />
+                </Trigger>
+                <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                    <Setter Property="Background" Value="{StaticResource OutlinedButtonBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{StaticResource OutlinedButtonForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonBorderBrush}" />
+                    <Setter Property="BorderThickness" Value="1" />
+                </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsConnected}" Value="True" />
+                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{StaticResource OutlinedButtonHoverBackgroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonHoverBorderBrush}" />
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsConnected}" Value="True" />
+                        <Condition Binding="{Binding IsPressed, RelativeSource={RelativeSource Self}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{StaticResource OutlinedButtonPressedBackgroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonHoverBorderBrush}" />
+                </MultiDataTrigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
+                </Trigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsConnected}" Value="True" />
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource OutlinedButtonBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource OutlinedButtonForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource OutlinedButtonBorderBrush}" />
+                </MultiDataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Compact Neutral Outlined Button for status bar log/details & dialog actions -->
+        <Style TargetType="Button" x:Key="OutlinedButtonSmall" BasedOn="{StaticResource OutlinedButton}">
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="MinHeight" Value="24" />
             <Setter Property="FontSize" Value="12" />
         </Style>
 

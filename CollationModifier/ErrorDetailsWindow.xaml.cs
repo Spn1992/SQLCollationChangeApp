@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Automation.Peers;
+using System.Windows.Input;
 
 namespace CollationModifier
 {
@@ -14,6 +15,29 @@ namespace CollationModifier
         public ErrorDetailsWindow(string errorDetails) : this()
         {
             txtErrorDetails.Text = errorDetails;
+        }
+
+        private void TxtErrorDetails_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            UpdateCloseDefaultState(isTextFocused: true);
+        }
+
+        private void TxtErrorDetails_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            UpdateCloseDefaultState(isTextFocused: txtErrorDetails.IsKeyboardFocusWithin);
+        }
+
+        private void TxtErrorDetails_IsKeyboardFocusWithinChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            UpdateCloseDefaultState(isTextFocused: e.NewValue is true);
+        }
+
+        public void UpdateCloseDefaultState(bool isTextFocused)
+        {
+            if (btnClose != null)
+            {
+                btnClose.IsDefault = !isTextFocused;
+            }
         }
 
         private void BtnCopy_Click(object sender, RoutedEventArgs e)

@@ -36,7 +36,11 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
-        public Func<string, string, string, CancellationToken, Task>? OnPreflightCheck { get; set; }
+        public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
@@ -165,11 +169,11 @@ namespace CollationModifier.Tests
             return Task.FromResult((total, retained));
         }
 
-        public Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
+        public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
         {
             if (OnPreflightCheck != null)
             {
-                await OnPreflightCheck(databaseName, backupDirectory, targetCollation, cancellationToken);
+                await OnPreflightCheck(cancellationToken);
             }
             cancellationToken.ThrowIfCancellationRequested();
             PreflightCheckCount++;
@@ -485,7 +489,7 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
-        protected override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
+        protected internal override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken = default)
         {
             OpenConnectionTokens.Add(cancellationToken);
             if (OnOpenConnection != null)
@@ -5188,12 +5192,6 @@ namespace CollationModifier.Tests
                 }
             });
 
-            Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
-            if (failed > 0)
-            {
-                throw new InvalidOperationException($"MainViewModel tests failed with {failed} failures.");
-            }
-
             await RunAsyncTest("DatabaseService_ExecuteNonQueryAsync_ForwardsCancellationToken_ToSqlCommand", async () =>
             {
                 using var logger = new LoggerService();
@@ -5587,6 +5585,339 @@ namespace CollationModifier.Tests
                 Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+            });
+
+            RunSyncTest("MainWindowXaml_OperationsScrollViewer_PaddingAndUnclippedClearance_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+
+                var scrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "OperationsScrollViewer"));
+                Assert(scrollViewer != null, "MainWindow.xaml must declare ScrollViewer x:Name=\"OperationsScrollViewer\".");
+                Assert(scrollViewer!.Attribute("Padding")?.Value == "4,2",
+                    $"OperationsScrollViewer must set Padding=\"4,2\" so EditableComboBoxFocusAdorner never clips, got '{scrollViewer.Attribute("Padding")?.Value}'.");
+
+                var operationsPanel = scrollViewer.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
+                Assert(operationsPanel != null, "OperationsScrollViewer must directly host the Database Operations StackPanel.");
+                Assert(operationsPanel!.Attribute("Margin") != null,
+                    "Database Operations StackPanel inside OperationsScrollViewer should provide inner margin clearance for outer focus rings.");
+            });
+
+            await RunAsyncTest("FocusCoordination_ConnectCancelFailAndDisconnect_TransitionsFocusTargets", async () =>
+            {
+                // 1. Connect start -> CancelConnectButton; Connect success -> SelectDatabaseInput; Disconnect -> ConnectButton
+                var connectGate = new TaskCompletionSource<bool>();
+                var connectStarted = new TaskCompletionSource<bool>();
+                var mockService = new MockDatabaseService
+                {
+                    OnGetServerInitializationData = async _ =>
+                    {
+                        connectStarted.TrySetResult(true);
+                        await connectGate.Task;
+                    },
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "FocusDB", Collation = "SQL_Latin1_General_CP1_CI_AS" } }
+                };
+
+                var vm = new MainViewModel(mockService);
+                var requestedTargets = new List<(FocusTarget Target, bool IsBusy, bool IsConnecting, bool IsConnected)>();
+                vm.FocusRequested += target =>
+                {
+                    requestedTargets.Add((target, vm.IsBusy, vm.IsConnecting, vm.IsConnected));
+                };
+
+                var connectTask = vm.ConnectAsync();
+                await connectStarted.Task;
+
+                Assert(requestedTargets.Count == 1, $"Expected 1 focus request upon starting ConnectAsync, got {requestedTargets.Count}.");
+                Assert(requestedTargets[0].Target == FocusTarget.CancelConnectButton,
+                    $"Expected CancelConnectButton focus on ConnectAsync start, got {requestedTargets[0].Target}.");
+                Assert(requestedTargets[0].IsConnecting && vm.CancelCommand.CanExecute(null),
+                    "btnCancelConnect must be visible (IsConnecting=true) and enabled (CancelCommand.CanExecute=true) when focused.");
+
+                connectGate.SetResult(true);
+                await connectTask;
+
+                Assert(requestedTargets.Count == 2, $"Expected 2 focus requests after successful ConnectAsync, got {requestedTargets.Count}.");
+                Assert(requestedTargets[1].Target == FocusTarget.SelectDatabaseInput,
+                    $"Expected SelectDatabaseInput focus on ConnectAsync completion, got {requestedTargets[1].Target}.");
+                Assert(requestedTargets[1].IsConnected && !requestedTargets[1].IsBusy,
+                    "SelectDatabaseInput must be unlocked and enabled when focused after connection.");
+
+                // Disconnect -> ConnectButton
+                await vm.ConnectAsync();
+                Assert(!vm.IsConnected, "Expected Disconnect branch of ConnectAsync to set IsConnected=false.");
+                Assert(vm.LastRequestedFocusTarget == FocusTarget.ConnectButton,
+                    $"Expected ConnectButton focus after Disconnect, got {vm.LastRequestedFocusTarget}.");
+                Assert(vm.ConnectCommand.CanExecute(null), "btnConnect must be enabled when focused after Disconnect.");
+
+                // 2. Cancelled connection -> CancelConnectButton then ConnectButton
+                var cancelStarted = new TaskCompletionSource<bool>();
+                var cancelService = new MockDatabaseService
+                {
+                    OnGetServerInitializationData = async ct =>
+                    {
+                        cancelStarted.TrySetResult(true);
+                        var tcs = new TaskCompletionSource<bool>();
+                        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+                        await tcs.Task;
+                    }
+                };
+
+                var cancelVm = new MainViewModel(cancelService);
+                var cancelTargets = new List<FocusTarget>();
+                cancelVm.FocusRequested += t => cancelTargets.Add(t);
+
+                var cancelConnectTask = cancelVm.ConnectAsync();
+                await cancelStarted.Task;
+                Assert(cancelTargets.SequenceEqual(new[] { FocusTarget.CancelConnectButton }),
+                    "Expected CancelConnectButton focus while slow connection is in progress.");
+
+                cancelVm.CancelCommand.Execute(null);
+                await cancelConnectTask;
+                Assert(cancelTargets.SequenceEqual(new[] { FocusTarget.CancelConnectButton, FocusTarget.ConnectButton }),
+                    $"Expected CancelConnectButton -> ConnectButton focus transitions on cancelled connection, got [{string.Join(", ", cancelTargets)}].");
+
+                // 3. Failed connection -> CancelConnectButton then ConnectButton
+                var failService = new MockDatabaseService
+                {
+                    GetServerInitializationDataExceptionToThrow = new InvalidOperationException("Simulated login failure")
+                };
+                var failVm = new MainViewModel(failService);
+                var failTargets = new List<FocusTarget>();
+                failVm.FocusRequested += t => failTargets.Add(t);
+
+                await failVm.ConnectAsync();
+                Assert(failTargets.SequenceEqual(new[] { FocusTarget.CancelConnectButton, FocusTarget.ConnectButton }),
+                    $"Expected CancelConnectButton -> ConnectButton focus transitions on failed connection, got [{string.Join(", ", failTargets)}].");
+
+                // 4. Verify MainWindow.xaml.cs wires FocusRequested to btnCancelConnect, SelectDatabaseInput, and btnConnect
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string mainWindowCs = System.IO.File.ReadAllText(mainWindowCsPath);
+                Assert(mainWindowCs.Contains("FocusRequested +="), "MainWindow.xaml.cs must subscribe to MainViewModel.FocusRequested.");
+                Assert(mainWindowCs.Contains("FocusRequested -="), "MainWindow.xaml.cs must unsubscribe from MainViewModel.FocusRequested.");
+                Assert(mainWindowCs.Contains("FocusTarget.CancelConnectButton => btnCancelConnect"), "MainWindow.xaml.cs must route CancelConnectButton to btnCancelConnect.");
+                Assert(mainWindowCs.Contains("FocusTarget.SelectDatabaseInput => SelectDatabaseInput"), "MainWindow.xaml.cs must route SelectDatabaseInput to SelectDatabaseInput.");
+                Assert(mainWindowCs.Contains("Keyboard.Focus"), "MainWindow.xaml.cs must transfer Keyboard.Focus to target controls.");
+            });
+
+            RunSyncTest("MainWindowXaml_CancelAndUtilityButtons_IsCancelAndOutlinedStyles_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+
+                System.Xml.Linq.XElement? FindButton(string name) =>
+                    buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == name));
+
+                var btnCancelConnect = FindButton("btnCancelConnect");
+                var btnCancel = FindButton("btnCancel");
+                var btnOpenLog = FindButton("btnOpenLog");
+                var btnErrorDetails = FindButton("btnErrorDetails");
+
+                Assert(btnCancelConnect != null && btnCancelConnect.Attribute("IsCancel")?.Value == "True",
+                    "btnCancelConnect must set IsCancel=\"True\" for Escape cancellation.");
+                Assert(btnCancel != null && btnCancel.Attribute("IsCancel")?.Value == "True",
+                    "btnCancel must set IsCancel=\"True\" for Escape cancellation.");
+                Assert(btnCancelConnect!.Attribute("Style")?.Value == "{StaticResource OutlinedButton}",
+                    "btnCancelConnect must use neutral OutlinedButton style.");
+                Assert(btnCancel!.Attribute("Style")?.Value == "{StaticResource OutlinedButton}",
+                    "btnCancel must use neutral OutlinedButton style.");
+                Assert(btnOpenLog != null && btnOpenLog.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnOpenLog must use neutral OutlinedButtonSmall style.");
+                Assert(btnErrorDetails != null && btnErrorDetails.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnErrorDetails must use neutral OutlinedButtonSmall style.");
+            });
+
+            RunSyncTest("ErrorDetailsWindow_ReadOnlyCaret_DefaultSuspension_AndOutlinedButtons_Configured", () =>
+            {
+                string errorXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                string errorCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorXamlPath));
+                var txtErrorDetails = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBox" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "txtErrorDetails"));
+                Assert(txtErrorDetails != null, "ErrorDetailsWindow.xaml must declare txtErrorDetails TextBox.");
+                Assert(txtErrorDetails!.Attribute("IsReadOnly")?.Value == "True", "txtErrorDetails must remain IsReadOnly=\"True\".");
+                Assert(txtErrorDetails.Attribute("IsReadOnlyCaretVisible")?.Value == "True",
+                    "txtErrorDetails must set IsReadOnlyCaretVisible=\"True\" so keyboard users see a caret while navigating lines.");
+                Assert(txtErrorDetails.Attribute("GotKeyboardFocus") != null && txtErrorDetails.Attribute("LostKeyboardFocus") != null,
+                    "txtErrorDetails must hook GotKeyboardFocus and LostKeyboardFocus to suspend IsDefault on btnClose.");
+
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+                var btnCopy = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnCopy"));
+                var btnClose = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnClose"));
+                Assert(btnCopy != null && btnCopy.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnCopy in ErrorDetailsWindow.xaml must use OutlinedButtonSmall.");
+                Assert(btnClose != null && btnClose.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnClose in ErrorDetailsWindow.xaml must use OutlinedButtonSmall.");
+                Assert(btnClose!.Attribute("IsCancel")?.Value == "True",
+                    "btnClose must preserve IsCancel=\"True\" so Escape closes ErrorDetailsWindow.");
+                Assert(btnClose.Attribute("IsDefault")?.Value == "True",
+                    "btnClose must start with IsDefault=\"True\" when initially focused.");
+
+                string errorCs = System.IO.File.ReadAllText(errorCsPath);
+                Assert(errorCs.Contains("btnClose.IsDefault = !isTextFocused"),
+                    "ErrorDetailsWindow.xaml.cs must suspend btnClose.IsDefault while txtErrorDetails is focused and restore it on blur.");
+            });
+
+            RunSyncTest("MainWindowXaml_MetadataRows_UseCardPrimaryTextBrush_WithHighContrast", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var propGrid = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "MetadataPropertyGrid"));
+                Assert(propGrid != null, "MainWindow.xaml must contain MetadataPropertyGrid.");
+
+                var valueTextBlocks = propGrid!.Descendants()
+                    .Where(e => e.Name.LocalName == "TextBlock" &&
+                                (e.Attribute("Text")?.Value.Contains("SelectedDatabase.") ?? false))
+                    .ToList();
+                Assert(valueTextBlocks.Count == 5, $"Expected 5 metadata value TextBlocks in MetadataPropertyGrid, got {valueTextBlocks.Count}.");
+                foreach (var tb in valueTextBlocks)
+                {
+                    Assert(tb.Attribute("Foreground")?.Value == "{StaticResource CardPrimaryTextBrush}",
+                        $"Metadata value TextBlock '{tb.Attribute("Text")?.Value}' must bind Foreground to {{StaticResource CardPrimaryTextBrush}}, not hardcoded #475569.");
+                }
+                Assert(!propGrid.ToString().Contains("#475569"), "MetadataPropertyGrid must not use dimmed #475569 foreground.");
+
+                string appContent = System.IO.File.ReadAllText(appXamlPath);
+                Assert(appContent.Contains("x:Key=\"CardPrimaryTextBrush\" Color=\"#1E293B\""),
+                    "CardPrimaryTextBrush must resolve to #1E293B (14.68:1 contrast on #FFFFFF).");
+            });
+
+            RunSyncTest("AppXaml_TokenizedTemplates_Buttons_ProgressBar_ContrastAndHighContrastSystemColors", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string appCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                string appContent = System.IO.File.ReadAllText(appXamlPath);
+                string mainContent = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(appContent);
+
+                // 1. Ensure Aero2 low-contrast colors (#7EB4EA hover, #06B025 progress) are completely absent
+                Assert(!appContent.Contains("#7EB4EA", StringComparison.OrdinalIgnoreCase) &&
+                       !mainContent.Contains("#7EB4EA", StringComparison.OrdinalIgnoreCase),
+                    "XAML must not contain Aero2 #7EB4EA low-contrast hover color.");
+                Assert(!appContent.Contains("#06B025", StringComparison.OrdinalIgnoreCase) &&
+                       !mainContent.Contains("#06B025", StringComparison.OrdinalIgnoreCase),
+                    "XAML must not contain Aero2 #06B025 low-contrast progress color.");
+
+                // 2. Verify custom templates on TextBox, PasswordBox, ComboBox, and ProgressBar
+                foreach (string targetType in new[] { "TextBox", "PasswordBox", "ComboBox", "ProgressBar" })
+                {
+                    var style = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        e.Attribute("TargetType")?.Value == targetType &&
+                        e.Attributes().All(a => a.Name.LocalName != "Key"));
+                    Assert(style != null, $"App.xaml must declare implicit <Style TargetType=\"{targetType}\">.");
+                    Assert(style!.Descendants().Any(e => e.Name.LocalName == "ControlTemplate" && e.Attribute("TargetType")?.Value == targetType),
+                        $"Implicit {targetType} style must provide a custom tokenized ControlTemplate.");
+                }
+
+                // 3. Verify ComboBox Foreground="#0F172A" and PART_EditableTextBox template part
+                var comboStyle = doc.Descendants().First(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "ComboBox" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                Assert(comboStyle.Elements().Any(s =>
+                    s.Name.LocalName == "Setter" &&
+                    s.Attribute("Property")?.Value == "Foreground" &&
+                    s.Attribute("Value")?.Value == "#0F172A"),
+                    "ComboBox style must explicitly set Foreground=\"#0F172A\".");
+                Assert(comboStyle.Descendants().Any(e =>
+                    e.Name.LocalName == "TextBox" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "PART_EditableTextBox")),
+                    "ComboBox ControlTemplate must declare PART_EditableTextBox.");
+
+                // 4. Verify Button IsPressed triggers, 2px #FFFFFF ring gap, and OutlinedButton styles
+                foreach (string buttonKey in new[] { "PrimaryButton", "SecondaryButton", "OutlinedButton" })
+                {
+                    var btnStyle = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        e.Attributes().Any(a => a.Name.LocalName == "Key" && a.Value == buttonKey));
+                    Assert(btnStyle != null, $"App.xaml must define button style '{buttonKey}'.");
+                    Assert(btnStyle!.Descendants().Any(t =>
+                        t.Name.LocalName == "Trigger" &&
+                        t.Attribute("Property")?.Value == "IsPressed" &&
+                        t.Attribute("Value")?.Value == "True"),
+                        $"Button style '{buttonKey}' must define an IsPressed=\"True\" trigger.");
+                }
+
+                var primaryBtnStyle = doc.Descendants().First(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Key" && a.Value == "PrimaryButton"));
+                var gapBorder = primaryBtnStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "focusGapBorder"));
+                var ringBorder = primaryBtnStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "focusRingBorder"));
+                Assert(gapBorder != null && gapBorder.Attribute("Margin")?.Value == "-2" && gapBorder.Attribute("BorderThickness")?.Value == "2",
+                    "Button template must include a 2px #FFFFFF focusGapBorder at Margin=\"-2\".");
+                Assert(ringBorder != null && ringBorder.Attribute("Margin")?.Value == "-4" && ringBorder.Attribute("BorderThickness")?.Value == "2",
+                    "Button template must include a 2px #0284C7 focusRingBorder at Margin=\"-4\".");
+
+                Assert(appContent.Contains("x:Key=\"OutlinedButtonBackgroundBrush\" Color=\"#FFFFFF\""), "OutlinedButton fill must be #FFFFFF.");
+                Assert(appContent.Contains("x:Key=\"OutlinedButtonBorderBrush\" Color=\"#64748B\""), "OutlinedButton border must be #64748B.");
+                Assert(appContent.Contains("x:Key=\"OutlinedButtonForegroundBrush\" Color=\"#1E293B\""), "OutlinedButton text must be #1E293B.");
+
+                // 5. Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) & SC 1.4.3 (>= 4.5:1) contrast ratios across all audited tokens
+                static double RelLum(byte r, byte g, byte b)
+                {
+                    static double Chan(byte c)
+                    {
+                        double s = c / 255.0;
+                        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                    }
+                    return 0.2126 * Chan(r) + 0.7152 * Chan(g) + 0.0722 * Chan(b);
+                }
+
+                static double Contrast((byte R, byte G, byte B) a, (byte R, byte G, byte B) b)
+                {
+                    double l1 = RelLum(a.R, a.G, a.B);
+                    double l2 = RelLum(b.R, b.G, b.B);
+                    return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+                }
+
+                var white = (R: (byte)0xFF, G: (byte)0xFF, B: (byte)0xFF);
+                var slateCanvas = (R: (byte)0xF8, G: (byte)0xFA, B: (byte)0xFC);
+                var statusBarBg = (R: (byte)0xE2, G: (byte)0xE8, B: (byte)0xF0);
+                var focusRing = (R: (byte)0x02, G: (byte)0x84, B: (byte)0xC7);
+                var restingBorder = (R: (byte)0x64, G: (byte)0x74, B: (byte)0x8B);
+                var hoverBorder = (R: (byte)0x33, G: (byte)0x41, B: (byte)0x55);
+                var primaryText = (R: (byte)0x1E, G: (byte)0x29, B: (byte)0x3B);
+                var comboText = (R: (byte)0x0F, G: (byte)0x17, B: (byte)0x2A);
+                var primaryFill = (R: (byte)0x04, G: (byte)0x78, B: (byte)0x57);
+                var secondaryFill = (R: (byte)0x1D, G: (byte)0x4E, B: (byte)0xD8);
+
+                Assert(Contrast(focusRing, white) >= 3.0, "Focus ring #0284C7 against #FFFFFF gap/surface must be >= 3.0:1.");
+                Assert(Contrast(focusRing, slateCanvas) >= 3.0, "Focus ring #0284C7 against #F8FAFC dashboard must be >= 3.0:1.");
+                Assert(Contrast(focusRing, statusBarBg) >= 3.0, "Focus ring #0284C7 against #E2E8F0 status bar must be >= 3.0:1.");
+                Assert(Contrast(white, primaryFill) >= 3.0, "2px #FFFFFF ring gap against #047857 PrimaryButton must be >= 3.0:1.");
+                Assert(Contrast(white, secondaryFill) >= 3.0, "2px #FFFFFF ring gap against #1D4ED8 SecondaryButton must be >= 3.0:1.");
+                Assert(Contrast(restingBorder, white) >= 3.0, "Outlined/resting border #64748B against #FFFFFF must be >= 3.0:1.");
+                Assert(Contrast(restingBorder, statusBarBg) >= 3.0, "ProgressBar/button border #64748B against #E2E8F0 status bar must be >= 3.0:1.");
+                Assert(Contrast(hoverBorder, white) >= 3.0, "Input/button hover border #334155 against #FFFFFF must be >= 3.0:1.");
+                Assert(Contrast(focusRing, white) >= 3.0, "ProgressBar indicator #0284C7 against #FFFFFF track must be >= 3.0:1.");
+                Assert(Contrast(primaryText, white) >= 4.5, "OutlinedButton/metadata text #1E293B against #FFFFFF must be >= 4.5:1.");
+                Assert(Contrast(comboText, white) >= 4.5, "ComboBox text #0F172A against #FFFFFF must be >= 4.5:1.");
+
+                // 6. Verify High Contrast SystemColors brush swapping in App.xaml.cs
+                string appCs = System.IO.File.ReadAllText(appCsPath);
+                Assert(appCs.Contains("SystemParameters.HighContrast"), "App.xaml.cs must check SystemParameters.HighContrast.");
+                Assert(appCs.Contains("ApplyThemeBrushes"), "App.xaml.cs must define ApplyThemeBrushes for High Contrast swapping.");
+                Assert(appCs.Contains("SystemColors.WindowBrush") && appCs.Contains("SystemColors.WindowTextBrush") && appCs.Contains("SystemColors.HighlightBrush"),
+                    "App.xaml.cs must swap application tokens to SystemColors brushes when HighContrast is active.");
+                Assert(appCs.Contains("SystemParameters.StaticPropertyChanged +=") && appCs.Contains("SystemParameters.StaticPropertyChanged -="),
+                    "App.xaml.cs must subscribe and unsubscribe SystemParameters.StaticPropertyChanged for live High Contrast theme switches.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
