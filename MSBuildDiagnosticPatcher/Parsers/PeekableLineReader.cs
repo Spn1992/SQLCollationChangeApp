@@ -10,6 +10,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
         private readonly TextReader _reader;
         private readonly MSBuildLogParser? _msbuildParser;
         private readonly List<CompilerDiagnostic>? _diagnostics;
+        private readonly HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>? _seenDiagnosticKeys;
         private bool _hasPeeked;
         private string _peekRaw;
         private string _peekClean;
@@ -17,11 +18,13 @@ namespace MSBuildDiagnosticPatcher.Parsers
         public PeekableLineReader(
             TextReader reader,
             MSBuildLogParser? msbuildParser = null,
-            List<CompilerDiagnostic>? diagnostics = null)
+            List<CompilerDiagnostic>? diagnostics = null,
+            HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>? seenDiagnosticKeys = null)
         {
             _reader = reader;
             _msbuildParser = msbuildParser;
             _diagnostics = diagnostics;
+            _seenDiagnosticKeys = seenDiagnosticKeys;
             _hasPeeked = false;
             _peekRaw = string.Empty;
             _peekClean = string.Empty;
@@ -84,7 +87,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             if (_msbuildParser != null && _diagnostics != null && cleanLine.Length > 0)
             {
                 var diag = _msbuildParser.ParseCleanedLine(rawLine, cleanLine);
-                if (diag != null)
+                if (diag != null && (_seenDiagnosticKeys == null || _seenDiagnosticKeys.Add(MSBuildLogParser.CreateDiagnosticKey(diag))))
                 {
                     _diagnostics.Add(diag);
                 }
@@ -108,11 +111,15 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             var diagnostics = new List<CompilerDiagnostic>();
             var testFailures = new List<TestFailure>();
+            var seenKeys = msbuildParser != null
+                ? new HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>()
+                : null;
 
             var lineReader = new PeekableLineReader(
                 reader,
                 msbuildParser,
-                msbuildParser != null ? diagnostics : null);
+                msbuildParser != null ? diagnostics : null,
+                seenKeys);
 
             if (testParser != null)
             {

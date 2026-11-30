@@ -23,8 +23,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return new List<CompilerDiagnostic>();
             }
 
-            var seenKeys = new HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>();
-
             using var reader = new StringReader(logContent);
             return ParseStream(reader);
         }
@@ -33,17 +31,13 @@ namespace MSBuildDiagnosticPatcher.Parsers
         {
             if (reader == null)
             {
-                var diag = ParseLine(line);
-                if (diag != null && seenKeys.Add(CreateDiagnosticKey(diag)))
-                {
-                    results.Add(diag);
-                }
+                throw new ArgumentNullException(nameof(reader));
             }
 
             return LogStreamParser.Parse(reader, this, testParser: null).Diagnostics;
         }
 
-        private static (string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath) CreateDiagnosticKey(CompilerDiagnostic diagnostic)
+        internal static (string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath) CreateDiagnosticKey(CompilerDiagnostic diagnostic)
         {
             return (
                 NormalizePath(diagnostic.FilePath),
@@ -99,6 +93,84 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             return null;
         }
+
+        private static bool HasMSBuildDiagnosticCode(string line)
+        {
+            int searchFrom = 0;
+            while (searchFrom < line.Length)
+            {
+                int codeColon = line.IndexOf(':', searchFrom);
+                if (codeColon < 6)
+                {
+                    if (codeColon < 0)
+                    {
+                        return false;
+                    }
+                    searchFrom = codeColon + 1;
+                    continue;
+                }
+
+                if (IsMSBuildDiagnosticCodeBeforeColon(line, codeColon))
+                {
+                    return true;
+                }
+
+                searchFrom = codeColon + 1;
+            }
+
+            return false;
+        }
+
+        private static bool IsMSBuildDiagnosticCodeBeforeColon(string line, int codeColon)
+        {
+            int idx = codeColon - 1;
+
+            // Optional trailing ASCII letter on code (e.g. MSB4018A)
+            if (idx >= 0 && IsAsciiLetter(line[idx]))
+            {
+                idx--;
+            }
+
+            // 4 or 5 digits
+            int digits = 0;
+            while (idx >= 0 && line[idx] >= '0' && line[idx] <= '9')
+            {
+                digits++;
+                idx--;
+            }
+
+            if (digits < 4 || digits > 5)
+            {
+                return false;
+            }
+
+            // Prefix letters (CS, BC, FS, NU, MC, CA, MSB, NETSDK, SYSLIB)
+            int prefixEnd = idx + 1;
+            while (idx >= 0 && IsAsciiLetter(line[idx]))
+            {
+                idx--;
+            }
+
+            int prefixStart = idx + 1;
+            int prefixLen = prefixEnd - prefixStart;
+            if (prefixLen < 2 || prefixLen > 6 || idx < 0 || !char.IsWhiteSpace(line[idx]))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<char> prefix = line.AsSpan(prefixStart, prefixLen);
+            return prefix.Equals("CS", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("BC", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("FS", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("NU", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("MC", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("CA", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("MSB", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("NETSDK", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("SYSLIB", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)
         {

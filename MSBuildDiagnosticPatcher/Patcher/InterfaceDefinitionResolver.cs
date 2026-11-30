@@ -36,11 +36,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "ref", "out", "in", "params", "this", "scoped", "readonly"
         };
 
+        internal const int MaxExpectedParamsLength = 4096;
+        internal const int MaxTupleNestingDepth = 64;
+
         private readonly object _cacheLock = new object();
         private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _rootSearchCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, (int Start, int Length)> _interfaceBodyOffsetsCache = new Dictionary<string, (int Start, int Length)>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ScannedSource> _scannedFileCache = new Dictionary<string, ScannedSource>(StringComparer.OrdinalIgnoreCase);
 
         public void ClearCache()
         {
@@ -49,7 +52,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 _filePathCache.Clear();
                 _rootSearchCache.Clear();
                 _fileContentCache.Clear();
-                _interfaceBodyOffsetsCache.Clear();
+                _scannedFileCache.Clear();
             }
         }
 
@@ -85,6 +88,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             {
                 head = memberSpec.Substring(0, openParen).Trim();
                 expectedParams = memberSpec.Substring(openParen + 1, memberSpec.Length - openParen - 2).Trim();
+                if (expectedParams.Length > MaxExpectedParamsLength)
+                {
+                    return null;
+                }
             }
             else
             {
@@ -126,10 +133,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string? interfaceFile = FindInterfaceFile(interfaceName, contextFilePath, projectRoot);
             if (interfaceFile != null)
             {
-                string? content = GetOrReadFileContent(interfaceFile);
-                if (content != null)
+                var scanned = GetOrScanFileContent(interfaceFile);
+                if (scanned != null)
                 {
-                    var memberInfo = ExtractMemberFromInterfaceSource(content, interfaceName, memberName, expectedParamTypes);
+                    var memberInfo = ExtractMemberFromScannedSource(scanned.Value, interfaceName, memberName, expectedParamTypes);
                     if (memberInfo != null)
                     {
                         memberInfo.InterfaceFilePath = interfaceFile;
@@ -141,10 +148,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             // Check contextFilePath when the file declares the interface alongside the implementing type
             if (!string.IsNullOrWhiteSpace(contextFilePath))
             {
-                string? contextContent = GetOrReadFileContent(contextFilePath);
-                if (contextContent != null && ContainsInterfaceDeclaration(contextContent, interfaceName))
+                var contextScanned = GetOrScanFileContent(contextFilePath);
+                if (contextScanned != null && ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
                 {
-                    var contextMember = ExtractMemberFromInterfaceSource(contextContent, interfaceName, memberName, expectedParamTypes);
+                    var contextMember = ExtractMemberFromScannedSource(contextScanned.Value, interfaceName, memberName, expectedParamTypes);
                     if (contextMember != null)
                     {
                         contextMember.InterfaceFilePath = contextFilePath;
@@ -157,7 +164,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return FallbackMemberInfo(interfaceName, memberName, expectedParamTypes, interfaceFile);
         }
 
-        private static bool ContainsInterfaceDeclaration(string sourceCode, string interfaceName)
+        private static bool ContainsInterfaceDeclaration(string maskedCode, string interfaceName)
         {
             string shortName = GetShortInterfaceName(interfaceName);
             if (string.IsNullOrEmpty(shortName))
@@ -165,8 +172,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(sourceCode);
-            return Regex.IsMatch(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
+            return Regex.IsMatch(maskedCode, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
         }
 
         private static string GetShortInterfaceName(string interfaceName)
@@ -175,27 +181,29 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return segments.Count > 0 ? segments[segments.Count - 1].TrimStart('@') : CSharpLexer.StripGenericArity(interfaceName).TrimStart('@');
         }
 
-        private (int Start, int Length) GetOrComputeInterfaceBodyOffsets(string filePath, string interfaceName, string content)
+        private ScannedSource? GetOrScanFileContent(string filePath)
         {
-            string cacheKey = $"{filePath}|{interfaceName}";
             lock (_cacheLock)
             {
-                if (_interfaceBodyOffsetsCache.TryGetValue(cacheKey, out var cached) &&
-                    cached.Start >= 0 &&
-                    cached.Length >= 0 &&
-                    cached.Start + cached.Length <= content.Length)
+                if (_scannedFileCache.TryGetValue(filePath, out var cached))
                 {
                     return cached;
                 }
             }
 
-            var computed = FindInterfaceBodyOffsets(content.AsSpan(), interfaceName);
-            lock (_cacheLock)
+            string? content = GetOrReadFileContent(filePath);
+            if (content == null)
             {
-                _interfaceBodyOffsetsCache[cacheKey] = computed;
+                return null;
             }
 
-            return computed;
+            var scanned = CSharpLexer.Scan(content);
+            lock (_cacheLock)
+            {
+                _scannedFileCache[filePath] = scanned;
+            }
+
+            return scanned;
         }
 
         private string? GetOrReadFileContent(string filePath)
@@ -313,6 +321,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var scanned = CSharpLexer.Scan(sourceCode);
+            return ExtractMemberFromScannedSource(scanned, interfaceName, memberName, expectedParamTypes);
+        }
+
+        private InterfaceMemberInfo? ExtractMemberFromScannedSource(
+            ScannedSource scanned,
+            string interfaceName,
+            string memberName,
+            string expectedParamTypes)
+        {
+            if (string.IsNullOrWhiteSpace(memberName))
+            {
+                return null;
+            }
+
             var (bodyStripped, bodyMasked, typeParamMap) = ExtractInterfaceBodySlices(scanned, interfaceName);
 
             var declarations = SplitInterfaceDeclarations(bodyStripped, bodyMasked);
@@ -976,8 +998,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
-        private static string StripTupleElementNames(string typeText)
+        internal static string StripTupleElementNames(string typeText, int depth = 0)
         {
+            if (depth >= MaxTupleNestingDepth)
+            {
+                return typeText;
+            }
+
             int openParen = typeText.IndexOf('(');
             if (openParen < 0)
             {
@@ -999,7 +1026,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         foreach (var elem in elements)
                         {
                             string elemType = ExtractTupleElementType(elem);
-                            normalizedElements.Add(StripTupleElementNames(CleanTypeName(elemType)));
+                            normalizedElements.Add(StripTupleElementNames(CleanTypeName(elemType), depth + 1));
                         }
                         sb.Append('(').Append(string.Join(",", normalizedElements)).Append(')');
                         i = closeParen + 1;
