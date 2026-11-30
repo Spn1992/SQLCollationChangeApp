@@ -3,7 +3,6 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        xmlns:viewmodels="clr-namespace:CollationModifier.ViewModels"
         mc:Ignorable="d"
         xml:lang="en"
         Language="en-US"
@@ -13,10 +12,6 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
     </Window.Resources>
-
-    <Window.DataContext>
-        <viewmodels:MainViewModel />
-    </Window.DataContext>
 
     <Grid>
         <Grid.RowDefinitions>
@@ -104,6 +99,9 @@
                     </Border>
 
                     <ScrollViewer x:Name="OperationsScrollViewer"
+                                  Focusable="False"
+                                  IsEnabled="{Binding IsConnected}"
+                                  Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
                         <StackPanel IsEnabled="{Binding IsConnected}"
@@ -220,9 +218,8 @@
                                 </Grid>
                             </Border>
 
-                            <!-- Action Area -->
+                            <!-- Target Configuration -->
                             <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
-
                             <StackPanel Margin="0,0,0,24">
                                 <StackPanel Margin="0,0,0,16">
                                     <TextBlock x:Name="TargetCollationLabel" Text="New Collation Name" Margin="0,0,0,4" />
