@@ -12,9 +12,37 @@ namespace CollationModifier.Services
         private readonly Channel<string> _logChannel;
         private readonly Task _processQueueTask;
         private int _flushAttempted;
+        private int _availabilityNotified;
         private bool _disposed;
 
+        public event Action? LogAvailabilityChanged;
+
         public string LogFilePath => _logFilePath;
+
+        public bool HasLogFile => !string.IsNullOrWhiteSpace(_logFilePath) && File.Exists(_logFilePath);
+
+        public bool HasLogDirectory
+        {
+            get
+            {
+                if (string.IsNullOrWhiteSpace(_logFilePath))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    string? directory = Path.GetDirectoryName(_logFilePath);
+                    return !string.IsNullOrEmpty(directory) && Directory.Exists(directory);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public bool HasAvailableLogTarget() => HasLogFile || HasLogDirectory;
 
         internal bool IsDisposed => _disposed;
 
@@ -175,7 +203,21 @@ namespace CollationModifier.Services
                     bufferSize: 4096,
                     useAsync: true);
 
-                return new StreamWriter(fileStream, System.Text.Encoding.UTF8);
+                var writer = new StreamWriter(fileStream, System.Text.Encoding.UTF8);
+
+                if (Interlocked.Exchange(ref _availabilityNotified, 1) == 0)
+                {
+                    try
+                    {
+                        LogAvailabilityChanged?.Invoke();
+                    }
+                    catch
+                    {
+                        // Never allow UI listeners to disrupt background logging
+                    }
+                }
+
+                return writer;
             }
             catch (Exception ex)
             {
