@@ -42,7 +42,7 @@ namespace CollationModifier.Models
         {
             "Required database permissions verified (ALTER, BACKUP DATABASE).",
             "No active user sessions blocking SINGLE_USER mode.",
-            "No blocking schema dependencies detected.",
+            "No collation-dependent schema blockers detected for ALTER DATABASE COLLATE.",
             "Backup path and collation configuration validated."
         };
 
@@ -67,7 +67,7 @@ namespace CollationModifier.Models
 
         public string SummaryMessage => IsValid
             ? $"All pre-flight readiness checks passed for database '{DatabaseName}'."
-            : $"Blocking conditions detected for database '{DatabaseName}'. Resolve the items below before changing collation.";
+            : $"Blocking conditions for ALTER DATABASE COLLATE detected for database '{DatabaseName}'. Resolve the blockers below before changing collation.";
 
         public IReadOnlyList<string> PassedChecks => IsValid ? DefaultPassedChecks : System.Array.Empty<string>();
 
@@ -96,7 +96,8 @@ namespace CollationModifier.Models
 
             if (HasSchemaDependencies)
             {
-                sb.AppendLine($"\n[Schema Dependencies ({SchemaDependencies.Count})]");
+                sb.AppendLine($"\n[Collation-Dependent Schema Blockers for ALTER DATABASE COLLATE ({SchemaDependencies.Count})]");
+                sb.AppendLine("  - Blocker Note: Listed objects depend on the database default collation and block ALTER DATABASE COLLATE.");
                 foreach (var dep in SchemaDependencies)
                 {
                     var schemaObj = string.IsNullOrWhiteSpace(dep.SchemaName) ? dep.ObjectName : $"{dep.SchemaName}.{dep.ObjectName}";
