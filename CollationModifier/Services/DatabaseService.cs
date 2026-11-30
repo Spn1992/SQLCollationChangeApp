@@ -954,10 +954,6 @@ namespace CollationModifier.Services
                         $"Failed to restore database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
                         ex, resetEx);
                 }
-                if (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException($"Restore cancelled for database: {databaseName}", sqlEx, cancellationToken);
-                }
                 throw;
             }
         }
@@ -982,7 +978,14 @@ namespace CollationModifier.Services
             }
             catch (Exception ex)
             {
-                _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
+                if (ex is OperationCanceledException)
+                {
+                    _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
+                }
+                else
+                {
+                    _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
+                }
                 // Attempt to put it back to multi-user if it failed mid-way
                 try
                 {
@@ -994,10 +997,6 @@ namespace CollationModifier.Services
                     throw new AggregateException(
                         $"Failed to alter collation for database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
                         ex, resetEx);
-                }
-                if (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", sqlEx, cancellationToken);
                 }
                 throw;
             }
@@ -1069,7 +1068,11 @@ namespace CollationModifier.Services
             }
         }
 
-        protected internal virtual async Task SetDatabaseUserModeAsync(SqlConnection connection, string databaseName, string mode, CancellationToken cancellationToken = default)
+        protected internal virtual async Task SetDatabaseUserModeAsync(
+            SqlConnection connection,
+            string databaseName,
+            string mode,
+            CancellationToken cancellationToken = default)
         {
             var safeDbName = EscapeIdentifier(databaseName);
             bool isSingleUser = string.Equals(mode, "SINGLE_USER", StringComparison.OrdinalIgnoreCase);
