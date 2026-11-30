@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:viewmodels="clr-namespace:CollationModifier.ViewModels"
         mc:Ignorable="d"
         xml:lang="en"
         Language="en-US"
@@ -88,9 +89,14 @@
                     </Border>
 
                     <ScrollViewer x:Name="OperationsScrollViewer"
+                                  Focusable="False"
+                                  IsEnabled="{Binding IsConnected}"
+                                  Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel IsEnabled="{Binding IsConnected}" AutomationProperties.Name="Database Operations">
+                        <StackPanel IsEnabled="{Binding IsConnected}"
+                                    Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                    AutomationProperties.Name="Database Operations">
                             <Label Content="Database Operations" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level1" FontSize="20" Margin="0,0,0,24" />
 
                             <!-- Database Selector -->
@@ -146,6 +152,8 @@
                             </Grid>
                         </Border>
 
+                            <!-- Target Configuration -->
+                            <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
                             <StackPanel Margin="0,0,0,24">
                                 <StackPanel Margin="0,0,0,16">
                                     <TextBlock x:Name="TargetCollationLabel" Text="New Collation Name" Margin="0,0,0,4" />
@@ -183,29 +191,21 @@
 
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
                                 <Button Content="Process Collation Change" Command="{Binding ProcessCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,12,0"
-                                        AutomationProperties.DescribedBy="{Binding ElementName=lblWarning}"
-                                        AutomationProperties.HelpText="Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections" />
+                                        AutomationProperties.HelpText="{Binding ElementName=lblWarning, Path=Text, FallbackValue='Warning: Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections.'}" />
                                 <Button x:Name="btnCancel" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}"
+                                        MinHeight="36"
                                         Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}"
                                         AutomationProperties.Name="Cancel Operation" />
                             </StackPanel>
 
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
-                            <Button Content="Process Collation Change" Command="{Binding ProcessCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,12,0"
-                                    AutomationProperties.HelpText="{Binding ElementName=lblWarning, Path=Text, FallbackValue='Warning: Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections.'}" />
-                            <Button x:Name="btnCancel" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}"
-                                    MinHeight="36"
-                                    Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                    AutomationProperties.Name="Cancel Operation" />
+                            <TextBlock x:Name="lblWarning"
+                                       Text="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
+                                       AutomationProperties.Name="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
+                                       AutomationProperties.HelpText="Database default collation scope and single user mode warning message."
+                                       AutomationProperties.LiveSetting="Assertive"
+                                       Foreground="#B91C1C" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
                         </StackPanel>
-
-                        <TextBlock x:Name="lblWarning"
-                                   Text="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
-                                   AutomationProperties.Name="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
-                                   AutomationProperties.HelpText="Database default collation scope and single user mode warning message."
-                                   AutomationProperties.LiveSetting="Assertive"
-                                   Foreground="#B91C1C" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
-                    </StackPanel>
+                    </ScrollViewer>
                 </Grid>
             </Border>
         </Grid>

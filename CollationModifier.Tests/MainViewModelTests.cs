@@ -5099,6 +5099,107 @@ namespace CollationModifier.Tests
                     "lblWarning TextBlock must preserve SINGLE_USER warning text.");
             });
 
+            RunSyncTest("MainWindowXaml_OperationsScrollViewer_FocusIsolationVisibilityAndDeduplicatedControls", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                System.Xml.Linq.XNamespace vmNs = "clr-namespace:CollationModifier.ViewModels";
+
+                // 1. Verify xmlns:viewmodels declaration and Window.DataContext element resolution
+                Assert(doc.Root!.GetNamespaceOfPrefix("viewmodels") == vmNs,
+                    "MainWindow.xaml root Window must declare xmlns:viewmodels=\"clr-namespace:CollationModifier.ViewModels\".");
+                var dataContextElem = doc.Root.Elements().FirstOrDefault(e => e.Name.LocalName == "Window.DataContext");
+                Assert(dataContextElem != null, "MainWindow.xaml must declare <Window.DataContext>.");
+                var mainVmElem = dataContextElem!.Elements().FirstOrDefault();
+                Assert(mainVmElem != null && mainVmElem.Name == vmNs + "MainViewModel",
+                    "Window.DataContext must instantiate <viewmodels:MainViewModel /> in clr-namespace:CollationModifier.ViewModels.");
+
+                // 2. Verify OperationsScrollViewer focus isolation, IsEnabled, Visibility, and proper XML closure
+                var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(operationsScrollViewer != null, "MainWindow.xaml must declare OperationsScrollViewer.");
+                Assert(operationsScrollViewer!.Attribute("Focusable")?.Value == "False",
+                    "OperationsScrollViewer must set Focusable=\"False\" so the scroll container cannot capture keyboard focus when disconnected.");
+                Assert(operationsScrollViewer.Attribute("IsEnabled")?.Value == "{Binding IsConnected}",
+                    "OperationsScrollViewer must bind IsEnabled=\"{Binding IsConnected}\".");
+                Assert(operationsScrollViewer.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
+
+                var operationsStackPanel = operationsScrollViewer.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "StackPanel" && e.Attribute("AutomationProperties.Name")?.Value == "Database Operations");
+                Assert(operationsStackPanel != null, "OperationsScrollViewer must wrap the Database Operations StackPanel.");
+                Assert(operationsStackPanel!.Attribute("IsEnabled")?.Value == "{Binding IsConnected}",
+                    "Database Operations StackPanel must bind IsEnabled=\"{Binding IsConnected}\".");
+                Assert(operationsStackPanel.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "Database Operations StackPanel must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
+
+                // 3. Verify deduplicated action buttons
+                var processButtons = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change")
+                    .ToList();
+                Assert(processButtons.Count == 1, $"Expected exactly 1 'Process Collation Change' Button, found {processButtons.Count}.");
+
+                var cancelButtons = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel")
+                    .ToList();
+                Assert(cancelButtons.Count == 1, $"Expected exactly 1 'btnCancel' Button, found {cancelButtons.Count}.");
+                Assert(cancelButtons[0].Attribute("MinHeight")?.Value == "36",
+                    "btnCancel must preserve MinHeight=\"36\".");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_DisposesInitialDataContextBeforeOverwriting_AndReleasesOwnedLogger", () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs should exist at {mainWindowCsPath}");
+
+                string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
+                int ctorStart = csContent.IndexOf("public MainWindow(LoggerService? logger)", StringComparison.Ordinal);
+                Assert(ctorStart >= 0, "MainWindow.xaml.cs must declare public MainWindow(LoggerService? logger).");
+
+                int ctorBodyOpen = csContent.IndexOf('{', ctorStart);
+                int ctorBodyClose = csContent.IndexOf('}', ctorBodyOpen);
+                Assert(ctorBodyOpen >= 0 && ctorBodyClose > ctorBodyOpen, "MainWindow constructor body must be well-formed.");
+                string ctorBody = csContent.Substring(ctorBodyOpen, ctorBodyClose - ctorBodyOpen + 1);
+
+                int initIndex = ctorBody.IndexOf("InitializeComponent();", StringComparison.Ordinal);
+                int disposeInitialIndex = ctorBody.IndexOf("(DataContext as IDisposable)?.Dispose();", StringComparison.Ordinal);
+                int assignNewVmIndex = ctorBody.IndexOf("DataContext = new MainViewModel(logger: logger);", StringComparison.Ordinal);
+                int closedHookIndex = ctorBody.IndexOf("Closed +=", StringComparison.Ordinal);
+
+                Assert(initIndex >= 0, "MainWindow constructor must call InitializeComponent().");
+                Assert(disposeInitialIndex > initIndex,
+                    "MainWindow constructor must dispose initial XAML DataContext after InitializeComponent().");
+                Assert(assignNewVmIndex > disposeInitialIndex,
+                    "MainWindow constructor must dispose initial XAML DataContext before overwriting DataContext with new MainViewModel(logger: logger).");
+                Assert(closedHookIndex > assignNewVmIndex,
+                    "MainWindow constructor must retain Closed handler disposing final DataContext.");
+
+                // Exercise runtime disposal lifecycle matching InitializeComponent() -> overwrite -> Closed
+                var loggerField = typeof(MainViewModel).GetField("_logger", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert(loggerField != null, "MainViewModel should define private _logger field.");
+
+                object? dataContext = new MainViewModel();
+                var ownedLogger = loggerField!.GetValue(dataContext) as LoggerService;
+                Assert(ownedLogger != null && !ownedLogger.IsDisposed,
+                    "Initial XAML-created MainViewModel must own an active LoggerService prior to disposal.");
+
+                (dataContext as IDisposable)?.Dispose();
+                Assert(ownedLogger!.IsDisposed,
+                    "Disposing initial XAML-created DataContext before overwriting must dispose its owned LoggerService.");
+
+                using var sharedAppLogger = new LoggerService();
+                dataContext = new MainViewModel(logger: sharedAppLogger);
+                Assert(!sharedAppLogger.IsDisposed, "Shared App LoggerService must remain active on replacement MainViewModel.");
+
+                (dataContext as IDisposable)?.Dispose();
+                Assert(!sharedAppLogger.IsDisposed,
+                    "Disposing replacement MainViewModel on Window.Closed must not prematurely dispose injected shared LoggerService.");
+            });
+
             RunSyncTest("MainViewModel_PreprocessorGuards_IncludeWindowsForRequeryAndModalDialogs", () =>
             {
                 string vmPath = ResolveCollationModifierFilePath("ViewModels", "MainViewModel.cs");
