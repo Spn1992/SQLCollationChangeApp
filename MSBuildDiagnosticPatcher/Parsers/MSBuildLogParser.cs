@@ -61,7 +61,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return null;
             }
 
-            // Clean ANSI escape sequences
             string cleanLine = AnsiCleaner.Clean(rawLine);
             return ParseCleanedLine(rawLine, cleanLine);
         }
@@ -170,17 +169,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             int ws = codeStart - 1;
-            if (ws <= 0 || !char.IsWhiteSpace(line[ws]))
-            {
-                return false;
-            }
-
-            while (ws > 0 && char.IsWhiteSpace(line[ws]))
-            {
-                ws--;
-            }
-
-            return ws >= 0 && char.IsLetter(line[ws]);
+            return ws > 0 && char.IsWhiteSpace(line[ws]);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)
