@@ -33,13 +33,14 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
         public bool TryRead(out string rawLine, out string cleanLine)
         {
-            if (_hasPeeked)
+            if (_lookahead != null && _lookaheadStart < _lookahead.Count)
             {
-                rawLine = _peekRaw;
-                cleanLine = _peekClean;
-                _hasPeeked = false;
-                _peekRaw = string.Empty;
-                _peekClean = string.Empty;
+                (rawLine, cleanLine) = _lookahead[_lookaheadStart++];
+                if (_lookaheadStart >= _lookahead.Count)
+                {
+                    _lookahead.Clear();
+                    _lookaheadStart = 0;
+                }
                 return true;
             }
 
@@ -48,28 +49,50 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
         public bool TryPeek(out string rawLine, out string cleanLine)
         {
-            if (!_hasPeeked)
+            return TryPeekAt(0, out rawLine, out cleanLine);
+        }
+
+        public bool TryPeekAt(int offset, out string rawLine, out string cleanLine)
+        {
+            if (offset < 0)
             {
-                if (!ReadNextFromUnderlying(out _peekRaw, out _peekClean))
+                throw new ArgumentOutOfRangeException(nameof(offset));
+            }
+
+            _lookahead ??= new List<(string Raw, string Clean)>();
+            while (_lookahead.Count - _lookaheadStart <= offset)
+            {
+                if (!ReadNextFromUnderlying(out string nextRaw, out string nextClean))
                 {
                     rawLine = string.Empty;
                     cleanLine = string.Empty;
                     return false;
                 }
 
-                _hasPeeked = true;
+                _lookahead.Add((nextRaw, nextClean));
             }
 
-            rawLine = _peekRaw;
-            cleanLine = _peekClean;
+            (rawLine, cleanLine) = _lookahead[_lookaheadStart + offset];
             return true;
         }
 
-        public void ConsumePeeked()
+        public void ConsumePeeked(int count = 1)
         {
-            _hasPeeked = false;
-            _peekRaw = string.Empty;
-            _peekClean = string.Empty;
+            if (_lookahead == null || count <= 0)
+            {
+                return;
+            }
+
+            int available = _lookahead.Count - _lookaheadStart;
+            if (count >= available)
+            {
+                _lookahead.Clear();
+                _lookaheadStart = 0;
+            }
+            else
+            {
+                _lookaheadStart += count;
+            }
         }
 
         private bool ReadNextFromUnderlying(out string rawLine, out string cleanLine)

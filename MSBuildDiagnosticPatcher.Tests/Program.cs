@@ -3839,6 +3839,7 @@ Time Elapsed 00:00:01.42
             Assert(!content.Contains("if-no-files-found: ignore"), "Workflow artifact upload must not set if-no-files-found: ignore");
         }
 
+
         static void Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix()
         {
             string workflowPath = FindWorkflowPath();
