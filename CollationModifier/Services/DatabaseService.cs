@@ -1041,7 +1041,7 @@ namespace CollationModifier.Services
                     }
                     catch (Exception resetEx)
                     {
-                        _logger.LogError($"Emergency MULTI_USER reset failed following cancellation on {databaseName}", resetEx);
+                        _logger.LogError($"Emergency MULTI_USER reset failed following collation cancellation on {databaseName}", resetEx);
                     }
                 }
                 throw new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", ex, cancellationToken);
@@ -1057,7 +1057,7 @@ namespace CollationModifier.Services
                     }
                     catch (Exception resetEx)
                     {
-                        _logger.LogError($"Emergency MULTI_USER reset failed following cancellation on {databaseName}", resetEx);
+                        _logger.LogError($"Emergency MULTI_USER reset failed following collation cancellation on {databaseName}", resetEx);
                     }
                 }
                 throw;
@@ -1112,8 +1112,13 @@ namespace CollationModifier.Services
             return connection.OpenAsync(cancellationToken);
         }
 
-        protected virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
+        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
         {
+            if (NonQueryCommandExecutor != null)
+            {
+                return NonQueryCommandExecutor(command, cancellationToken);
+            }
+
             return command.ExecuteNonQueryAsync(cancellationToken);
         }
 

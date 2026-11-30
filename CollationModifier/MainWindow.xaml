@@ -167,16 +167,7 @@
 
                                         <!-- Labels -->
                                         <TextBlock x:Name="DatabaseDefaultCollationLabel" Grid.Row="0" Grid.Column="0" Text="Database Default Collation:" FontWeight="SemiBold" Margin="0,0,16,12" />
-                                        <Grid Grid.Row="1" Grid.ColumnSpan="2">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto" SharedSizeGroup="MetadataLabelCol" />
-                                                <ColumnDefinition Width="*" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="UserCharacterColumnsLabel" Grid.Column="0" Text="User Character Columns:" FontWeight="SemiBold" Margin="0,0,16,12" />
-                                            <TextBlock Grid.Column="1" Text="{Binding SelectedDatabase.UserCharacterColumns, FallbackValue='-'}" Foreground="#475569" Margin="0,0,0,12"
-                                                       AutomationProperties.LabeledBy="{Binding ElementName=UserCharacterColumnsLabel}"
-                                                       AutomationProperties.Name="{Binding SelectedDatabase.UserCharacterColumns, StringFormat='User Character Columns: {0}', FallbackValue='User Character Columns: -', TargetNullValue='User Character Columns: -'}" />
-                                        </Grid>
+                                        <TextBlock x:Name="UserCharacterColumnsLabel" Grid.Row="1" Grid.Column="0" Text="User Character Columns:" FontWeight="SemiBold" Margin="0,0,16,12" />
                                         <TextBlock x:Name="CompatibilityLevelLabel" Grid.Row="2" Grid.Column="0" Text="Compatibility Level:" FontWeight="SemiBold" Margin="0,0,16,12" />
                                         <TextBlock x:Name="OwnerLabel" Grid.Row="3" Grid.Column="0" Text="Owner:" FontWeight="SemiBold" Margin="0,0,16,12" />
                                         <TextBlock x:Name="SizeLabel" Grid.Row="4" Grid.Column="0" Text="Size:" FontWeight="SemiBold" />
@@ -185,6 +176,9 @@
                                         <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding SelectedDatabase.Collation, FallbackValue='-'}" Foreground="#475569" Margin="0,0,0,12"
                                                    AutomationProperties.LabeledBy="{Binding ElementName=DatabaseDefaultCollationLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Collation, StringFormat='Database Default Collation: {0}', FallbackValue='Database Default Collation: -', TargetNullValue='Database Default Collation: -'}" />
+                                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SelectedDatabase.UserCharacterColumns, FallbackValue='-'}" Foreground="#475569" Margin="0,0,0,12"
+                                                   AutomationProperties.LabeledBy="{Binding ElementName=UserCharacterColumnsLabel}"
+                                                   AutomationProperties.Name="{Binding SelectedDatabase.UserCharacterColumns, StringFormat='User Character Columns: {0}', FallbackValue='User Character Columns: -', TargetNullValue='User Character Columns: -'}" />
                                         <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SelectedDatabase.CompatibilityLevel, FallbackValue='-'}" Foreground="#475569" Margin="0,0,0,12"
                                                    AutomationProperties.LabeledBy="{Binding ElementName=CompatibilityLevelLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.CompatibilityLevel, StringFormat='Compatibility Level: {0}', FallbackValue='Compatibility Level: -', TargetNullValue='Compatibility Level: -'}" />
@@ -273,10 +267,7 @@
                                         Margin="0,0,12,0"
                                         AutomationProperties.Name="Process Collation Change"
                                         AutomationProperties.HelpText="{Binding ElementName=lblWarning, Path=Text, FallbackValue='Warning: Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections.'}" />
-                                <Button x:Name="btnCancel"
-                                        Content="Cancel"
-                                        Command="{Binding CancelCommand}"
-                                        Style="{StaticResource SecondaryButton}"
+                                <Button x:Name="btnCancel" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}"
                                         MinHeight="36"
                                         Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}"
                                         AutomationProperties.Name="Cancel Operation" />
