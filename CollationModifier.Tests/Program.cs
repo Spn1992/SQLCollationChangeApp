@@ -717,7 +717,7 @@ namespace CollationModifier.Tests
                 return Task.CompletedTask;
             }
 
-            protected override Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, System.Threading.CancellationToken cancellationToken = default)
+            protected internal override Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, System.Threading.CancellationToken cancellationToken = default)
             {
                 Calls.Add((command.CommandText, command.CommandType, cancellationToken));
                 cancellationToken.ThrowIfCancellationRequested();
