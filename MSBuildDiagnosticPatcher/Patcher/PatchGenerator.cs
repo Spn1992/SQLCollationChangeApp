@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -59,12 +58,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var candidates = new List<PatchCandidate>();
             bool hasExplicitProjectRoot = !string.IsNullOrWhiteSpace(projectRoot);
             string root = hasExplicitProjectRoot ? Path.GetFullPath(projectRoot!) : Directory.GetCurrentDirectory();
-            var pathComparer = OperatingSystem.IsWindows()
-                ? StringComparer.OrdinalIgnoreCase
-                : StringComparer.Ordinal;
 
-            // Parse and group CS0535 diagnostics by (targetFilePath, ClassName)
-            var parsedEntries = new List<(string TargetFilePath, string ClassName, string InterfaceName, string MemberName, string ExpectedParamTypes, DiagnosticSeverity Severity)>();
+            var parsedEntries = new List<(
+                string TargetFilePath,
+                string FileKey,
+                string? ProjectPath,
+                string ClassName,
+                string InterfaceName,
+                string MemberName,
+                string ExpectedParamTypes,
+                DiagnosticSeverity Severity)>();
 
             foreach (var diag in diagnostics)
             {
@@ -79,9 +82,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                string targetFilePath = ResolveAbsoluteFilePath(diag.FilePath, root);
+                string targetFilePath = ResolveAbsoluteFilePath(diag.FilePath, root, diag.ProjectPath);
+                if (string.IsNullOrWhiteSpace(targetFilePath))
+                {
+                    continue;
+                }
+
+                string fileKey = OperatingSystem.IsWindows()
+                    ? targetFilePath.ToUpperInvariant()
+                    : targetFilePath;
+
                 parsedEntries.Add((
                     targetFilePath,
+                    fileKey,
+                    diag.ProjectPath,
                     parsed.Value.ClassName,
                     parsed.Value.InterfaceName,
                     parsed.Value.MemberName,
@@ -90,7 +104,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var groupedByFileAndType = parsedEntries
-                .GroupBy(e => (FileKey: e.TargetFilePath.ToUpperInvariant(), e.ClassName))
+                .GroupBy(e => (e.FileKey, e.ClassName))
                 .ToList();
 
             var typeCountPerFile = groupedByFileAndType
@@ -130,15 +144,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
 
-                    if (!distinctInterfaces.Contains(entry.InterfaceName, StringComparer.Ordinal))
-                    {
-                        distinctInterfaces.Add(entry.InterfaceName);
-                    }
-
                     string interfaceSearchRoot = hasExplicitProjectRoot
                         ? root
                         : FindRepoRoot(targetFilePath)
-                            ?? ResolveProjectDirectory(diag.ProjectPath, root)
+                            ?? ResolveProjectDirectory(entry.ProjectPath, root)
                             ?? root;
 
                     var member = _resolver.ResolveInterfaceMember(
@@ -148,8 +157,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         targetFilePath,
                         interfaceSearchRoot);
 
-                    if (member != null)
+                    if (member != null && IsValidMemberInfo(member))
                     {
+                        if (!distinctInterfaces.Contains(entry.InterfaceName, StringComparer.Ordinal))
+                        {
+                            distinctInterfaces.Add(entry.InterfaceName);
+                        }
+
                         memberInfos.Add(member);
                         resolvedMemberKeys.Add(memberKey);
                         if (entry.Severity == DiagnosticSeverity.Error)
@@ -164,15 +178,30 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                var stubsBuilder = new StringBuilder();
-                var overloadCache = new Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>(StringComparer.Ordinal);
+                bool omitVirtual = ShouldOmitVirtualModifier(contentWithoutBom, targetClassName);
+                string modifierPrefix = omitVirtual ? "public" : "public virtual";
+
+                var memberEntries = new List<PatchMemberEntry>(memberInfos.Count);
                 foreach (var member in memberInfos)
                 {
-                    string stub = GenerateMemberStub(member, originalContent, targetClassName);
-                    stubsBuilder.AppendLine(stub);
+                    string rawStub = GenerateMemberStub(member, contentWithoutBom, targetClassName).Trim('\r', '\n');
+                    string normalizedStub = NormalizeNewlines(rawStub, newline);
+                    string signature = BuildMemberSignature(member, modifierPrefix);
+
+                    memberEntries.Add(new PatchMemberEntry
+                    {
+                        MemberName = member.MemberName,
+                        ReturnType = member.ReturnType,
+                        ParameterList = member.ParameterList,
+                        ParameterTypes = ExtractNormalizedParameterTypes(member.ParameterList),
+                        IsProperty = member.IsProperty,
+                        MemberSignature = signature,
+                        GeneratedCode = normalizedStub
+                    });
                 }
 
-                string stubsCode = stubsBuilder.ToString().TrimEnd();
+                string stubsCode = string.Join(newline + newline, memberEntries.Select(m => m.GeneratedCode));
+                string diffSourceContent = hasUtf8Bom ? "\uFEFF" + contentWithoutBom : contentWithoutBom;
                 string interfaceSummary = string.Join(", ", distinctInterfaces);
 
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
@@ -185,6 +214,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     targetClassName,
                     interfaceSummary,
                     root,
+                    memberEntries,
                     patchFileName);
 
                 if (patchCandidate != null)
@@ -260,22 +290,102 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString().Trim('.', '_');
         }
 
-        public string GenerateMemberStub(InterfaceMemberInfo member, string classSource, string? targetClassName = null)
+        public static bool IsValidMemberInfo(InterfaceMemberInfo? member)
         {
-            return GenerateMemberStub(member, classSource, overloadCache: null);
+            if (member == null)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(member.InterfaceName) &&
+                !CSharpLexer.IsValidTypeName(member.InterfaceName, allowVoid: false))
+            {
+                return false;
+            }
+
+            if (!CSharpLexer.IsValidTypeName(member.ReturnType, allowVoid: !member.IsProperty))
+            {
+                return false;
+            }
+
+            if (!CSharpLexer.IsValidMemberName(member.MemberName, allowGenericTypeParameters: !member.IsProperty))
+            {
+                return false;
+            }
+
+            if (member.IsProperty)
+            {
+                return string.IsNullOrWhiteSpace(member.ParameterList) &&
+                       (member.HasGetter || member.HasSetter);
+            }
+
+            return CSharpLexer.IsValidParameterDeclarationList(member.ParameterList);
         }
 
-        private string GenerateMemberStub(
-            InterfaceMemberInfo member,
-            string classSource,
-            Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>? overloadCache)
+        private static void ValidateMemberInfoOrThrow(InterfaceMemberInfo member)
         {
+            if (member == null)
+            {
+                throw new ArgumentNullException(nameof(member));
+            }
+
+            if (!string.IsNullOrWhiteSpace(member.InterfaceName) &&
+                !CSharpLexer.IsValidTypeName(member.InterfaceName, allowVoid: false))
+            {
+                throw new ArgumentException($"Invalid C# interface name '{member.InterfaceName}'.", nameof(member));
+            }
+
+            if (!CSharpLexer.IsValidTypeName(member.ReturnType, allowVoid: !member.IsProperty))
+            {
+                throw new ArgumentException($"Invalid C# return type '{member.ReturnType}'.", nameof(member));
+            }
+
+            if (!CSharpLexer.IsValidMemberName(member.MemberName, allowGenericTypeParameters: !member.IsProperty))
+            {
+                throw new ArgumentException($"Invalid C# member name '{member.MemberName}'.", nameof(member));
+            }
+
+            if (member.IsProperty)
+            {
+                if (!string.IsNullOrWhiteSpace(member.ParameterList))
+                {
+                    throw new ArgumentException("Property member cannot specify a parameter list.", nameof(member));
+                }
+
+                if (!member.HasGetter && !member.HasSetter)
+                {
+                    throw new ArgumentException("Property member must declare at least one accessor.", nameof(member));
+                }
+            }
+            else if (!CSharpLexer.IsValidParameterDeclarationList(member.ParameterList))
+            {
+                throw new ArgumentException($"Invalid C# parameter declaration list '{member.ParameterList}'.", nameof(member));
+            }
+        }
+
+        private static bool ShouldOmitVirtualModifier(string classSource, string? targetClassName)
+        {
+            if (!string.IsNullOrEmpty(classSource) &&
+                CSharpLexer.TryFindTypeScope(classSource, targetClassName, out var scope))
+            {
+                return scope.IsSealed || scope.IsStruct;
+            }
+
+            return false;
+        }
+
+        public string GenerateMemberStub(InterfaceMemberInfo member, string classSource, string? targetClassName = null)
+        {
+            // Defense-in-depth sink guard: validate all member tokens before string interpolation
+            ValidateMemberInfoOrThrow(member);
+
             var sb = new StringBuilder();
 
             bool omitVirtual = false;
-            string searchScopeSource = CSharpLexer.StripComments(classSource);
+            string searchScopeSource = CSharpLexer.StripComments(classSource ?? string.Empty);
 
-            if (CSharpLexer.TryFindTypeScope(classSource, targetClassName, out var scope))
+            if (!string.IsNullOrEmpty(classSource) &&
+                CSharpLexer.TryFindTypeScope(classSource, targetClassName, out var scope))
             {
                 omitVirtual = scope.IsSealed || scope.IsStruct;
                 if (!string.IsNullOrWhiteSpace(targetClassName) && scope.CloseBraceIndex > scope.OpenBraceIndex)
@@ -330,20 +440,33 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
+        private static string BuildMemberSignature(InterfaceMemberInfo member, string modifierPrefix = "public virtual")
+        {
+            if (member.IsProperty)
+            {
+                return $"{modifierPrefix} {member.ReturnType} {member.MemberName}";
+            }
+            return $"{modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})";
+        }
+
         private static string? FindDelegationCall(InterfaceMemberInfo member, string strippedClassSource)
         {
+            if (string.IsNullOrWhiteSpace(strippedClassSource) ||
+                !CSharpLexer.IsValidMemberName(member.MemberName, allowGenericTypeParameters: true))
+            {
+                return null;
+            }
+
             var pattern = new Regex(
                 $@"\b(?:public|protected|internal|private)?\s*(?:async\s+)?(?:virtual\s+)?[\w\<\>\?,\.\s\[\]\(\)]+\s+{Regex.Escape(member.MemberName)}\s*\((?<params>[^;{{}}]*?)\)\s*(?:\{{|=>)");
 
             var matches = pattern.Matches(strippedClassSource);
             var myParamNames = ExtractParameterNames(member.ParameterList);
 
-            if (overloads.Count == 0)
+            foreach (Match match in matches)
             {
-                return null;
-            }
-
-            var myParamNames = ExtractParameterNames(member.ParameterList);
+                string existingParamList = match.Groups["params"].Value.Trim();
+                var existingParams = ParseParameters(existingParamList);
 
                 if (existingParams.Count > myParamNames.Count)
                 {
@@ -353,12 +476,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     for (int i = 0; i < existingParams.Count; i++)
                     {
                         var (pType, pName, hasDefault, defaultValue) = existingParams[i];
+                        if (!CSharpLexer.IsValidIdentifier(pName))
+                        {
+                            canDelegate = false;
+                            break;
+                        }
 
                         var matchMyParam = myParamNames.FirstOrDefault(p =>
-                            p.Equals(pName, StringComparison.OrdinalIgnoreCase) ||
-                            (p.EndsWith("token", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("token", StringComparison.OrdinalIgnoreCase)) ||
-                            (p.EndsWith("directory", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("directory", StringComparison.OrdinalIgnoreCase)) ||
-                            (p.EndsWith("database", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("database", StringComparison.OrdinalIgnoreCase)));
+                            CSharpLexer.IsValidIdentifier(p) &&
+                            (p.Equals(pName, StringComparison.OrdinalIgnoreCase) ||
+                             (p.EndsWith("token", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("token", StringComparison.OrdinalIgnoreCase)) ||
+                             (p.EndsWith("directory", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("directory", StringComparison.OrdinalIgnoreCase)) ||
+                             (p.EndsWith("database", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("database", StringComparison.OrdinalIgnoreCase))));
 
                         if (matchMyParam != null)
                         {
@@ -366,7 +495,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         else if (hasDefault)
                         {
-                            callArgs.Add(!string.IsNullOrWhiteSpace(defaultValue) ? defaultValue : "default");
+                            if (string.IsNullOrWhiteSpace(defaultValue))
+                            {
+                                callArgs.Add("default");
+                            }
+                            else if (CSharpLexer.IsValidDefaultLiteral(defaultValue))
+                            {
+                                callArgs.Add(defaultValue);
+                            }
+                            else
+                            {
+                                canDelegate = false;
+                                break;
+                            }
                         }
                         else if (pType.EndsWith("?", StringComparison.Ordinal))
                         {
@@ -389,52 +530,59 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return null;
         }
 
-        private static List<string> ExtractParameterNames(string paramList)
+        private static List<string> ExtractParameterNames(string? paramList)
         {
-            var result = new List<string>();
-            if (string.IsNullOrWhiteSpace(paramList)) return result;
-
-            var parts = CSharpLexer.SplitTopLevelCommas(paramList);
-            foreach (var part in parts)
+            var parsed = ParseParameters(paramList);
+            var names = new List<string>(parsed.Count);
+            foreach (var p in parsed)
             {
-                string clean = StripTopLevelDefaultValue(part, out _, out _);
-                string typePart = InterfaceDefinitionResolver.ExtractParameterType(clean);
-                if (!string.IsNullOrEmpty(typePart) && clean.Length > typePart.Length)
-                {
-                    int idx = clean.LastIndexOf(' ');
-                    if (idx >= 0 && idx + 1 < clean.Length)
-                    {
-                        result.Add(clean.Substring(idx + 1).Trim());
-                        continue;
-                    }
-                }
-
-                var tokens = clean.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                if (tokens.Length >= 2)
-                {
-                    result.Add(tokens[tokens.Length - 1]);
-                }
+                names.Add(p.Name);
             }
-            return result;
+            return names;
         }
 
-        private static List<(string Type, string Name, bool HasDefault, string DefaultValue)> ParseParameters(string paramList)
+        private static List<(string Type, string Name, bool HasDefault, string DefaultValue)> ParseParameters(string? paramList)
         {
             var result = new List<(string, string, bool, string)>();
-            if (string.IsNullOrWhiteSpace(paramList)) return result;
+            if (string.IsNullOrWhiteSpace(paramList))
+            {
+                return result;
+            }
 
             var parts = CSharpLexer.SplitTopLevelCommas(paramList);
             foreach (var part in parts)
             {
-                string clean = StripTopLevelDefaultValue(part, out bool hasDefault, out string defVal);
-                string extractedType = InterfaceDefinitionResolver.ExtractParameterType(clean);
-                if (!string.IsNullOrEmpty(extractedType) && clean.Length > extractedType.Length)
+                if (string.IsNullOrWhiteSpace(part))
                 {
-                    int lastSpace = clean.LastIndexOf(' ');
-                    if (lastSpace > 0 && lastSpace + 1 < clean.Length)
+                    continue;
+                }
+
+                string clean = StripTopLevelDefaultValue(part, out bool hasDefault, out string defVal);
+                if (string.IsNullOrWhiteSpace(clean))
+                {
+                    continue;
+                }
+
+                int idEnd = clean.Length;
+                int idStart = idEnd;
+                while (idStart > 0 && (char.IsLetterOrDigit(clean[idStart - 1]) || clean[idStart - 1] == '_'))
+                {
+                    idStart--;
+                }
+
+                if (idStart < idEnd && idStart > 0 && clean[idStart - 1] == '@')
+                {
+                    idStart--;
+                }
+
+                if (idStart > 0 && idStart < idEnd)
+                {
+                    string rawType = clean.Substring(0, idStart).Trim();
+                    string name = clean.Substring(idStart).Trim();
+                    if (!string.IsNullOrEmpty(rawType) && !string.IsNullOrEmpty(name))
                     {
-                        string name = clean.Substring(lastSpace + 1).Trim();
-                        result.Add((extractedType, name, hasDefault, defVal));
+                        string normalizedType = Regex.Replace(rawType, @"\s+", " ");
+                        result.Add((normalizedType, name, hasDefault, defVal));
                         continue;
                     }
                 }
@@ -447,6 +595,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     result.Add((type, name, hasDefault, defVal));
                 }
             }
+
             return result;
         }
 
@@ -487,9 +636,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string className,
             string interfaceName,
             string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            int insertPos = FindClassInsertionPoint(originalContent, className);
+            string effectiveOriginal = originalContent;
+            if (!effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+            }
+
+            int insertPos = FindClassInsertionPoint(effectiveOriginal, className);
             if (insertPos < 0)
             {
                 return null;
@@ -499,7 +655,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string normalizedStubs = NormalizeNewlines(stubsCode.Trim('\r', '\n'), newline);
             string newContent = SpliceCodeAtInsertionPoint(effectiveOriginal, insertPos, normalizedStubs, newline);
 
-            // Format relative path for diff headers (prefer git root if found)
             string baseDir = FindRepoRoot(targetFilePath) ?? projectRoot;
             string relPath = GetRelativePath(baseDir, targetFilePath).Replace('\\', '/');
 
@@ -569,33 +724,75 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             if (string.IsNullOrWhiteSpace(className))
             {
-                return masked.LastIndexOf('}');
+                int fallbackBrace = masked.LastIndexOf('}');
+                if (fallbackBrace < 0)
+                {
+                    return source.LastIndexOf('}');
+                }
+                return ResolveClosingBraceInsertionIndex(source, -1, fallbackBrace);
             }
 
             if (CSharpLexer.TryFindTypeScopeFromMasked(masked, className, out var scope))
             {
-                int openBrace = scope.OpenBraceIndex;
-                int closeBrace = scope.CloseBraceIndex;
+                return ResolveClosingBraceInsertionIndex(source, scope.OpenBraceIndex, scope.CloseBraceIndex);
+            }
 
-                int lineStart = source.LastIndexOf('\n', closeBrace);
-                if (lineStart > openBrace && IsWhitespaceOnly(source, lineStart + 1, closeBrace))
+            int lastBrace = masked.LastIndexOf('}');
+            return lastBrace >= 0
+                ? ResolveClosingBraceInsertionIndex(source, -1, lastBrace)
+                : source.LastIndexOf('}');
+        }
+
+        internal static int FindMatchingClosingBrace(string maskedSource, int openBrace)
+        {
+            int depth = 1;
+            for (int i = openBrace + 1; i < maskedSource.Length; i++)
+            {
+                if (maskedSource[i] == '{')
                 {
-                    return lineStart;
+                    depth++;
                 }
-
-                return closeBrace;
+                else if (maskedSource[i] == '}')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        return i;
+                    }
+                }
             }
             return -1;
         }
 
-            return -1;
+        private static int ResolveClosingBraceInsertionIndex(string source, int openBrace, int closingBrace)
+        {
+            int lineBreakPos = -1;
+            for (int i = closingBrace - 1; i >= 0; i--)
+            {
+                if (source[i] == '\n' || source[i] == '\r')
+                {
+                    lineBreakPos = i;
+                    break;
+                }
+            }
+
+            if (lineBreakPos >= 0)
+            {
+                int lineStart = lineBreakPos + 1;
+                if (lineStart > openBrace && IsHorizontalWhitespaceOnly(source, lineStart, closingBrace))
+                {
+                    return lineStart;
+                }
+            }
+
+            return closingBrace;
         }
 
-        private static bool IsWhitespaceOnly(string text, int start, int endExclusive)
+        private static bool IsHorizontalWhitespaceOnly(string text, int start, int endExclusive)
         {
             for (int i = start; i < endExclusive; i++)
             {
-                if (!char.IsWhiteSpace(text[i]))
+                if (text[i] != ' ' && text[i] != '\t')
                 {
                     return false;
                 }
@@ -613,8 +810,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var newLines = SplitLinesWithTerminators(newText);
 
             int startCommon = 0;
-            while (startCommon < oldLines.Length && startCommon < newLines.Length &&
-                   oldLines[startCommon] == newLines[startCommon])
+            while (startCommon < oldLines.Count && startCommon < newLines.Count &&
+                   oldLines[startCommon].Equals(newLines[startCommon]))
+            {
+                startCommon++;
+            }
+
+            var sb = new StringBuilder();
+            sb.Append("--- ").Append(oldHeader).Append('\n');
+            sb.Append("+++ ").Append(newHeader).Append('\n');
+
+            if (startCommon == oldLines.Count && startCommon == newLines.Count)
             {
                 return sb.ToString();
             }
@@ -624,12 +830,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
             while (endCommonOld >= startCommon && endCommonNew >= startCommon &&
                    oldLines[endCommonOld].Equals(newLines[endCommonNew]))
             {
-                commonPrefixChars--;
+                endCommonOld--;
+                endCommonNew--;
             }
 
             int contextBefore = Math.Max(0, startCommon - 3);
-            int contextAfterOld = Math.Min(oldLines.Length, endCommonOld + 4);
-            int contextAfterNew = Math.Min(newLines.Length, endCommonNew + 4);
+            int contextAfterOld = Math.Min(oldLines.Count, endCommonOld + 4);
+            int contextAfterNew = Math.Min(newLines.Count, endCommonNew + 4);
 
             int hunkOldCount = contextAfterOld - contextBefore;
             int hunkNewCount = contextAfterNew - contextBefore;
@@ -643,17 +850,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 AppendDiffLine(sb, ' ', oldLines[i]);
             }
 
-            if (oldRemHasMore)
+            for (int i = startCommon; i <= endCommonOld; i++)
             {
                 AppendDiffLine(sb, '-', oldLines[i]);
             }
 
-            if (newRemHasMore)
+            for (int i = startCommon; i <= endCommonNew; i++)
             {
                 AppendDiffLine(sb, '+', newLines[i]);
             }
 
-            // Context lines after
             for (int i = endCommonOld + 1; i < contextAfterOld; i++)
             {
                 AppendDiffLine(sb, ' ', oldLines[i]);
@@ -733,35 +939,30 @@ namespace MSBuildDiagnosticPatcher.Patcher
         {
             byte[] bytes = File.ReadAllBytes(filePath);
 
-            // UTF-8 BOM: EF BB BF
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             {
                 var utf8Bom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
                 return (utf8Bom.GetString(bytes, 3, bytes.Length - 3), utf8Bom, true);
             }
 
-            // UTF-32 LE BOM: FF FE 00 00
             if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
             {
                 var utf32Le = new UTF32Encoding(bigEndian: false, byteOrderMark: true);
                 return (utf32Le.GetString(bytes, 4, bytes.Length - 4), utf32Le, false);
             }
 
-            // UTF-32 BE BOM: 00 00 FE FF
             if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
             {
                 var utf32Be = new UTF32Encoding(bigEndian: true, byteOrderMark: true);
                 return (utf32Be.GetString(bytes, 4, bytes.Length - 4), utf32Be, false);
             }
 
-            // UTF-16 LE BOM: FF FE
             if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
             {
                 var utf16Le = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
                 return (utf16Le.GetString(bytes, 2, bytes.Length - 2), utf16Le, false);
             }
 
-            // UTF-16 BE BOM: FE FF
             if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
             {
                 var utf16Be = new UnicodeEncoding(bigEndian: true, byteOrderMark: true);
@@ -798,12 +999,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
         }
 
-            for (int i = startCommon; i <= endCommonOld; i++)
+        internal static string DetectNewline(string text)
+        {
+            if (string.IsNullOrEmpty(text))
             {
                 return "\n";
             }
 
-            for (int i = startCommon; i <= endCommonNew; i++)
+            int crlfCount = 0;
+            int lfOnlyCount = 0;
+            for (int i = 0; i < text.Length; i++)
             {
                 if (text[i] == '\r')
                 {
@@ -819,8 +1024,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            int afterLinesCount = Math.Min(oldLines.Length - (endCommonOld + 1), 3);
-            for (int i = 0; i < afterLinesCount; i++)
+            return crlfCount > 0 && crlfCount >= lfOnlyCount ? "\r\n" : "\n";
+        }
+
+        internal static string NormalizeNewlines(string text, string newline)
+        {
+            if (string.IsNullOrEmpty(text))
             {
                 return string.Empty;
             }
@@ -848,11 +1057,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Replaces characters inside C# comments, character literals, and string literals
-        /// (including verbatim, raw, and interpolated strings) with spaces while preserving
-        /// exact string length and line terminators (\r and \n).
-        /// </summary>
         internal static string MaskCommentsAndStrings(string source)
         {
             if (string.IsNullOrEmpty(source))
@@ -860,290 +1064,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return source;
             }
 
-            char[] chars = source.ToCharArray();
-            int n = source.Length;
-            var interpolationStack = new Stack<(bool IsVerbatim, int BraceDepth)>();
-
-            int i = 0;
-            while (i < n)
+            var scanned = CSharpLexer.Scan(source);
+            char[] chars = scanned.CommentsAndLiteralsMasked.ToCharArray();
+            for (int i = 0; i < scanned.LiteralMask.Length; i++)
             {
-                // If we are inside an interpolated string literal (and not currently inside an { expression } hole)
-                if (interpolationStack.Count > 0 && interpolationStack.Peek().BraceDepth == 0)
-                {
-                    bool isVerbatim = interpolationStack.Peek().IsVerbatim;
-                    char ch = source[i];
-
-                    if (!isVerbatim && ch == '\\' && i + 1 < n)
-                    {
-                        MaskChar(chars, i);
-                        MaskChar(chars, i + 1);
-                        i += 2;
-                        continue;
-                    }
-
-                    if (isVerbatim && ch == '"' && i + 1 < n && source[i + 1] == '"')
-                    {
-                        chars[i] = ' ';
-                        chars[i + 1] = ' ';
-                        i += 2;
-                        continue;
-                    }
-
-                    if ((ch == '{' && i + 1 < n && source[i + 1] == '{') ||
-                        (ch == '}' && i + 1 < n && source[i + 1] == '}'))
-                    {
-                        chars[i] = ' ';
-                        chars[i + 1] = ' ';
-                        i += 2;
-                        continue;
-                    }
-
-                    if (ch == '{')
-                    {
-                        chars[i] = ' ';
-                        var top = interpolationStack.Pop();
-                        interpolationStack.Push((top.IsVerbatim, 1));
-                        i++;
-                        continue;
-                    }
-
-                    if (ch == '"' || (!isVerbatim && (ch == '\r' || ch == '\n')))
-                    {
-                        MaskChar(chars, i);
-                        interpolationStack.Pop();
-                        i++;
-                        continue;
-                    }
-
-                    MaskChar(chars, i);
-                    i++;
-                    continue;
-                }
-
-                // Normal code mode (or inside an interpolation hole { ... })
-                char c = source[i];
-
-                // Track braces for active interpolation hole
-                if (interpolationStack.Count > 0 && interpolationStack.Peek().BraceDepth > 0)
-                {
-                    if (c == '{')
-                    {
-                        chars[i] = ' ';
-                        var top = interpolationStack.Pop();
-                        interpolationStack.Push((top.IsVerbatim, top.BraceDepth + 1));
-                        i++;
-                        continue;
-                    }
-                    if (c == '}')
-                    {
-                        chars[i] = ' ';
-                        var top = interpolationStack.Pop();
-                        interpolationStack.Push((top.IsVerbatim, top.BraceDepth - 1));
-                        i++;
-                        continue;
-                    }
-                }
-
-                // Single-line comment //
-                if (c == '/' && i + 1 < n && source[i + 1] == '/')
+                if (scanned.LiteralMask[i] && chars[i] != '\r' && chars[i] != '\n')
                 {
                     chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    i += 2;
-                    while (i < n && source[i] != '\r' && source[i] != '\n')
-                    {
-                        chars[i] = ' ';
-                        i++;
-                    }
-                    continue;
                 }
-
-                // Multi-line block comment /* ... */
-                if (c == '/' && i + 1 < n && source[i + 1] == '*')
-                {
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    i += 2;
-                    while (i < n)
-                    {
-                        if (source[i] == '*' && i + 1 < n && source[i + 1] == '/')
-                        {
-                            chars[i] = ' ';
-                            chars[i + 1] = ' ';
-                            i += 2;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Character literal '...'
-                if (c == '\'')
-                {
-                    chars[i] = ' ';
-                    i++;
-                    while (i < n && source[i] != '\r' && source[i] != '\n')
-                    {
-                        if (source[i] == '\\' && i + 1 < n)
-                        {
-                            MaskChar(chars, i);
-                            MaskChar(chars, i + 1);
-                            i += 2;
-                            continue;
-                        }
-                        if (source[i] == '\'')
-                        {
-                            chars[i] = ' ';
-                            i++;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Interpolated verbatim string $@"..." or @$"..."
-                if ((c == '$' && i + 2 < n && source[i + 1] == '@' && source[i + 2] == '"') ||
-                    (c == '@' && i + 2 < n && source[i + 1] == '$' && source[i + 2] == '"'))
-                {
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    chars[i + 2] = ' ';
-                    interpolationStack.Push((IsVerbatim: true, BraceDepth: 0));
-                    i += 3;
-                    continue;
-                }
-
-                // Interpolated regular or raw string $"..." or $"""..."""
-                if (c == '$' && i + 1 < n && source[i + 1] == '"')
-                {
-                    if (i + 3 < n && source[i + 2] == '"' && source[i + 3] == '"')
-                    {
-                        chars[i] = ' ';
-                        i = ConsumeRawStringLiteral(source, chars, i + 1);
-                        continue;
-                    }
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    interpolationStack.Push((IsVerbatim: false, BraceDepth: 0));
-                    i += 2;
-                    continue;
-                }
-
-                // Verbatim string @"..."
-                if (c == '@' && i + 1 < n && source[i + 1] == '"')
-                {
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    i += 2;
-                    while (i < n)
-                    {
-                        if (source[i] == '"' && i + 1 < n && source[i + 1] == '"')
-                        {
-                            chars[i] = ' ';
-                            chars[i + 1] = ' ';
-                            i += 2;
-                            continue;
-                        }
-                        if (source[i] == '"')
-                        {
-                            chars[i] = ' ';
-                            i++;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Raw string """...""" or regular string "..."
-                if (c == '"')
-                {
-                    if (i + 2 < n && source[i + 1] == '"' && source[i + 2] == '"')
-                    {
-                        i = ConsumeRawStringLiteral(source, chars, i);
-                        continue;
-                    }
-
-                    chars[i] = ' ';
-                    i++;
-                    while (i < n && source[i] != '\r' && source[i] != '\n')
-                    {
-                        if (source[i] == '\\' && i + 1 < n)
-                        {
-                            MaskChar(chars, i);
-                            MaskChar(chars, i + 1);
-                            i += 2;
-                            continue;
-                        }
-                        if (source[i] == '"')
-                        {
-                            chars[i] = ' ';
-                            i++;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                i++;
             }
-
             return new string(chars);
-        }
-
-        private static int ConsumeRawStringLiteral(string source, char[] chars, int quoteStart)
-        {
-            int n = source.Length;
-            int qCount = 0;
-            int i = quoteStart;
-            while (i < n && source[i] == '"')
-            {
-                chars[i] = ' ';
-                qCount++;
-                i++;
-            }
-
-            while (i < n)
-            {
-                if (source[i] == '"')
-                {
-                    int run = 0;
-                    while (i + run < n && source[i + run] == '"')
-                    {
-                        run++;
-                    }
-                    for (int k = 0; k < run; k++)
-                    {
-                        chars[i + k] = ' ';
-                    }
-                    i += run;
-                    if (run >= qCount)
-                    {
-                        break;
-                    }
-                    continue;
-                }
-
-                MaskChar(chars, i);
-                i++;
-            }
-
-            return i;
-        }
-
-        private static void MaskChar(char[] chars, int index)
-        {
-            if (chars[index] != '\r' && chars[index] != '\n')
-            {
-                chars[index] = ' ';
-            }
         }
 
         internal static List<PatchMemberEntry> ParseMemberEntriesFromCode(string generatedCode, string? fallbackSignature)
@@ -1297,13 +1227,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return null;
             }
 
-            // Exclude type declarations and events
             if (Regex.IsMatch(clean, @"\b(?:class|struct|interface|record|enum|event|delegate|namespace)\b"))
             {
                 return null;
             }
 
-            // Strip trailing generic constraints: "where T : ..."
             clean = StripTrailingGenericConstraints(clean).Trim();
 
             if (clean.EndsWith(")"))
@@ -1315,7 +1243,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string beforeParen = clean.Substring(0, openParen).Trim();
-                // Field/delegate assignment check: '=' before '(' means field initializer, not method
                 if (beforeParen.Contains('='))
                 {
                     return null;
@@ -1323,7 +1250,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 string rawParams = clean.Substring(openParen + 1, clean.Length - openParen - 2).Trim();
 
-                // Check for generic type parameter list on method name, e.g., Foo<T1, T2>
                 string genericAritySuffix = string.Empty;
                 if (beforeParen.EndsWith(">"))
                 {
@@ -1343,7 +1269,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     return null;
                 }
 
-                // Strip explicit interface prefix if present (e.g., IDatabaseService.BackupDatabaseAsync)
                 string simpleMemberName = ExtractUnqualifiedMemberName(rawMemberName) + genericAritySuffix;
                 var normalizedParamTypes = ExtractNormalizedParameterTypes(rawParams);
 
@@ -1351,10 +1276,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
             else
             {
-                // Property header (no parentheses, no '=' field assignment)
                 if (clean.Contains('=') || clean.Contains('['))
                 {
-                    // Allow array return types like byte[] Prop, reject indexers this[...]
                     if (Regex.IsMatch(clean, @"\bthis\s*\["))
                     {
                         return null;
@@ -1384,12 +1307,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return (string.Empty, string.Empty);
             }
 
-            // Read trailing qualified identifier (e.g. "Greet" or "IDatabaseService.Greet")
             int end = trimmed.Length;
             int pos = end - 1;
-            while (pos >= 0 && (char.IsLetterOrDigit(trimmed[pos]) || trimmed[pos] == '_' || trimmed[pos] == '.' || trimmed[pos] == '<' || trimmed[pos] == '>' || trimmed[pos] == ',' || trimmed[pos] == ' '))
+            while (pos >= 0 && (char.IsLetterOrDigit(trimmed[pos]) || trimmed[pos] == '_' || trimmed[pos] == '@' || trimmed[pos] == '.' || trimmed[pos] == '<' || trimmed[pos] == '>' || trimmed[pos] == ',' || trimmed[pos] == ' '))
             {
-                // Only continue across '.' if part of explicit interface name; stop at whitespace before identifier
                 if (trimmed[pos] == ' ' || trimmed[pos] == '>' || trimmed[pos] == '<' || trimmed[pos] == ',')
                 {
                     break;
@@ -1397,13 +1318,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 pos--;
             }
 
-            // If explicit interface name had generic args (e.g. IRepo<int>.Get), step over IRepo<int>.
             while (pos >= 0 && trimmed[pos] == '>' && pos + 1 < trimmed.Length && trimmed[pos + 1] == '.')
             {
                 int openAngle = FindMatchingOpenAngle(trimmed, pos);
                 if (openAngle <= 0) break;
                 pos = openAngle - 1;
-                while (pos >= 0 && (char.IsLetterOrDigit(trimmed[pos]) || trimmed[pos] == '_' || trimmed[pos] == '.'))
+                while (pos >= 0 && (char.IsLetterOrDigit(trimmed[pos]) || trimmed[pos] == '_' || trimmed[pos] == '@' || trimmed[pos] == '.'))
                 {
                     pos--;
                 }
@@ -1418,7 +1338,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string memberName = trimmed.Substring(nameStart).Trim();
             string prefix = trimmed.Substring(0, nameStart).Trim();
 
-            // Strip leading modifiers from prefix to verify a real return type exists (excludes constructors)
             string returnType = StripLeadingModifiers(prefix);
             if (string.IsNullOrWhiteSpace(returnType))
             {
@@ -1431,7 +1350,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private static string ExtractUnqualifiedMemberName(string rawName)
         {
             int lastDot = rawName.LastIndexOf('.');
-            return lastDot >= 0 ? rawName.Substring(lastDot + 1).Trim() : rawName.Trim();
+            string name = lastDot >= 0 ? rawName.Substring(lastDot + 1).Trim() : rawName.Trim();
+            return name.TrimStart('@');
         }
 
         private static string StripLeadingModifiers(string text)
@@ -1497,7 +1417,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static string StripTrailingGenericConstraints(string header)
         {
-            // Match " where Identifier :" after ')'
             int closeParen = header.LastIndexOf(')');
             if (closeParen < 0 || closeParen + 1 >= header.Length)
             {
@@ -1570,18 +1489,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return result;
             }
 
-            var parts = SplitTopLevelParameters(paramList);
+            var parts = CSharpLexer.SplitTopLevelCommas(paramList);
             foreach (var rawPart in parts)
             {
                 string part = StripLeadingAttributes(rawPart);
-                part = StripTopLevelDefaultValue(part);
+                part = StripTopLevelDefaultValue(part, out _, out _);
                 part = CollapseWhitespace(part);
                 if (string.IsNullOrWhiteSpace(part))
                 {
                     continue;
                 }
 
-                // Handle parameter modifiers
                 bool isByRef = false;
                 while (true)
                 {
@@ -1639,8 +1557,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return string.Empty;
             }
 
-            // If parameter ends with an identifier preceded by a valid type (e.g. "string name", "List<int> items", "IProgress<int>? p"),
-            // strip the trailing parameter name; otherwise (e.g. "string", "List<int>", "string?"), the entire token is the type.
             int end = s.Length - 1;
             if (char.IsLetterOrDigit(s[end]) || s[end] == '_')
             {
@@ -1651,7 +1567,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string beforeId = s.Substring(0, idStart + 1).Trim();
-                if (!string.IsNullOrEmpty(beforeId) && ! beforeId.EndsWith(".", StringComparison.Ordinal) && !beforeId.EndsWith("::", StringComparison.Ordinal))
+                if (!string.IsNullOrEmpty(beforeId) &&
+                    !beforeId.EndsWith(".", StringComparison.Ordinal) &&
+                    !beforeId.EndsWith("::", StringComparison.Ordinal))
                 {
                     return beforeId;
                 }
@@ -1673,7 +1591,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 t = t.Substring(8).TrimStart();
             }
 
-            // Handle array rank suffixes like [], [,]
             if (t.EndsWith("?", StringComparison.Ordinal))
             {
                 string withoutQ = t.Substring(0, t.Length - 1).TrimEnd();
@@ -1692,7 +1609,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            // Handle tuple types (T1 Name1, T2 Name2) -> (NormT1,NormT2)
             if (t.StartsWith("(", StringComparison.Ordinal) && t.EndsWith(")", StringComparison.Ordinal) &&
                 FindMatchingOpenParen(t, t.Length - 1) == 0)
             {
@@ -1702,7 +1618,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return "(" + string.Join(",", elems) + ")";
             }
 
-            // Handle generic types Outer<Arg1, Arg2>
             if (t.EndsWith(">", StringComparison.Ordinal))
             {
                 int openAngle = FindMatchingOpenAngle(t, t.Length - 1);
@@ -1744,6 +1659,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             int lastDot = clean.LastIndexOf('.');
             string simple = lastDot >= 0 ? clean.Substring(lastDot + 1) : clean;
+            simple = simple.TrimStart('@');
 
             return simple switch
             {
@@ -1807,34 +1723,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return result;
         }
 
-        private static string StripTopLevelDefaultValue(string param)
-        {
-            int eqIdx = FindTopLevelEquals(param);
-            return eqIdx >= 0 ? param.Substring(0, eqIdx).Trim() : param;
-        }
-
-        private static int FindTopLevelEquals(string param)
-        {
-            int angleDepth = 0;
-            int parenDepth = 0;
-            int bracketDepth = 0;
-            for (int i = 0; i < param.Length; i++)
-            {
-                char c = param[i];
-                if (c == '<') angleDepth++;
-                else if (c == '>' && angleDepth > 0) angleDepth--;
-                else if (c == '(') parenDepth++;
-                else if (c == ')' && parenDepth > 0) parenDepth--;
-                else if (c == '[') bracketDepth++;
-                else if (c == ']' && bracketDepth > 0) bracketDepth--;
-                else if (c == '=' && angleDepth == 0 && parenDepth == 0 && bracketDepth == 0)
-                {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
         internal static string CollapseWhitespace(string text)
         {
             return Regex.Replace(text.Trim(), @"\s+", " ");
@@ -1873,151 +1761,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             return trimmedEnd.Substring(lineStart);
-        }
-
-        private static string ResolveAbsoluteFilePath(string path, string root)
-        {
-            int idx = span.Slice(0, end).LastIndexOfAny('\r', '\n');
-            if (idx < 0)
-            {
-                slice = new LineSlice(0, end);
-                ReadOnlySpan<char> line = span.Slice(0, end);
-                end = 0;
-                hasMore = false;
-                return line;
-            }
-            else
-            {
-                int lineStart = idx + 1;
-                int len = end - lineStart;
-                slice = new LineSlice(lineStart, len);
-                ReadOnlySpan<char> line = span.Slice(lineStart, len);
-                if (span[idx] == '\n' && idx > 0 && span[idx - 1] == '\r')
-                {
-                    end = idx - 1;
-                }
-                else
-                {
-                    end = idx;
-                }
-
-                return line;
-            }
-        }
-
-        private static int FindWindowStart(ReadOnlySpan<char> content, int pos, int maxBreaks)
-        {
-            int end = pos;
-            for (int b = 0; b < maxBreaks; b++)
-            {
-                if (end <= 0)
-                {
-                    return 0;
-                }
-
-                int idx = content.Slice(0, end).LastIndexOfAny('\r', '\n');
-                if (idx < 0)
-                {
-                    return 0;
-                }
-
-                if (b == maxBreaks - 1)
-                {
-                    return idx + 1;
-                }
-
-                if (content[idx] == '\n' && idx > 0 && content[idx - 1] == '\r')
-                {
-                    end = idx - 1;
-                }
-                else
-                {
-                    end = idx;
-                }
-            }
-
-            return 0;
-        }
-
-        private static int FindWindowEnd(ReadOnlySpan<char> content, int startPos, int maxBreaks)
-        {
-            int pos = startPos;
-            for (int b = 0; b < maxBreaks; b++)
-            {
-                if (pos >= content.Length)
-                {
-                    return content.Length;
-                }
-
-                int idx = content.Slice(pos).IndexOfAny('\r', '\n');
-                if (idx < 0)
-                {
-                    return content.Length;
-                }
-
-                int breakStart = pos + idx;
-                if (b == maxBreaks - 1)
-                {
-                    return breakStart;
-                }
-
-                pos = breakStart + 1;
-                if (content[breakStart] == '\r' && pos < content.Length && content[pos] == '\n')
-                {
-                    pos++;
-                }
-            }
-
-            return content.Length;
-        }
-
-        private static int CountLineBreaks(ReadOnlySpan<char> span)
-        {
-            int count = 0;
-            int pos = 0;
-            while (pos < span.Length)
-            {
-                int idx = span.Slice(pos).IndexOfAny('\r', '\n');
-                if (idx < 0)
-                {
-                    break;
-                }
-
-                pos += idx + 1;
-                if (span[pos - 1] == '\r' && pos < span.Length && span[pos] == '\n')
-                {
-                    pos++;
-                }
-
-                count++;
-            }
-
-            return count;
-        }
-
-        private static int CommonSuffixLength(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
-        {
-            int max = Math.Min(a.Length, b.Length);
-            int matched = 0;
-
-            while (matched + 256 <= max &&
-                   a.Slice(a.Length - matched - 256, 256).SequenceEqual(b.Slice(b.Length - matched - 256, 256)))
-            {
-                matched += 256;
-            }
-
-            while (matched + 16 <= max &&
-                   a.Slice(a.Length - matched - 16, 16).SequenceEqual(b.Slice(b.Length - matched - 16, 16)))
-            {
-                matched += 16;
-            }
-
-            while (matched < max && a[a.Length - 1 - matched] == b[b.Length - 1 - matched])
-            {
-                matched++;
-            }
-
-            return matched;
         }
 
         private static string ResolveAbsoluteFilePath(string path, string root, string? projectPath = null)

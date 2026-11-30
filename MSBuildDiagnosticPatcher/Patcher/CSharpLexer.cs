@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
-    internal readonly struct ScannedSource
+    public readonly struct ScannedSource
     {
         public string Original { get; }
         public string CommentStripped { get; }
@@ -25,7 +25,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal readonly struct TypeScopeInfo
+    public readonly struct TypeScopeInfo
     {
         public string Name { get; }
         public string Kind { get; }
@@ -51,7 +51,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal static class CSharpLexer
+    public static class CSharpLexer
     {
         private static readonly HashSet<string> TypeModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -66,6 +66,1134 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "public", "private", "protected", "internal", "sealed", "abstract", "static",
             "readonly", "ref", "unsafe", "partial", "void", "return", "in", "out"
         };
+
+        private static readonly HashSet<string> CSharpReservedKeywords = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked",
+            "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else",
+            "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for",
+            "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock",
+            "long", "namespace", "new", "null", "object", "operator", "out", "override", "params",
+            "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short",
+            "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true",
+            "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual",
+            "void", "volatile", "while"
+        };
+
+        private static readonly HashSet<string> BuiltInTypeKeywords = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "bool", "byte", "sbyte", "char", "decimal", "double", "float",
+            "int", "uint", "long", "ulong", "short", "ushort", "nint", "nuint",
+            "object", "string", "dynamic"
+        };
+
+        private static readonly Regex SafeNumericLiteralRegex = new Regex(
+            @"^[+-]?(?:0[xX][0-9a-fA-F]+(?:_[0-9a-fA-F]+)*(?:[uU][lL]?|[lL][uU]?)?|0[bB][01]+(?:_[01]+)*(?:[uU][lL]?|[lL][uU]?)?|(?:[0-9]+(?:_[0-9]+)*\.[0-9]+(?:_[0-9]+)*|\.[0-9]+(?:_[0-9]+)*)(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?[fFdDmM]?|[0-9]+(?:_[0-9]+)*[eE][+-]?[0-9]+(?:_[0-9]+)*[fFdDmM]?|[0-9]+(?:_[0-9]+)*(?:[uU][lL]?|[lL][uU]?|[fFdDmM])?)$",
+            RegexOptions.Compiled);
+
+        public static bool IsValidIdentifier(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            string s = text.Trim();
+            if (s.Length == 0)
+            {
+                return false;
+            }
+
+            bool isVerbatim = s[0] == '@';
+            string core = isVerbatim ? s.Substring(1) : s;
+            if (core.Length == 0)
+            {
+                return false;
+            }
+
+            if (!(char.IsLetter(core[0]) || core[0] == '_'))
+            {
+                return false;
+            }
+
+            for (int i = 1; i < core.Length; i++)
+            {
+                char c = core[i];
+                if (!(char.IsLetterOrDigit(c) || c == '_'))
+                {
+                    return false;
+                }
+            }
+
+            if (!isVerbatim && CSharpReservedKeywords.Contains(core))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        public static bool IsValidMemberName(string? text, bool allowGenericTypeParameters = false)
+        {
+            if (string.IsNullOrWhiteSpace(text) || !HasStrictlyBalancedTypeDelimiters(text))
+            {
+                return false;
+            }
+
+            string s = text.Trim();
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '.' || c == ':' || c == '(' || c == ')' || c == '[' || c == ']' || c == '?')
+                {
+                    return false;
+                }
+            }
+
+            int ltIdx = s.IndexOf('<');
+            if (ltIdx < 0)
+            {
+                if (s.IndexOf('>') >= 0 || s.IndexOf(',') >= 0)
+                {
+                    return false;
+                }
+                return IsValidIdentifier(s);
+            }
+
+            if (!allowGenericTypeParameters)
+            {
+                return false;
+            }
+
+            if (ltIdx == 0 || s[s.Length - 1] != '>' || SkipBalanced(s, ltIdx, s.Length, '<', '>') != s.Length)
+            {
+                return false;
+            }
+
+            string baseName = s.Substring(0, ltIdx).Trim();
+            if (!IsValidIdentifier(baseName))
+            {
+                return false;
+            }
+
+            string inner = s.Substring(ltIdx + 1, s.Length - ltIdx - 2);
+            if (!TrySplitTopLevelCharStrict(inner, ',', out var typeParams) || typeParams.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (string tp in typeParams)
+            {
+                if (!IsValidIdentifier(tp))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public static bool IsValidTypeName(string? text, bool allowVoid = false)
+        {
+            if (string.IsNullOrWhiteSpace(text) || !HasStrictlyBalancedTypeDelimiters(text))
+            {
+                return false;
+            }
+
+            string s = text.Trim();
+            if (s.Length == 0)
+            {
+                return false;
+            }
+
+            if (s.Equals("void", StringComparison.Ordinal))
+            {
+                return allowVoid;
+            }
+
+            // Strip at most one outer '?' nullability marker
+            if (s[s.Length - 1] == '?')
+            {
+                s = s.Substring(0, s.Length - 1).TrimEnd();
+                if (s.Length == 0 || s[s.Length - 1] == '?' || s.Equals("void", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            // Peel trailing array rank specifiers: [], [,], [,,], jagged [][]
+            if (s[s.Length - 1] == ']')
+            {
+                int openBracket = FindMatchingOpenDelimiterBackward(s, s.Length - 1, '[', ']');
+                if (openBracket <= 0)
+                {
+                    return false;
+                }
+
+                for (int i = openBracket + 1; i < s.Length - 1; i++)
+                {
+                    char rc = s[i];
+                    if (rc != ',' && rc != ' ' && rc != '\t')
+                    {
+                        return false;
+                    }
+                }
+
+                string elementType = s.Substring(0, openBracket).TrimEnd();
+                return IsValidTypeName(elementType, allowVoid: false);
+            }
+
+            // Value tuple type: (T1, T2) or (T1 Name1, T2 Name2)
+            if (s[0] == '(')
+            {
+                if (s[s.Length - 1] != ')' || SkipBalanced(s, 0, s.Length, '(', ')') != s.Length)
+                {
+                    return false;
+                }
+
+                string inner = s.Substring(1, s.Length - 2);
+                if (!TrySplitTopLevelCharStrict(inner, ',', out var tupleElements) || tupleElements.Count < 2)
+                {
+                    return false;
+                }
+
+                foreach (string rawElem in tupleElements)
+                {
+                    string elem = rawElem.Trim();
+                    if (elem.Length == 0)
+                    {
+                        return false;
+                    }
+
+                    if (IsValidTypeName(elem, allowVoid: false))
+                    {
+                        continue;
+                    }
+
+                    if (TrySplitTrailingIdentifier(elem, out string elemType, out string elemName) &&
+                        IsValidIdentifier(elemName) &&
+                        IsValidTypeName(elemType, allowVoid: false))
+                    {
+                        continue;
+                    }
+
+                    return false;
+                }
+
+                return true;
+            }
+
+            // Built-in C# primitive / keyword type aliases (only valid when unqualified)
+            if (BuiltInTypeKeywords.Contains(s))
+            {
+                return true;
+            }
+
+            // Optional alias:: prefix (e.g., global::System.String)
+            int colonIdx = FindTopLevelChar(s, ':');
+            if (colonIdx >= 0)
+            {
+                if (colonIdx == 0 || colonIdx + 2 >= s.Length || s[colonIdx + 1] != ':')
+                {
+                    return false;
+                }
+
+                string alias = s.Substring(0, colonIdx).Trim();
+                if (!alias.Equals("global", StringComparison.Ordinal) && !IsValidIdentifier(alias))
+                {
+                    return false;
+                }
+
+                s = s.Substring(colonIdx + 2).TrimStart();
+                if (s.Length == 0 || FindTopLevelChar(s, ':') >= 0 || BuiltInTypeKeywords.Contains(s))
+                {
+                    return false;
+                }
+            }
+
+            // Qualified segments separated by '.' at top level
+            if (!TrySplitTopLevelCharStrict(s, '.', out var segments) || segments.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (string rawSeg in segments)
+            {
+                string seg = rawSeg.Trim();
+                if (seg.Length == 0)
+                {
+                    return false;
+                }
+
+                // Disallow stray top-level parens, brackets, commas, or '?' inside a named segment
+                if (FindTopLevelChar(seg, '(') >= 0 ||
+                    FindTopLevelChar(seg, '[') >= 0 ||
+                    FindTopLevelChar(seg, ',') >= 0 ||
+                    FindTopLevelChar(seg, '?') >= 0 ||
+                    FindTopLevelChar(seg, ':') >= 0)
+                {
+                    return false;
+                }
+
+                int ltIdx = FindTopLevelChar(seg, '<');
+                if (ltIdx < 0)
+                {
+                    if (!IsValidIdentifier(seg))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (ltIdx == 0 || seg[seg.Length - 1] != '>' || SkipBalanced(seg, ltIdx, seg.Length, '<', '>') != seg.Length)
+                    {
+                        return false;
+                    }
+
+                    string baseId = seg.Substring(0, ltIdx).Trim();
+                    if (!IsValidIdentifier(baseId))
+                    {
+                        return false;
+                    }
+
+                    string genericInner = seg.Substring(ltIdx + 1, seg.Length - ltIdx - 2);
+                    if (!TrySplitTopLevelCharStrict(genericInner, ',', out var genericArgs) || genericArgs.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    foreach (string arg in genericArgs)
+                    {
+                        if (!IsValidTypeName(arg, allowVoid: false))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        public static bool IsValidCs0535ParameterTypeList(string? expectedParamTypes)
+        {
+            return TryParseCs0535ParameterTypeList(expectedParamTypes, out _);
+        }
+
+        public static bool TryParseCs0535ParameterTypeList(
+            string? expectedParamTypes,
+            out List<(string Modifiers, string TypeName)> parsedParameters)
+        {
+            parsedParameters = new List<(string Modifiers, string TypeName)>();
+            if (string.IsNullOrWhiteSpace(expectedParamTypes))
+            {
+                return true;
+            }
+
+            if (!HasStrictlyBalancedTypeDelimiters(expectedParamTypes))
+            {
+                return false;
+            }
+
+            if (!TrySplitTopLevelCharStrict(expectedParamTypes, ',', out var rawItems) || rawItems.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (string rawItem in rawItems)
+            {
+                if (!TryParseCs0535ParameterType(rawItem, out string modifiers, out string cleanType))
+                {
+                    parsedParameters.Clear();
+                    return false;
+                }
+                parsedParameters.Add((modifiers, cleanType));
+            }
+
+            return true;
+        }
+
+        public static bool TryParseCs0535ParameterType(
+            string? rawParamType,
+            out string modifiers,
+            out string cleanType)
+        {
+            modifiers = string.Empty;
+            cleanType = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(rawParamType) || !HasStrictlyBalancedTypeDelimiters(rawParamType))
+            {
+                return false;
+            }
+
+            string s = rawParamType.Trim();
+            if (!TryConsumeParameterModifiers(s, allowThisModifier: false, out modifiers, out string remainder))
+            {
+                return false;
+            }
+
+            if (!IsValidTypeName(remainder, allowVoid: false))
+            {
+                return false;
+            }
+
+            cleanType = CollapseHorizontalSpaces(remainder);
+            return true;
+        }
+
+        public static bool IsValidDefaultLiteral(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            string s = text.Trim();
+            if (s.Length == 0 || s.IndexOf('\r') >= 0 || s.IndexOf('\n') >= 0)
+            {
+                return false;
+            }
+
+            if (s.Equals("default", StringComparison.Ordinal) ||
+                s.Equals("null", StringComparison.Ordinal) ||
+                s.Equals("true", StringComparison.Ordinal) ||
+                s.Equals("false", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            // default(ValidType)
+            if (s.StartsWith("default", StringComparison.Ordinal))
+            {
+                string afterDefault = s.Substring(7).TrimStart();
+                if (afterDefault.Length >= 3 &&
+                    afterDefault[0] == '(' &&
+                    afterDefault[afterDefault.Length - 1] == ')' &&
+                    HasStrictlyBalancedTypeDelimiters(afterDefault) &&
+                    SkipBalanced(afterDefault, 0, afterDefault.Length, '(', ')') == afterDefault.Length)
+                {
+                    string innerType = afterDefault.Substring(1, afterDefault.Length - 2);
+                    return IsValidTypeName(innerType, allowVoid: false);
+                }
+                return false;
+            }
+
+            // Numeric literal (int, uint, long, ulong, float, double, decimal, hex, binary)
+            if (SafeNumericLiteralRegex.IsMatch(s))
+            {
+                return true;
+            }
+
+            // Single non-interpolated character literal '...'
+            if (s[0] == '\'' && s[s.Length - 1] == '\'' && s.Length >= 3)
+            {
+                return IsSingleClosedCharLiteral(s);
+            }
+
+            // Single non-interpolated string literal "..." or @"..." (rejecting $"...", $@"...", raw """...""")
+            if (s[0] == '"' && s[s.Length - 1] == '"' && s.Length >= 2)
+            {
+                if (s.Length >= 3 && s[1] == '"' && s[2] == '"')
+                {
+                    return false;
+                }
+                return IsSingleClosedRegularStringLiteral(s);
+            }
+
+            if (s.StartsWith("@\"", StringComparison.Ordinal) && s[s.Length - 1] == '"' && s.Length >= 3)
+            {
+                return IsSingleClosedVerbatimStringLiteral(s);
+            }
+
+            return false;
+        }
+
+        public static bool IsValidParameterDeclarationList(string? parameterList)
+        {
+            return TryNormalizeAndValidateParameterDeclarationList(parameterList, out _);
+        }
+
+        public static bool TryNormalizeAndValidateParameterDeclarationList(
+            string? parameterList,
+            out string normalizedParameterList)
+        {
+            normalizedParameterList = string.Empty;
+            if (string.IsNullOrWhiteSpace(parameterList))
+            {
+                return true;
+            }
+
+            // Reject any embedded comments, newlines inside non-verbatim tokens, or unclosed literals
+            var scanned = Scan(parameterList);
+            if (!string.Equals(scanned.Original, scanned.CommentStripped, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string masked = scanned.CommentsAndLiteralsMasked;
+            if (!HasBalancedMaskedDelimitersAndNoForbiddenTokens(masked, scanned.LiteralMask))
+            {
+                return false;
+            }
+
+            if (!TrySplitMaskedTopLevelCommasStrict(parameterList, masked, out var rawSegments) || rawSegments.Count == 0)
+            {
+                return false;
+            }
+
+            var normalizedParts = new List<string>(rawSegments.Count);
+            bool isFirstParam = true;
+
+            foreach (var (segRaw, segMasked) in rawSegments)
+            {
+                if (!TryValidateSingleParameterDeclaration(segRaw, segMasked, allowThisModifier: isFirstParam, out string normalizedParam))
+                {
+                    normalizedParameterList = string.Empty;
+                    return false;
+                }
+                normalizedParts.Add(normalizedParam);
+                isFirstParam = false;
+            }
+
+            normalizedParameterList = string.Join(", ", normalizedParts);
+            return true;
+        }
+
+        private static bool TryValidateSingleParameterDeclaration(
+            string rawSegment,
+            string maskedSegment,
+            bool allowThisModifier,
+            out string normalizedParam)
+        {
+            normalizedParam = string.Empty;
+
+            int eqIdx = -1;
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+
+            for (int i = 0; i < maskedSegment.Length; i++)
+            {
+                char c = maskedSegment[i];
+                if (c == '<') angle++;
+                else if (c == '>' && angle > 0) angle--;
+                else if (c == '(') paren++;
+                else if (c == ')' && paren > 0) paren--;
+                else if (c == '[') bracket++;
+                else if (c == ']' && bracket > 0) bracket--;
+                else if (c == '=' && angle == 0 && paren == 0 && bracket == 0)
+                {
+                    if (eqIdx >= 0)
+                    {
+                        return false;
+                    }
+
+                    // Reject compound operators ==, !=, <=, >=, =>, +=, etc.
+                    if (i == 0 || i + 1 >= maskedSegment.Length)
+                    {
+                        return false;
+                    }
+                    char prev = maskedSegment[i - 1];
+                    char next = maskedSegment[i + 1];
+                    if (prev == '=' || prev == '!' || prev == '<' || prev == '>' ||
+                        prev == '+' || prev == '-' || prev == '*' || prev == '/' ||
+                        prev == '%' || prev == '&' || prev == '|' || prev == '^' || prev == '?' ||
+                        next == '=' || next == '>')
+                    {
+                        return false;
+                    }
+
+                    eqIdx = i;
+                }
+            }
+
+            string declPart = (eqIdx >= 0 ? rawSegment.Substring(0, eqIdx) : rawSegment).Trim();
+            string? defaultPart = eqIdx >= 0 ? rawSegment.Substring(eqIdx + 1).Trim() : null;
+
+            if (declPart.Length == 0)
+            {
+                return false;
+            }
+
+            if (defaultPart != null && !IsValidDefaultLiteral(defaultPart))
+            {
+                return false;
+            }
+
+            if (!HasStrictlyBalancedTypeDelimiters(declPart))
+            {
+                return false;
+            }
+
+            if (!TryConsumeParameterModifiers(declPart, allowThisModifier, out string modifiers, out string typeAndName))
+            {
+                return false;
+            }
+
+            if (!TrySplitTrailingIdentifier(typeAndName, out string paramType, out string paramName))
+            {
+                return false;
+            }
+
+            if (!IsValidTypeName(paramType, allowVoid: false) || !IsValidIdentifier(paramName))
+            {
+                return false;
+            }
+
+            string cleanType = CollapseHorizontalSpaces(paramType);
+            var sb = new StringBuilder();
+            if (modifiers.Length > 0)
+            {
+                sb.Append(modifiers).Append(' ');
+            }
+            sb.Append(cleanType).Append(' ').Append(paramName.Trim());
+            if (defaultPart != null)
+            {
+                sb.Append(" = ").Append(defaultPart);
+            }
+
+            normalizedParam = sb.ToString();
+            return true;
+        }
+
+        private static bool TryConsumeParameterModifiers(
+            string text,
+            bool allowThisModifier,
+            out string normalizedModifiers,
+            out string remainder)
+        {
+            normalizedModifiers = string.Empty;
+            remainder = text.Trim();
+
+            var mods = new List<string>();
+            bool seenThis = false;
+            bool seenScoped = false;
+            bool seenParams = false;
+            bool seenByRef = false;
+
+            int pos = 0;
+            while (pos < remainder.Length)
+            {
+                pos = SkipWhitespace(remainder, pos, remainder.Length);
+                if (pos >= remainder.Length)
+                {
+                    break;
+                }
+
+                // Verbatim @identifier is never a modifier keyword
+                if (remainder[pos] == '@' || !(char.IsLetter(remainder[pos]) || remainder[pos] == '_'))
+                {
+                    break;
+                }
+
+                int wordEnd = ReadWord(remainder, pos, remainder.Length);
+                // A modifier must be followed by whitespace (not '<', '.', '[', '?', '::', or end-of-string)
+                if (wordEnd >= remainder.Length || !char.IsWhiteSpace(remainder[wordEnd]))
+                {
+                    break;
+                }
+
+                string word = remainder.Substring(pos, wordEnd - pos);
+                if (word.Equals("this", StringComparison.Ordinal))
+                {
+                    if (!allowThisModifier || seenThis || seenScoped || seenParams || seenByRef)
+                    {
+                        return false;
+                    }
+                    seenThis = true;
+                    mods.Add("this");
+                    pos = wordEnd;
+                    continue;
+                }
+
+                if (word.Equals("scoped", StringComparison.Ordinal))
+                {
+                    if (seenScoped || seenParams || seenByRef)
+                    {
+                        return false;
+                    }
+                    seenScoped = true;
+                    mods.Add("scoped");
+                    pos = wordEnd;
+                    continue;
+                }
+
+                if (word.Equals("params", StringComparison.Ordinal))
+                {
+                    if (seenParams || seenByRef || seenScoped)
+                    {
+                        return false;
+                    }
+                    seenParams = true;
+                    mods.Add("params");
+                    pos = wordEnd;
+                    continue;
+                }
+
+                if (word.Equals("ref", StringComparison.Ordinal))
+                {
+                    if (seenByRef || seenParams)
+                    {
+                        return false;
+                    }
+                    seenByRef = true;
+                    int nextPos = SkipWhitespace(remainder, wordEnd, remainder.Length);
+                    if (nextPos < remainder.Length && remainder[nextPos] != '@' && char.IsLetter(remainder[nextPos]))
+                    {
+                        int nextEnd = ReadWord(remainder, nextPos, remainder.Length);
+                        string nextWord = remainder.Substring(nextPos, nextEnd - nextPos);
+                        if (nextWord.Equals("readonly", StringComparison.Ordinal) &&
+                            nextEnd < remainder.Length &&
+                            char.IsWhiteSpace(remainder[nextEnd]))
+                        {
+                            mods.Add("ref readonly");
+                            pos = nextEnd;
+                            continue;
+                        }
+                    }
+
+                    mods.Add("ref");
+                    pos = wordEnd;
+                    continue;
+                }
+
+                if (word.Equals("out", StringComparison.Ordinal) || word.Equals("in", StringComparison.Ordinal))
+                {
+                    if (seenByRef || seenParams)
+                    {
+                        return false;
+                    }
+                    seenByRef = true;
+                    mods.Add(word);
+                    pos = wordEnd;
+                    continue;
+                }
+
+                if (word.Equals("readonly", StringComparison.Ordinal))
+                {
+                    // Standalone 'readonly' without preceding 'ref' is not a valid C# parameter modifier
+                    return false;
+                }
+
+                break;
+            }
+
+            remainder = remainder.Substring(pos).Trim();
+            if (remainder.Length == 0)
+            {
+                return false;
+            }
+
+            normalizedModifiers = string.Join(" ", mods);
+            return true;
+        }
+
+        private static bool HasStrictlyBalancedTypeDelimiters(string text)
+        {
+            var stack = new Stack<char>();
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (char.IsLetterOrDigit(c) || c == '_' || c == '@' || c == '.' || c == ':' ||
+                    c == ',' || c == '?' || char.IsWhiteSpace(c))
+                {
+                    continue;
+                }
+
+                switch (c)
+                {
+                    case '<':
+                    case '(':
+                    case '[':
+                        stack.Push(c);
+                        break;
+                    case '>':
+                        if (stack.Count == 0 || stack.Pop() != '<') return false;
+                        break;
+                    case ')':
+                        if (stack.Count == 0 || stack.Pop() != '(') return false;
+                        break;
+                    case ']':
+                        if (stack.Count == 0 || stack.Pop() != '[') return false;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+
+            return stack.Count == 0;
+        }
+
+        private static bool HasBalancedMaskedDelimitersAndNoForbiddenTokens(string masked, bool[] literalMask)
+        {
+            var stack = new Stack<char>();
+            for (int i = 0; i < masked.Length; i++)
+            {
+                if (i < literalMask.Length && literalMask[i])
+                {
+                    continue;
+                }
+
+                char c = masked[i];
+                switch (c)
+                {
+                    case '{':
+                    case '}':
+                    case ';':
+                    case '"':
+                    case '\'':
+                    case '$':
+                    case '`':
+                    case '\\':
+                        return false;
+                    case '=':
+                        if (i + 1 < masked.Length && masked[i + 1] == '>')
+                        {
+                            return false;
+                        }
+                        break;
+                    case '<':
+                    case '(':
+                    case '[':
+                        stack.Push(c);
+                        break;
+                    case '>':
+                        if (stack.Count == 0 || stack.Pop() != '<') return false;
+                        break;
+                    case ')':
+                        if (stack.Count == 0 || stack.Pop() != '(') return false;
+                        break;
+                    case ']':
+                        if (stack.Count == 0 || stack.Pop() != '[') return false;
+                        break;
+                }
+            }
+
+            return stack.Count == 0;
+        }
+
+        private static bool TrySplitMaskedTopLevelCommasStrict(
+            string raw,
+            string masked,
+            out List<(string Raw, string Masked)> segments)
+        {
+            segments = new List<(string, string)>();
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+            int start = 0;
+
+            for (int i = 0; i < masked.Length; i++)
+            {
+                char c = masked[i];
+                if (c == '<') angle++;
+                else if (c == '>' && angle > 0) angle--;
+                else if (c == '(') paren++;
+                else if (c == ')' && paren > 0) paren--;
+                else if (c == '[') bracket++;
+                else if (c == ']' && bracket > 0) bracket--;
+                else if (c == ',' && angle == 0 && paren == 0 && bracket == 0)
+                {
+                    string segRaw = raw.Substring(start, i - start).Trim();
+                    string segMask = masked.Substring(start, i - start).Trim();
+                    if (segRaw.Length == 0)
+                    {
+                        segments.Clear();
+                        return false;
+                    }
+                    segments.Add((segRaw, segMask));
+                    start = i + 1;
+                }
+            }
+
+            if (angle != 0 || paren != 0 || bracket != 0)
+            {
+                segments.Clear();
+                return false;
+            }
+
+            string tailRaw = raw.Substring(start).Trim();
+            string tailMask = masked.Substring(start).Trim();
+            if (tailRaw.Length == 0)
+            {
+                segments.Clear();
+                return false;
+            }
+
+            segments.Add((tailRaw, tailMask));
+            return true;
+        }
+
+        private static bool TrySplitTopLevelCharStrict(string text, char separator, out List<string> parts)
+        {
+            parts = new List<string>();
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+            int start = 0;
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '<') angle++;
+                else if (c == '>')
+                {
+                    angle--;
+                    if (angle < 0) return false;
+                }
+                else if (c == '(') paren++;
+                else if (c == ')')
+                {
+                    paren--;
+                    if (paren < 0) return false;
+                }
+                else if (c == '[') bracket++;
+                else if (c == ']')
+                {
+                    bracket--;
+                    if (bracket < 0) return false;
+                }
+                else if (c == separator && angle == 0 && paren == 0 && bracket == 0)
+                {
+                    string item = text.Substring(start, i - start).Trim();
+                    if (item.Length == 0)
+                    {
+                        parts.Clear();
+                        return false;
+                    }
+                    parts.Add(item);
+                    start = i + 1;
+                }
+            }
+
+            if (angle != 0 || paren != 0 || bracket != 0)
+            {
+                parts.Clear();
+                return false;
+            }
+
+            string tail = text.Substring(start).Trim();
+            if (tail.Length == 0)
+            {
+                parts.Clear();
+                return false;
+            }
+
+            parts.Add(tail);
+            return true;
+        }
+
+        private static int FindTopLevelChar(string text, char target)
+        {
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == target && angle == 0 && paren == 0 && bracket == 0)
+                {
+                    return i;
+                }
+                if (c == '<') angle++;
+                else if (c == '>' && angle > 0) angle--;
+                else if (c == '(') paren++;
+                else if (c == ')' && paren > 0) paren--;
+                else if (c == '[') bracket++;
+                else if (c == ']' && bracket > 0) bracket--;
+            }
+            return -1;
+        }
+
+        private static int FindMatchingOpenDelimiterBackward(string text, int closeIndex, char openChar, char closeChar)
+        {
+            int depth = 0;
+            for (int i = closeIndex; i >= 0; i--)
+            {
+                if (text[i] == closeChar) depth++;
+                else if (text[i] == openChar)
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        private static bool TrySplitTrailingIdentifier(string text, out string prefixType, out string identifier)
+        {
+            prefixType = string.Empty;
+            identifier = string.Empty;
+
+            string s = text.Trim();
+            if (s.Length == 0)
+            {
+                return false;
+            }
+
+            int i = s.Length;
+            while (i > 0 && (char.IsLetterOrDigit(s[i - 1]) || s[i - 1] == '_'))
+            {
+                i--;
+            }
+
+            if (i == s.Length)
+            {
+                return false;
+            }
+
+            if (i > 0 && s[i - 1] == '@')
+            {
+                i--;
+            }
+
+            if (i <= 0)
+            {
+                return false;
+            }
+
+            // Require a valid separator between type and identifier (whitespace, '>', ']', ')', or '?')
+            char boundary = s[i - 1];
+            if (!char.IsWhiteSpace(boundary) && boundary != '>' && boundary != ']' && boundary != ')' && boundary != '?')
+            {
+                return false;
+            }
+
+            prefixType = s.Substring(0, i).Trim();
+            identifier = s.Substring(i).Trim();
+            return prefixType.Length > 0 && identifier.Length > 0;
+        }
+
+        private static string CollapseHorizontalSpaces(string text)
+        {
+            var sb = new StringBuilder(text.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!prevSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                else
+                {
+                    prevSpace = false;
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static bool IsSingleClosedCharLiteral(string s)
+        {
+            if (s.Length < 3 || s[0] != '\'' || s[s.Length - 1] != '\'')
+            {
+                return false;
+            }
+
+            string inner = s.Substring(1, s.Length - 2);
+            if (inner.Length == 1)
+            {
+                return inner[0] != '\'' && inner[0] != '\\' && inner[0] != '\r' && inner[0] != '\n';
+            }
+
+            if (inner[0] != '\\')
+            {
+                return false;
+            }
+
+            if (inner.Length == 2)
+            {
+                char esc = inner[1];
+                return esc == '\'' || esc == '"' || esc == '\\' || esc == '0' ||
+                       esc == 'a' || esc == 'b' || esc == 'f' || esc == 'n' ||
+                       esc == 'r' || esc == 't' || esc == 'v';
+            }
+
+            if (inner[1] == 'x' && inner.Length >= 3 && inner.Length <= 6)
+            {
+                return AreAllHexDigits(inner, 2, inner.Length);
+            }
+
+            if (inner[1] == 'u' && inner.Length == 6)
+            {
+                return AreAllHexDigits(inner, 2, 6);
+            }
+
+            if (inner[1] == 'U' && inner.Length == 10)
+            {
+                return AreAllHexDigits(inner, 2, 10);
+            }
+
+            return false;
+        }
+
+        private static bool AreAllHexDigits(string s, int start, int end)
+        {
+            for (int i = start; i < end; i++)
+            {
+                char c = s[i];
+                bool isHex = (c >= '0' && c <= '9') ||
+                             (c >= 'a' && c <= 'f') ||
+                             (c >= 'A' && c <= 'F');
+                if (!isHex)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsSingleClosedRegularStringLiteral(string s)
+        {
+            int i = 1;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c == '\r' || c == '\n')
+                {
+                    return false;
+                }
+                if (c == '\\')
+                {
+                    if (i + 1 >= s.Length)
+                    {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    return i == s.Length - 1;
+                }
+                i++;
+            }
+            return false;
+        }
+
+        private static bool IsSingleClosedVerbatimStringLiteral(string s)
+        {
+            int i = 2;
+            while (i < s.Length)
+            {
+                if (s[i] == '"')
+                {
+                    if (i + 1 < s.Length && s[i + 1] == '"')
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    return i == s.Length - 1;
+                }
+                i++;
+            }
+            return false;
+        }
 
         public static ScannedSource Scan(string source)
         {
