@@ -24,6 +24,10 @@ namespace CollationModifier.Tests
         public int GetDatabasesCount { get; private set; }
         public int GetCollationsCount { get; private set; }
         public int AlterCollationCount { get; private set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
         public int TrySetMultiUserCount { get; private set; }
@@ -36,7 +40,7 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
-        public Func<string, string, string, CancellationToken, Task>? OnPreflightCheck { get; set; }
+        public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
@@ -165,11 +169,11 @@ namespace CollationModifier.Tests
             return Task.FromResult((total, retained));
         }
 
-        public Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
+        public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
         {
             if (OnPreflightCheck != null)
             {
-                await OnPreflightCheck(databaseName, backupDirectory, targetCollation, cancellationToken);
+                await OnPreflightCheck(cancellationToken);
             }
             cancellationToken.ThrowIfCancellationRequested();
             PreflightCheckCount++;
@@ -485,7 +489,7 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
-        protected override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
+        protected internal override async Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
         {
             OpenConnectionTokens.Add(cancellationToken);
             if (OnOpenConnection != null)
@@ -496,7 +500,7 @@ namespace CollationModifier.Tests
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        protected override async Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
+        protected internal override async Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
         {
             ExecutedCommands.Add((command.CommandText, command.CommandTimeout, cancellationToken));
             if (OnExecuteCommandNonQuery != null)
@@ -5188,12 +5192,6 @@ namespace CollationModifier.Tests
                 }
             });
 
-            Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
-            if (failed > 0)
-            {
-                throw new InvalidOperationException($"MainViewModel tests failed with {failed} failures.");
-            }
-
             await RunAsyncTest("DatabaseService_ExecuteNonQueryAsync_ForwardsCancellationToken_ToSqlCommand", async () =>
             {
                 using var logger = new LoggerService();
@@ -5587,6 +5585,268 @@ namespace CollationModifier.Tests
                 Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+            });
+
+            RunSyncTest("DatabaseService_ValidateBackupDirectoryPath_RejectsTraversalColonsAndMalformedUnc_CrossPlatform", () =>
+            {
+                string[] validPaths = new[]
+                {
+                    @"C:\SQLBackups",
+                    @"D:\MSSQL\Backup\Nightly\",
+                    "C:/SQLBackups/Nightly",
+                    "/var/opt/mssql/backup",
+                    "/tmp/sql_backups/",
+                    @"\\fileserver\sqlbackups",
+                    @"\\fileserver\sqlbackups\nightly",
+                    "//fileserver/sqlbackups/nightly"
+                };
+
+                foreach (string valid in validPaths)
+                {
+                    DatabaseService.ValidateBackupDirectoryPath(valid);
+                    Assert(DatabaseService.TryValidateBackupDirectoryPath(valid, out string? err) && err == null,
+                        $"Expected valid backup path '{valid}' to pass TryValidateBackupDirectoryPath.");
+                }
+
+                string[] invalidTraversalPaths = new[]
+                {
+                    @"C:\SQLBackups\..\Windows\System32",
+                    @"C:\SQLBackups\.",
+                    @"C:\.\SQLBackups",
+                    "C:/SQLBackups/../Windows",
+                    "/var/opt/mssql/backup/../etc",
+                    "/var/opt/mssql/./backup",
+                    @"/tmp\..\etc",
+                    @"\\fileserver\sqlbackups\..\admin$",
+                    "//fileserver/sqlbackups/../c$",
+                    @"\\.\C$",
+                    @"C:\SQLBackups\..."
+                };
+
+                foreach (string traversal in invalidTraversalPaths)
+                {
+                    bool threw = false;
+                    try
+                    {
+                        DatabaseService.ValidateBackupDirectoryPath(traversal);
+                    }
+                    catch (ArgumentException)
+                    {
+                        threw = true;
+                    }
+                    Assert(threw, $"Expected traversal backup path '{traversal}' to be rejected.");
+                }
+
+                string[] invalidColonAndUncPaths = new[]
+                {
+                    @"C:\SQLBackups:ads_stream",
+                    "/var/opt/mssql/backup:colon",
+                    @"\\fileserver\sqlbackups:stream",
+                    "C:relative\\backups",
+                    ":leadingcolon",
+                    @"\\",
+                    @"\\fileserver",
+                    @"\\fileserver\",
+                    @"\\\fileserver\share",
+                    @"\\fileserver\\share",
+                    @"\/fileserver\share",
+                    @"/\fileserver/share",
+                    "//fileserver",
+                    "//fileserver/",
+                    "///fileserver/share",
+                    @"relative\backups",
+                    "relative/backups",
+                    "/var/opt/mssql/bad\npath"
+                };
+
+                foreach (string malformed in invalidColonAndUncPaths)
+                {
+                    bool threw = false;
+                    try
+                    {
+                        DatabaseService.ValidateBackupDirectoryPath(malformed);
+                    }
+                    catch (ArgumentException)
+                    {
+                        threw = true;
+                    }
+                    Assert(threw, $"Expected malformed backup path '{malformed}' to be rejected.");
+                }
+            });
+
+            await RunAsyncTest("DatabaseService_BackupDatabaseAsync_SanitizesCrossPlatformFileNames_AndPreservesDirectoryStyle", async () =>
+            {
+                // 1. Direct cross-OS sanitization checks (including '\' on Linux, '..', ':', wildcards, quotes, control chars, reserved device names)
+                string[] reservedNames = new[]
+                {
+                    "CON", "con", "PRN", "AUX", "NUL",
+                    "COM1", "COM5", "COM9", "LPT1", "LPT4", "LPT9",
+                    "con.bak", "LPT1.txt"
+                };
+
+                foreach (string reserved in reservedNames)
+                {
+                    string sanitizedReserved = DatabaseService.SanitizeBackupFileName(reserved);
+                    Assert(sanitizedReserved.StartsWith("db_", StringComparison.Ordinal),
+                        $"Expected Windows reserved name '{reserved}' to be prefixed with 'db_', got '{sanitizedReserved}'.");
+                }
+
+                foreach (string dotName in new[] { ".", "..", "...", ".hidden" })
+                {
+                    string sanitizedDots = DatabaseService.SanitizeBackupFileName(dotName);
+                    Assert(sanitizedDots.StartsWith("db_", StringComparison.Ordinal) &&
+                           sanitizedDots != "." && sanitizedDots != "..",
+                        $"Expected dot-prefixed/traversal name '{dotName}' to be prefixed with 'db_', got '{sanitizedDots}'.");
+                }
+
+                string rawMaliciousDbName = "Sales\\..\\..\\Evil/Path:Stream*?\"'<>|\r\n\t\0DB";
+                string sanitizedMalicious = DatabaseService.SanitizeBackupFileName(rawMaliciousDbName);
+                Assert(sanitizedMalicious.IndexOfAny(new[] { '/', '\\', ':', '*', '?', '"', '\'', '<', '>', '|', '\r', '\n', '\t', '\0' }) < 0,
+                    $"Sanitized filename '{sanitizedMalicious}' must not contain separators, colons, wildcards, quotes, or control characters.");
+                Assert(!sanitizedMalicious.Contains("..", StringComparison.Ordinal),
+                    $"Sanitized filename '{sanitizedMalicious}' must not contain '..' sequences.");
+
+                // 2. Verify BuildBackupFilePath preserves directory separator style and introduces zero extra segments
+                string winCombined = DatabaseService.BuildBackupFilePath(@"C:\MSSQL\Backups", @"Tenant\..\SubDB", "20261130_120000");
+                Assert(winCombined.StartsWith(@"C:\MSSQL\Backups\", StringComparison.Ordinal),
+                    $"Expected Windows backslash style in '{winCombined}'.");
+                Assert(!winCombined.Contains('/'), $"Expected no forward slashes in Windows path '{winCombined}'.");
+                Assert(winCombined.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries).Length == 4,
+                    $"Expected zero extra segments in '{winCombined}'.");
+
+                string linuxCombined = DatabaseService.BuildBackupFilePath("/var/opt/mssql/backup", @"Tenant\..\SubDB", "20261130_120000");
+                Assert(linuxCombined.StartsWith("/var/opt/mssql/backup/", StringComparison.Ordinal),
+                    $"Expected POSIX forward-slash style in '{linuxCombined}'.");
+                Assert(!linuxCombined.Contains('\\'), $"Expected no backslashes in Linux path '{linuxCombined}'.");
+                Assert(linuxCombined.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries).Length == 5,
+                    $"Expected zero extra segments in '{linuxCombined}'.");
+
+                string uncCombined = DatabaseService.BuildBackupFilePath(@"\\nas01\sqlbackups", "CON", "20261130_120000");
+                Assert(uncCombined == @"\\nas01\sqlbackups\db_CON_20261130_120000.bak",
+                    $"Expected UNC backup path '\\\\nas01\\sqlbackups\\db_CON_20261130_120000.bak', got '{uncCombined}'.");
+
+                // 3. End-to-end BackupDatabaseAsync check capturing @BackupFile SQL parameter
+                using var logger = new LoggerService();
+                string? capturedDiskParam = null;
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.Parameters.Contains("@BackupFile"))
+                        {
+                            capturedDiskParam = cmd.Parameters["@BackupFile"].Value as string;
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                string returnedPath = await dbService.BackupDatabaseAsync(@"Client\..\..\master", "/var/opt/mssql/backup", null, CancellationToken.None);
+                Assert(returnedPath == capturedDiskParam, "Returned backup path must match @BackupFile parameter.");
+                Assert(returnedPath.StartsWith("/var/opt/mssql/backup/", StringComparison.Ordinal) &&
+                       !returnedPath.Contains('\\') &&
+                       !returnedPath.Contains("..", StringComparison.Ordinal),
+                    $"Expected sanitized single-leaf Linux backup path, got '{returnedPath}'.");
+            });
+
+            await RunAsyncTest("ConnectAsync_PreservesPreConnectCustomPath_AndIgnoresUncOrTraversalServerDefaults", async () =>
+            {
+                // 1. Custom path entered BEFORE initial ConnectAsync is preserved (never overwritten by server default)
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "DB1" } },
+                    DefaultBackupDirectoryToReturn = @"D:\ServerDefault\Backups"
+                };
+
+                var vmPreCustom = new MainViewModel(mockService);
+                vmPreCustom.BackupDirectory = @"E:\OperatorChosen\Backups";
+
+                await vmPreCustom.ConnectAsync();
+                Assert(vmPreCustom.IsConnected, "Expected ConnectAsync to succeed.");
+                Assert(vmPreCustom.BackupDirectory == @"E:\OperatorChosen\Backups",
+                    $"Expected custom BackupDirectory set prior to initial connect to be preserved, got '{vmPreCustom.BackupDirectory}'.");
+
+                // Clearing to whitespace resets custom flag so next connect uses valid local server default
+                vmPreCustom.BackupDirectory = "   ";
+                vmPreCustom.Disconnect();
+                await vmPreCustom.ConnectAsync();
+                Assert(vmPreCustom.BackupDirectory == @"D:\ServerDefault\Backups",
+                    $"Expected valid server default after clearing BackupDirectory to whitespace, got '{vmPreCustom.BackupDirectory}'.");
+
+                // 2. Remote UNC share returned by server DefaultBackupDirectory is rejected during auto-population
+                var uncServerMock = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "DB1" } },
+                    DefaultBackupDirectoryToReturn = @"\\attacker-smb\capture_ntlm"
+                };
+                var vmUncDefault = new MainViewModel(uncServerMock);
+                string initialLocalDefault = vmUncDefault.BackupDirectory;
+
+                await vmUncDefault.ConnectAsync();
+                Assert(vmUncDefault.IsConnected, "ConnectAsync should still succeed when ignoring server UNC default backup path.");
+                Assert(vmUncDefault.BackupDirectory == initialLocalDefault,
+                    $"Expected local default '{initialLocalDefault}' to be preserved when server returns UNC share, got '{vmUncDefault.BackupDirectory}'.");
+
+                // 3. Traversal / malformed DefaultBackupDirectory from server is rejected during auto-population
+                uncServerMock.DefaultBackupDirectoryToReturn = @"C:\SQLBackups\..\Windows\System32";
+                vmUncDefault.Disconnect();
+                await vmUncDefault.ConnectAsync();
+                Assert(vmUncDefault.BackupDirectory == initialLocalDefault,
+                    $"Expected local default '{initialLocalDefault}' to be preserved when server returns traversal path, got '{vmUncDefault.BackupDirectory}'.");
+
+                // 4. Explicit operator-entered valid UNC share (without '..') remains accepted and preserved across reconnect
+                vmUncDefault.BackupDirectory = @"\\corp-nas\sqlbackups";
+                DatabaseService.ValidateBackupDirectoryPath(vmUncDefault.BackupDirectory);
+                vmUncDefault.Disconnect();
+                uncServerMock.DefaultBackupDirectoryToReturn = @"D:\ServerDefault\Backups";
+                await vmUncDefault.ConnectAsync();
+                Assert(vmUncDefault.BackupDirectory == @"\\corp-nas\sqlbackups",
+                    $"Expected explicit operator UNC path to be preserved across reconnect, got '{vmUncDefault.BackupDirectory}'.");
+            });
+
+            await RunAsyncTest("MainViewModel_ConfirmationPrompts_DiscloseTargetBackupDirectory", async () =>
+            {
+                string directMsg = MainViewModel.BuildConfirmationMessage(
+                    "OrdersDB",
+                    "Latin1_General_100_CI_AS",
+                    3,
+                    @"E:\ProtectedBackups\SQL");
+                Assert(directMsg.Contains(@"E:\ProtectedBackups\SQL", StringComparison.Ordinal),
+                    $"Expected BuildConfirmationMessage to include target BackupDirectory, got:\n{directMsg}");
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                vm.BackupDirectory = "/var/opt/mssql/custom_backups";
+                await vm.ConnectAsync();
+
+                // Verify DefaultConfirmCollationChange populates message with BackupDirectory
+                vm.DefaultConfirmCollationChange("OrdersDB", "Latin1_General_100_CI_AS", 2);
+                Assert(vm.LastConfirmationMessage != null &&
+                       vm.LastConfirmationMessage.Contains("/var/opt/mssql/custom_backups", StringComparison.Ordinal),
+                    $"Expected DefaultConfirmCollationChange to include BackupDirectory, got:\n{vm.LastConfirmationMessage}");
+
+                // Verify ProcessCollationChangeAsync passes confirmation message containing BackupDirectory
+                string? capturedPrompt = null;
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, prompt) =>
+                {
+                    capturedPrompt = prompt;
+                    return false;
+                };
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.ProcessCollationChangeAsync();
+                Assert(capturedPrompt != null &&
+                       capturedPrompt.Contains("/var/opt/mssql/custom_backups", StringComparison.Ordinal),
+                    $"Expected ProcessCollationChangeAsync confirmation prompt to include BackupDirectory, got:\n{capturedPrompt}");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

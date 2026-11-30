@@ -56,6 +56,15 @@ namespace CollationModifier.Services
                         DROP TABLE #CollationModifierColCounts";
 
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
+        private static readonly Regex WindowsDrivePrefixRegex = new Regex(@"^[a-zA-Z]:[\\/]", RegexOptions.Compiled);
+        private static readonly HashSet<string> WindowsReservedDeviceNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "COM\u00B9", "COM\u00B2", "COM\u00B3",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+            "LPT\u00B9", "LPT\u00B2", "LPT\u00B3"
+        };
         private const string DefaultBackupDirectoryQuery = @"
                         DECLARE @path NVARCHAR(4000) = NULL;
 
@@ -413,6 +422,35 @@ namespace CollationModifier.Services
 
 
 
+        public static bool IsUncPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            string trimmed = path.Trim();
+            return trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+                   trimmed.StartsWith("//", StringComparison.Ordinal) ||
+                   trimmed.StartsWith(@"\/", StringComparison.Ordinal) ||
+                   trimmed.StartsWith(@"/\", StringComparison.Ordinal);
+        }
+
+        public static bool TryValidateBackupDirectoryPath(string? backupDirectory, out string? errorMessage)
+        {
+            try
+            {
+                ValidateBackupDirectoryPath(backupDirectory!);
+                errorMessage = null;
+                return true;
+            }
+            catch (ArgumentException ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+
         public static void ValidateBackupDirectoryPath(string backupDirectory)
         {
             if (string.IsNullOrWhiteSpace(backupDirectory))
@@ -423,19 +461,196 @@ namespace CollationModifier.Services
             string trimmedPath = backupDirectory.Trim();
 
             char[] invalidChars = new char[] { '|', '<', '>', '"', '?', '*' };
-            if (trimmedPath.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || trimmedPath.IndexOfAny(invalidChars) >= 0)
+            if (trimmedPath.IndexOfAny(Path.GetInvalidPathChars()) >= 0 ||
+                trimmedPath.IndexOfAny(invalidChars) >= 0 ||
+                HasControlCharacters(trimmedPath))
             {
                 throw new ArgumentException($"Backup directory path contains invalid path characters: '{backupDirectory}'");
             }
 
-            bool isWindowsDrive = System.Text.RegularExpressions.Regex.IsMatch(trimmedPath, @"^[a-zA-Z]:[\\/]");
-            bool isUncShare = trimmedPath.StartsWith(@"\\") || trimmedPath.StartsWith("//");
-            bool isLinuxRoot = trimmedPath.StartsWith("/");
+            if (trimmedPath.StartsWith(@"\/", StringComparison.Ordinal) ||
+                trimmedPath.StartsWith(@"/\", StringComparison.Ordinal))
+            {
+                throw new ArgumentException($"Backup directory '{backupDirectory}' has a malformed UNC prefix.");
+            }
 
-            if (!isWindowsDrive && !isUncShare && !isLinuxRoot && !Path.IsPathRooted(trimmedPath))
+            bool isWindowsDrive = WindowsDrivePrefixRegex.IsMatch(trimmedPath);
+            bool isUncShare = trimmedPath.StartsWith(@"\\", StringComparison.Ordinal) ||
+                              trimmedPath.StartsWith("//", StringComparison.Ordinal);
+            bool isLinuxRoot = !isUncShare && trimmedPath.StartsWith("/", StringComparison.Ordinal);
+
+            if (!isWindowsDrive && !isUncShare && !isLinuxRoot)
             {
                 throw new ArgumentException($"Backup directory '{backupDirectory}' must be a valid absolute path or UNC share on the target SQL Server host.");
             }
+
+            int colonSearchStart = isWindowsDrive ? 2 : 0;
+            if (trimmedPath.IndexOf(':', colonSearchStart) >= 0)
+            {
+                throw new ArgumentException($"Backup directory path contains an invalid colon character outside a leading Windows drive prefix: '{backupDirectory}'");
+            }
+
+            if (isUncShare)
+            {
+                if (trimmedPath.Length < 5 || trimmedPath[2] == '\\' || trimmedPath[2] == '/')
+                {
+                    throw new ArgumentException($"UNC backup directory '{backupDirectory}' must follow '\\\\host\\share' structure.");
+                }
+
+                string uncBody = trimmedPath.Substring(2).TrimEnd('\\', '/');
+                string[] uncSegments = uncBody.Split(new char[] { '\\', '/' });
+                if (uncSegments.Length < 2 ||
+                    string.IsNullOrWhiteSpace(uncSegments[0]) ||
+                    string.IsNullOrWhiteSpace(uncSegments[1]))
+                {
+                    throw new ArgumentException($"UNC backup directory '{backupDirectory}' must include non-empty host and share segments ('\\\\host\\share').");
+                }
+            }
+
+            string[] segments = trimmedPath.Split(new char[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < segments.Length; i++)
+            {
+                if (isWindowsDrive && i == 0)
+                {
+                    continue;
+                }
+
+                string segment = segments[i];
+                string trimmedSegment = segment.Trim();
+                if (segment == "." || segment == ".." ||
+                    trimmedSegment == "." || trimmedSegment == ".." ||
+                    (trimmedSegment.Length > 0 && IsDotsOnly(trimmedSegment)))
+                {
+                    throw new ArgumentException($"Backup directory path cannot contain '.' or '..' traversal segments: '{backupDirectory}'");
+                }
+            }
+        }
+
+        public static string SanitizeBackupFileName(string databaseName)
+        {
+            if (string.IsNullOrWhiteSpace(databaseName))
+            {
+                throw new ArgumentException("Database name cannot be empty or whitespace.", nameof(databaseName));
+            }
+
+            string trimmedDbName = databaseName.Trim();
+            if (trimmedDbName == "." || trimmedDbName == ".." || IsDotsOnly(trimmedDbName))
+            {
+                return $"db_{new string('_', trimmedDbName.Length)}";
+            }
+
+            char[] osInvalidChars = Path.GetInvalidFileNameChars();
+            var builder = new System.Text.StringBuilder(databaseName.Length);
+            foreach (char ch in databaseName)
+            {
+                if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' ||
+                    ch == '"' || ch == '\'' || ch == '<' || ch == '>' || ch == '|' ||
+                    char.IsControl(ch) || Array.IndexOf(osInvalidChars, ch) >= 0)
+                {
+                    builder.Append('_');
+                }
+                else
+                {
+                    builder.Append(ch);
+                }
+            }
+
+            string sanitized = builder.ToString();
+            while (sanitized.Contains("..", StringComparison.Ordinal))
+            {
+                sanitized = sanitized.Replace("..", "_", StringComparison.Ordinal);
+            }
+
+            sanitized = sanitized.Trim().TrimEnd('.');
+            if (string.IsNullOrWhiteSpace(sanitized) || sanitized == "." || sanitized == "..")
+            {
+                return "db_backup";
+            }
+
+            int dotIndex = sanitized.IndexOf('.');
+            string stem = dotIndex >= 0 ? sanitized.Substring(0, dotIndex).Trim() : sanitized;
+            if (string.IsNullOrEmpty(stem) ||
+                WindowsReservedDeviceNames.Contains(sanitized) ||
+                WindowsReservedDeviceNames.Contains(stem))
+            {
+                sanitized = $"db_{sanitized}";
+            }
+
+            return sanitized;
+        }
+
+        public static string BuildBackupFilePath(string backupDirectory, string databaseName, string timestamp)
+        {
+            ValidateBackupDirectoryPath(backupDirectory);
+
+            string trimmedDir = backupDirectory.Trim();
+            string safeFileName = SanitizeBackupFileName(databaseName);
+            string leafFileName = $"{safeFileName}_{timestamp}.bak";
+
+            if (leafFileName.IndexOfAny(new char[] { '/', '\\', ':' }) >= 0 ||
+                leafFileName == "." || leafFileName == "..")
+            {
+                throw new InvalidOperationException($"Sanitized backup file name '{leafFileName}' contains invalid path segment characters.");
+            }
+
+            int lastSeparatorIndex = trimmedDir.LastIndexOfAny(new char[] { '\\', '/' });
+            bool useBackslash = trimmedDir.StartsWith(@"\\", StringComparison.Ordinal) ||
+                                (lastSeparatorIndex >= 0 && trimmedDir[lastSeparatorIndex] == '\\');
+            char separator = useBackslash ? '\\' : '/';
+
+            string baseDir = trimmedDir.TrimEnd('/', '\\');
+            string combinedPath = string.IsNullOrEmpty(baseDir)
+                ? $"{separator}{leafFileName}"
+                : $"{baseDir}{separator}{leafFileName}";
+
+            string[] dirSegments = trimmedDir.Split(new char[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] combinedSegments = combinedPath.Split(new char[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+
+            if (combinedSegments.Length != dirSegments.Length + 1)
+            {
+                throw new InvalidOperationException($"Combined backup path '{combinedPath}' introduced unexpected path segments.");
+            }
+
+            for (int i = 0; i < dirSegments.Length; i++)
+            {
+                if (!string.Equals(dirSegments[i], combinedSegments[i], StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"Combined backup path '{combinedPath}' altered backup directory segments.");
+                }
+            }
+
+            string finalSegment = combinedSegments[combinedSegments.Length - 1];
+            if (!string.Equals(finalSegment, leafFileName, StringComparison.Ordinal) ||
+                finalSegment == "." || finalSegment == "..")
+            {
+                throw new InvalidOperationException($"Combined backup path '{combinedPath}' produced an invalid leaf file name.");
+            }
+
+            return combinedPath;
+        }
+
+        private static bool HasControlCharacters(string value)
+        {
+            foreach (char ch in value)
+            {
+                if (char.IsControl(ch))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsDotsOnly(string value)
+        {
+            foreach (char ch in value)
+            {
+                if (ch != '.')
+                {
+                    return false;
+                }
+            }
+            return value.Length > 0;
         }
 
         public static bool IsValidCollationName(string? collation)
@@ -892,8 +1107,7 @@ namespace CollationModifier.Services
                 // Note: The backupDirectory must exist on the SQL Server machine, not the client running this app.
                 var safeDbName = EscapeIdentifier(databaseName);
                 var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                var safeFileName = string.Join("_", databaseName.Split(Path.GetInvalidFileNameChars()));
-                var backupFile = Path.Combine(backupDirectory, $"{safeFileName}_{timestamp}.bak");
+                var backupFile = BuildBackupFilePath(backupDirectory, databaseName, timestamp);
 
                 using (var connection = new SqlConnection(_connectionString))
                 {
@@ -930,11 +1144,11 @@ namespace CollationModifier.Services
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     AttachProgressHandler(connection, progress);
-                    await OpenConnectionAsync(connection, CancellationToken.None);
-                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, CancellationToken.None);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", CancellationToken.None);
+                    await OpenConnectionAsync(connection, cancellationToken);
+                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
-                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, CancellationToken.None, new SqlParameter("@BackupFile", backupFile));
+                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
                     await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
                 }
                 _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
@@ -954,6 +1168,10 @@ namespace CollationModifier.Services
                         $"Failed to restore database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
                         ex, resetEx);
                 }
+                if (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException($"Restore cancelled for database: {databaseName}", sqlEx, cancellationToken);
+                }
                 throw;
             }
         }
@@ -972,19 +1190,9 @@ namespace CollationModifier.Services
                     await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
                     await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
                 }
                 _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
-                throw new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
-                throw;
             }
             catch (Exception ex)
             {
@@ -1000,6 +1208,10 @@ namespace CollationModifier.Services
                     throw new AggregateException(
                         $"Failed to alter collation for database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
                         ex, resetEx);
+                }
+                if (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", sqlEx, cancellationToken);
                 }
                 throw;
             }
@@ -1027,17 +1239,19 @@ namespace CollationModifier.Services
             return identifier.Replace("]", "]]");
         }
 
-        protected virtual Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
+        internal Func<SqlCommand, CancellationToken, Task<int>>? NonQueryCommandExecutor { get; set; }
+
+        protected internal virtual Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken = default)
         {
             return connection.OpenAsync(cancellationToken);
         }
 
-        protected virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
+        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
         {
             return command.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        protected virtual async Task<int> ExecuteNonQueryAsync(
+        protected internal virtual async Task<int> ExecuteNonQueryAsync(
             SqlConnection connection,
             string commandText,
             int timeoutSeconds = 3600,
@@ -1053,6 +1267,10 @@ namespace CollationModifier.Services
                 }
                 try
                 {
+                    if (NonQueryCommandExecutor != null)
+                    {
+                        return await NonQueryCommandExecutor(command, cancellationToken);
+                    }
                     return await ExecuteCommandNonQueryAsync(command, cancellationToken);
                 }
                 catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
@@ -1062,7 +1280,7 @@ namespace CollationModifier.Services
             }
         }
 
-        private async Task SetDatabaseUserModeAsync(SqlConnection connection, string databaseName, string mode, CancellationToken cancellationToken = default)
+        protected internal virtual async Task SetDatabaseUserModeAsync(SqlConnection connection, string databaseName, string mode, CancellationToken cancellationToken = default)
         {
             var safeDbName = EscapeIdentifier(databaseName);
             bool isSingleUser = string.Equals(mode, "SINGLE_USER", StringComparison.OrdinalIgnoreCase);
@@ -1070,7 +1288,8 @@ namespace CollationModifier.Services
                 ? $"ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"
                 : $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;";
 
-            await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
+            var effectiveToken = isSingleUser ? cancellationToken : CancellationToken.None;
+            await ExecuteNonQueryAsync(connection, query, 3600, effectiveToken);
         }
 
         private static void AttachProgressHandler(SqlConnection connection, IProgress<int>? progress)
