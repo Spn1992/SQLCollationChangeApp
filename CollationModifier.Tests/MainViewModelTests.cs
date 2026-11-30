@@ -4279,7 +4279,16 @@ namespace CollationModifier.Tests
                     e.Attributes().Any(a => a.Name.LocalName == "Key" && a.Value == "BooleanToVisibilityConverter")),
                     "<Window.Resources> must define BooleanToVisibilityConverter with x:Key='BooleanToVisibilityConverter'");
 
-                // Verify Database Operations StackPanel binds Visibility to IsConnected via BooleanToVisibilityConverter while preserving IsEnabled
+                // Verify OperationsScrollViewer and Database Operations StackPanel bind Visibility to IsConnected via BooleanToVisibilityConverter while preserving IsEnabled
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" &&
+                    e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(operationsScrollViewer != null, "MainWindow.xaml must contain OperationsScrollViewer");
+                string? scrollViewerVisibility = operationsScrollViewer!.Attribute("Visibility")?.Value;
+                Assert(scrollViewerVisibility == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    $"OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter, got '{scrollViewerVisibility}'");
+
                 var operationsPanel = doc.Descendants().FirstOrDefault(e =>
                     e.Name.LocalName == "StackPanel" &&
                     e.Attribute("AutomationProperties.Name")?.Value == "Database Operations");
@@ -5061,10 +5070,9 @@ namespace CollationModifier.Tests
                 int gridElemIndex = rootChildren.FindIndex(e => e.Name.LocalName == "Grid");
 
                 Assert(resourcesElemIndex >= 0, "MainWindow.xaml must declare <Window.Resources>.");
-                Assert(dataContextElemIndex >= 0, "MainWindow.xaml must declare <Window.DataContext>.");
+                Assert(dataContextElemIndex < 0, "MainWindow.xaml must omit declarative <Window.DataContext> so DataContext is injected once in code-behind.");
                 Assert(gridElemIndex >= 0, "MainWindow.xaml must declare root <Grid>.");
-                Assert(resourcesElemIndex < dataContextElemIndex, "<Window.Resources> must appear before <Window.DataContext>.");
-                Assert(dataContextElemIndex < gridElemIndex, "<Window.DataContext> must appear before <Grid>.");
+                Assert(resourcesElemIndex < gridElemIndex, "<Window.Resources> must appear before <Grid>.");
 
                 var converterElem = rootChildren[resourcesElemIndex].Elements()
                     .FirstOrDefault(e => e.Name.LocalName == "BooleanToVisibilityConverter");
@@ -5205,12 +5213,13 @@ namespace CollationModifier.Tests
 
                 var viewmodelsNsAttr = root!.Attributes()
                     .FirstOrDefault(a => a.IsNamespaceDeclaration && a.Name.LocalName == "viewmodels");
-                Assert(viewmodelsNsAttr != null && viewmodelsNsAttr.Value == "clr-namespace:CollationModifier.ViewModels",
-                    "Window must declare xmlns:viewmodels='clr-namespace:CollationModifier.ViewModels'.");
+                Assert(viewmodelsNsAttr == null,
+                    "Window must not declare unused xmlns:viewmodels namespace.");
 
-                var vmElement = root.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "MainViewModel" && e.Name.NamespaceName == "clr-namespace:CollationModifier.ViewModels");
-                Assert(vmElement != null, "Window.DataContext must instantiate viewmodels:MainViewModel with resolved namespace.");
+                Assert(!root.Elements().Any(e => e.Name.LocalName == "Window.DataContext"),
+                    "MainWindow.xaml must omit declarative Window.DataContext so code-behind injects a single logger-backed MainViewModel.");
+                Assert(!root.Descendants().Any(e => e.Name.LocalName == "MainViewModel"),
+                    "MainWindow.xaml must not instantiate MainViewModel declaratively in XAML.");
 
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
                 var namedElements = doc.Descendants()
@@ -5232,6 +5241,8 @@ namespace CollationModifier.Tests
                     "OperationsScrollViewer must set VerticalScrollBarVisibility='Auto'.");
                 Assert(scrollViewer.Attribute("HorizontalScrollBarVisibility")?.Value == "Disabled",
                     "OperationsScrollViewer must set HorizontalScrollBarVisibility='Disabled'.");
+                Assert(scrollViewer.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
 
                 var opsStackPanel = scrollViewer.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
                 Assert(opsStackPanel != null && opsStackPanel.Attribute("AutomationProperties.Name")?.Value == "Database Operations",
