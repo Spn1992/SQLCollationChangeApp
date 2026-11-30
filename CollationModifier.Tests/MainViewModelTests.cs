@@ -46,7 +46,20 @@ namespace CollationModifier.Tests
         public bool AllowBackupCompletionWhenCancelled { get; set; } = false;
         public Func<CancellationToken, Task<bool>>? OnTestConnection { get; set; }
 
-        public void SetConnectionString(string server, string authType, string username, string password) { }
+        public string? LastServer { get; private set; }
+        public string? LastAuthType { get; private set; }
+        public string? LastUsername { get; private set; }
+        public string? LastPassword { get; private set; }
+        public bool? LastTrustServerCertificate { get; private set; }
+
+        public void SetConnectionString(string server, string authType, string username, string password, bool trustServerCertificate = false)
+        {
+            LastServer = server;
+            LastAuthType = authType;
+            LastUsername = username;
+            LastPassword = password;
+            LastTrustServerCertificate = trustServerCertificate;
+        }
 
         public int GetServerInitializationDataCount { get; set; }
         public string? DefaultBackupDirectoryToReturn { get; set; }
@@ -374,7 +387,7 @@ namespace CollationModifier.Tests
             await base.OpenConnectionAsync(connection, cancellationToken);
         }
 
-        protected override Task<int> ExecuteCommandNonQueryAsync(
+        protected internal override Task<int> ExecuteCommandNonQueryAsync(
             SqlCommand command,
             CancellationToken cancellationToken)
         {
@@ -573,7 +586,7 @@ namespace CollationModifier.Tests
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        protected override async Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
+        protected internal override async Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
         {
             ExecutedCommands.Add((command.CommandText, command.CommandTimeout, cancellationToken));
             if (OnExecuteCommandNonQuery != null)
@@ -2766,7 +2779,7 @@ namespace CollationModifier.Tests
                     "MetadataPropertyGrid DataTrigger must set Visibility to Visible when HasSelectedDatabase is True");
 
                 var propGridTextBlocks = metadataPropertyGrid.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
-                Assert(propGridTextBlocks.Count == 8, $"MetadataPropertyGrid should contain all 8 label and value TextBlocks, got {propGridTextBlocks.Count}");
+                Assert(propGridTextBlocks.Count == 10, $"MetadataPropertyGrid should contain all 10 label and value TextBlocks, got {propGridTextBlocks.Count}");
 
                 // 2. MetadataEmptyStateContainer sits beside MetadataPropertyGrid inside the metadata Border Grid
                 var metadataEmptyStateContainer = mainDoc.Descendants().FirstOrDefault(e =>
@@ -4935,6 +4948,101 @@ namespace CollationModifier.Tests
                     "lblWarning TextBlock must preserve SINGLE_USER warning text.");
             });
 
+            RunSyncTest("MainWindowXaml_OperationsScrollViewer_FocusIsolationVisibilityAndDeduplicatedControls", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. Verify declarative Window.DataContext is omitted (injected once in code-behind)
+                var dataContextElem = doc.Root!.Elements().FirstOrDefault(e => e.Name.LocalName == "Window.DataContext");
+                Assert(dataContextElem == null, "MainWindow.xaml must omit declarative <Window.DataContext> so DataContext is injected once in code-behind.");
+
+                // 2. Verify OperationsScrollViewer focus isolation, IsEnabled, Visibility, and proper XML closure
+                var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(operationsScrollViewer != null, "MainWindow.xaml must declare OperationsScrollViewer.");
+                Assert(operationsScrollViewer!.Attribute("Focusable")?.Value == "False",
+                    "OperationsScrollViewer must set Focusable=\"False\" so the scroll container cannot capture keyboard focus when disconnected.");
+                Assert(operationsScrollViewer.Attribute("IsEnabled")?.Value == "{Binding IsConnected}",
+                    "OperationsScrollViewer must bind IsEnabled=\"{Binding IsConnected}\".");
+                Assert(operationsScrollViewer.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
+
+                var operationsStackPanel = operationsScrollViewer.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "StackPanel" && e.Attribute("AutomationProperties.Name")?.Value == "Database Operations");
+                Assert(operationsStackPanel != null, "OperationsScrollViewer must wrap the Database Operations StackPanel.");
+                Assert(operationsStackPanel!.Attribute("IsEnabled")?.Value == "{Binding IsConnected}",
+                    "Database Operations StackPanel must bind IsEnabled=\"{Binding IsConnected}\".");
+                Assert(operationsStackPanel.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "Database Operations StackPanel must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
+
+                // 3. Verify deduplicated action buttons
+                var processButtons = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change")
+                    .ToList();
+                Assert(processButtons.Count == 1, $"Expected exactly 1 'Process Collation Change' Button, found {processButtons.Count}.");
+
+                var cancelButtons = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel")
+                    .ToList();
+                Assert(cancelButtons.Count == 1, $"Expected exactly 1 'btnCancel' Button, found {cancelButtons.Count}.");
+                Assert(cancelButtons[0].Attribute("MinHeight")?.Value == "36",
+                    "btnCancel must preserve MinHeight=\"36\".");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_DisposesInitialDataContextBeforeOverwriting_AndReleasesOwnedLogger", () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs should exist at {mainWindowCsPath}");
+
+                string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
+                int ctorStart = csContent.IndexOf("public MainWindow(LoggerService? logger)", StringComparison.Ordinal);
+                Assert(ctorStart >= 0, "MainWindow.xaml.cs must declare public MainWindow(LoggerService? logger).");
+
+                int ctorBodyOpen = csContent.IndexOf('{', ctorStart);
+                int ctorBodyClose = csContent.IndexOf('}', ctorBodyOpen);
+                Assert(ctorBodyOpen >= 0 && ctorBodyClose > ctorBodyOpen, "MainWindow constructor body must be well-formed.");
+                string ctorBody = csContent.Substring(ctorBodyOpen, ctorBodyClose - ctorBodyOpen + 1);
+
+                int initIndex = ctorBody.IndexOf("InitializeComponent();", StringComparison.Ordinal);
+                int disposeInitialIndex = ctorBody.IndexOf("(DataContext as IDisposable)?.Dispose();", StringComparison.Ordinal);
+                int assignNewVmIndex = ctorBody.IndexOf("DataContext = new MainViewModel(logger: logger);", StringComparison.Ordinal);
+                int closedHookIndex = ctorBody.IndexOf("Closed +=", StringComparison.Ordinal);
+
+                Assert(initIndex >= 0, "MainWindow constructor must call InitializeComponent().");
+                Assert(disposeInitialIndex > initIndex,
+                    "MainWindow constructor must dispose initial XAML DataContext after InitializeComponent().");
+                Assert(assignNewVmIndex > disposeInitialIndex,
+                    "MainWindow constructor must dispose initial XAML DataContext before overwriting DataContext with new MainViewModel(logger: logger).");
+                Assert(closedHookIndex > assignNewVmIndex,
+                    "MainWindow constructor must retain Closed handler disposing final DataContext.");
+
+                // Exercise runtime disposal lifecycle matching InitializeComponent() -> overwrite -> Closed
+                var loggerField = typeof(MainViewModel).GetField("_logger", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert(loggerField != null, "MainViewModel should define private _logger field.");
+
+                object? dataContext = new MainViewModel();
+                var ownedLogger = loggerField!.GetValue(dataContext) as LoggerService;
+                Assert(ownedLogger != null && !ownedLogger.IsDisposed,
+                    "Initial XAML-created MainViewModel must own an active LoggerService prior to disposal.");
+
+                (dataContext as IDisposable)?.Dispose();
+                Assert(ownedLogger!.IsDisposed,
+                    "Disposing initial XAML-created DataContext before overwriting must dispose its owned LoggerService.");
+
+                using var sharedAppLogger = new LoggerService();
+                dataContext = new MainViewModel(logger: sharedAppLogger);
+                Assert(!sharedAppLogger.IsDisposed, "Shared App LoggerService must remain active on replacement MainViewModel.");
+
+                (dataContext as IDisposable)?.Dispose();
+                Assert(!sharedAppLogger.IsDisposed,
+                    "Disposing replacement MainViewModel on Window.Closed must not prematurely dispose injected shared LoggerService.");
+            });
+
             RunSyncTest("MainViewModel_PreprocessorGuards_IncludeWindowsForRequeryAndModalDialogs", () =>
             {
                 string vmPath = ResolveCollationModifierFilePath(Path.Combine("ViewModels", "MainViewModel.cs"));
@@ -6091,6 +6199,174 @@ namespace CollationModifier.Tests
                     "App.xaml must declare StatusSuccessBrush with #047857.");
                 Assert(appContent.Contains("x:Key=\"StatusErrorBrush\" Color=\"#B91C1C\""),
                     "App.xaml must declare StatusErrorBrush with #B91C1C.");
+            });
+
+            RunSyncTest("DatabaseInfo_UserCharacterColumns_DefaultsToUnknown_AndUpdatesToZeroWhenZeroColumnCountAssigned", () =>
+            {
+                var db = new DatabaseInfo { Name = "UninspectedDB" };
+                Assert(db.UserCharacterColumnCount == 0, $"Expected default UserCharacterColumnCount 0, got {db.UserCharacterColumnCount}");
+                Assert(db.UserCharacterColumns == "Unknown", $"Expected default UserCharacterColumns 'Unknown' before inspection, got '{db.UserCharacterColumns}'");
+
+                var notifiedProperties = new List<string>();
+                db.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName != null)
+                    {
+                        notifiedProperties.Add(e.PropertyName);
+                    }
+                };
+
+                db.UserCharacterColumnCount = 0;
+                Assert(db.UserCharacterColumns == "0", $"Expected UserCharacterColumns '0' after assigning UserCharacterColumnCount = 0, got '{db.UserCharacterColumns}'");
+                Assert(notifiedProperties.Contains(nameof(DatabaseInfo.UserCharacterColumns)), "Expected PropertyChanged notification for UserCharacterColumns when transitioning from 'Unknown' to '0'");
+
+                db.UserCharacterColumns = "Unknown";
+                db.UserCharacterColumnCount = -5;
+                Assert(db.UserCharacterColumnCount == 0, "Negative column counts must normalize to 0");
+                Assert(db.UserCharacterColumns == "0", $"Expected normalized 0 to update UserCharacterColumns from 'Unknown' to '0', got '{db.UserCharacterColumns}'");
+            });
+
+            await RunAsyncTest("RefreshDatabasesAsync_WhenCancelled_ResetsIsCancellingSoSubsequentOperationCanCancel", async () =>
+            {
+                var initialDb = new DatabaseInfo { Name = "CatalogDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var refreshStarted = new TaskCompletionSource<bool>();
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { initialDb }
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                mockService.OnGetDatabases = async token =>
+                {
+                    refreshStarted.TrySetResult(true);
+                    var tcs = new TaskCompletionSource<bool>();
+                    using var reg = token.Register(() => tcs.TrySetCanceled(token));
+                    await tcs.Task;
+                };
+
+                var refreshTask = vm.RefreshDatabasesAsync();
+                await refreshStarted.Task;
+
+                Assert(vm.CancelCommand.CanExecute(null), "CancelCommand must be enabled during in-flight catalog refresh");
+                vm.CancelCommand.Execute(null);
+                Assert(vm.IsCancelling || !vm.IsBusy, "CancelCommand must initiate cancellation");
+
+                await refreshTask;
+
+                Assert(!vm.IsCancelling, "RefreshDatabasesAsync must reset IsCancelling to false on completion");
+                Assert(!vm.IsBusy, "RefreshDatabasesAsync must reset IsBusy to false on completion");
+
+                // Start a subsequent slow preflight operation and verify CancelCommand is active again
+                var preflightStarted = new TaskCompletionSource<bool>();
+                mockService.OnPreflightCheck = async token =>
+                {
+                    preflightStarted.TrySetResult(true);
+                    var tcs = new TaskCompletionSource<bool>();
+                    using var reg = token.Register(() => tcs.TrySetCanceled(token));
+                    await tcs.Task;
+                };
+
+                var preflightTask = vm.RunPreflightCheckAsync();
+                await preflightStarted.Task;
+
+                Assert(vm.IsBusy, "Subsequent operation should set IsBusy = true");
+                Assert(!vm.IsCancelling, "IsCancelling must remain false at start of subsequent operation");
+                Assert(vm.CancelCommand.CanExecute(null), "CancelCommand must be enabled on the next busy task after cancelling RefreshDatabasesAsync");
+
+                vm.CancelCommand.Execute(null);
+                await preflightTask;
+
+                Assert(!vm.IsCancelling, "Subsequent cancelled operation must also reset IsCancelling to false");
+                Assert(vm.StatusMessage == "Operation cancelled by user.", $"Expected cancellation status, got '{vm.StatusMessage}'");
+            });
+
+            await RunAsyncTest("ConnectCommand_DisablesSubmissionWhenServerOrSqlUsernameIsBlank_WhileKeepingDisconnectEnabled", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "DB1" } }
+                };
+                var vm = new MainViewModel(mockService);
+
+                // Default: localhost + Windows Authentication -> enabled
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand should be enabled for default 'localhost' with Windows Authentication");
+
+                // Blank/whitespace ServerName -> disabled
+                vm.ServerName = "";
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must be disabled when ServerName is empty");
+                vm.ServerName = "   ";
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must be disabled when ServerName is whitespace");
+
+                vm.ServerName = "sql-prod-01";
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand should re-enable when ServerName is populated under Windows Authentication");
+
+                // SQL Server Authentication with blank/whitespace Username -> disabled
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must be disabled when SQL Server Authentication has empty Username");
+                vm.Username = "   ";
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must be disabled when SQL Server Authentication has whitespace Username");
+
+                vm.Username = "sa";
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand should enable when SQL Server Authentication has non-blank ServerName and Username");
+
+                // Connected state -> Disconnect remains enabled even if fields were cleared
+                await vm.ConnectAsync();
+                Assert(vm.IsConnected, "Expected IsConnected to be true");
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand (Disconnect) must remain enabled while connected and idle");
+            });
+
+            await RunAsyncTest("SessionInputs_SwitchingToWindowsAuthAndDisconnecting_ClearCredentialsTargetCollationAndSyncPasswordBox", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "SessionDB" } }
+                };
+                var vm = new MainViewModel(mockService);
+
+                var passwordNotifications = 0;
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.Password))
+                    {
+                        passwordNotifications++;
+                    }
+                };
+
+                // 1. Enter SQL credentials, then switch to Windows Authentication
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                vm.Username = "sql_admin";
+                vm.Password = "S3cr3tP@ss!";
+                passwordNotifications = 0;
+
+                vm.SelectedAuthenticationType = "Windows Authentication";
+                Assert(vm.Username == string.Empty, $"Switching to Windows Authentication must clear Username, got '{vm.Username}'");
+                Assert(vm.Password == string.Empty, $"Switching to Windows Authentication must clear Password, got '{vm.Password}'");
+                Assert(passwordNotifications >= 1, "Switching to Windows Authentication must notify PropertyChanged(Password) so PasswordBoxInput clears");
+
+                // 2. Connect with SQL credentials and set TargetCollation, then Disconnect
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                vm.Username = "sql_admin";
+                vm.Password = "SessionP@ssword!";
+                await vm.ConnectAsync();
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                passwordNotifications = 0;
+
+                vm.Disconnect();
+                Assert(!vm.IsConnected, "Expected IsConnected to be false after Disconnect");
+                Assert(vm.Password == string.Empty, $"Disconnect must clear stored Password, got '{vm.Password}'");
+                Assert(vm.TargetCollation == string.Empty, $"Disconnect must clear TargetCollation, got '{vm.TargetCollation}'");
+                Assert(vm.Username == "sql_admin", $"Disconnect should retain Username for convenient reconnect, got '{vm.Username}'");
+                Assert(passwordNotifications >= 1, "Disconnect must notify PropertyChanged(Password) so PasswordBoxInput clears");
+
+                // 3. Verify MainWindow.xaml.cs synchronizes PasswordBoxInput with recursion guard
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csCode = System.IO.File.ReadAllText(mainWindowCsPath);
+                Assert(csCode.Contains("_isSyncingPassword"), "MainWindow.xaml.cs must guard PasswordBoxInput synchronization with _isSyncingPassword");
+                Assert(csCode.Contains("PasswordBoxInput.Password ="), "MainWindow.xaml.cs must synchronize PasswordBoxInput.Password from MainViewModel.Password");
+                Assert(csCode.Contains("nameof(MainViewModel.Password)"), "MainWindow.xaml.cs must listen for MainViewModel.Password PropertyChanged notifications");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

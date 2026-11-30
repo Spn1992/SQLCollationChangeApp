@@ -111,14 +111,15 @@ namespace CollationModifier.Services
             _logger = logger;
         }
 
-        public virtual void SetConnectionString(string server, string authType, string username, string password)
+        public virtual void SetConnectionString(string server, string authType, string username, string password, bool trustServerCertificate = false)
         {
             var builder = new SqlConnectionStringBuilder
             {
                 DataSource = server,
                 InitialCatalog = "master",
                 ApplicationName = "CollationModifier",
-                TrustServerCertificate = true
+                Encrypt = SqlConnectionEncryptOption.Mandatory,
+                TrustServerCertificate = trustServerCertificate
             };
 
             if (authType == "Windows Authentication")
@@ -910,6 +911,32 @@ namespace CollationModifier.Services
                 }
                 _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
             }
+            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
+                try
+                {
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                }
+                catch (Exception resetEx)
+                {
+                    _logger.LogError($"Emergency MULTI_USER reset failed following collation cancellation on {databaseName}", resetEx);
+                }
+                throw new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", ex, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
+                try
+                {
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                }
+                catch (Exception resetEx)
+                {
+                    _logger.LogError($"Emergency MULTI_USER reset failed following collation cancellation on {databaseName}", resetEx);
+                }
+                throw;
+            }
             catch (Exception ex)
             {
                 if (ex is OperationCanceledException)
@@ -967,8 +994,13 @@ namespace CollationModifier.Services
             return connection.OpenAsync(cancellationToken);
         }
 
-        protected virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
+        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
         {
+            if (NonQueryCommandExecutor != null)
+            {
+                return NonQueryCommandExecutor(command, cancellationToken);
+            }
+
             return command.ExecuteNonQueryAsync(cancellationToken);
         }
 

@@ -35,8 +35,8 @@ namespace CollationModifier.ViewModels
             };
             SelectedAuthenticationType = AuthenticationTypes[0];
 
-            ConnectCommand = new RelayCommand(async _ => await ConnectAsync(), _ => !IsBusy);
-            RefreshDatabasesCommand = new RelayCommand(async _ => await RefreshDatabasesAsync(), _ => IsConnected && !IsBusy);
+            ConnectCommand = new RelayCommand(async _ => await ConnectAsync(), _ => CanConnect());
+            RefreshDatabasesCommand = new RelayCommand(async _ => await RefreshDatabasesAsync(), _ => IsConnected && IsNotBusy);
             RunPreflightCheckCommand = new RelayCommand(async _ => await RunPreflightCheckAsync(), _ => CanRunPreflightCheck());
             ProcessCommand = new RelayCommand(async _ => await ProcessCollationChangeAsync(), _ => CanProcessCollationChange());
             CancelCommand = new RelayCommand(_ => Cancel(), _ => IsBusy && !IsCancelling);
@@ -175,6 +175,7 @@ namespace CollationModifier.ViewModels
                 if (SetProperty(ref _serverName, value))
                 {
                     ClearErrorDiagnosticsIfPresent();
+                    InvalidateRequerySuggested();
                 }
             }
         }
@@ -192,8 +193,14 @@ namespace CollationModifier.ViewModels
                 if (SetProperty(ref _selectedAuthenticationType, value))
                 {
                     ClearErrorDiagnosticsIfPresent();
+                    if (value == "Windows Authentication")
+                    {
+                        Username = string.Empty;
+                        ClearPassword();
+                    }
                     OnPropertyChanged(nameof(IsSqlServerAuth));
                     OnPropertyChanged(nameof(CanEditSqlCredentials));
+                    InvalidateRequerySuggested();
                     if (!string.IsNullOrEmpty(previous) && previous != value)
                     {
                         if (value == "SQL Server Authentication")
@@ -220,6 +227,7 @@ namespace CollationModifier.ViewModels
                 if (SetProperty(ref _username, value))
                 {
                     ClearErrorDiagnosticsIfPresent();
+                    InvalidateRequerySuggested();
                 }
             }
         }
@@ -235,6 +243,15 @@ namespace CollationModifier.ViewModels
                     ClearErrorDiagnosticsIfPresent();
                 }
             }
+        }
+
+        private void ClearPassword()
+        {
+            if (!SetProperty(ref _password, string.Empty, nameof(Password)))
+            {
+                OnPropertyChanged(nameof(Password));
+            }
+            ClearErrorDiagnosticsIfPresent();
         }
 
         private bool _isConnected;
@@ -398,6 +415,31 @@ namespace CollationModifier.ViewModels
         public ICommand OpenLogCommand { get; }
         public ICommand ShowErrorDetailsCommand { get; }
 
+        private bool CanConnect()
+        {
+            if (IsBusy)
+            {
+                return false;
+            }
+
+            if (IsConnected)
+            {
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(ServerName))
+            {
+                return false;
+            }
+
+            if (IsSqlServerAuth && string.IsNullOrWhiteSpace(Username))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
         public void Cancel()
         {
             if (!IsCancelling && _cts != null && !_cts.IsCancellationRequested)
@@ -511,6 +553,8 @@ namespace CollationModifier.ViewModels
             if (IsConnected)
             {
                 IsConnected = false;
+                ClearPassword();
+                TargetCollation = string.Empty;
                 Databases.Clear();
                 SupportedCollations.Clear();
                 SelectedDatabase = null;
@@ -548,6 +592,12 @@ namespace CollationModifier.ViewModels
                 {
                     SetProperty(ref _backupDirectory, initData.DefaultBackupDirectory, nameof(BackupDirectory));
                     _logger.LogInfo($"Auto-populated backup directory from target SQL Server instance: {initData.DefaultBackupDirectory}");
+                }
+                else if (string.IsNullOrWhiteSpace(BackupDirectory))
+                {
+                    string defaultLocalBackupDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "SQLBackups");
+                    SetProperty(ref _backupDirectory, defaultLocalBackupDirectory, nameof(BackupDirectory));
+                    _logger.LogWarning($"Could not retrieve default backup path from server. Restored default backup directory: {defaultLocalBackupDirectory}");
                 }
                 else
                 {
@@ -595,6 +645,7 @@ namespace CollationModifier.ViewModels
                 return;
             }
 
+            IsCancelling = false;
             IsBusy = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -618,6 +669,7 @@ namespace CollationModifier.ViewModels
             {
                 _cts?.Dispose();
                 _cts = null;
+                IsCancelling = false;
                 IsBusy = false;
             }
         }
@@ -856,7 +908,7 @@ namespace CollationModifier.ViewModels
 
                 token.ThrowIfCancellationRequested();
 
-                // 2. Confirm SINGLE_USER transition once after pre-flight checks pass
+                // 2. Confirm SINGLE_USER transition & column scope once after pre-flight checks pass
                 string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns);
                 LastConfirmationMessage = confirmationMessage;
 
@@ -876,7 +928,10 @@ namespace CollationModifier.ViewModels
                 token.ThrowIfCancellationRequested();
 
                 // 3. Automated Backup
-                StatusMessage = "Starting automated backup...";
+                if (!IsCancelling && !token.IsCancellationRequested)
+                {
+                    StatusMessage = "Starting automated backup...";
+                }
                 var backupProgress = new Progress<int>(percent =>
                 {
                     if (IsCancelling || token.IsCancellationRequested)
