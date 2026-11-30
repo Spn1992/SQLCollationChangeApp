@@ -37,10 +37,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
         };
 
         private readonly object _cacheLock = new object();
-        private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string?> _rootSearchCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, (int Start, int Length)> _interfaceBodyOffsetsCache = new Dictionary<string, (int Start, int Length)>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(PathBoundary.PathComparer);
+        private readonly Dictionary<string, string?> _rootSearchCache = new Dictionary<string, string?>(PathBoundary.PathComparer);
+        private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(PathBoundary.PathComparer);
 
         public void ClearCache()
         {
@@ -49,20 +48,39 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 _filePathCache.Clear();
                 _rootSearchCache.Clear();
                 _fileContentCache.Clear();
-                _interfaceBodyOffsetsCache.Clear();
             }
         }
 
         public static (string ClassName, string InterfaceName, string MemberName, string ExpectedParamTypes)? ParseCs0535Message(string message)
         {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return null;
+            }
+
             var match = Cs0535OuterRegex.Match(message.Trim());
             if (!match.Success)
             {
                 return null;
             }
 
-            string className = match.Groups["class"].Value.Trim();
+            string rawClass = match.Groups["class"].Value;
+            if (string.IsNullOrWhiteSpace(rawClass))
+            {
+                return null;
+            }
+
+            string className = rawClass.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(className))
+            {
+                return null;
+            }
+
             string memberSpec = match.Groups["memberSpec"].Value.Trim();
+            if (string.IsNullOrWhiteSpace(memberSpec))
+            {
+                return null;
+            }
 
             // Split memberSpec into head (Interface.Member) and optional (params) at angle depth 0
             int angleDepth = 0;
@@ -81,13 +99,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             string head;
             string expectedParams = string.Empty;
-            if (openParen >= 0 && memberSpec.EndsWith(")", StringComparison.Ordinal))
+            if (openParen >= 0)
             {
+                if (!memberSpec.EndsWith(")", StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
                 head = memberSpec.Substring(0, openParen).Trim();
                 expectedParams = memberSpec.Substring(openParen + 1, memberSpec.Length - openParen - 2).Trim();
             }
             else
             {
+                if (memberSpec.IndexOf(')') >= 0)
+                {
+                    return null;
+                }
+
                 head = memberSpec;
             }
 
@@ -113,6 +141,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string interfaceName = head.Substring(0, lastDot).Trim();
             string memberName = head.Substring(lastDot + 1).Trim();
 
+            if (!PathBoundary.IsValidTypeOrInterfaceName(interfaceName) ||
+                !PathBoundary.IsValidMemberName(memberName) ||
+                !PathBoundary.IsSafeParameterTypeList(expectedParams))
+            {
+                return null;
+            }
+
             return (className, interfaceName, memberName, expectedParams);
         }
 
@@ -123,7 +158,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string contextFilePath,
             string? projectRoot = null)
         {
-            string? interfaceFile = FindInterfaceFile(interfaceName, contextFilePath, projectRoot);
+            if (!PathBoundary.IsValidTypeOrInterfaceName(interfaceName) ||
+                !PathBoundary.IsValidMemberName(memberName) ||
+                !PathBoundary.IsSafeParameterTypeList(expectedParamTypes))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            string? interfaceFile = FindInterfaceFile(interfaceName, contextFilePath, canonicalRoot);
             if (interfaceFile != null)
             {
                 string? content = GetOrReadFileContent(interfaceFile);
@@ -138,16 +185,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            // Check contextFilePath when the file declares the interface alongside the implementing type
-            if (!string.IsNullOrWhiteSpace(contextFilePath))
+            // Check contextFilePath when the file declares the interface alongside the implementing type,
+            // only if contextFilePath is a .cs file confined within canonicalRoot
+            if (!string.IsNullOrWhiteSpace(contextFilePath) &&
+                PathBoundary.HasExtension(contextFilePath, ".cs") &&
+                PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
+                PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
-                string? contextContent = GetOrReadFileContent(contextFilePath);
+                string? contextContent = GetOrReadFileContent(confinedContextPath);
                 if (contextContent != null && ContainsInterfaceDeclaration(contextContent, interfaceName))
                 {
                     var contextMember = ExtractMemberFromInterfaceSource(contextContent, interfaceName, memberName, expectedParamTypes);
                     if (contextMember != null)
                     {
-                        contextMember.InterfaceFilePath = contextFilePath;
+                        contextMember.InterfaceFilePath = confinedContextPath;
                         return contextMember;
                     }
                 }
@@ -171,31 +222,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static string GetShortInterfaceName(string interfaceName)
         {
+            if (!PathBoundary.IsValidTypeOrInterfaceName(interfaceName))
+            {
+                return string.Empty;
+            }
+
             var segments = CSharpLexer.SplitQualifiedTypeSegments(interfaceName);
-            return segments.Count > 0 ? segments[segments.Count - 1].TrimStart('@') : CSharpLexer.StripGenericArity(interfaceName).TrimStart('@');
-        }
+            string candidate = segments.Count > 0
+                ? segments[segments.Count - 1].TrimStart('@')
+                : CSharpLexer.StripGenericArity(interfaceName).TrimStart('@');
 
-        private (int Start, int Length) GetOrComputeInterfaceBodyOffsets(string filePath, string interfaceName, string content)
-        {
-            string cacheKey = $"{filePath}|{interfaceName}";
-            lock (_cacheLock)
+            int backtickIdx = candidate.IndexOf('`');
+            if (backtickIdx > 0)
             {
-                if (_interfaceBodyOffsetsCache.TryGetValue(cacheKey, out var cached) &&
-                    cached.Start >= 0 &&
-                    cached.Length >= 0 &&
-                    cached.Start + cached.Length <= content.Length)
-                {
-                    return cached;
-                }
+                candidate = candidate.Substring(0, backtickIdx);
             }
 
-            var computed = FindInterfaceBodyOffsets(content.AsSpan(), interfaceName);
-            lock (_cacheLock)
-            {
-                _interfaceBodyOffsetsCache[cacheKey] = computed;
-            }
-
-            return computed;
+            return PathBoundary.IsValidCSharpIdentifier(candidate) ? candidate : string.Empty;
         }
 
         private string? GetOrReadFileContent(string filePath)
@@ -223,9 +266,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public string? FindInterfaceFile(string interfaceName, string contextFilePath, string? projectRoot)
         {
-            string root = string.IsNullOrWhiteSpace(projectRoot) ? Directory.GetCurrentDirectory() : projectRoot;
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
             string shortName = GetShortInterfaceName(interfaceName);
-            string cacheKey = $"{shortName}|{contextFilePath}|{root}";
+            if (string.IsNullOrEmpty(shortName) || !PathBoundary.IsValidCSharpIdentifier(shortName))
+            {
+                return null;
+            }
+
+            string confinedContextKey = string.Empty;
+            if (!string.IsNullOrWhiteSpace(contextFilePath) &&
+                PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContext))
+            {
+                confinedContextKey = confinedContext;
+            }
+
+            string cacheKey = $"{shortName}|{confinedContextKey}|{canonicalRoot}";
 
             lock (_cacheLock)
             {
@@ -235,7 +294,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string? resolvedPath = ResolveInterfaceFilePathInternal(shortName, contextFilePath, root);
+            string? resolvedPath = ResolveInterfaceFilePathInternal(shortName, confinedContextKey, canonicalRoot);
 
             lock (_cacheLock)
             {
@@ -245,32 +304,52 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return resolvedPath;
         }
 
-        private string? ResolveInterfaceFilePathInternal(string shortInterfaceName, string contextFilePath, string root)
+        private string? ResolveInterfaceFilePathInternal(string shortInterfaceName, string confinedContextFilePath, string canonicalRoot)
         {
+            if (!PathBoundary.IsValidCSharpIdentifier(shortInterfaceName))
+            {
+                return null;
+            }
+
             string fileName = $"{shortInterfaceName}.cs";
 
-            // 1. Same directory as context file
-            string? dir = Path.GetDirectoryName(contextFilePath);
-            if (!string.IsNullOrEmpty(dir))
+            // 1 & 2. Relative lookups around contextFilePath ONLY when confined within canonicalRoot
+            if (!string.IsNullOrEmpty(confinedContextFilePath))
             {
-                string sameDirCandidate = Path.Combine(dir, fileName);
-                if (File.Exists(sameDirCandidate)) return sameDirCandidate;
-
-                // 2. Parent directory
-                string? parent = Directory.GetParent(dir)?.FullName;
-                if (!string.IsNullOrEmpty(parent))
+                string? dir = Path.GetDirectoryName(confinedContextFilePath);
+                if (!string.IsNullOrEmpty(dir) && PathBoundary.IsPathWithinRoot(dir, canonicalRoot))
                 {
-                    string parentCandidate = Path.Combine(parent, fileName);
-                    if (File.Exists(parentCandidate)) return parentCandidate;
+                    string sameDirRaw = Path.Combine(dir, fileName);
+                    if (TryResolveExistingConfinedInterfaceFile(sameDirRaw, canonicalRoot, out string sameDirCandidate))
+                    {
+                        return sameDirCandidate;
+                    }
 
-                    // Sibling Services/ directory
-                    string siblingDir = Path.Combine(parent, "Services", fileName);
-                    if (File.Exists(siblingDir)) return siblingDir;
+                    // Only inspect parent / sibling Services/ if parent itself remains within canonicalRoot
+                    if (!PathBoundary.PathsEqual(dir, canonicalRoot))
+                    {
+                        string? parent = Directory.GetParent(dir)?.FullName;
+                        if (!string.IsNullOrEmpty(parent) &&
+                            PathBoundary.TryResolveConfinedPath(parent, canonicalRoot, out string confinedParent))
+                        {
+                            string parentRaw = Path.Combine(confinedParent, fileName);
+                            if (TryResolveExistingConfinedInterfaceFile(parentRaw, canonicalRoot, out string parentCandidate))
+                            {
+                                return parentCandidate;
+                            }
+
+                            string siblingRaw = Path.Combine(confinedParent, "Services", fileName);
+                            if (TryResolveExistingConfinedInterfaceFile(siblingRaw, canonicalRoot, out string siblingCandidate))
+                            {
+                                return siblingCandidate;
+                            }
+                        }
+                    }
                 }
             }
 
-            // 3. Search under project root
-            string rootSearchKey = $"{fileName}|{root}";
+            // 3. Search under canonicalRoot while confining all directories and symlink targets
+            string rootSearchKey = $"{fileName}|{canonicalRoot}";
             lock (_cacheLock)
             {
                 if (_rootSearchCache.TryGetValue(rootSearchKey, out var cachedRootPath))
@@ -279,19 +358,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string? foundRootPath = null;
-            try
-            {
-                var files = Directory.GetFiles(root, fileName, SearchOption.AllDirectories);
-                if (files.Length > 0)
-                {
-                    foundRootPath = files[0];
-                }
-            }
-            catch
-            {
-                // Ignore search permission exceptions
-            }
+            string? foundRootPath = SearchConfinedInterfaceFileUnderRoot(canonicalRoot, fileName);
 
             lock (_cacheLock)
             {
@@ -299,6 +366,93 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             return foundRootPath;
+        }
+
+        private static bool TryResolveExistingConfinedInterfaceFile(
+            string candidatePath,
+            string canonicalRoot,
+            out string confinedFilePath)
+        {
+            confinedFilePath = string.Empty;
+            if (!PathBoundary.HasExtension(candidatePath, ".cs"))
+            {
+                return false;
+            }
+
+            if (!PathBoundary.TryResolveConfinedPath(candidatePath, canonicalRoot, out string resolved) ||
+                !PathBoundary.HasExtension(resolved, ".cs") ||
+                !File.Exists(resolved))
+            {
+                return false;
+            }
+
+            confinedFilePath = resolved;
+            return true;
+        }
+
+        private static string? SearchConfinedInterfaceFileUnderRoot(string canonicalRoot, string fileName)
+        {
+            if (!Directory.Exists(canonicalRoot))
+            {
+                return null;
+            }
+
+            var visitedDirs = new HashSet<string>(PathBoundary.PathComparer);
+            var queue = new Queue<string>();
+            visitedDirs.Add(canonicalRoot);
+            queue.Enqueue(canonicalRoot);
+
+            while (queue.Count > 0)
+            {
+                string currentDir = queue.Dequeue();
+
+                try
+                {
+                    string directCandidate = Path.Combine(currentDir, fileName);
+                    if (TryResolveExistingConfinedInterfaceFile(directCandidate, canonicalRoot, out string resolvedMatch))
+                    {
+                        return resolvedMatch;
+                    }
+
+                    // Case-insensitive filesystem or alternate casing check on files in currentDir
+                    var files = Directory.GetFiles(currentDir, fileName, SearchOption.TopDirectoryOnly);
+                    if (files.Length > 0)
+                    {
+                        Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                        foreach (string file in files)
+                        {
+                            if (TryResolveExistingConfinedInterfaceFile(file, canonicalRoot, out string matched))
+                            {
+                                return matched;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable directories and continue searching confined siblings
+                }
+
+                try
+                {
+                    var subDirs = Directory.GetDirectories(currentDir);
+                    Array.Sort(subDirs, StringComparer.OrdinalIgnoreCase);
+                    foreach (string subDir in subDirs)
+                    {
+                        if (PathBoundary.TryResolveConfinedPath(subDir, canonicalRoot, out string confinedSubDir) &&
+                            visitedDirs.Add(confinedSubDir))
+                        {
+                            queue.Enqueue(confinedSubDir);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable subdirectories
+                }
+            }
+
+            return null;
         }
 
         public InterfaceMemberInfo? ExtractMemberFromInterfaceSource(

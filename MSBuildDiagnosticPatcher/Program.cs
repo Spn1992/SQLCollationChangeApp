@@ -91,9 +91,15 @@ namespace MSBuildDiagnosticPatcher
 
             Console.WriteLine($"[INFO] Parsed log in {stopwatch.ElapsedMilliseconds} ms: {diagnostics.Count} diagnostics, {testFailures.Count} test failures.");
 
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalProjectRoot))
+            {
+                Console.WriteLine($"[ERROR] Invalid project root: {projectRoot}");
+                return 1;
+            }
+
             var patchResolver = new InterfaceDefinitionResolver();
             var patchGenerator = new PatchGenerator(patchResolver);
-            var patchCandidates = patchGenerator.GeneratePatches(diagnostics, projectRoot);
+            var patchCandidates = patchGenerator.GeneratePatches(diagnostics, canonicalProjectRoot);
 
             var report = new DiagnosticReport
             {
@@ -113,24 +119,27 @@ namespace MSBuildDiagnosticPatcher
             if (applyPatches && patchCandidates.Count > 0)
             {
                 Console.WriteLine("\n[INFO] Applying candidate remediation patches...");
-                var applicator = new PatchApplicator();
-                var originalFileContents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var applicator = new PatchApplicator(canonicalProjectRoot);
+                var originalFileBytes = new Dictionary<string, byte[]>(PathBoundary.PathComparer);
 
                 foreach (var patch in patchCandidates)
                 {
-                    if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) && File.Exists(patch.TargetFilePath))
+                    if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) &&
+                        PathBoundary.HasExtension(patch.TargetFilePath, ".cs") &&
+                        PathBoundary.TryResolveConfinedPath(patch.TargetFilePath, canonicalProjectRoot, out string fullTargetPath) &&
+                        PathBoundary.HasExtension(fullTargetPath, ".cs") &&
+                        File.Exists(fullTargetPath))
                     {
-                        string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
-                        if (!originalFileContents.ContainsKey(fullTargetPath))
+                        if (!originalFileBytes.ContainsKey(fullTargetPath))
                         {
-                            originalFileContents[fullTargetPath] = File.ReadAllText(fullTargetPath);
+                            originalFileBytes[fullTargetPath] = File.ReadAllBytes(fullTargetPath);
                         }
                     }
 
                     applicator.ApplyPatch(patch, requireConfirmation: !autoConfirm);
                 }
 
-                var appliedByProject = new Dictionary<string, List<PatchCandidate>>(StringComparer.OrdinalIgnoreCase);
+                var appliedByProject = new Dictionary<string, List<PatchCandidate>>(PathBoundary.PathComparer);
                 foreach (var patch in patchCandidates)
                 {
                     if (!patch.IsApplied)
@@ -138,7 +147,7 @@ namespace MSBuildDiagnosticPatcher
                         continue;
                     }
 
-                    string? enclosingCsproj = PatchApplicator.FindEnclosingProject(patch.TargetFilePath);
+                    string? enclosingCsproj = PatchApplicator.FindEnclosingProject(patch.TargetFilePath, canonicalProjectRoot);
                     if (string.IsNullOrEmpty(enclosingCsproj))
                     {
                         continue;
@@ -165,17 +174,19 @@ namespace MSBuildDiagnosticPatcher
                     }
 
                     Console.WriteLine($"[ERROR] Build verification failed for '{csprojPath}'. Rolling back applied patches...");
-                    var restoredFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var restoredFiles = new HashSet<string>(PathBoundary.PathComparer);
                     foreach (var patch in projectPatches)
                     {
                         patch.IsApplied = false;
-                        if (!string.IsNullOrWhiteSpace(patch.TargetFilePath))
+                        if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) &&
+                            PathBoundary.HasExtension(patch.TargetFilePath, ".cs") &&
+                            PathBoundary.TryResolveConfinedPath(patch.TargetFilePath, canonicalProjectRoot, out string fullTargetPath) &&
+                            PathBoundary.HasExtension(fullTargetPath, ".cs"))
                         {
-                            string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
                             if (restoredFiles.Add(fullTargetPath) &&
-                                originalFileContents.TryGetValue(fullTargetPath, out var originalText))
+                                originalFileBytes.TryGetValue(fullTargetPath, out var originalBytes))
                             {
-                                File.WriteAllText(fullTargetPath, originalText);
+                                File.WriteAllBytes(fullTargetPath, originalBytes);
                                 Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
                             }
                         }
