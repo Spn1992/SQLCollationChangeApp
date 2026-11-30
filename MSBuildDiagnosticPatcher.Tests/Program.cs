@@ -68,6 +68,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParseMultilineAndInnerExceptionChain_PreservesFullDetails", Test_TestExecutionLogParser_ParseMultilineAndInnerExceptionChain);
             RunTest("TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline_PreservesAllFrames", Test_TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline);
             RunTest("TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces", Test_TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces);
+            RunTest("TestExecutionLogParser_ConsolidatesFailFormatsAndEmptyDetails", Test_TestExecutionLogParser_ConsolidatesFailFormatsAndEmptyDetails);
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
 
             // 3. InterfaceDefinitionResolver Tests
@@ -1012,6 +1013,70 @@ Total tests: 3. Passed: 1. Failed: 2. Skipped: 0.
             Assert(failures[0].TestClass == "DatabaseServiceTests", $"Expected DatabaseServiceTests, got {failures[0].TestClass}");
             Assert(failures[0].TestMethod == "AlterCollationAsync", $"Expected AlterCollationAsync, got {failures[0].TestMethod}");
             Assert(failures[0].AssertionFailureMessage.Contains("Database was not put in SINGLE_USER mode"), "Expected failure message");
+        }
+
+        static void Test_TestExecutionLogParser_ConsolidatesFailFormatsAndEmptyDetails()
+        {
+            var parser = new TestExecutionLogParser();
+            string log = string.Join("\n", new[]
+            {
+                "  [FAIL]",
+                "  FAIL:",
+                "  [FAIL] --- malformed header ---",
+                "  FAIL: CustomRunnerTests.DashFailure - System.AggregateException: System.Exception: Assertion Failed: Expected single branch",
+                "   at CustomRunnerTests.DashFailure() in /app/CustomRunnerTests.cs:line 42",
+                "  [FAIL] BracketRunnerTests.ColonFailureWithStack: Connection was closed unexpectedly",
+                "   at BracketRunnerTests.ColonFailureWithStack() in /app/BracketRunnerTests.cs:line 77",
+                "  [FAIL] EmptyDetailsSuite.NoDelimiter",
+                "  [FAIL] EmptyDetailsSuite.EmptyColon:   ",
+                "  FAIL: EmptyDetailsSuite.EmptyDash -   ",
+                "  [PASS] HealthySuite.Passes"
+            });
+
+            var textFailures = parser.ParseText(log);
+            List<TestFailure> streamFailures;
+            using (var reader = new StringReader(log))
+            {
+                streamFailures = parser.ParseStream(reader);
+            }
+
+            Assert(textFailures.Count == 5, $"Expected 5 failures (skipping 3 malformed headers), got {textFailures.Count}");
+            Assert(streamFailures.Count == 5, $"Expected 5 streamed failures, got {streamFailures.Count}");
+
+            // 1. FAIL: dash with wrapper exception stripped before Assertion Failed:
+            Assert(textFailures[0].TestClass == "CustomRunnerTests" && textFailures[0].TestMethod == "DashFailure", "Expected CustomRunnerTests.DashFailure");
+            Assert(textFailures[0].AssertionFailureMessage == "Assertion Failed: Expected single branch",
+                $"Expected normalized assertion message without wrapper exceptions, got '{textFailures[0].AssertionFailureMessage}'");
+            Assert(textFailures[0].StackTrace.Contains("at CustomRunnerTests.DashFailure()"), "Expected stack trace for FAIL: dash failure");
+            Assert(textFailures[0].RawLine.StartsWith("  FAIL: CustomRunnerTests.DashFailure", StringComparison.Ordinal), "Expected raw line preserved");
+
+            // 2. [FAIL] colon with stack trace collected via unified CustomRunnerFailRegex branch
+            Assert(textFailures[1].TestClass == "BracketRunnerTests" && textFailures[1].TestMethod == "ColonFailureWithStack", "Expected BracketRunnerTests.ColonFailureWithStack");
+            Assert(textFailures[1].AssertionFailureMessage == "Connection was closed unexpectedly",
+                $"Unexpected [FAIL] colon message: '{textFailures[1].AssertionFailureMessage}'");
+            Assert(textFailures[1].StackTrace.Contains("at BracketRunnerTests.ColonFailureWithStack()"), "Expected stack trace for [FAIL] colon failure");
+
+            // 3-5. Empty details fallback to "Assertion failed or unhandled exception." and empty stack trace
+            string[] expectedEmptyMethods = { "NoDelimiter", "EmptyColon", "EmptyDash" };
+            for (int idx = 0; idx < expectedEmptyMethods.Length; idx++)
+            {
+                var f = textFailures[idx + 2];
+                Assert(f.TestClass == "EmptyDetailsSuite" && f.TestMethod == expectedEmptyMethods[idx],
+                    $"Expected EmptyDetailsSuite.{expectedEmptyMethods[idx]}, got {f.TestClass}.{f.TestMethod}");
+                Assert(f.AssertionFailureMessage == "Assertion failed or unhandled exception.",
+                    $"Expected fallback message for {expectedEmptyMethods[idx]}, got '{f.AssertionFailureMessage}'");
+                Assert(f.StackTrace == string.Empty, $"Expected empty stack trace for {expectedEmptyMethods[idx]}, got '{f.StackTrace}'");
+            }
+
+            for (int i = 0; i < textFailures.Count; i++)
+            {
+                Assert(streamFailures[i].TestClass == textFailures[i].TestClass &&
+                       streamFailures[i].TestMethod == textFailures[i].TestMethod &&
+                       streamFailures[i].AssertionFailureMessage == textFailures[i].AssertionFailureMessage &&
+                       streamFailures[i].StackTrace == textFailures[i].StackTrace &&
+                       streamFailures[i].RawLine == textFailures[i].RawLine,
+                       $"Expected ParseStream and ParseText equivalence at index {i}");
+            }
         }
 
         static void Test_TestExecutionLogParser_ParseUnhandledDotnetCrash()
