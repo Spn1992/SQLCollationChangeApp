@@ -36,6 +36,7 @@ namespace CollationModifier.ViewModels
             SelectedAuthenticationType = AuthenticationTypes[0];
 
             ConnectCommand = new RelayCommand(async _ => await ConnectAsync(), _ => !IsBusy);
+            RefreshDatabasesCommand = new RelayCommand(async _ => await RefreshDatabasesAsync(), _ => IsConnected && !IsBusy);
             RunPreflightCheckCommand = new RelayCommand(async _ => await RunPreflightCheckAsync(), _ => CanRunPreflightCheck());
             ProcessCommand = new RelayCommand(async _ => await ProcessCollationChangeAsync(), _ => CanProcessCollationChange());
             CancelCommand = new RelayCommand(_ => Cancel(), _ => IsBusy && !IsCancelling);
@@ -283,6 +284,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _selectedDatabase, value))
                 {
+                    ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                     OnPropertyChanged(nameof(HasSelectedDatabase));
                     OnPropertyChanged(nameof(MetadataEmptyStateText));
@@ -318,6 +320,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _targetCollation, value))
                 {
+                    ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                     InvalidateRequerySuggested();
                 }
@@ -333,8 +336,10 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _backupDirectory, value))
                 {
+                    ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                 }
+                _hasCustomBackupDirectory = !string.IsNullOrWhiteSpace(value);
             }
         }
 
@@ -386,6 +391,7 @@ namespace CollationModifier.ViewModels
         #region Commands
 
         public ICommand ConnectCommand { get; }
+        public ICommand RefreshDatabasesCommand { get; }
         public ICommand RunPreflightCheckCommand { get; }
         public ICommand ProcessCommand { get; }
         public ICommand CancelCommand { get; }
@@ -693,9 +699,10 @@ namespace CollationModifier.ViewModels
 
         internal bool DefaultConfirmCollationChange(string databaseName, string targetCollation, int retainedColumnCount)
         {
+            string message = BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount);
+            LastConfirmationMessage = message;
 #if NETFRAMEWORK || WINDOWS
-            string message = $"Are you sure you want to change the collation of database '{databaseName}' to '{targetCollation}'?\n\nWARNING: This process will close all active database connections and force the database into SINGLE_USER mode.";
-            string title = "Confirm Collation Change";
+            string title = "Confirm Database Default Collation Change";
 
             try
             {
@@ -741,6 +748,72 @@ namespace CollationModifier.ViewModels
         {
             if (SelectedDatabase == null) return;
 
+            IsCancelling = false;
+            IsBusy = true;
+            _cts = new CancellationTokenSource();
+            var token = _cts.Token;
+
+            string dbName = SelectedDatabase.Name;
+            _logger.LogInfo($"Running standalone pre-flight check for database: {dbName}");
+            SetStatus($"Running pre-flight checks for '{dbName}'...");
+            ProgressPercent = 0;
+            IsIndeterminateProgress = true;
+
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                ClearPreflightReport();
+
+                var report = await _databaseService.PreflightCheckAsync(dbName, BackupDirectory, TargetCollation, token);
+                token.ThrowIfCancellationRequested();
+
+                if (!report.HasValidationErrors)
+                {
+                    SelectedDatabase.UserCharacterColumnCount = report.UserCharacterColumnCount;
+                    SelectedDatabase.RetainedColumnCount = report.RetainedColumnCount;
+                }
+
+                CurrentPreflightReport = report;
+                if (report.HasBlockingConditions)
+                {
+                    var summary = ErrorFormattingHelper.GetDetailedErrorText(new PreflightValidationException(report));
+                    _logger.LogWarning($"Pre-flight check found blocking conditions for {dbName}:\n{summary}");
+                    SetStatus($"Pre-flight check blocked for '{dbName}': Blocking conditions found.", summary, summary);
+                }
+                else
+                {
+                    _logger.LogInfo($"Pre-flight check passed for {dbName}.");
+                    SetStatus($"Pre-flight check passed for '{dbName}'. Ready for collation change.");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogInfo("Pre-flight check was cancelled by user.");
+                SetStatus("Operation cancelled by user.");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError($"Pre-flight check failed for {dbName}.", ex);
+                string summary = ErrorFormattingHelper.GetSafeErrorMessage(ex);
+                string detailed = ErrorFormattingHelper.GetDetailedErrorText(ex);
+                SetStatus($"Pre-flight check error: {summary}", $"Pre-flight check error: {summary}", detailed);
+            }
+            finally
+            {
+                _cts?.Dispose();
+                _cts = null;
+                ProgressPercent = 0;
+                IsIndeterminateProgress = true;
+                IsCancelling = false;
+                IsBusy = false;
+            }
+        }
+
+        public async Task ProcessCollationChangeAsync()
+        {
+            if (SelectedDatabase == null) return;
+
+            IsCancelling = false;
             IsBusy = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -748,6 +821,7 @@ namespace CollationModifier.ViewModels
             _logger.LogInfo($"Starting collation change process for database: {SelectedDatabase.Name} to {TargetCollation}");
             string? backupFile = null;
             bool enteredDestructivePhase = false;
+            bool alterPhaseStarted = false;
 
             ProgressPercent = 0;
             IsIndeterminateProgress = true;
@@ -761,6 +835,7 @@ namespace CollationModifier.ViewModels
                 StatusMessage = "Running pre-flight checks...";
                 ClearPreflightReport();
                 var preflightReport = await _databaseService.PreflightCheckAsync(SelectedDatabase.Name, BackupDirectory, TargetCollation, token);
+                CurrentPreflightReport = preflightReport;
                 if (!preflightReport.HasValidationErrors)
                 {
                     SelectedDatabase.UserCharacterColumnCount = preflightReport.UserCharacterColumnCount;
@@ -782,6 +857,7 @@ namespace CollationModifier.ViewModels
 
                 token.ThrowIfCancellationRequested();
 
+                // 2. Confirm SINGLE_USER transition only after pre-flight checks pass
                 string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns);
                 LastConfirmationMessage = confirmationMessage;
 
@@ -795,20 +871,6 @@ namespace CollationModifier.ViewModels
                 {
                     _logger.LogInfo($"Collation change process cancelled by user for database: {SelectedDatabase.Name} ({retainedColumns} user column(s) would retain prior collations).");
                     SetStatus("Collation change operation cancelled.");
-                    return;
-                }
-
-                token.ThrowIfCancellationRequested();
-
-                // 2. Confirm SINGLE_USER transition only after pre-flight checks pass
-                bool confirmed = ConfirmCollationChangeHandler != null
-                    ? ConfirmCollationChangeHandler(SelectedDatabase.Name, TargetCollation)
-                    : DefaultConfirmCollationChange(SelectedDatabase.Name, TargetCollation);
-
-                if (!confirmed)
-                {
-                    _logger.LogInfo($"Collation change process cancelled by user for database: {SelectedDatabase.Name}");
-                    StatusMessage = "Collation change operation cancelled.";
                     return;
                 }
 
@@ -836,7 +898,6 @@ namespace CollationModifier.ViewModels
                 StatusMessage = "Altering database collation... This may take a while.";
                 ProgressPercent = 0;
                 IsIndeterminateProgress = true;
-                alterPhaseStarted = true;
                 await _databaseService.AlterCollationAsync(SelectedDatabase.Name, TargetCollation, token);
 
                 string completionStatus = BuildCompletionStatusMessage(TargetCollation, retainedColumns);
@@ -885,7 +946,7 @@ namespace CollationModifier.ViewModels
                         }
                     }
 
-                    if (SelectedDatabase != null)
+                    if ((alterPhaseStarted || restoreEx != null) && SelectedDatabase != null)
                     {
                         try
                         {
@@ -907,8 +968,7 @@ namespace CollationModifier.ViewModels
                         var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(
                             ex,
                             backupFile,
-                            recoveryEx,
-                            restoreAttempted: backupFile != null);
+                            recoveryEx);
 
                         SetStatus(statusText, toolTipText, detailedError);
                     }
@@ -927,13 +987,13 @@ namespace CollationModifier.ViewModels
                     try
                     {
                         await RestoreDatabaseRollbackAsync(backupFile);
-                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx: null, restoreAttempted: true);
+                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx: null);
                         SetStatus(statusText, toolTipText, detailedError);
                     }
                     catch (Exception restoreEx)
                     {
                         _logger.LogError("Rollback/Restore failed.", restoreEx);
-                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx, true);
+                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx);
                         SetStatus(statusText, toolTipText, detailedError);
                     }
                 }
