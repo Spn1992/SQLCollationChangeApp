@@ -11,22 +11,22 @@ namespace CollationModifier.Services
         {
             if (string.IsNullOrEmpty(message)) return string.Empty;
 
-            // Mask password/pwd parameter in connection strings
+            // Mask password/pwd parameter in connection strings (including quoted values with semicolons)
             var sanitized = Regex.Replace(
                 message,
-                @"(?i)(password|pwd)\s*=\s*['""]?([^;'""]+)['""]?",
+                @"(?i)(password|pwd)\s*=\s*(?:'(?:''|[^'])*(?:'|$)|""(?:""""|[^""])*(?:""|$)|[^;\r\n]+)",
                 "$1=********");
 
             // Mask password in key-value format (e.g. Password: ...)
             sanitized = Regex.Replace(
                 sanitized,
-                @"(?i)(password|pwd)\s*:\s*['""]?([^,\r\n'""]+)['""]?",
+                @"(?i)(password|pwd)\s*:\s*(?:'(?:''|[^'])*(?:'|$)|""(?:""""|[^""])*(?:""|$)|[^,;\r\n]+)",
                 "$1: ********");
 
-            // Mask User ID / UID in connection strings
+            // Mask User ID / UID in connection strings (including quoted values with semicolons)
             sanitized = Regex.Replace(
                 sanitized,
-                @"(?i)(user\s*id|uid)\s*=\s*['""]?([^;'""]+)['""]?",
+                @"(?i)(user\s*id|uid)\s*=\s*(?:'(?:''|[^'])*(?:'|$)|""(?:""""|[^""])*(?:""|$)|[^;\r\n]+)",
                 "$1=********");
 
             return sanitized;

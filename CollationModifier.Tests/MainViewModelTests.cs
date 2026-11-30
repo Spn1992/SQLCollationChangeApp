@@ -24,6 +24,10 @@ namespace CollationModifier.Tests
         public int GetDatabasesCount { get; private set; }
         public int GetCollationsCount { get; private set; }
         public int AlterCollationCount { get; private set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
         public int TrySetMultiUserCount { get; private set; }
@@ -165,7 +169,7 @@ namespace CollationModifier.Tests
             return Task.FromResult((total, retained));
         }
 
-        public Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
+        public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
         {
             if (OnPreflightCheck != null)
             {
@@ -361,7 +365,7 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
-        protected internal override async Task OpenConnectionAsync(
+        protected override async Task OpenConnectionAsync(
             SqlConnection connection,
             CancellationToken cancellationToken = default)
         {
@@ -382,7 +386,25 @@ namespace CollationModifier.Tests
             await base.OpenConnectionAsync(connection, cancellationToken);
         }
 
-        protected internal override async Task<int> ExecuteNonQueryAsync(
+        protected override async Task<int> ExecuteCommandNonQueryAsync(
+            SqlCommand command,
+            CancellationToken cancellationToken)
+        {
+            if (OnExecuteCommand != null)
+            {
+                return await OnExecuteCommand(command, cancellationToken);
+            }
+
+            if (SimulateConnectionOpen)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return 0;
+            }
+
+            return await base.ExecuteCommandNonQueryAsync(command, cancellationToken);
+        }
+
+        protected override async Task<int> ExecuteNonQueryAsync(
             SqlConnection connection,
             string commandText,
             int timeoutSeconds = 3600,
@@ -394,23 +416,6 @@ namespace CollationModifier.Tests
                 timeoutSeconds,
                 cancellationToken,
                 parameters ?? Array.Empty<SqlParameter>()));
-
-            if (OnExecuteCommand != null)
-            {
-                NonQueryCommandExecutor = OnExecuteCommand;
-            }
-            else if (SimulateConnectionOpen)
-            {
-                NonQueryCommandExecutor = (_, ct) =>
-                {
-                    ct.ThrowIfCancellationRequested();
-                    return Task.FromResult(0);
-                };
-            }
-            else
-            {
-                NonQueryCommandExecutor = null;
-            }
 
             return await base.ExecuteNonQueryAsync(
                 connection,
@@ -436,6 +441,89 @@ namespace CollationModifier.Tests
             }
 
             throw new InvalidOperationException("Unable to construct simulated SqlException via reflection.");
+        }
+
+        public static SqlException CreateSimulatedSqlException(int errorNumber, string message, byte errorClass = 16)
+        {
+            var errorCollection = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true)!;
+
+            SqlError? sqlError = null;
+            foreach (var errCtor in typeof(SqlError).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+            {
+                var parameters = errCtor.GetParameters();
+                if (parameters.Length == 0 || parameters[0].ParameterType != typeof(int))
+                {
+                    continue;
+                }
+
+                var args = new object?[parameters.Length];
+                args[0] = errorNumber;
+                for (int i = 1; i < parameters.Length; i++)
+                {
+                    var pType = parameters[i].ParameterType;
+                    var pName = parameters[i].Name ?? string.Empty;
+                    if (pType == typeof(byte))
+                    {
+                        args[i] = pName.IndexOf("class", StringComparison.OrdinalIgnoreCase) >= 0 ? errorClass : (byte)1;
+                    }
+                    else if (pType == typeof(string))
+                    {
+                        args[i] = pName.IndexOf("errorMessage", StringComparison.OrdinalIgnoreCase) >= 0 || pName.IndexOf("message", StringComparison.OrdinalIgnoreCase) >= 0
+                            ? message
+                            : "localhost";
+                    }
+                    else if (pType == typeof(int))
+                    {
+                        args[i] = 1;
+                    }
+                    else if (pType == typeof(uint))
+                    {
+                        args[i] = 0u;
+                    }
+                    else if (pType == typeof(bool))
+                    {
+                        args[i] = false;
+                    }
+                    else
+                    {
+                        args[i] = null;
+                    }
+                }
+
+                try
+                {
+                    sqlError = (SqlError)errCtor.Invoke(args);
+                    break;
+                }
+                catch
+                {
+                    // Try next constructor signature
+                }
+            }
+
+            if (sqlError != null)
+            {
+                var addMethod = typeof(SqlErrorCollection).GetMethod(
+                    "Add",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                    binder: null,
+                    types: new[] { typeof(SqlError) },
+                    modifiers: null);
+                addMethod?.Invoke(errorCollection, new object[] { sqlError });
+            }
+
+            var ctor = typeof(SqlException).GetConstructor(
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                binder: null,
+                types: new[] { typeof(string), typeof(SqlErrorCollection), typeof(Exception), typeof(Guid) },
+                modifiers: null);
+
+            if (ctor != null)
+            {
+                return (SqlException)ctor.Invoke(new object?[] { message, errorCollection, null, Guid.NewGuid() });
+            }
+
+            throw new InvalidOperationException("Unable to construct numbered simulated SqlException via reflection.");
         }
     }
 
@@ -1773,7 +1861,7 @@ namespace CollationModifier.Tests
                 vm.SelectedDatabase = vm.Databases[0];
                 vm.TargetCollation = "Latin1_General_100_CI_AS";
 
-                mockService.OnPreflightCheck = async token =>
+                mockService.OnPreflightCheck = async (_, _, _, token) =>
                 {
                     vm.Cancel();
                     token.ThrowIfCancellationRequested();
@@ -5188,292 +5276,229 @@ namespace CollationModifier.Tests
                 }
             });
 
-            Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
-            if (failed > 0)
-            {
-                throw new InvalidOperationException($"MainViewModel tests failed with {failed} failures.");
-            }
-
-            await RunAsyncTest("DatabaseService_ExecuteNonQueryAsync_ForwardsCancellationToken_ToSqlCommand", async () =>
+            await RunAsyncTest("DatabaseService_BackupDatabaseAsync_ForwardsCancellationTokenAndTranslatesSqlExceptionWhenCancelled", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
-                using var connection = new SqlConnection();
-
-                // Uncancelled token reaches SqlCommand connection check (InvalidOperationException on closed connection)
-                bool threwInvalidOpWhenUncancelled = false;
-                try
-                {
-                    await dbService.ExecuteNonQueryAsync(connection, "SELECT 1;", 3600, CancellationToken.None);
-                }
-                catch (InvalidOperationException)
-                {
-                    threwInvalidOpWhenUncancelled = true;
-                }
-                Assert(threwInvalidOpWhenUncancelled, "Uncancelled ExecuteNonQueryAsync on closed SqlConnection should reach SqlCommand execution.");
-
-                // Cancelled token is forwarded to SqlCommand.ExecuteNonQueryAsync(CancellationToken), throwing OperationCanceledException immediately
+                var dbService = new SqlCancellationTestableDatabaseService(logger);
+                var sqlEx = await SqlCancellationTestableDatabaseService.GetSampleSqlExceptionAsync();
                 using var cts = new CancellationTokenSource();
-                cts.Cancel();
+
+                dbService.OnExecuteCommandNonQuery = async (cmd, token) =>
+                {
+                    Assert(token.CanBeCanceled && token == cts.Token, "BackupDatabaseAsync must forward caller CancellationToken to SqlCommand execution.");
+                    Assert(cmd.CommandTimeout == 3600, $"Expected 3600s CommandTimeout, got {cmd.CommandTimeout}.");
+                    Assert(cmd.CommandText.Contains("BACKUP DATABASE"), $"Expected BACKUP DATABASE command, got '{cmd.CommandText}'.");
+                    cts.Cancel();
+                    await Task.Yield();
+                    throw sqlEx;
+                };
 
                 OperationCanceledException? caughtOce = null;
                 try
                 {
-                    await dbService.ExecuteNonQueryAsync(connection, "SELECT 1;", 3600, cts.Token);
+                    await dbService.BackupDatabaseAsync("SalesDB", "/tmp/backups", null, cts.Token);
                 }
                 catch (OperationCanceledException oce)
                 {
                     caughtOce = oce;
                 }
 
-                Assert(caughtOce != null, "ExecuteNonQueryAsync must forward cancelled token to SqlCommand.ExecuteNonQueryAsync(CancellationToken) and throw OperationCanceledException.");
+                Assert(caughtOce != null, "BackupDatabaseAsync must translate SqlException thrown while token is cancelled into OperationCanceledException.");
+                Assert(ReferenceEquals(caughtOce!.InnerException, sqlEx), "Translated OperationCanceledException should preserve original SqlException as InnerException.");
             });
 
-            await RunAsyncTest("DatabaseService_ExecuteNonQueryAsync_TranslatesSqlExceptionToOperationCanceledException_WhenTokenCancelled", async () =>
+            await RunAsyncTest("DatabaseService_AlterCollationAsync_ForwardsCancellationTokenAndTranslatesSqlExceptionWhenCancelled", async () =>
             {
                 using var logger = new LoggerService();
-                var simulatedSqlEx = TestableDatabaseService.CreateSimulatedSqlException("Operation cancelled by user.");
-
-                // 1. Active cancellation + SqlException -> OperationCanceledException with InnerException attached
-                var dbServiceCancelled = new TestableDatabaseService(logger)
-                {
-                    SimulateConnectionOpen = true
-                };
+                var dbService = new SqlCancellationTestableDatabaseService(logger);
+                var sqlEx = await SqlCancellationTestableDatabaseService.GetSampleSqlExceptionAsync();
                 using var cts = new CancellationTokenSource();
-                dbServiceCancelled.OnExecuteCommand = (_, ct) =>
+
+                dbService.OnExecuteCommandNonQuery = async (cmd, token) =>
                 {
-                    cts.Cancel();
-                    Assert(ct.IsCancellationRequested, "CancellationToken passed to command should reflect cancellation.");
-                    throw simulatedSqlEx;
+                    Assert(token.CanBeCanceled && token == cts.Token, $"AlterCollationAsync command '{cmd.CommandText}' must receive caller CancellationToken.");
+                    if (cmd.CommandText.Contains("COLLATE"))
+                    {
+                        cts.Cancel();
+                        await Task.Yield();
+                        throw sqlEx;
+                    }
+                    return 0;
                 };
 
-                using var conn1 = new SqlConnection();
-                OperationCanceledException? caughtCanceled = null;
+                OperationCanceledException? caughtOce = null;
                 try
                 {
-                    await dbServiceCancelled.ExecuteNonQueryAsync(conn1, "BACKUP DATABASE [TestDB] TO DISK = @BackupFile;", 3600, cts.Token, new SqlParameter("@BackupFile", "/tmp/test.bak"));
+                    await dbService.AlterCollationAsync("SalesDB", "Latin1_General_100_CI_AS", cts.Token);
                 }
                 catch (OperationCanceledException oce)
                 {
-                    caughtCanceled = oce;
+                    caughtOce = oce;
                 }
 
-                Assert(caughtCanceled != null, "SqlException raised after cancellation must surface as OperationCanceledException.");
-                Assert(ReferenceEquals(caughtCanceled!.InnerException, simulatedSqlEx), "OperationCanceledException must attach the original SqlException as InnerException.");
-                Assert(caughtCanceled.CancellationToken == cts.Token, "OperationCanceledException must carry the cancelled token.");
-
-                // 2. Non-cancelled token + SqlException -> rethrows original SqlException unwrapped
-                var dbServiceUncancelled = new TestableDatabaseService(logger)
-                {
-                    SimulateConnectionOpen = true,
-                    OnExecuteCommand = (_, _) => throw simulatedSqlEx
-                };
-
-                using var conn2 = new SqlConnection();
-                SqlException? caughtSqlEx = null;
-                try
-                {
-                    await dbServiceUncancelled.ExecuteNonQueryAsync(conn2, "ALTER DATABASE [TestDB] COLLATE Latin1_General_100_CI_AS;", 3600, CancellationToken.None);
-                }
-                catch (SqlException sqlEx)
-                {
-                    caughtSqlEx = sqlEx;
-                }
-
-                Assert(ReferenceEquals(caughtSqlEx, simulatedSqlEx), "SqlException when token is NOT cancelled must propagate as SqlException.");
+                Assert(caughtOce != null, "AlterCollationAsync must translate SqlException thrown while token is cancelled into OperationCanceledException.");
+                Assert(ReferenceEquals(caughtOce!.InnerException, sqlEx), "Translated OperationCanceledException should preserve original SqlException as InnerException.");
+                Assert(dbService.ExecutedCommands.Count == 2, $"Expected SINGLE_USER and ALTER COLLATE commands before abort, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[0].CommandText.Contains("SET SINGLE_USER"), "First command in AlterCollationAsync must set SINGLE_USER.");
+                Assert(dbService.ExecutedCommands[0].Token == cts.Token, "SetDatabaseUserModeAsync(SINGLE_USER) must forward caller CancellationToken.");
             });
 
-            await RunAsyncTest("DatabaseService_SetDatabaseUserModeAsync_ForwardsTokenForSingleUser_AndEnforcesNoneForMultiUser", async () =>
+            await RunAsyncTest("DatabaseService_BackupAndAlter_DoNotTranslateSqlException_WhenTokenIsNotCancelled", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new TestableDatabaseService(logger)
-                {
-                    SimulateConnectionOpen = true
-                };
+                var dbService = new SqlCancellationTestableDatabaseService(logger);
+                var sqlEx = await SqlCancellationTestableDatabaseService.GetSampleSqlExceptionAsync();
+                using var cts = new CancellationTokenSource();
 
-                using var connection = new SqlConnection();
-                using var singleUserCts = new CancellationTokenSource();
-
-                await dbService.SetDatabaseUserModeAsync(connection, "UserModeDB", "SINGLE_USER", singleUserCts.Token);
-                Assert(dbService.ExecutedCommands.Count == 1, "Expected 1 command for SINGLE_USER.");
-                Assert(dbService.ExecutedCommands[0].CommandText.Contains("SET SINGLE_USER WITH ROLLBACK IMMEDIATE"), "Expected SINGLE_USER statement.");
-                Assert(dbService.ExecutedCommands[0].CancellationToken == singleUserCts.Token, "SINGLE_USER must forward caller CancellationToken.");
-                Assert(dbService.ExecutedCommands[0].CanBeCanceled, "SINGLE_USER token must be cancelable.");
-
-                using var cancelledMultiUserCts = new CancellationTokenSource();
-                cancelledMultiUserCts.Cancel();
-
-                await dbService.SetDatabaseUserModeAsync(connection, "UserModeDB", "MULTI_USER", cancelledMultiUserCts.Token);
-                Assert(dbService.ExecutedCommands.Count == 2, "Expected 2nd command for MULTI_USER even when caller token is cancelled.");
-                Assert(dbService.ExecutedCommands[1].CommandText.Contains("SET MULTI_USER"), "Expected MULTI_USER statement.");
-                Assert(dbService.ExecutedCommands[1].CancellationToken == CancellationToken.None, "MULTI_USER must enforce CancellationToken.None.");
-                Assert(!dbService.ExecutedCommands[1].CanBeCanceled, "MULTI_USER token must not be cancelable.");
-            });
-
-            await RunAsyncTest("DatabaseService_WorkflowMethods_ForwardCancellationTokens_AndKeepMultiUserUncancelable", async () =>
-            {
-                using var logger = new LoggerService();
-                var dbService = new TestableDatabaseService(logger)
-                {
-                    SimulateConnectionOpen = true
-                };
-                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
-
-                // 1. BackupDatabaseAsync
-                using var backupCts = new CancellationTokenSource();
-                string backupPath = await dbService.BackupDatabaseAsync("WorkflowDB", "/tmp", null, backupCts.Token);
-                Assert(!string.IsNullOrEmpty(backupPath), "BackupDatabaseAsync should return backup file path.");
-                Assert(dbService.RecordedOpenTokens.Last() == backupCts.Token, "BackupDatabaseAsync must pass cancellationToken to OpenConnectionAsync.");
-                Assert(dbService.ExecutedCommands.Count == 1, $"Expected 1 backup command, got {dbService.ExecutedCommands.Count}.");
-                Assert(dbService.ExecutedCommands[0].CommandText.Contains("BACKUP DATABASE [WorkflowDB]"), "Expected BACKUP DATABASE command.");
-                Assert(dbService.ExecutedCommands[0].CancellationToken == backupCts.Token, "BackupDatabaseAsync must forward cancellationToken to BACKUP DATABASE.");
-
-                // 2. RestoreDatabaseAsync
-                dbService.ExecutedCommands.Clear();
-                dbService.RecordedOpenTokens.Clear();
-                using var restoreCts = new CancellationTokenSource();
-                await dbService.RestoreDatabaseAsync("WorkflowDB", backupPath, null, restoreCts.Token);
-                Assert(dbService.RecordedOpenTokens.Single() == restoreCts.Token, "RestoreDatabaseAsync must pass cancellationToken to OpenConnectionAsync.");
-                Assert(dbService.ExecutedCommands.Count == 4, $"Expected 4 restore commands, got {dbService.ExecutedCommands.Count}.");
-                Assert(dbService.ExecutedCommands[0].CommandText == "USE [master];" && dbService.ExecutedCommands[0].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to USE [master].");
-                Assert(dbService.ExecutedCommands[1].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[1].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to SINGLE_USER.");
-                Assert(dbService.ExecutedCommands[2].CommandText.Contains("RESTORE DATABASE [WorkflowDB]") && dbService.ExecutedCommands[2].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to RESTORE DATABASE.");
-                Assert(dbService.ExecutedCommands[3].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[3].CancellationToken == CancellationToken.None,
-                    "RestoreDatabaseAsync must execute MULTI_USER with CancellationToken.None.");
-
-                // 3. AlterCollationAsync
-                dbService.ExecutedCommands.Clear();
-                dbService.RecordedOpenTokens.Clear();
-                using var alterCts = new CancellationTokenSource();
-                await dbService.AlterCollationAsync("WorkflowDB", "Latin1_General_100_CI_AS", alterCts.Token);
-                Assert(dbService.RecordedOpenTokens.Single() == alterCts.Token, "AlterCollationAsync must pass cancellationToken to OpenConnectionAsync.");
-                Assert(dbService.ExecutedCommands.Count == 3, $"Expected 3 alter commands, got {dbService.ExecutedCommands.Count}.");
-                Assert(dbService.ExecutedCommands[0].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[0].CancellationToken == alterCts.Token,
-                    "AlterCollationAsync must forward cancellationToken to SINGLE_USER.");
-                Assert(dbService.ExecutedCommands[1].CommandText.Contains("ALTER DATABASE [WorkflowDB] COLLATE Latin1_General_100_CI_AS") && dbService.ExecutedCommands[1].CancellationToken == alterCts.Token,
-                    "AlterCollationAsync must forward cancellationToken to ALTER DATABASE COLLATE.");
-                Assert(dbService.ExecutedCommands[2].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[2].CancellationToken == CancellationToken.None,
-                    "AlterCollationAsync must execute MULTI_USER with CancellationToken.None.");
-
-                // 4. TrySetMultiUserAsync ignores cancelled token
-                dbService.ExecutedCommands.Clear();
-                dbService.RecordedOpenTokens.Clear();
-                using var cancelledCts = new CancellationTokenSource();
-                cancelledCts.Cancel();
-                await dbService.TrySetMultiUserAsync("WorkflowDB", cancelledCts.Token);
-                Assert(dbService.RecordedOpenTokens.Single() == CancellationToken.None, "TrySetMultiUserAsync must open connection with CancellationToken.None.");
-                Assert(dbService.ExecutedCommands.Count == 1, "TrySetMultiUserAsync must execute MULTI_USER command.");
-                Assert(dbService.ExecutedCommands[0].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[0].CancellationToken == CancellationToken.None,
-                    "TrySetMultiUserAsync must execute MULTI_USER with CancellationToken.None.");
-            });
-
-            await RunAsyncTest("TestableDatabaseService_CancelsSimulated30SecondCommands_InUnder100Milliseconds", async () =>
-            {
-                using var logger = new LoggerService();
-                var dbService = new TestableDatabaseService(logger)
-                {
-                    SimulateConnectionOpen = true
-                };
-                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
-
-                // Warm up paths so JIT overhead does not skew timing measurement
-                await dbService.BackupDatabaseAsync("WarmupDB", "/tmp", null, CancellationToken.None);
-                await dbService.RestoreDatabaseAsync("WarmupDB", "/tmp/warmup.bak", null, CancellationToken.None);
-                await dbService.AlterCollationAsync("WarmupDB", "Latin1_General_100_CI_AS", CancellationToken.None);
-
-                // 1. Cancel 30-second BackupDatabaseAsync after 50ms -> total latency < 100ms
-                dbService.OnExecuteCommand = async (cmd, ct) =>
+                dbService.OnExecuteCommandNonQuery = (cmd, token) =>
                 {
                     if (cmd.CommandText.Contains("BACKUP DATABASE"))
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        throw sqlEx;
                     }
-                    return 0;
+                    return Task.FromResult(0);
                 };
 
-                using (var cts = new CancellationTokenSource())
+                SqlException? caughtBackupSqlEx = null;
+                try
                 {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    cts.CancelAfter(50);
-                    bool backupCanceled = false;
-                    try
-                    {
-                        await dbService.BackupDatabaseAsync("SlowBackupDB", "/tmp", null, cts.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        backupCanceled = true;
-                    }
-                    sw.Stop();
-
-                    Assert(backupCanceled, "Simulated 30-second backup must throw OperationCanceledException when cancelled.");
-                    Assert(sw.ElapsedMilliseconds < 100, $"Backup cancellation after 50ms must complete in under 100ms, took {sw.ElapsedMilliseconds}ms.");
+                    await dbService.BackupDatabaseAsync("SalesDB", "/tmp/backups", null, cts.Token);
                 }
+                catch (SqlException ex)
+                {
+                    caughtBackupSqlEx = ex;
+                }
+                Assert(ReferenceEquals(caughtBackupSqlEx, sqlEx), "Non-cancelled SqlException in BackupDatabaseAsync must NOT be converted to OperationCanceledException.");
 
-                // 2. Cancel 30-second AlterCollationAsync after 50ms -> total latency < 100ms and emergency MULTI_USER runs
                 dbService.ExecutedCommands.Clear();
-                dbService.OnExecuteCommand = async (cmd, ct) =>
+                dbService.OnExecuteCommandNonQuery = (cmd, token) =>
                 {
                     if (cmd.CommandText.Contains("COLLATE"))
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        throw sqlEx;
+                    }
+                    return Task.FromResult(0);
+                };
+
+                SqlException? caughtAlterSqlEx = null;
+                try
+                {
+                    await dbService.AlterCollationAsync("SalesDB", "Latin1_General_100_CI_AS", cts.Token);
+                }
+                catch (SqlException ex)
+                {
+                    caughtAlterSqlEx = ex;
+                }
+                Assert(ReferenceEquals(caughtAlterSqlEx, sqlEx), "Non-cancelled SqlException in AlterCollationAsync must propagate after emergency MULTI_USER reset.");
+                Assert(dbService.ExecutedCommands.Any(c => c.CommandText.Contains("SET MULTI_USER") && c.Token == CancellationToken.None),
+                    "Emergency TrySetMultiUserAsync on non-cancelled failure must execute with CancellationToken.None.");
+            });
+
+            await RunAsyncTest("DatabaseService_RestoreAndTrySetMultiUser_EnforceCancellationTokenNoneAcrossAllSqlCommands", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new SqlCancellationTestableDatabaseService(logger);
+                using var cancelledCts = new CancellationTokenSource();
+                cancelledCts.Cancel();
+
+                await dbService.RestoreDatabaseAsync("SalesDB", "/tmp/sales.bak", null, cancelledCts.Token);
+                await dbService.TrySetMultiUserAsync("SalesDB", cancelledCts.Token);
+
+                Assert(dbService.OpenConnectionTokens.Count == 2, $"Expected 2 connection opens, got {dbService.OpenConnectionTokens.Count}.");
+                Assert(dbService.OpenConnectionTokens.All(t => t == CancellationToken.None && !t.CanBeCanceled),
+                    "RestoreDatabaseAsync and TrySetMultiUserAsync must open connections with CancellationToken.None.");
+                Assert(dbService.ExecutedCommands.Count == 5, $"Expected 4 restore commands + 1 multi-user command, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands.All(c => c.Token == CancellationToken.None && !c.Token.CanBeCanceled),
+                    "All SQL commands inside RestoreDatabaseAsync and TrySetMultiUserAsync must receive CancellationToken.None.");
+            });
+
+            await RunAsyncTest("MainViewModel_WithDatabaseService_EndToEndSqlCancellation_PhaseGatesRollbackCorrectly", async () =>
+            {
+                using var logger = new LoggerService();
+                var sqlEx = await SqlCancellationTestableDatabaseService.GetSampleSqlExceptionAsync();
+
+                // 1. Cancel during SQL BACKUP DATABASE -> aborts SQL command, zero restore / multi-user commands
+                var backupDbService = new SqlCancellationTestableDatabaseService(logger) { BypassPreflightQueries = true };
+                var backupVm = new MainViewModel(backupDbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var db1 = new DatabaseInfo { Name = "EndToEndBackupCancelDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                backupVm.Databases.Add(db1);
+                backupVm.SelectedDatabase = db1;
+                backupVm.TargetCollation = "Latin1_General_100_CI_AS";
+                backupVm.BackupDirectory = "/tmp/backups";
+
+                backupDbService.OnExecuteCommandNonQuery = async (cmd, token) =>
+                {
+                    if (cmd.CommandText.Contains("BACKUP DATABASE"))
+                    {
+                        backupVm.CancelCommand.Execute(null);
+                        Assert(token.IsCancellationRequested, "SQL BACKUP command token must reflect CancelCommand cancellation.");
+                        await Task.Yield();
+                        throw sqlEx;
                     }
                     return 0;
                 };
 
-                using (var cts = new CancellationTokenSource())
-                {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    cts.CancelAfter(50);
-                    bool alterCanceled = false;
-                    try
-                    {
-                        await dbService.AlterCollationAsync("SlowAlterDB", "Latin1_General_100_CI_AS", cts.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        alterCanceled = true;
-                    }
-                    sw.Stop();
+                await backupVm.ProcessCollationChangeAsync();
 
-                    Assert(alterCanceled, "Simulated 30-second AlterCollationAsync must throw OperationCanceledException when cancelled.");
-                    Assert(sw.ElapsedMilliseconds < 100, $"AlterCollation cancellation after 50ms must complete in under 100ms, took {sw.ElapsedMilliseconds}ms.");
-                    Assert(dbService.ExecutedCommands.Any(c => c.CommandText.Contains("SET MULTI_USER") && c.CancellationToken == CancellationToken.None),
-                        "Emergency MULTI_USER reset must execute with CancellationToken.None on AlterCollation cancellation.");
-                }
+                Assert(backupDbService.ExecutedCommands.Count == 1, $"Expected only BACKUP DATABASE command when cancelled during backup, got {backupDbService.ExecutedCommands.Count}.");
+                Assert(!backupDbService.ExecutedCommands.Any(c => c.CommandText.Contains("RESTORE DATABASE") || c.CommandText.Contains("SET MULTI_USER")),
+                    "Cancelling during BACKUP DATABASE must not execute RESTORE DATABASE or SET MULTI_USER.");
+                Assert(backupVm.StatusMessage == "Operation cancelled by user.", $"Expected 'Operation cancelled by user.', got '{backupVm.StatusMessage}'.");
 
-                // 3. Cancel 30-second RestoreDatabaseAsync after 50ms -> total latency < 100ms
-                dbService.ExecutedCommands.Clear();
-                dbService.OnExecuteCommand = async (cmd, ct) =>
+                // 2. Cancel during SQL ALTER DATABASE COLLATE -> aborts SQL command, runs RestoreDatabaseAsync and TrySetMultiUserAsync with CancellationToken.None
+                var alterDbService = new SqlCancellationTestableDatabaseService(logger) { BypassPreflightQueries = true };
+                var alterVm = new MainViewModel(alterDbService, logger)
                 {
-                    if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var db2 = new DatabaseInfo { Name = "EndToEndAlterCancelDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                alterVm.Databases.Add(db2);
+                alterVm.SelectedDatabase = db2;
+                alterVm.TargetCollation = "Latin1_General_100_CI_AS";
+                alterVm.BackupDirectory = "/tmp/backups";
+
+                alterDbService.OnExecuteCommandNonQuery = async (cmd, token) =>
+                {
+                    if (cmd.CommandText.Contains("COLLATE"))
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        alterVm.CancelCommand.Execute(null);
+                        Assert(token.IsCancellationRequested, "SQL ALTER COLLATE command token must reflect CancelCommand cancellation.");
+                        await Task.Yield();
+                        throw sqlEx;
                     }
                     return 0;
                 };
 
-                using (var cts = new CancellationTokenSource())
-                {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    cts.CancelAfter(50);
-                    bool restoreCanceled = false;
-                    try
-                    {
-                        await dbService.RestoreDatabaseAsync("SlowRestoreDB", "/tmp/slow.bak", null, cts.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        restoreCanceled = true;
-                    }
-                    sw.Stop();
+                await alterVm.ProcessCollationChangeAsync();
 
-                    Assert(restoreCanceled, "Simulated 30-second RestoreDatabaseAsync must throw OperationCanceledException when cancelled.");
-                    Assert(sw.ElapsedMilliseconds < 100, $"RestoreDatabase cancellation after 50ms must complete in under 100ms, took {sw.ElapsedMilliseconds}ms.");
-                }
+                Assert(alterDbService.ExecutedCommands.Any(c => c.CommandText.Contains("RESTORE DATABASE") && c.Token == CancellationToken.None),
+                    "Cancelling during AlterCollationAsync must execute RESTORE DATABASE with CancellationToken.None.");
+                Assert(alterDbService.ExecutedCommands.Count(c => c.CommandText.Contains("SET MULTI_USER") && c.Token == CancellationToken.None) == 2,
+                    "Cancelling during AlterCollationAsync must restore MULTI_USER in RestoreDatabaseAsync and TrySetMultiUserAsync with CancellationToken.None.");
+                Assert(alterVm.StatusMessage == "Operation cancelled by user.", $"Expected 'Operation cancelled by user.', got '{alterVm.StatusMessage}'.");
+            });
+
+            RunSyncTest("MainWindowXaml_CancelButton_PreservesContentAndAutomationName", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+                var btnCancel = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnCancel"));
+
+                Assert(btnCancel != null, "MainWindow.xaml must declare btnCancel Button.");
+                var cancelContent = btnCancel!.Attribute("Content")?.Value;
+                var cancelAutomationName = btnCancel.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
+                var cancelCommand = btnCancel.Attribute("Command")?.Value;
+
+                Assert(cancelContent == "Cancel", $"btnCancel Content must remain 'Cancel', got '{cancelContent}'.");
+                Assert(cancelAutomationName == "Cancel Operation", $"btnCancel AutomationProperties.Name must remain 'Cancel Operation', got '{cancelAutomationName}'.");
+                Assert(cancelCommand != null && cancelCommand.Contains("CancelCommand"), $"btnCancel Command must bind to CancelCommand, got '{cancelCommand}'.");
             });
 
             await RunAsyncTest("ProcessCollationChangeAsync_WithTestableDatabaseService_CancelsSlowBackup_WithoutRestore_AndUnlocksUI", async () =>
@@ -5587,6 +5612,458 @@ namespace CollationModifier.Tests
                 Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+            });
+
+            RunSyncTest("MainViewModel_StatusSeverity_ExposesIconsPrefixesAndTransitions", () =>
+            {
+                var vm = new MainViewModel(new MockDatabaseService());
+                Assert(vm.StatusSeverity == StatusSeverity.Idle, $"Initial StatusSeverity must be Idle, got {vm.StatusSeverity}");
+                Assert(vm.StatusPrefix == "READY", $"Initial StatusPrefix must be READY, got {vm.StatusPrefix}");
+                Assert(vm.StatusIcon == "\u25CF", $"Initial StatusIcon must be filled circle, got {vm.StatusIcon}");
+
+                var notified = new List<string>();
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName != null) notified.Add(e.PropertyName);
+                };
+
+                var expectedStates = new (StatusSeverity Severity, string Icon, string Prefix)[]
+                {
+                    (StatusSeverity.Busy, "\u25CC", "BUSY"),
+                    (StatusSeverity.Success, "\u2713", "SUCCESS"),
+                    (StatusSeverity.Warning, "\u26A0", "WARNING"),
+                    (StatusSeverity.Error, "\u2715", "ERROR"),
+                    (StatusSeverity.Idle, "\u25CF", "READY")
+                };
+
+                foreach (var (severity, icon, prefix) in expectedStates)
+                {
+                    notified.Clear();
+                    vm.SetStatus($"State {severity}", severity: severity);
+                    Assert(vm.StatusSeverity == severity, $"Expected StatusSeverity {severity}, got {vm.StatusSeverity}");
+                    Assert(vm.StatusIcon == icon, $"Expected StatusIcon '{icon}' for {severity}, got '{vm.StatusIcon}'");
+                    Assert(vm.StatusPrefix == prefix, $"Expected StatusPrefix '{prefix}' for {severity}, got '{vm.StatusPrefix}'");
+                    Assert(notified.Contains(nameof(MainViewModel.StatusSeverity)), $"Expected PropertyChanged for StatusSeverity on {severity}");
+                    Assert(notified.Contains(nameof(MainViewModel.StatusIcon)), $"Expected PropertyChanged for StatusIcon on {severity}");
+                    Assert(notified.Contains(nameof(MainViewModel.StatusPrefix)), $"Expected PropertyChanged for StatusPrefix on {severity}");
+                }
+
+                // Verify distinctness across all 5 states
+                Assert(expectedStates.Select(s => s.Icon).Distinct().Count() == 5, "All 5 StatusSeverity states must expose distinct icons.");
+                Assert(expectedStates.Select(s => s.Prefix).Distinct().Count() == 5, "All 5 StatusSeverity states must expose distinct text prefixes.");
+            });
+
+            RunSyncTest("MainWindowXaml_StatusBarSeverity_BindsDistinctIconsPrefixesAndHighContrastBrushes", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var xKey = System.Xml.Linq.XName.Get("Key", "http://schemas.microsoft.com/winfx/2006/xaml");
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+
+                var brushElements = appDoc.Descendants()
+                    .Where(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xKey) != null)
+                    .ToDictionary(e => e.Attribute(xKey)!.Value, e => e.Attribute("Color")?.Value ?? string.Empty);
+
+                var requiredSeverityBrushes = new Dictionary<string, string>
+                {
+                    ["Idle"] = "StatusIdleBrush",
+                    ["Busy"] = "StatusBusyBrush",
+                    ["Success"] = "StatusSuccessBrush",
+                    ["Warning"] = "StatusWarningBrush",
+                    ["Error"] = "StatusErrorBrush"
+                };
+
+                static double ComputeRelativeLuminance(string hex)
+                {
+                    string h = hex.TrimStart('#');
+                    if (h.Length == 8) h = h.Substring(2);
+                    double r = Convert.ToInt32(h.Substring(0, 2), 16) / 255.0;
+                    double g = Convert.ToInt32(h.Substring(2, 2), 16) / 255.0;
+                    double b = Convert.ToInt32(h.Substring(4, 2), 16) / 255.0;
+                    double rLin = r <= 0.04045 ? r / 12.92 : Math.Pow((r + 0.055) / 1.055, 2.4);
+                    double gLin = g <= 0.04045 ? g / 12.92 : Math.Pow((g + 0.055) / 1.055, 2.4);
+                    double bLin = b <= 0.04045 ? b / 12.92 : Math.Pow((b + 0.055) / 1.055, 2.4);
+                    return 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
+                }
+
+                static double ContrastRatio(string hex1, string hex2)
+                {
+                    double l1 = ComputeRelativeLuminance(hex1);
+                    double l2 = ComputeRelativeLuminance(hex2);
+                    double lighter = Math.Max(l1, l2);
+                    double darker = Math.Min(l1, l2);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                foreach (var kvp in requiredSeverityBrushes)
+                {
+                    Assert(brushElements.TryGetValue(kvp.Value, out string? hex) && !string.IsNullOrEmpty(hex),
+                        $"App.xaml must declare {kvp.Value} for {kvp.Key}");
+                    double ratioOnWhite = ContrastRatio(brushElements[kvp.Value], "#FFFFFF");
+                    Assert(ratioOnWhite >= 4.5,
+                        $"{kvp.Value} ({brushElements[kvp.Value]}) must achieve >= 4.5:1 contrast against #FFFFFF, got {ratioOnWhite:F2}:1");
+                }
+
+                var badge = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusSeverityBadge");
+                var iconBlock = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusSeverityIcon");
+                var prefixBlock = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusSeverityPrefix");
+                var statusSurface = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusMessageSurface");
+                var statusTextBlock = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusTextBlock");
+
+                Assert(badge != null, "MainWindow.xaml must define StatusSeverityBadge");
+                Assert(iconBlock != null, "MainWindow.xaml must define StatusSeverityIcon");
+                Assert(prefixBlock != null && prefixBlock.Attribute("Text")?.Value == "{Binding StatusPrefix}",
+                    "StatusSeverityPrefix must bind Text to StatusPrefix");
+                Assert(statusSurface != null && statusSurface.Attribute("Background")?.Value == "#FFFFFF",
+                    "StatusMessageSurface must provide #FFFFFF high-contrast surface");
+                Assert(statusTextBlock != null, "MainWindow.xaml must define StatusTextBlock");
+
+                var iconValues = new HashSet<string>();
+                foreach (var kvp in requiredSeverityBrushes)
+                {
+                    var badgeTrigger = badge!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "DataTrigger" &&
+                        e.Attribute("Binding")?.Value == "{Binding StatusSeverity}" &&
+                        e.Attribute("Value")?.Value == kvp.Key);
+                    Assert(badgeTrigger != null, $"StatusSeverityBadge must declare DataTrigger for {kvp.Key}");
+
+                    var iconTrigger = iconBlock!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "DataTrigger" &&
+                        e.Attribute("Binding")?.Value == "{Binding StatusSeverity}" &&
+                        e.Attribute("Value")?.Value == kvp.Key);
+                    Assert(iconTrigger != null, $"StatusSeverityIcon must declare DataTrigger for {kvp.Key}");
+                    var iconSetterVal = iconTrigger!.Elements().FirstOrDefault(s => s.Attribute("Property")?.Value == "Text")?.Attribute("Value")?.Value;
+                    Assert(!string.IsNullOrEmpty(iconSetterVal), $"StatusSeverityIcon DataTrigger for {kvp.Key} must set non-empty Text");
+                    iconValues.Add(iconSetterVal!);
+
+                    var fgTrigger = statusTextBlock!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "DataTrigger" &&
+                        e.Attribute("Binding")?.Value == "{Binding StatusSeverity}" &&
+                        e.Attribute("Value")?.Value == kvp.Key);
+                    Assert(fgTrigger != null, $"StatusTextBlock must declare DataTrigger for {kvp.Key}");
+                    var fgSetterVal = fgTrigger!.Elements().FirstOrDefault(s => s.Attribute("Property")?.Value == "Foreground")?.Attribute("Value")?.Value;
+                    Assert(fgSetterVal == $"{{StaticResource {kvp.Value}}}",
+                        $"StatusTextBlock {kvp.Key} trigger must bind {kvp.Value}, got '{fgSetterVal}'");
+                }
+
+                Assert(iconValues.Count == 5, $"StatusSeverityIcon must map 5 distinct glyphs across states, got {iconValues.Count}");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_FormatProcessError_FrontLoadsSingleUserWarningAtIndexZero", () =>
+            {
+                const string lockPrefix = "WARNING: Database remains locked in SINGLE_USER mode.";
+                var lockEx = new InvalidOperationException("Alter failed; emergency MULTI_USER reset failed.");
+                var restoreEx = new InvalidOperationException("Restore failed leaving database in SINGLE_USER mode.");
+                var normalEx = new InvalidOperationException("Disk quota exceeded.");
+
+                // 1. Pre-backup with lock state
+                var (status1, tip1, detail1) = ErrorFormattingHelper.FormatProcessError(lockEx, null);
+                Assert(status1.StartsWith(lockPrefix, StringComparison.Ordinal),
+                    $"Pre-backup locked StatusText must start with SINGLE_USER warning at index 0, got: '{status1}'");
+                Assert(tip1.StartsWith(lockPrefix, StringComparison.Ordinal), "ToolTipText must also front-load lock warning.");
+                Assert(detail1.StartsWith(lockPrefix, StringComparison.Ordinal), "DetailedError must also front-load lock warning.");
+
+                // 2. Post-backup restore not attempted with lock state
+                var (status2, _, _) = ErrorFormattingHelper.FormatProcessError(lockEx, @"D:\SQLBackups\db.bak", restoreEx: null, restoreAttempted: false);
+                Assert(status2.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Restore-not-attempted locked StatusText must start at index 0 with lock warning, got: '{status2}'");
+
+                // 3. Post-backup auto-restore failed with lock state
+                var (status3, _, detail3) = ErrorFormattingHelper.FormatProcessError(normalEx, @"D:\SQLBackups\db.bak", restoreEx, restoreAttempted: true);
+                Assert(status3.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Auto-restore-failed locked StatusText must start at index 0 with lock warning, got: '{status3}'");
+                Assert(detail3.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Auto-restore-failed locked DetailedError must start at index 0 with lock warning, got: '{detail3}'");
+
+                // 4. Post-backup auto-restore completed while primary error reported lock state
+                var (status4, _, _) = ErrorFormattingHelper.FormatProcessError(lockEx, @"D:\SQLBackups\db.bak", restoreEx: null, restoreAttempted: true);
+                Assert(status4.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Auto-restore-with-lock StatusText must start at index 0 with lock warning, got: '{status4}'");
+
+                // 5. Non-locked failure must not prepend SINGLE_USER warning
+                var (statusNormal, _, _) = ErrorFormattingHelper.FormatProcessError(normalEx, null);
+                Assert(!statusNormal.Contains(lockPrefix, StringComparison.Ordinal),
+                    $"Non-locked error should not contain SINGLE_USER warning, got: '{statusNormal}'");
+            });
+
+            await RunAsyncTest("MainViewModel_AllStatusTransitions_RouteThroughSetStatusAndClearStaleDiagnostics", async () =>
+            {
+                // 1. Static source verification: StatusMessage = must only appear inside SetStatus
+                string vmPath = ResolveCollationModifierFilePath(System.IO.Path.Combine("ViewModels", "MainViewModel.cs"));
+                string vmSource = System.IO.File.ReadAllText(vmPath);
+                var directAssignments = System.Text.RegularExpressions.Regex.Matches(vmSource, @"\bStatusMessage\s*=\s*[^=]");
+                Assert(directAssignments.Count == 1,
+                    $"MainViewModel.cs must assign StatusMessage only inside SetStatus (expected 1 occurrence, found {directAssignments.Count}).");
+
+                // 2. Behavioral verification across status update paths
+                string nonExistentLogPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"missing_dir_{Guid.NewGuid():N}", "app.log");
+                using var customLogger = new LoggerService(nonExistentLogPath);
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "SalesDb", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                var vm = new MainViewModel(mockService, customLogger);
+
+                void SeedStaleError()
+                {
+                    vm.SetStatus("Connection error: Boom", "Stale tooltip", "Stale stack trace", StatusSeverity.Error);
+                    Assert(vm.HasDetailedError && vm.StatusToolTip == "Stale tooltip" && vm.StatusSeverity == StatusSeverity.Error,
+                        "Failed to seed stale error diagnostics.");
+                }
+
+                // Auth type change
+                SeedStaleError();
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Idle,
+                    "Auth change to SQL Server Auth must clear HasDetailedError and StatusToolTip via SetStatus.");
+
+                SeedStaleError();
+                vm.SelectedAuthenticationType = "Windows Authentication";
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Idle,
+                    "Auth change to Windows Auth must clear HasDetailedError and StatusToolTip via SetStatus.");
+
+                // OpenLogFile missing log directory
+                SeedStaleError();
+                vm.OpenLogFile();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Warning,
+                    "OpenLogFile missing log warning must clear HasDetailedError and StatusToolTip.");
+
+                // Connect -> Refresh -> Disconnect
+                SeedStaleError();
+                await vm.ConnectAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "ConnectAsync success must clear stale error diagnostics and set Success severity.");
+
+                SeedStaleError();
+                await vm.RefreshDatabasesAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "RefreshDatabasesAsync must clear stale error diagnostics and set Success severity.");
+
+                // Standalone preflight pass
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                SeedStaleError();
+                await vm.RunPreflightCheckAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "RunPreflightCheckAsync pass must clear stale error diagnostics and set Success severity.");
+
+                // Process confirmation decline
+                SeedStaleError();
+                vm.ConfirmCollationChangeHandler = (_, _) => false;
+                await vm.ProcessCollationChangeAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Warning,
+                    "Declining confirmation must clear stale error diagnostics and set Warning severity.");
+
+                // Backup progress & full process completion
+                bool checkedDuringBackupProgress = false;
+                mockService.BackupProgressSimulator = progress =>
+                {
+                    SeedStaleError();
+                    progress?.Report(50);
+                    checkedDuringBackupProgress = !vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Busy;
+                };
+                vm.ConfirmCollationChangeHandler = (_, _) => true;
+                await vm.ProcessCollationChangeAsync();
+                Assert(checkedDuringBackupProgress, "Backup progress callback must route through SetStatus and clear stale diagnostics.");
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "ProcessCollationChangeAsync success must clear stale diagnostics and set Success severity.");
+
+                // Cancellation clears stale diagnostics
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CI_AS";
+                mockService.BackupProgressSimulator = null;
+                mockService.OnAlterCollation = async ct =>
+                {
+                    SeedStaleError();
+                    vm.Cancel();
+                    Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Busy,
+                        "Cancel() must clear stale diagnostics and set Busy severity.");
+                    ct.ThrowIfCancellationRequested();
+                    await Task.CompletedTask;
+                };
+                await vm.ProcessCollationChangeAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Warning,
+                    "Completed cancellation must clear stale diagnostics and set Warning severity.");
+
+                // Disconnect clears stale diagnostics
+                SeedStaleError();
+                vm.Disconnect();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Idle,
+                    "Disconnect() must clear stale diagnostics and set Idle severity.");
+            });
+
+            await RunAsyncTest("MainWindowXaml_And_MainViewModel_PersistentHelperCaptions_TooltipShowDuration_AndEmptyInitialBackupDirectory", async () =>
+            {
+                // 1. Initial BackupDirectory must be empty (not MyDocuments\SQLBackups) and track custom edits
+                var mockService = new MockDatabaseService
+                {
+                    DefaultBackupDirectoryToReturn = @"D:\SQLBackups\ServerDefault",
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "Db1" } }
+                };
+                var vm = new MainViewModel(mockService);
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"Initial BackupDirectory must be string.Empty, got '{vm.BackupDirectory}'");
+                Assert(!vm.BackupDirectory.Contains("SQLBackups", StringComparison.OrdinalIgnoreCase),
+                    "Initial BackupDirectory must not default to client MyDocuments\\SQLBackups.");
+
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"D:\SQLBackups\ServerDefault",
+                    $"ConnectAsync must auto-populate server default backup directory when empty, got '{vm.BackupDirectory}'");
+
+                vm.Disconnect();
+                vm.BackupDirectory = @"E:\CustomServerPath\Backups";
+                mockService.DefaultBackupDirectoryToReturn = @"F:\OtherServerDefault";
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"E:\CustomServerPath\Backups",
+                    "User-edited BackupDirectory must set _hasCustomBackupDirectory and persist across ConnectAsync.");
+
+                vm.Disconnect();
+                vm.BackupDirectory = string.Empty;
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"F:\OtherServerDefault",
+                    "Clearing BackupDirectory must reset _hasCustomBackupDirectory and re-populate from server on ConnectAsync.");
+
+                // 2. Persistent helper captions in MainWindow.xaml
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+
+                var collationHint = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" && e.Attribute(xName)?.Value == "TargetCollationHint");
+                var backupHint = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" && e.Attribute(xName)?.Value == "BackupDirectoryHint");
+
+                Assert(collationHint != null, "MainWindow.xaml must render persistent TargetCollationHint TextBlock under TargetCollationInput.");
+                Assert(collationHint!.Attribute("Visibility") == null, "TargetCollationHint must remain persistently visible.");
+                Assert(collationHint.Attribute("Text")?.Value.Contains("SQL_Latin1_General_CP1_CI_AS") == true,
+                    "TargetCollationHint must display collation format example.");
+
+                Assert(backupHint != null, "MainWindow.xaml must render persistent BackupDirectoryHint TextBlock under BackupDirectory.");
+                Assert(backupHint!.Attribute("Visibility") == null, "BackupDirectoryHint must remain persistently visible.");
+                Assert(backupHint.Attribute("Text")?.Value.Contains("SQL Server host filesystem") == true,
+                    "BackupDirectoryHint must explain SQL Server host filesystem evaluation.");
+
+                // 3. ToolTipService.ShowDuration="60000" in App.xaml
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var stylesWithShowDuration = appDoc.Descendants()
+                    .Where(e => e.Name.LocalName == "Setter" &&
+                                e.Attribute("Property")?.Value == "ToolTipService.ShowDuration" &&
+                                e.Attribute("Value")?.Value == "60000")
+                    .ToList();
+                Assert(stylesWithShowDuration.Count >= 6,
+                    $"App.xaml must configure ToolTipService.ShowDuration=\"60000\" across shared control styles (found {stylesWithShowDuration.Count}).");
+            });
+
+            await RunAsyncTest("ConnectAsync_ClassifiesSqlLoginNumbers4060And4064AndTransportAndArgumentException_AsConnectionErrorsWithSanitizedCause", async () =>
+            {
+                var sql4060 = TestableDatabaseService.CreateSimulatedSqlException(
+                    4060,
+                    "Cannot open database \"SalesDb\" requested by the login. The login failed. User ID='admin;ops';Password='sec;ret4060'");
+                var sql4064 = TestableDatabaseService.CreateSimulatedSqlException(
+                    4064,
+                    "Cannot open user default database. Login failed. UID=\"sa;ops\";PWD=\"sec;ret4064\"");
+                var sql18456 = TestableDatabaseService.CreateSimulatedSqlException(
+                    18456,
+                    "Login failed for user 'sa'. Password='sec;ret18456'");
+                var sqlTransport53 = TestableDatabaseService.CreateSimulatedSqlException(
+                    53,
+                    "A network-related or instance-specific error occurred while establishing a connection to SQL Server (database=master;Password='sec;ret53').");
+                var argEx = new ArgumentException(
+                    "Format of the initialization string does not conform to specification starting at index 0; database=master;Password='sec;retArg'");
+
+                Assert(sql4060.Number == 4060, $"Expected simulated SqlException.Number == 4060, got {sql4060.Number}");
+                Assert(sql4064.Number == 4064, $"Expected simulated SqlException.Number == 4064, got {sql4064.Number}");
+                Assert(sql18456.Number == 18456, $"Expected simulated SqlException.Number == 18456, got {sql18456.Number}");
+                Assert(sqlTransport53.Number == 53, $"Expected simulated SqlException.Number == 53, got {sqlTransport53.Number}");
+
+                var connectionErrors = new (Exception Ex, string SecretProbe)[]
+                {
+                    (sql4060, "ret4060"),
+                    (sql4064, "ret4064"),
+                    (sql18456, "ret18456"),
+                    (sqlTransport53, "ret53"),
+                    (argEx, "retArg")
+                };
+
+                foreach (var (connEx, secretProbe) in connectionErrors)
+                {
+                    var mockService = new MockDatabaseService
+                    {
+                        GetServerInitializationDataExceptionToThrow = connEx
+                    };
+                    var vm = new MainViewModel(mockService);
+                    await vm.ConnectAsync();
+
+                    Assert(!vm.IsConnected, $"IsConnected must remain false on {connEx.GetType().Name}");
+                    Assert(vm.StatusSeverity == StatusSeverity.Error, $"StatusSeverity must be Error on {connEx.GetType().Name}");
+                    Assert(vm.StatusMessage.StartsWith("Connection error: ", StringComparison.Ordinal),
+                        $"Expected FormatConnectionError ('Connection error: ...') for '{connEx.Message}', got '{vm.StatusMessage}'");
+                    Assert(!vm.StatusMessage.StartsWith("Failed to load databases", StringComparison.Ordinal),
+                        $"Login/connection error must NOT be misclassified as catalog load error: '{vm.StatusMessage}'");
+                    Assert(!vm.StatusMessage.Contains(secretProbe, StringComparison.OrdinalIgnoreCase) &&
+                           !(vm.StatusToolTip ?? string.Empty).Contains(secretProbe, StringComparison.OrdinalIgnoreCase) &&
+                           !(vm.DetailedError ?? string.Empty).Contains(secretProbe, StringComparison.OrdinalIgnoreCase),
+                        $"Credential fragment '{secretProbe}' leaked in ConnectAsync error outputs!");
+                }
+
+                // Non-login catalog query permission error (SQL 229) should still classify as FormatLoadDatabasesError with cause in StatusMessage
+                var catalogSql229 = TestableDatabaseService.CreateSimulatedSqlException(
+                    229,
+                    "The SELECT permission was denied on the object 'databases', database 'master', schema 'sys'. Password='sec;ret229'");
+                var catalogMock = new MockDatabaseService { GetServerInitializationDataExceptionToThrow = catalogSql229 };
+                var catalogVm = new MainViewModel(catalogMock);
+                await catalogVm.ConnectAsync();
+                Assert(catalogVm.StatusMessage.StartsWith("Failed to load databases: The SELECT permission was denied", StringComparison.Ordinal),
+                    $"Catalog query failure should format via FormatLoadDatabasesError with cause in StatusText, got '{catalogVm.StatusMessage}'");
+                Assert(!catalogVm.StatusMessage.Contains("ret229", StringComparison.OrdinalIgnoreCase),
+                    "Catalog error output must also sanitize credentials.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_SanitizesQuotedCredentialsWithSemicolons_AcrossAllFormatMethods_AndErrorDetailsWindowResetsCopiedLabel", () =>
+            {
+                var leakedPrimary = new InvalidOperationException("Primary failure with User ID='db;ownerToken';Password='pri;priSecretTail''99'");
+                var leakedRestore = new InvalidOperationException("SINGLE_USER lock; UID=\"re;restoreUidToken\";PWD=\"res;resSecretTail\"\"88\"");
+                string backupWithCred = @"\\fileshare\backups;Password='bak;bakSecretTail'\db.bak";
+
+                var (connStatus, connTip, connDetail) = ErrorFormattingHelper.FormatConnectionError(leakedPrimary);
+                Assert(connStatus.Contains("Connection error: Primary failure") && !connStatus.Contains("priSecretTail") && !connStatus.Contains("ownerToken") && !connDetail.Contains("priSecretTail"),
+                    $"FormatConnectionError failed to sanitize quoted semicolon credentials: {connStatus}");
+                Assert(connTip == connStatus, "FormatConnectionError ToolTipText should match sanitized StatusText.");
+
+                var (loadStatus, _, loadDetail) = ErrorFormattingHelper.FormatLoadDatabasesError(leakedPrimary);
+                Assert(loadStatus.Contains("Failed to load databases: Primary failure") && !loadStatus.Contains("priSecretTail") && !loadDetail.Contains("priSecretTail"),
+                    $"FormatLoadDatabasesError failed to sanitize quoted semicolon credentials: {loadStatus}");
+
+                var (procStatus, _, procDetail) = ErrorFormattingHelper.FormatProcessError(leakedPrimary, backupWithCred, leakedRestore, restoreAttempted: true);
+                Assert(procStatus.IndexOf(ErrorFormattingHelper.SingleUserLockWarning, StringComparison.Ordinal) == 0,
+                    $"Expected front-loaded lock warning, got: {procStatus}");
+                Assert(!procStatus.Contains("priSecretTail") && !procStatus.Contains("resSecretTail") && !procStatus.Contains("bakSecretTail") && !procStatus.Contains("restoreUidToken"),
+                    $"FormatProcessError StatusText leaked credentials: {procStatus}");
+                Assert(!procDetail.Contains("priSecretTail") && !procDetail.Contains("resSecretTail") && !procDetail.Contains("bakSecretTail") && !procDetail.Contains("restoreUidToken"),
+                    $"FormatProcessError DetailedError leaked credentials: {procDetail}");
+
+                // Verify ErrorDetailsWindow.xaml.cs collapses lblCopiedStatus both before Clipboard.SetText and inside catch
+                string errorDetailsCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+                string errorDetailsCs = System.IO.File.ReadAllText(errorDetailsCsPath);
+                int btnCopyIdx = errorDetailsCs.IndexOf("BtnCopy_Click", StringComparison.Ordinal);
+                int setTextIdx = errorDetailsCs.IndexOf("Clipboard.SetText", btnCopyIdx, StringComparison.Ordinal);
+                int catchIdx = errorDetailsCs.IndexOf("catch", setTextIdx, StringComparison.Ordinal);
+                int btnCloseIdx = errorDetailsCs.IndexOf("BtnClose_Click", catchIdx, StringComparison.Ordinal);
+
+                Assert(btnCopyIdx >= 0 && setTextIdx > btnCopyIdx && catchIdx > setTextIdx, "Expected BtnCopy_Click try/catch structure in ErrorDetailsWindow.xaml.cs");
+                string beforeTrySlice = errorDetailsCs.Substring(btnCopyIdx, setTextIdx - btnCopyIdx);
+                string catchSlice = errorDetailsCs.Substring(catchIdx, btnCloseIdx - catchIdx);
+
+                Assert(beforeTrySlice.Contains("lblCopiedStatus.Visibility = Visibility.Collapsed;"),
+                    "BtnCopy_Click must collapse lblCopiedStatus before calling Clipboard.SetText.");
+                Assert(catchSlice.Contains("lblCopiedStatus.Visibility = Visibility.Collapsed;"),
+                    "BtnCopy_Click must collapse lblCopiedStatus inside catch block when Clipboard.SetText throws.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
