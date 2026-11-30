@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using MSBuildDiagnosticPatcher.Models;
 using MSBuildDiagnosticPatcher.Parsers;
 using MSBuildDiagnosticPatcher.Patcher;
@@ -114,23 +115,14 @@ namespace MSBuildDiagnosticPatcher
             {
                 Console.WriteLine("\n[INFO] Applying candidate remediation patches...");
                 var applicator = new PatchApplicator();
-                var originalFileContents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var pathComparer = OperatingSystem.IsWindows()
+                    ? StringComparer.OrdinalIgnoreCase
+                    : StringComparer.Ordinal;
+                var originalFileContents = new Dictionary<string, (string Content, Encoding Encoding)>(pathComparer);
 
-                foreach (var patch in patchCandidates)
-                {
-                    if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) && File.Exists(patch.TargetFilePath))
-                    {
-                        string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
-                        if (!originalFileContents.ContainsKey(fullTargetPath))
-                        {
-                            originalFileContents[fullTargetPath] = File.ReadAllText(fullTargetPath);
-                        }
-                    }
+                applicator.ApplyPatches(patchCandidates, requireConfirmation: !autoConfirm, originalFileContents);
 
-                    applicator.ApplyPatch(patch, requireConfirmation: !autoConfirm);
-                }
-
-                var appliedByProject = new Dictionary<string, List<PatchCandidate>>(StringComparer.OrdinalIgnoreCase);
+                var appliedByProject = new Dictionary<string, List<PatchCandidate>>(pathComparer);
                 foreach (var patch in patchCandidates)
                 {
                     if (!patch.IsApplied)
@@ -165,7 +157,7 @@ namespace MSBuildDiagnosticPatcher
                     }
 
                     Console.WriteLine($"[ERROR] Build verification failed for '{csprojPath}'. Rolling back applied patches...");
-                    var restoredFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var restoredFiles = new HashSet<string>(pathComparer);
                     foreach (var patch in projectPatches)
                     {
                         patch.IsApplied = false;
@@ -173,9 +165,9 @@ namespace MSBuildDiagnosticPatcher
                         {
                             string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
                             if (restoredFiles.Add(fullTargetPath) &&
-                                originalFileContents.TryGetValue(fullTargetPath, out var originalText))
+                                originalFileContents.TryGetValue(fullTargetPath, out var originalSnapshot))
                             {
-                                File.WriteAllText(fullTargetPath, originalText);
+                                File.WriteAllText(fullTargetPath, originalSnapshot.Content, originalSnapshot.Encoding);
                                 Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
                             }
                         }
