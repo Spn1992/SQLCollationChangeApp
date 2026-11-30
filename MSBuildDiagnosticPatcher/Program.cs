@@ -70,13 +70,13 @@ namespace MSBuildDiagnosticPatcher
 
             if (!File.Exists(logFilePath))
             {
-                Console.WriteLine($"[ERROR] Log file not found: {logFilePath}");
+                Console.WriteLine($"[ERROR] Log file not found: {AnsiCleaner.Clean(logFilePath)}");
                 return 1;
             }
 
             var stopwatch = Stopwatch.StartNew();
 
-            Console.WriteLine($"[INFO] Parsing build & test execution log: {logFilePath}...");
+            Console.WriteLine($"[INFO] Parsing build & test execution log: {AnsiCleaner.Clean(logFilePath)}...");
             var msbuildParser = new MSBuildLogParser();
             var testParser = new TestExecutionLogParser();
 
@@ -108,7 +108,7 @@ namespace MSBuildDiagnosticPatcher
             var reporter = new ReportGenerator();
             reporter.PrintConsoleSummary(report);
             reporter.WriteReportFiles(report, outputDir);
-            Console.WriteLine($"[INFO] Diagnostic reports and patches written to: {Path.GetFullPath(outputDir)}");
+            Console.WriteLine($"[INFO] Diagnostic reports and patches written to: {AnsiCleaner.Clean(Path.GetFullPath(outputDir))}");
 
             if (applyPatches && patchCandidates.Count > 0)
             {
@@ -157,14 +157,15 @@ namespace MSBuildDiagnosticPatcher
                     string csprojPath = kvp.Key;
                     var projectPatches = kvp.Value;
 
-                    Console.WriteLine($"[INFO] Verifying compilation for '{csprojPath}'...");
+                    string cleanCsprojPath = AnsiCleaner.Clean(csprojPath);
+                    Console.WriteLine($"[INFO] Verifying compilation for '{cleanCsprojPath}'...");
                     if (applicator.VerifyProjectBuild(csprojPath, out string buildOutput))
                     {
-                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{csprojPath}'.");
+                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{cleanCsprojPath}'.");
                         continue;
                     }
 
-                    Console.WriteLine($"[ERROR] Build verification failed for '{csprojPath}'. Rolling back applied patches...");
+                    Console.WriteLine($"[ERROR] Build verification failed for '{cleanCsprojPath}'. Rolling back applied patches...");
                     var restoredFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var patch in projectPatches)
                     {
@@ -176,7 +177,7 @@ namespace MSBuildDiagnosticPatcher
                                 originalFileContents.TryGetValue(fullTargetPath, out var originalText))
                             {
                                 File.WriteAllText(fullTargetPath, originalText);
-                                Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
+                                Console.WriteLine($"[INFO] Rolled back '{AnsiCleaner.Clean(fullTargetPath)}' to original contents.");
                             }
                         }
                     }
