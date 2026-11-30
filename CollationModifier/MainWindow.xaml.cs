@@ -18,6 +18,7 @@ namespace CollationModifier
         public MainWindow(LoggerService? logger)
         {
             InitializeComponent();
+            (DataContext as IDisposable)?.Dispose();
             DataContext = new MainViewModel(logger: logger);
             Closing += MainWindow_Closing;
             Closed += (s, e) => (DataContext as IDisposable)?.Dispose();
