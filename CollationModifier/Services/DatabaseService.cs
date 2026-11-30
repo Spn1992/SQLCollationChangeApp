@@ -111,14 +111,15 @@ namespace CollationModifier.Services
             _logger = logger;
         }
 
-        public virtual void SetConnectionString(string server, string authType, string username, string password)
+        public virtual void SetConnectionString(string server, string authType, string username, string password, bool trustServerCertificate = false)
         {
             var builder = new SqlConnectionStringBuilder
             {
                 DataSource = server,
                 InitialCatalog = "master",
                 ApplicationName = "CollationModifier",
-                TrustServerCertificate = true
+                Encrypt = SqlConnectionEncryptOption.Mandatory,
+                TrustServerCertificate = trustServerCertificate
             };
 
             if (authType == "Windows Authentication")
@@ -1035,7 +1036,7 @@ namespace CollationModifier.Services
             return connection.OpenAsync(cancellationToken);
         }
 
-        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken = default)
+        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
         {
             if (NonQueryCommandExecutor != null)
             {
