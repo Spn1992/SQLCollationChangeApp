@@ -301,6 +301,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _selectedDatabase, value))
                 {
+                    ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                     OnPropertyChanged(nameof(HasSelectedDatabase));
                     OnPropertyChanged(nameof(MetadataEmptyStateText));
@@ -336,6 +337,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _targetCollation, value))
                 {
+                    ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                     InvalidateRequerySuggested();
                 }
@@ -351,6 +353,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _backupDirectory, value))
                 {
+                    ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                 }
                 _hasCustomBackupDirectory = !string.IsNullOrWhiteSpace(value);
@@ -748,9 +751,10 @@ namespace CollationModifier.ViewModels
 
         internal bool DefaultConfirmCollationChange(string databaseName, string targetCollation, int retainedColumnCount)
         {
+            string message = BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount);
+            LastConfirmationMessage = message;
 #if NETFRAMEWORK || WINDOWS
-            string message = $"Are you sure you want to change the collation of database '{databaseName}' to '{targetCollation}'?\n\nWARNING: This process will close all active database connections and force the database into SINGLE_USER mode.";
-            string title = "Confirm Collation Change";
+            string title = "Confirm Database Default Collation Change";
 
             try
             {
@@ -1025,13 +1029,13 @@ namespace CollationModifier.ViewModels
                     try
                     {
                         await RestoreDatabaseRollbackAsync(backupFile);
-                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx: null, restoreAttempted: true);
+                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx: null);
                         SetStatus(statusText, toolTipText, detailedError);
                     }
                     catch (Exception restoreEx)
                     {
                         _logger.LogError("Rollback/Restore failed.", restoreEx);
-                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx, true);
+                        var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx);
                         SetStatus(statusText, toolTipText, detailedError);
                     }
                 }
