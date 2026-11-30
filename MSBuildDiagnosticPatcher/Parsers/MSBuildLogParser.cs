@@ -118,7 +118,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
         private static bool IsDiagnosticCodeBeforeColon(string line, int codeColon)
         {
             int p = codeColon - 1;
-            if (p < 5)
+            if (p <= 0)
             {
                 return false;
             }
@@ -142,6 +142,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
+            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, and SYSLIB code prefixes case-insensitively
             ReadOnlySpan<char> prefixSpan = line.AsSpan(0, p + 1);
             int codeStart;
             if (prefixSpan.EndsWith("CS", StringComparison.OrdinalIgnoreCase) ||
@@ -168,17 +169,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             int ws = codeStart - 1;
-            if (ws <= 0 || !char.IsWhiteSpace(line[ws]))
-            {
-                return false;
-            }
-
-            while (ws >= 0 && char.IsWhiteSpace(line[ws]))
-            {
-                ws--;
-            }
-
-            return ws >= 0 && char.IsLetter(line[ws]);
+            return ws > 0 && char.IsWhiteSpace(line[ws]);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)

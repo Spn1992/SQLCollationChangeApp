@@ -11,8 +11,9 @@ namespace MSBuildDiagnosticPatcher.Parsers
         private readonly MSBuildLogParser? _msbuildParser;
         private readonly List<CompilerDiagnostic>? _diagnostics;
         private readonly HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>? _seenDiagnosticKeys;
-        private List<(string Raw, string Clean)>? _lookahead;
-        private int _lookaheadStart;
+        private bool _hasPeeked;
+        private string _peekRaw;
+        private string _peekClean;
 
         public PeekableLineReader(
             TextReader reader,
@@ -22,11 +23,12 @@ namespace MSBuildDiagnosticPatcher.Parsers
             _reader = reader;
             _msbuildParser = msbuildParser;
             _diagnostics = diagnostics;
-            _seenDiagnosticKeys = msbuildParser != null && diagnostics != null
-                ? new HashSet<(string, int, int, DiagnosticSeverity, string, string, string)>()
+            _seenDiagnosticKeys = (msbuildParser != null && diagnostics != null)
+                ? new HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>()
                 : null;
-            _lookahead = null;
-            _lookaheadStart = 0;
+            _hasPeeked = false;
+            _peekRaw = string.Empty;
+            _peekClean = string.Empty;
         }
 
         public bool TryRead(out string rawLine, out string cleanLine)
@@ -106,10 +108,10 @@ namespace MSBuildDiagnosticPatcher.Parsers
             rawLine = line;
             cleanLine = AnsiCleaner.Clean(line);
 
-            if (_msbuildParser != null && _diagnostics != null && cleanLine.Length > 0)
+            if (_msbuildParser != null && _diagnostics != null && _seenDiagnosticKeys != null && cleanLine.Length > 0)
             {
                 var diag = _msbuildParser.ParseCleanedLine(rawLine, cleanLine);
-                if (diag != null && (_seenDiagnosticKeys == null || _seenDiagnosticKeys.Add(MSBuildLogParser.CreateDiagnosticKey(diag))))
+                if (diag != null && _seenDiagnosticKeys.Add(MSBuildLogParser.CreateDiagnosticKey(diag)))
                 {
                     _diagnostics.Add(diag);
                 }
