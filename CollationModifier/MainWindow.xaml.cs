@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -18,7 +19,16 @@ namespace CollationModifier
         {
             InitializeComponent();
             DataContext = new MainViewModel(logger: logger);
+            Closing += MainWindow_Closing;
             Closed += (s, e) => (DataContext as IDisposable)?.Dispose();
+        }
+
+        private void MainWindow_Closing(object? sender, CancelEventArgs e)
+        {
+            if (DataContext is MainViewModel viewModel && viewModel.IsBusy && !viewModel.CanCloseWindow())
+            {
+                e.Cancel = true;
+            }
         }
 
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
