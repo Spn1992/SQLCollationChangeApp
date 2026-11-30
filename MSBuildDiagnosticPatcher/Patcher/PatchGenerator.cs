@@ -71,8 +71,21 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string root = hasExplicitProjectRoot ? Path.GetFullPath(projectRoot!) : Directory.GetCurrentDirectory();
             bool isCaseInsensitiveFs = OperatingSystem.IsWindows();
 
+            var patchedClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var usedPatchFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var affectedInterfaces = new Dictionary<string, (string SampleContextFile, string SearchRoot, List<InterfaceMemberInfo> DiagnosticMembers)>(
+                StringComparer.Ordinal);
+            var downstreamScanRoots = new HashSet<string>(
+                isCaseInsensitiveFs ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+            if (hasExplicitProjectRoot)
+            {
+                downstreamScanRoots.Add(root);
+            }
+
             var parsedEntries = new List<(
                 string TargetFilePath,
+                string FileKey,
                 string ClassName,
                 string InterfaceName,
                 string MemberName,
@@ -94,8 +107,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string targetFilePath = ResolveAbsoluteFilePath(diag.FilePath, root, diag.ProjectPath);
+                string fullTarget = Path.GetFullPath(targetFilePath);
+                string fileKey = isCaseInsensitiveFs ? fullTarget.ToUpperInvariant() : fullTarget;
+
                 parsedEntries.Add((
                     targetFilePath,
+                    fileKey,
                     parsed.Value.ClassName,
                     parsed.Value.InterfaceName,
                     parsed.Value.MemberName,
@@ -105,16 +122,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var groupedByFileAndType = parsedEntries
-                .GroupBy(e => (
-                    FileKey: isCaseInsensitiveFs ? e.TargetFilePath.ToUpperInvariant() : e.TargetFilePath,
-                    e.ClassName))
+                .GroupBy(e => (e.FileKey, e.ClassName))
                 .ToList();
 
             var typeCountPerFile = groupedByFileAndType
                 .GroupBy(g => g.Key.FileKey)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-
-            var usedPatchFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var group in groupedByFileAndType)
             {
@@ -125,6 +138,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 {
                     continue;
                 }
+
+                string normalizedTargetPath = Path.GetFullPath(targetFilePath);
+                patchedClasses.Add($"{normalizedTargetPath}|{targetClassName}");
 
                 var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(targetFilePath);
                 string newline = DetectNewline(contentWithoutBom);
@@ -159,6 +175,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             ?? ResolveProjectDirectory(entry.ProjectPath, root)
                             ?? root;
 
+                    if (!hasExplicitProjectRoot && !string.IsNullOrWhiteSpace(interfaceSearchRoot))
+                    {
+                        downstreamScanRoots.Add(interfaceSearchRoot);
+                    }
+
                     var member = _resolver.ResolveInterfaceMember(
                         entry.InterfaceName,
                         entry.MemberName,
@@ -174,6 +195,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         {
                             resolvedDiagnosticCount++;
                         }
+
+                        if (!affectedInterfaces.TryGetValue(entry.InterfaceName, out var ifaceEntry))
+                        {
+                            ifaceEntry = (targetFilePath, interfaceSearchRoot, new List<InterfaceMemberInfo>());
+                            affectedInterfaces[entry.InterfaceName] = ifaceEntry;
+                        }
+                        ifaceEntry.DiagnosticMembers.Add(member);
                     }
                 }
 
@@ -227,7 +255,565 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
+            // Discover uncompiled downstream classes implementing affected interfaces (e.g. MockDatabaseService in tests)
+            if (affectedInterfaces.Count > 0)
+            {
+                foreach (string scanRoot in downstreamScanRoots)
+                {
+                    if (Directory.Exists(scanRoot))
+                    {
+                        DiscoverDownstreamCs0535Patches(
+                            scanRoot,
+                            affectedInterfaces,
+                            patchedClasses,
+                            usedPatchFileNames,
+                            candidates);
+                    }
+                }
+            }
+
             return candidates;
+        }
+
+        private void DiscoverDownstreamCs0535Patches(
+            string scanRoot,
+            Dictionary<string, (string SampleContextFile, string SearchRoot, List<InterfaceMemberInfo> DiagnosticMembers)> affectedInterfaces,
+            HashSet<string> patchedClasses,
+            HashSet<string> usedPatchFileNames,
+            List<PatchCandidate> candidates)
+        {
+            var interfaceMembersMap = new Dictionary<string, List<InterfaceMemberInfo>>(StringComparer.Ordinal);
+            foreach (var kvp in affectedInterfaces)
+            {
+                string interfaceName = kvp.Key;
+                var combined = new List<InterfaceMemberInfo>();
+                var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+
+                var requiredFromSource = _resolver.ResolveRequiredInterfaceMembers(
+                    interfaceName,
+                    kvp.Value.SampleContextFile,
+                    kvp.Value.SearchRoot);
+
+                foreach (var m in requiredFromSource)
+                {
+                    if (seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
+                    {
+                        combined.Add(m);
+                    }
+                }
+
+                foreach (var m in kvp.Value.DiagnosticMembers)
+                {
+                    if (seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
+                    {
+                        combined.Add(m);
+                    }
+                }
+
+                if (combined.Count > 0)
+                {
+                    interfaceMembersMap[interfaceName] = combined;
+                }
+            }
+
+            if (interfaceMembersMap.Count == 0)
+            {
+                return;
+            }
+
+            foreach (string csFile in EnumerateSourceFiles(scanRoot))
+            {
+                string normalizedPath = Path.GetFullPath(csFile);
+                string contentWithoutBom;
+                bool hasUtf8Bom;
+                try
+                {
+                    (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(csFile);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                bool mentionsAnyInterface = false;
+                foreach (string ifaceName in interfaceMembersMap.Keys)
+                {
+                    if (contentWithoutBom.Contains(ifaceName, StringComparison.Ordinal))
+                    {
+                        mentionsAnyInterface = true;
+                        break;
+                    }
+                }
+
+                if (!mentionsAnyInterface)
+                {
+                    continue;
+                }
+
+                string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(contentWithoutBom);
+                var discoveredClasses = FindClassesImplementingInterfaces(contentWithoutBom, sanitized, interfaceMembersMap.Keys);
+                if (discoveredClasses.Count == 0)
+                {
+                    continue;
+                }
+
+                var scannedClass = CSharpLexer.Scan(contentWithoutBom);
+
+                foreach (var cls in discoveredClasses)
+                {
+                    string classKey = $"{normalizedPath}|{cls.ClassName}";
+                    if (!patchedClasses.Add(classKey))
+                    {
+                        continue;
+                    }
+
+                    var (implementedMethods, implementedProperties) = ExtractImplementedClassMembers(
+                        cls.OriginalBody,
+                        cls.SanitizedBody);
+
+                    var missingMembers = new List<InterfaceMemberInfo>();
+                    var seenMissing = new HashSet<string>(StringComparer.Ordinal);
+                    string primaryInterface = cls.ImplementedInterfaces[0];
+
+                    foreach (string ifaceName in cls.ImplementedInterfaces)
+                    {
+                        if (!interfaceMembersMap.TryGetValue(ifaceName, out var reqMembers))
+                        {
+                            continue;
+                        }
+
+                        foreach (var req in reqMembers)
+                        {
+                            if (IsMemberImplemented(req, implementedMethods, implementedProperties))
+                            {
+                                continue;
+                            }
+
+                            string key = CSharpSourceSanitizer.BuildMemberIdentityKey(req);
+                            if (seenMissing.Add(key))
+                            {
+                                primaryInterface = ifaceName;
+                                missingMembers.Add(req);
+                            }
+                        }
+                    }
+
+                    if (missingMembers.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    string newline = DetectNewline(contentWithoutBom);
+                    var overloadCache = new Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>(StringComparer.Ordinal);
+                    var memberEntries = new List<PatchMemberEntry>(missingMembers.Count);
+
+                    foreach (var member in missingMembers)
+                    {
+                        string rawStub = GenerateMemberStubCore(member, scannedClass, cls.ClassName, overloadCache, out bool omitVirtual).Trim('\r', '\n');
+                        string normalizedStub = NormalizeNewlines(rawStub, newline);
+                        string signature = BuildMemberSignature(member, omitVirtual);
+
+                        memberEntries.Add(new PatchMemberEntry
+                        {
+                            MemberName = member.MemberName,
+                            ReturnType = member.ReturnType,
+                            ParameterList = member.ParameterList,
+                            ParameterTypes = ExtractNormalizedParameterTypes(member.ParameterList),
+                            IsProperty = member.IsProperty,
+                            MemberSignature = signature,
+                            GeneratedCode = normalizedStub
+                        });
+                    }
+
+                    string stubsCode = string.Join(newline + newline, memberEntries.Select(m => m.GeneratedCode));
+                    string diffSourceContent = hasUtf8Bom ? "\uFEFF" + contentWithoutBom : contentWithoutBom;
+                    string patchFileName = BuildUniquePatchFileName(csFile, cls.ClassName, hasMultipleTypesInFile: false, usedPatchFileNames);
+
+                    var patchCandidate = CreatePatchForFile(
+                        csFile,
+                        diffSourceContent,
+                        stubsCode,
+                        cls.ClassName,
+                        primaryInterface,
+                        scanRoot,
+                        memberEntries,
+                        patchFileName);
+
+                    if (patchCandidate != null)
+                    {
+                        // Uncompiled downstream classes did not emit errors in the parsed log
+                        patchCandidate.ResolvedErrorCount = 0;
+                        candidates.Add(patchCandidate);
+                    }
+                }
+            }
+        }
+
+        private static IEnumerable<string> EnumerateSourceFiles(string root)
+        {
+            var excludedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ".git",
+                "bin",
+                "obj",
+                ".vs",
+                ".idea",
+                "node_modules",
+                "build-diagnostics"
+            };
+
+            var stack = new Stack<string>();
+            stack.Push(root);
+
+            while (stack.Count > 0)
+            {
+                string currentDir = stack.Pop();
+                string[] files;
+                try
+                {
+                    files = Directory.GetFiles(currentDir, "*.cs", SearchOption.TopDirectoryOnly);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                foreach (string file in files)
+                {
+                    yield return file;
+                }
+
+                string[] subDirs;
+                try
+                {
+                    subDirs = Directory.GetDirectories(currentDir, "*", SearchOption.TopDirectoryOnly);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                Array.Sort(subDirs, StringComparer.OrdinalIgnoreCase);
+                for (int i = subDirs.Length - 1; i >= 0; i--)
+                {
+                    string dirName = Path.GetFileName(subDirs[i]);
+                    if (!excludedDirs.Contains(dirName))
+                    {
+                        stack.Push(subDirs[i]);
+                    }
+                }
+            }
+        }
+
+        private static List<(string ClassName, List<string> ImplementedInterfaces, string OriginalBody, string SanitizedBody)> FindClassesImplementingInterfaces(
+            string original,
+            string sanitized,
+            IEnumerable<string> targetInterfaces)
+        {
+            var targetSet = new HashSet<string>(targetInterfaces, StringComparer.Ordinal);
+            var results = new List<(string, List<string>, string, string)>();
+
+            var classMatches = Regex.Matches(sanitized, @"\bclass\s+(?<name>@?[A-Za-z_][A-Za-z0-9_]*)");
+            foreach (Match match in classMatches)
+            {
+                // Ignore generic constraints such as 'where T : class'
+                int prev = match.Index - 1;
+                while (prev >= 0 && char.IsWhiteSpace(sanitized[prev])) prev--;
+                if (prev >= 0 && sanitized[prev] == ':')
+                {
+                    continue;
+                }
+
+                string className = match.Groups["name"].Value.TrimStart('@');
+                int cursor = match.Index + match.Length;
+
+                // Skip optional generic type parameters <...>
+                while (cursor < sanitized.Length && char.IsWhiteSpace(sanitized[cursor])) cursor++;
+                if (cursor < sanitized.Length && sanitized[cursor] == '<')
+                {
+                    int angleDepth = 1;
+                    cursor++;
+                    while (cursor < sanitized.Length && angleDepth > 0)
+                    {
+                        if (sanitized[cursor] == '<') angleDepth++;
+                        else if (sanitized[cursor] == '>') angleDepth--;
+                        cursor++;
+                    }
+                }
+
+                // Skip optional C# 12 primary constructor parameter list (...)
+                while (cursor < sanitized.Length && char.IsWhiteSpace(sanitized[cursor])) cursor++;
+                if (cursor < sanitized.Length && sanitized[cursor] == '(')
+                {
+                    int closeParen = CSharpSourceSanitizer.FindMatchingParen(sanitized, cursor);
+                    if (closeParen < 0) continue;
+                    cursor = closeParen + 1;
+                }
+
+                while (cursor < sanitized.Length && char.IsWhiteSpace(sanitized[cursor])) cursor++;
+                if (cursor >= sanitized.Length || sanitized[cursor] != ':')
+                {
+                    continue;
+                }
+
+                int colonIdx = cursor;
+                // Locate opening '{' of class body (outside <...>)
+                int openBrace = -1;
+                int depthAngle = 0;
+                for (int i = colonIdx + 1; i < sanitized.Length; i++)
+                {
+                    if (sanitized[i] == '<') depthAngle++;
+                    else if (sanitized[i] == '>' && depthAngle > 0) depthAngle--;
+                    else if (sanitized[i] == '{' && depthAngle == 0)
+                    {
+                        openBrace = i;
+                        break;
+                    }
+                    else if (sanitized[i] == ';' && depthAngle == 0)
+                    {
+                        break;
+                    }
+                }
+
+                if (openBrace < 0)
+                {
+                    continue;
+                }
+
+                string baseClause = sanitized.Substring(colonIdx + 1, openBrace - colonIdx - 1);
+                var whereMatch = Regex.Match(baseClause, @"\bwhere\b");
+                if (whereMatch.Success)
+                {
+                    baseClause = baseClause.Substring(0, whereMatch.Index);
+                }
+
+                var matchedInterfaces = new List<string>();
+                foreach (string rawBaseType in SplitBaseTypes(baseClause))
+                {
+                    string cleanBase = Regex.Replace(rawBaseType.Trim(), @"\s+", "");
+                    cleanBase = cleanBase.Replace("global::", "");
+                    int lt = cleanBase.IndexOf('<');
+                    string outerPart = lt >= 0 ? cleanBase.Substring(0, lt) : cleanBase;
+                    string genericSuffix = lt >= 0 ? cleanBase.Substring(lt) : string.Empty;
+                    int lastDot = outerPart.LastIndexOf('.');
+                    if (lastDot >= 0)
+                    {
+                        outerPart = outerPart.Substring(lastDot + 1);
+                    }
+                    string unqualifiedBase = outerPart + genericSuffix;
+
+                    if (targetSet.Contains(unqualifiedBase) && !matchedInterfaces.Contains(unqualifiedBase))
+                    {
+                        matchedInterfaces.Add(unqualifiedBase);
+                    }
+                }
+
+                if (matchedInterfaces.Count == 0)
+                {
+                    continue;
+                }
+
+                int closeBrace = CSharpSourceSanitizer.FindMatchingBrace(sanitized, openBrace);
+                if (closeBrace < 0)
+                {
+                    continue;
+                }
+
+                string origBody = original.Substring(openBrace + 1, closeBrace - openBrace - 1);
+                string sanBody = sanitized.Substring(openBrace + 1, closeBrace - openBrace - 1);
+                results.Add((className, matchedInterfaces, origBody, sanBody));
+            }
+
+            return results;
+        }
+
+        private static List<string> SplitBaseTypes(string baseClause)
+        {
+            var list = new List<string>();
+            int angleDepth = 0;
+            int start = 0;
+            for (int i = 0; i < baseClause.Length; i++)
+            {
+                if (baseClause[i] == '<') angleDepth++;
+                else if (baseClause[i] == '>' && angleDepth > 0) angleDepth--;
+                else if (baseClause[i] == ',' && angleDepth == 0)
+                {
+                    list.Add(baseClause.Substring(start, i - start));
+                    start = i + 1;
+                }
+            }
+            if (start < baseClause.Length)
+            {
+                list.Add(baseClause.Substring(start));
+            }
+            return list;
+        }
+
+        private static (List<(string Name, List<string> ParamTypes)> Methods, HashSet<string> Properties) ExtractImplementedClassMembers(
+            string origBody,
+            string sanBody)
+        {
+            var methods = new List<(string Name, List<string> ParamTypes)>();
+            var properties = new HashSet<string>(StringComparer.Ordinal);
+
+            var spans = CSharpSourceSanitizer.SplitTopLevelMemberSpans(sanBody, 0, sanBody.Length);
+            foreach (var (spanStart, spanEnd) in spans)
+            {
+                int declStart = CSharpSourceSanitizer.StripLeadingAttributes(sanBody, spanStart, spanEnd + 1);
+                if (declStart > spanEnd) continue;
+
+                string sanDecl = sanBody.Substring(declStart, spanEnd - declStart + 1);
+                string origDecl = origBody.Substring(declStart, spanEnd - declStart + 1);
+
+                int delimiterIdx = -1;
+                string delimiterKind = string.Empty;
+                int bracketDepth = 0;
+
+                for (int i = 0; i < sanDecl.Length; i++)
+                {
+                    char c = sanDecl[i];
+                    if (c == '[') bracketDepth++;
+                    else if (c == ']' && bracketDepth > 0) bracketDepth--;
+                    else if (bracketDepth == 0)
+                    {
+                        if (c == '(')
+                        {
+                            delimiterIdx = i;
+                            delimiterKind = "(";
+                            break;
+                        }
+                        if (c == '{')
+                        {
+                            delimiterIdx = i;
+                            delimiterKind = "{";
+                            break;
+                        }
+                        if (c == '=' && i + 1 < sanDecl.Length && sanDecl[i + 1] == '>')
+                        {
+                            delimiterIdx = i;
+                            delimiterKind = "=>";
+                            break;
+                        }
+                        if (c == '=')
+                        {
+                            delimiterIdx = i;
+                            delimiterKind = "=";
+                            break;
+                        }
+                    }
+                }
+
+                if (delimiterIdx < 0 || delimiterKind == "=")
+                {
+                    continue;
+                }
+
+                string headerSan = sanDecl.Substring(0, delimiterIdx).Trim();
+                string headerOrig = origDecl.Substring(0, delimiterIdx).Trim();
+
+                if (delimiterKind == "(")
+                {
+                    int closeParen = CSharpSourceSanitizer.FindMatchingParen(sanDecl, delimiterIdx);
+                    if (closeParen < 0) continue;
+
+                    string? mName = ExtractDeclarationMemberName(headerOrig);
+                    if (string.IsNullOrWhiteSpace(mName)) continue;
+
+                    string paramList = origDecl.Substring(delimiterIdx + 1, closeParen - delimiterIdx - 1);
+                    var paramTypes = CSharpSourceSanitizer.ExtractNormalizedParameterTypes(paramList, hasParameterNames: true);
+                    methods.Add((mName, paramTypes));
+                }
+                else if (delimiterKind == "{" || delimiterKind == "=>")
+                {
+                    if (Regex.IsMatch(headerSan, @"\b(?:class|struct|interface|enum|record|event)\b") ||
+                        Regex.IsMatch(headerSan, @"\bthis\s*\["))
+                    {
+                        continue;
+                    }
+
+                    string? pName = ExtractDeclarationMemberName(headerOrig);
+                    if (!string.IsNullOrWhiteSpace(pName))
+                    {
+                        properties.Add(pName);
+                    }
+                }
+            }
+
+            return (methods, properties);
+        }
+
+        private static string? ExtractDeclarationMemberName(string headerOrig)
+        {
+            string cleaned = headerOrig.Trim();
+
+            if (cleaned.EndsWith(">", StringComparison.Ordinal))
+            {
+                int depth = 0;
+                for (int i = cleaned.Length - 1; i >= 0; i--)
+                {
+                    if (cleaned[i] == '>') depth++;
+                    else if (cleaned[i] == '<')
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            cleaned = cleaned.Substring(0, i).TrimEnd();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            var match = Regex.Match(cleaned, @"(?:[A-Za-z_][A-Za-z0-9_<>]*\.)?(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$");
+            if (!match.Success)
+            {
+                return null;
+            }
+
+            return match.Groups["name"].Value.TrimStart('@');
+        }
+
+        private static bool IsMemberImplemented(
+            InterfaceMemberInfo required,
+            List<(string Name, List<string> ParamTypes)> implementedMethods,
+            HashSet<string> implementedProperties)
+        {
+            if (required.IsProperty)
+            {
+                return implementedProperties.Contains(required.MemberName);
+            }
+
+            var reqTypes = CSharpSourceSanitizer.ExtractNormalizedParameterTypes(required.ParameterList, hasParameterNames: true);
+            foreach (var (name, implTypes) in implementedMethods)
+            {
+                if (!name.Equals(required.MemberName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (reqTypes.Count != implTypes.Count)
+                {
+                    continue;
+                }
+
+                bool allMatch = true;
+                for (int i = 0; i < reqTypes.Count; i++)
+                {
+                    if (!reqTypes[i].Equals(implTypes[i], StringComparison.Ordinal))
+                    {
+                        allMatch = false;
+                        break;
+                    }
+                }
+
+                if (allMatch)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static string BuildUniquePatchFileName(
@@ -865,7 +1451,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return -1;
             }
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(source);
+            string scanInput = source[0] == '\uFEFF' ? " " + source.Substring(1) : source;
+            string masked = CSharpLexer.MaskCommentsAndLiterals(scanInput);
 
             if (!string.IsNullOrWhiteSpace(className) &&
                 CSharpLexer.TryFindTypeScopeFromMasked(masked, className, out var scope))

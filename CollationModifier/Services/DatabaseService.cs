@@ -144,31 +144,6 @@ namespace CollationModifier.Services
             _connectionString = newConnectionString;
         }
 
-        public virtual async Task<bool> TestConnectionAsync(CancellationToken cancellationToken = default)
-        {
-            try
-            {
-                using (var connection = new SqlConnection(_connectionString))
-                {
-                    await OpenConnectionAsync(connection, cancellationToken);
-                    return true;
-                }
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                throw new OperationCanceledException("Connection test was cancelled.", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError("Connection test failed.", ex);
-                return false;
-            }
-        }
-
         public virtual async Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default)
         {
             var databases = new List<DatabaseInfo>();
@@ -287,47 +262,6 @@ namespace CollationModifier.Services
             }
 
             return collations;
-        }
-
-        public async Task<string?> GetDefaultBackupDirectoryAsync(CancellationToken cancellationToken = default)
-        {
-            try
-            {
-                using (var connection = new SqlConnection(_connectionString))
-                {
-                    await OpenConnectionAsync(connection, cancellationToken);
-
-                    using (var command = new SqlCommand(DefaultBackupDirectoryQuery, connection))
-                    {
-                        var result = await command.ExecuteScalarAsync(cancellationToken);
-                        if (result != null && result != DBNull.Value)
-                        {
-                            var backupPath = result.ToString()?.Trim();
-                            if (!string.IsNullOrWhiteSpace(backupPath))
-                            {
-                                _logger.LogInfo($"Retrieved SQL Server default backup path: {backupPath}");
-                                return backupPath;
-                            }
-                        }
-                    }
-                }
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo("Retrieving default backup directory was cancelled.");
-                throw new OperationCanceledException("Retrieving default backup directory was cancelled.", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo("Retrieving default backup directory was cancelled.");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError("Failed to retrieve default backup directory from server.", ex);
-            }
-
-            return null;
         }
 
         public virtual async Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
@@ -930,11 +864,11 @@ namespace CollationModifier.Services
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     AttachProgressHandler(connection, progress);
-                    await OpenConnectionAsync(connection, CancellationToken.None);
-                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, CancellationToken.None);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", CancellationToken.None);
+                    await OpenConnectionAsync(connection, cancellationToken);
+                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
-                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, CancellationToken.None, new SqlParameter("@BackupFile", backupFile));
+                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
                     await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
                 }
                 _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
@@ -972,23 +906,20 @@ namespace CollationModifier.Services
                     await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
                     await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
                 }
                 _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
             }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
-                throw new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
-                throw;
-            }
             catch (Exception ex)
             {
-                _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
+                if (ex is OperationCanceledException)
+                {
+                    _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
+                }
+                else
+                {
+                    _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
+                }
                 // Attempt to put it back to multi-user if it failed mid-way
                 try
                 {
@@ -1027,7 +958,11 @@ namespace CollationModifier.Services
             return identifier.Replace("]", "]]");
         }
 
-        protected virtual Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken)
+        internal Func<SqlCommand, CancellationToken, Task<int>>? NonQueryCommandExecutor { get; set; }
+
+        protected internal virtual Task OpenConnectionAsync(
+            SqlConnection connection,
+            CancellationToken cancellationToken = default)
         {
             return connection.OpenAsync(cancellationToken);
         }
@@ -1037,7 +972,7 @@ namespace CollationModifier.Services
             return command.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        protected virtual async Task<int> ExecuteNonQueryAsync(
+        protected internal virtual async Task<int> ExecuteNonQueryAsync(
             SqlConnection connection,
             string commandText,
             int timeoutSeconds = 3600,
@@ -1053,6 +988,11 @@ namespace CollationModifier.Services
                 }
                 try
                 {
+                    if (NonQueryCommandExecutor != null)
+                    {
+                        return await NonQueryCommandExecutor(command, cancellationToken);
+                    }
+
                     return await ExecuteCommandNonQueryAsync(command, cancellationToken);
                 }
                 catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
@@ -1062,7 +1002,11 @@ namespace CollationModifier.Services
             }
         }
 
-        private async Task SetDatabaseUserModeAsync(SqlConnection connection, string databaseName, string mode, CancellationToken cancellationToken = default)
+        protected internal virtual async Task SetDatabaseUserModeAsync(
+            SqlConnection connection,
+            string databaseName,
+            string mode,
+            CancellationToken cancellationToken = default)
         {
             var safeDbName = EscapeIdentifier(databaseName);
             bool isSingleUser = string.Equals(mode, "SINGLE_USER", StringComparison.OrdinalIgnoreCase);
@@ -1070,7 +1014,8 @@ namespace CollationModifier.Services
                 ? $"ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"
                 : $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;";
 
-            await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
+            var effectiveToken = isSingleUser ? cancellationToken : CancellationToken.None;
+            await ExecuteNonQueryAsync(connection, query, 3600, effectiveToken);
         }
 
         private static void AttachProgressHandler(SqlConnection connection, IProgress<int>? progress)

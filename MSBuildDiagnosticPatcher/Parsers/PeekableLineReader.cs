@@ -53,6 +53,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
         public bool TryPeekAt(int offset, out string rawLine, out string cleanLine)
         {
+            if (offset < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(offset));
+            }
+
             while (_lookahead.Count - _head <= offset)
             {
                 if (!ReadNextFromUnderlying(out string nextRaw, out string nextClean))
@@ -71,16 +76,18 @@ namespace MSBuildDiagnosticPatcher.Parsers
             return true;
         }
 
-        public void ConsumePeeked()
+        public void ConsumePeeked(int count = 1)
         {
-            if (_head < _lookahead.Count)
+            if (count <= 0 || _head >= _lookahead.Count)
             {
-                _head++;
-                if (_head == _lookahead.Count)
-                {
-                    _lookahead.Clear();
-                    _head = 0;
-                }
+                return;
+            }
+
+            _head = Math.Min(_lookahead.Count, _head + count);
+            if (_head == _lookahead.Count)
+            {
+                _lookahead.Clear();
+                _head = 0;
             }
         }
 

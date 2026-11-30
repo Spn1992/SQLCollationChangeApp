@@ -252,7 +252,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return result;
             }
 
-            string masked = PatchGenerator.MaskCommentsAndStrings(source);
+            string masked = CSharpLexer.MaskCommentsAndLiterals(source);
             var (bodyStart, bodyEnd) = FindTargetClassBodyBounds(masked, targetClassName);
             if (bodyStart < 0 || bodyEnd <= bodyStart)
             {
@@ -348,10 +348,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static (int BodyStart, int BodyEnd) FindTargetClassBodyBounds(string masked, string targetClassName)
         {
-            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
+            if (!string.IsNullOrWhiteSpace(targetClassName) &&
+                CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
                 scope.CloseBraceIndex > scope.OpenBraceIndex)
             {
                 return (scope.OpenBraceIndex + 1, scope.CloseBraceIndex);
+            }
+
+            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, null, out var firstScope) &&
+                firstScope.CloseBraceIndex > firstScope.OpenBraceIndex)
+            {
+                return (firstScope.OpenBraceIndex + 1, firstScope.CloseBraceIndex);
             }
 
             Match classMatch = Regex.Match(masked, @"\b(?:class|struct|record)\s+\w+\b");
