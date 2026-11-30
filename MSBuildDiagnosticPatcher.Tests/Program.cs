@@ -53,6 +53,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings", Test_MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings);
             RunTest("MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes", Test_MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes);
             RunTest("MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics", Test_MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics);
+            RunTest("MSBuildLogParser_ParseLine_And_ParseText_ExtractsMSB3073RunnerErrors", Test_MSBuildLogParser_ParseLine_And_ParseText_ExtractsMSB3073RunnerErrors);
 
             // 1.5 AnsiCleaner Tests
             RunTest("AnsiCleaner_Clean_HandlesNullAndEmpty", Test_AnsiCleaner_Clean_HandlesNullAndEmpty);
@@ -130,10 +131,12 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Program_Main_ReturnsOne_WhenInputFileNotFound", Test_Program_Main_ReturnsOne_WhenInputFileNotFound);
             RunTest("Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches", Test_Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches);
             RunTest("Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne", Test_Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne);
+            RunTest("Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines", Test_Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines);
 
-            // 9. CI Workflow Configuration Tests
+            // 9. CI Workflow & VSTest Target Configuration Tests
             RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
             RunTest("Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix", Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix);
+            RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
@@ -810,6 +813,47 @@ Build succeeded.
             Assert(parsed.Count(d => d.Code == "CS0535") == 2, "Expected both same-line CS0535 missing members to be kept.");
             Assert(parsed.Count(d => d.Code == "CS1591") == 1, "Expected same-line warning with distinct code/severity to be kept.");
             Assert(parsed.Count(d => d.Code == "CS0168") == 2, "Expected shared-file diagnostics from distinct ProjectPath entries to be kept per project.");
+        }
+
+        static void Test_MSBuildLogParser_ParseLine_And_ParseText_ExtractsMSB3073RunnerErrors()
+        {
+            var parser = new MSBuildLogParser();
+
+            string linuxCoordLine = "/app/SQLCollationChangeApp/Directory.ConsoleTestRunner.targets(22,5): error MSB3073: Console test runner 'CollationModifier.Tests' failed with exit code 134. [/app/SQLCollationChangeApp/CollationModifier.Tests/CollationModifier.Tests.csproj]";
+            var linuxDiag = parser.ParseLine(linuxCoordLine);
+            Assert(linuxDiag != null, "Expected coordinate-bearing Linux MSB3073 line to parse.");
+            Assert(linuxDiag!.Code == "MSB3073", $"Expected MSB3073, got {linuxDiag.Code}");
+            Assert(linuxDiag.Severity == DiagnosticSeverity.Error, $"Expected Error severity, got {linuxDiag.Severity}");
+            Assert(linuxDiag.LineNumber == 22 && linuxDiag.ColumnNumber == 5, $"Expected (22,5), got ({linuxDiag.LineNumber},{linuxDiag.ColumnNumber})");
+            Assert(linuxDiag.Message.Contains("failed with exit code 134"), $"Unexpected message: {linuxDiag.Message}");
+            Assert(linuxDiag.ProjectPath.EndsWith("CollationModifier.Tests.csproj", StringComparison.Ordinal), $"Unexpected ProjectPath: {linuxDiag.ProjectPath}");
+
+            string windowsNodeLine = @"  1:7>D:\a\SQLCollationChangeApp\SQLCollationChangeApp\Directory.ConsoleTestRunner.targets(22,5): error MSB3073: Console test runner 'MSBuildDiagnosticPatcher.Tests' failed with exit code -532462766. [D:\a\SQLCollationChangeApp\SQLCollationChangeApp\MSBuildDiagnosticPatcher.Tests\MSBuildDiagnosticPatcher.Tests.csproj]";
+            var winDiag = parser.ParseLine(windowsNodeLine);
+            Assert(winDiag != null, "Expected Windows parallel-node MSB3073 line to parse.");
+            Assert(winDiag!.Code == "MSB3073", $"Expected MSB3073, got {winDiag.Code}");
+            Assert(winDiag.Severity == DiagnosticSeverity.Error, $"Expected Error severity, got {winDiag.Severity}");
+            Assert(winDiag.Message.Contains("-532462766"), $"Expected negative Windows crash exit code in message, got {winDiag.Message}");
+
+            string coordFreeLine = "MSBUILD : error MSB3073: Console test runner 'CollationModifier.Tests' failed with exit code 1. [CollationModifier.Tests/CollationModifier.Tests.csproj]";
+            var coordFreeDiag = parser.ParseLine(coordFreeLine);
+            Assert(coordFreeDiag != null, "Expected coordinate-free MSB3073 line to parse.");
+            Assert(coordFreeDiag!.Code == "MSB3073", $"Expected MSB3073, got {coordFreeDiag.Code}");
+            Assert(coordFreeDiag.Severity == DiagnosticSeverity.Error, $"Expected Error severity, got {coordFreeDiag.Severity}");
+
+            string duplicatedSummaryLog = $@"
+  Running CollationModifier.Tests...
+  {linuxCoordLine}
+
+Build FAILED.
+
+    {linuxCoordLine}
+    0 Warning(s)
+    1 Error(s)
+";
+            var parsedFromFullLog = parser.ParseText(duplicatedSummaryLog);
+            Assert(parsedFromFullLog.Count == 1, $"Expected deduplicated MSB3073 diagnostic count 1, got {parsedFromFullLog.Count}");
+            Assert(parsedFromFullLog[0].Code == "MSB3073", $"Expected MSB3073 code, got {parsedFromFullLog[0].Code}");
         }
 
         // 1.5 AnsiCleaner Tests
@@ -1583,7 +1627,6 @@ public class DatabaseService : IDatabaseService
 
             var member = new InterfaceMemberInfo
             {
-                InterfaceName = "IDatabaseService",
                 MemberName = "BackupDatabaseAsync",
                 ReturnType = "Task<string>",
                 ParameterList = "string databaseName, string backupDirectory, CancellationToken cancellationToken = default"
@@ -1610,7 +1653,6 @@ public class DatabaseService : IDatabaseService
 
             var member1 = new InterfaceMemberInfo
             {
-                InterfaceName = "IDatabaseService",
                 MemberName = "BackupDatabaseAsync",
                 ReturnType = "Task<string>",
                 ParameterList = "string databaseName, string backupDirectory"
@@ -1631,7 +1673,6 @@ public class OperationsService : IOperationsService
 
             var member2 = new InterfaceMemberInfo
             {
-                InterfaceName = "IOperationsService",
                 MemberName = "ExecuteOperation",
                 ReturnType = "void",
                 ParameterList = "string operationName"
@@ -1652,7 +1693,6 @@ public class CacheService : ICacheService
 
             var member3 = new InterfaceMemberInfo
             {
-                InterfaceName = "ICacheService",
                 MemberName = "CacheItem",
                 ReturnType = "void",
                 ParameterList = "string key"
@@ -1738,7 +1778,6 @@ public class BackupCoordinator : IBackupCoordinator
 
             var member = new InterfaceMemberInfo
             {
-                InterfaceName = "IBackupCoordinator",
                 MemberName = "RunBackupAsync",
                 ReturnType = "Task<bool>",
                 ParameterList = "  string   sourceDatabase ,  string?   backupDirectory ,  CancellationToken   cancellationToken = default  "
@@ -1752,7 +1791,6 @@ public class BackupCoordinator : IBackupCoordinator
             // Also verify empty parameter list on missing member delegates cleanly when all candidate parameters have defaults or are nullable
             var parameterlessMember = new InterfaceMemberInfo
             {
-                InterfaceName = "IBackupCoordinator",
                 MemberName = "PingAsync",
                 ReturnType = "Task",
                 ParameterList = "   "
@@ -1783,7 +1821,6 @@ public class EmptyService : ISampleService
 
             var member = new InterfaceMemberInfo
             {
-                InterfaceName = "ISampleService",
                 MemberName = "ExecuteQuery",
                 ReturnType = "void",
                 ParameterList = "string sql"
@@ -3617,19 +3654,28 @@ Time Elapsed 00:00:01.42
             string workflowPath = FindWorkflowPath();
             string content = File.ReadAllText(workflowPath);
 
-            // Requirement 1: Redirect solution restore, build, and test output to /tmp/build-and-test.log in order
-            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln 2>&1 | tee /tmp/build-and-test.log";
-            string buildCmd = "dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log";
-            string testCmd = "dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log";
+            // Guardrail: Keep workflow restricted to post-merge push and workflow_dispatch (no pull_request gate)
+            Assert(!content.Contains("pull_request"), "Post-merge workflow must not trigger on pull_request");
 
-            Assert(content.Contains(restoreCmd), "Workflow must redirect solution restore output to /tmp/build-and-test.log");
-            Assert(content.Contains(buildCmd), "Workflow must append solution build output to /tmp/build-and-test.log");
-            Assert(content.Contains(testCmd), "Workflow must append solution test output to /tmp/build-and-test.log");
+            // Requirement 1: Create build-diagnostics/ first and pipe all build/test output to build-diagnostics/build-and-test.log in order
+            string mkdirCmd = "mkdir -p build-diagnostics";
+            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln 2>&1 | tee build-diagnostics/build-and-test.log";
+            string buildCmd = "dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
+            string testCmd = "dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
 
+            Assert(content.Contains(mkdirCmd), "Workflow must create build-diagnostics directory before logging");
+            Assert(content.Contains(restoreCmd), "Workflow must redirect solution restore output to build-diagnostics/build-and-test.log");
+            Assert(content.Contains(buildCmd), "Workflow must append solution build output to build-diagnostics/build-and-test.log");
+            Assert(content.Contains(testCmd), "Workflow must append solution test output to build-diagnostics/build-and-test.log");
+            Assert(!content.Contains("/tmp/build-and-test.log"), "Workflow must not reference /tmp/build-and-test.log");
+
+            int mkdirIndex = content.IndexOf(mkdirCmd, StringComparison.Ordinal);
             int restoreIndex = content.IndexOf(restoreCmd, StringComparison.Ordinal);
             int buildIndex = content.IndexOf(buildCmd, StringComparison.Ordinal);
             int testIndex = content.IndexOf(testCmd, StringComparison.Ordinal);
-            Assert(restoreIndex != -1 && buildIndex != -1 && testIndex != -1 && restoreIndex < buildIndex && buildIndex < testIndex, "Workflow must run solution restore, build, and test steps in order");
+            Assert(mkdirIndex != -1 && restoreIndex != -1 && buildIndex != -1 && testIndex != -1 &&
+                   mkdirIndex < restoreIndex && restoreIndex < buildIndex && buildIndex < testIndex,
+                "Workflow must create build-diagnostics/ first and run solution restore, build, and test steps in order");
 
             // Launcher requirement: Disable shared Roslyn compilation
             string launcherPath = FindLauncherScriptPath();
@@ -3640,21 +3686,23 @@ Time Elapsed 00:00:01.42
             string cmdLauncherContent = File.ReadAllText(cmdLauncherPath);
             Assert(cmdLauncherContent.Contains("-p:UseSharedCompilation=false"), "Launcher script bin/msbuild-patcher.cmd must pass -p:UseSharedCompilation=false to dotnet run");
 
-            // Requirement 2: Invoke bin/msbuild-patcher under if: failure()
-            Assert(content.Contains("bin/msbuild-patcher /tmp/build-and-test.log"), "Workflow must invoke bin/msbuild-patcher /tmp/build-and-test.log");
+            // Requirement 2: Invoke bin/msbuild-patcher on build-diagnostics/build-and-test.log under if: failure()
+            Assert(content.Contains("bin/msbuild-patcher build-diagnostics/build-and-test.log"), "Workflow must invoke bin/msbuild-patcher build-diagnostics/build-and-test.log");
             Assert(content.Contains("if: failure()"), "Diagnostic reporting steps must run under if: failure()");
 
-            // Requirement 4 & 6: Verify diagnostic-report.md exists before writing to $GITHUB_STEP_SUMMARY
+            // Verify diagnostic-report.md exists before writing to $GITHUB_STEP_SUMMARY
             Assert(content.Contains("build-diagnostics/diagnostic-report.md"), "Workflow must reference build-diagnostics/diagnostic-report.md");
             Assert(content.Contains("$GITHUB_STEP_SUMMARY"), "Workflow must write to $GITHUB_STEP_SUMMARY");
             Assert(content.Contains("-f \"build-diagnostics/diagnostic-report.md\"") || content.Contains("-f build-diagnostics/diagnostic-report.md"), "Workflow must verify diagnostic-report.md exists before appending");
 
-            // Requirement 5 & Criterion 3: Upload build-diagnostics-report artifact via actions/upload-artifact@v4
+            // Upload only build-diagnostics/ via actions/upload-artifact@v4 with if-no-files-found: warn
             Assert(content.Contains("actions/upload-artifact@v4"), "Workflow must use actions/upload-artifact@v4");
             Assert(content.Contains("name: build-diagnostics-report"), "Workflow must name artifact build-diagnostics-report");
-            Assert(content.Contains("build-diagnostics/"), "Workflow artifact path must include build-diagnostics/");
-            Assert(content.Contains("/tmp/build-and-test.log"), "Workflow artifact path must include /tmp/build-and-test.log");
+            Assert(content.Contains("path: build-diagnostics/"), "Workflow artifact path must upload only build-diagnostics/");
+            Assert(content.Contains("if-no-files-found: warn"), "Workflow artifact upload must set if-no-files-found: warn");
+            Assert(!content.Contains("if-no-files-found: ignore"), "Workflow artifact upload must not set if-no-files-found: ignore");
         }
+
 
         static void Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix()
         {
@@ -3665,8 +3713,8 @@ Time Elapsed 00:00:01.42
             Assert(content.Contains("windows-latest"), "Workflow matrix must include windows-latest");
             Assert(content.Contains("runs-on: ${{ matrix.os }}"), "Workflow must run across ${{ matrix.os }}");
             Assert(content.Contains("shell: bash"), "Workflow must set shell: bash so pipefail propagates non-zero exit codes across Linux and Windows");
-            Assert(content.Contains("dotnet build CollationModifier/CollationModifier.csproj -f net8.0-windows -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log"),
-                "Workflow must explicitly verify net8.0-windows compilation and redirect output to /tmp/build-and-test.log");
+            Assert(content.Contains("dotnet build CollationModifier/CollationModifier.csproj -f net8.0-windows -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log"),
+                "Workflow must explicitly verify net8.0-windows compilation and redirect output to build-diagnostics/build-and-test.log");
 
             int patcherBuildIndex = content.IndexOf("dotnet build MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj", StringComparison.Ordinal);
             int windowsBuildIndex = content.IndexOf("dotnet build CollationModifier/CollationModifier.csproj -f net8.0-windows", StringComparison.Ordinal);
@@ -3923,8 +3971,6 @@ namespace DemoModule
                 Assert(member != null, "Expected interface in same context file to be resolved.");
                 Assert(member!.ReturnType == "(byte[] Data, int Checksum)",
                     $"Expected tuple return type from same-file interface, got '{member.ReturnType}'");
-                Assert(Path.GetFullPath(member.InterfaceFilePath) == Path.GetFullPath(combinedFile),
-                    "Expected InterfaceFilePath to point to contextFilePath.");
             }
             finally
             {
@@ -3937,14 +3983,12 @@ namespace DemoModule
             var generator = new PatchGenerator();
             var methodMember = new InterfaceMemberInfo
             {
-                InterfaceName = "IWorker",
                 MemberName = "Run",
                 ReturnType = "int",
                 ParameterList = "string task"
             };
             var propMember = new InterfaceMemberInfo
             {
-                InterfaceName = "IWorker",
                 MemberName = "Name",
                 ReturnType = "string",
                 IsProperty = true,
@@ -4291,6 +4335,158 @@ namespace RollbackLib
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        }
+
+        static void Test_Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"msb3073_crash_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string logFile = Path.Combine(tempDir, "runner_crash.log");
+                string outputDir = Path.Combine(tempDir, "out");
+                File.WriteAllText(logFile, @"
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  [PASS] SampleSuite.InitialCheck
+  /app/SQLCollationChangeApp/Directory.ConsoleTestRunner.targets(22,5): error MSB3073: Console test runner 'CollationModifier.Tests' failed with exit code 134. [/app/SQLCollationChangeApp/CollationModifier.Tests/CollationModifier.Tests.csproj]
+Build FAILED.
+    0 Warning(s)
+    1 Error(s)
+");
+
+                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir }, out string stdout, out _);
+                Assert(exitCode == 1, $"Expected exit code 1 when console runner crashes with MSB3073 without [FAIL] lines, got {exitCode}");
+                Assert(stdout.Contains("[MSB3073]"), "Expected console summary to include [MSB3073] error");
+
+                string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
+                Assert(jsonReport.Contains("\"ErrorCount\": 1"), "Expected ErrorCount 1 in diagnostic-report.json");
+                Assert(jsonReport.Contains("\"UnresolvedErrorCount\": 1"), "Expected UnresolvedErrorCount 1 in diagnostic-report.json");
+                Assert(jsonReport.Contains("\"FailureCount\": 0"), "Expected FailureCount 0 when crash produced no [FAIL] lines");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild()
+        {
+            string workflowPath = FindWorkflowPath();
+            string repoRoot = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(workflowPath)))!;
+            string dirBuildTargetsPath = Path.Combine(repoRoot, "Directory.Build.targets");
+            string consoleTargetsPath = Path.Combine(repoRoot, "Directory.ConsoleTestRunner.targets");
+
+            Assert(File.Exists(dirBuildTargetsPath), "Expected Directory.Build.targets at repository root");
+            Assert(File.Exists(consoleTargetsPath), "Expected Directory.ConsoleTestRunner.targets at repository root");
+
+            string dirBuildTargetsXml = File.ReadAllText(dirBuildTargetsPath);
+            string consoleTargetsXml = File.ReadAllText(consoleTargetsPath);
+
+            Assert(dirBuildTargetsXml.Contains("IsCrossTargetingBuild") && dirBuildTargetsXml.Contains("IsConsoleTestRunner"),
+                "Directory.Build.targets must guard custom VSTest import by IsCrossTargetingBuild and IsConsoleTestRunner");
+            Assert(!dirBuildTargetsXml.Contains("<Target Name=\"VSTest\""),
+                "Directory.Build.targets must not define <Target Name=\"VSTest\"> directly at top level so SDK targets are not overwritten during project evaluation");
+            Assert(consoleTargetsXml.Contains("Code=\"MSB3073\""),
+                "Directory.ConsoleTestRunner.targets must emit Code=\"MSB3073\" on non-zero console runner exit");
+
+            string tempDir = Path.Combine(Path.GetTempPath(), $"vstest_scope_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // Copy Directory.Build.targets and Directory.ConsoleTestRunner.targets into temp workspace root
+                File.Copy(dirBuildTargetsPath, Path.Combine(tempDir, "Directory.Build.targets"));
+                File.Copy(consoleTargetsPath, Path.Combine(tempDir, "Directory.ConsoleTestRunner.targets"));
+
+                // 1. Verify crashed console runner emits MSB3073 without [FAIL] lines and patcher returns exit code 1
+                string runnerDir = Path.Combine(tempDir, "CrashRunner");
+                Directory.CreateDirectory(runnerDir);
+                string runnerCsproj = Path.Combine(runnerDir, "CrashRunner.csproj");
+                File.WriteAllText(runnerCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsConsoleTestRunner>true</IsConsoleTestRunner>
+  </PropertyGroup>
+</Project>");
+                File.WriteAllText(Path.Combine(runnerDir, "Program.cs"), @"
+public static class Program
+{
+    public static int Main()
+    {
+        System.Console.WriteLine(""Runner starting without [FAIL] lines..."");
+        return 42;
+    }
+}");
+
+                var (crashExit, crashLog) = RunDotnetProcess($"test \"{runnerCsproj}\" -p:UseSharedCompilation=false", tempDir);
+                Assert(crashExit != 0, $"Expected dotnet test on crashed console runner to exit non-zero, got {crashExit}");
+                Assert(crashLog.Contains("MSB3073"), $"Expected dotnet test output to include MSB3073, got:\n{crashLog}");
+
+                string crashLogPath = Path.Combine(tempDir, "crash.log");
+                File.WriteAllText(crashLogPath, crashLog);
+                int patcherCrashExit = InvokePatcherMain(new[] { crashLogPath, "-o", Path.Combine(tempDir, "crash-out") });
+                Assert(patcherCrashExit == 1, $"Expected patcher to exit with 1 on MSB3073 runner crash log, got {patcherCrashExit}");
+
+                // 2. Verify multi-targeted net8.0;net8.0-windows project preserves SDK cross-targeting VSTest and fails on MC3000 & MC3072
+                string wpfDir = Path.Combine(tempDir, "MultiTargetWpf");
+                Directory.CreateDirectory(wpfDir);
+                string wpfCsproj = Path.Combine(wpfDir, "MultiTargetWpf.csproj");
+                File.WriteAllText(wpfCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <_WpfTempProject Condition=""'$(_WpfTempProject)' == '' and ($(MSBuildProjectFile.EndsWith('_wpftmp.csproj')) or '$(MSBuildProjectExtension)' == '.tmp_proj')"">true</_WpfTempProject>
+    <TargetFrameworks Condition=""'$(_WpfTempProject)' != 'true'"">net8.0;net8.0-windows</TargetFrameworks>
+    <TargetFramework Condition=""'$(_WpfTempProject)' == 'true' and '$(TargetFramework)' == ''"">net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <OutputType>Library</OutputType>
+    <UseWPF Condition=""'$(TargetFramework)' == 'net8.0-windows' or '$(_WpfTempProject)' == 'true'"">true</UseWPF>
+  </PropertyGroup>
+  <ItemGroup Condition=""'$(TargetFramework)' != 'net8.0-windows' and '$(_WpfTempProject)' != 'true'"">
+    <Page Remove=""SampleControl.xaml"" />
+  </ItemGroup>
+</Project>");
+                File.WriteAllText(Path.Combine(wpfDir, "CoreLogic.cs"), "namespace MultiTargetWpf { public class CoreLogic { public int Value => 1; } }");
+
+                // 2a. Broken XAML with undeclared XML prefix -> MC3000
+                File.WriteAllText(Path.Combine(wpfDir, "SampleControl.xaml"), @"<UserControl xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation"">
+  <undeclared:Widget />
+</UserControl>");
+                var (mc3000Exit, mc3000Log) = RunDotnetProcess($"test \"{wpfCsproj}\" -p:UseSharedCompilation=false", tempDir);
+                Assert(mc3000Exit != 0, $"Expected dotnet test on multi-target WPF project with MC3000 to exit non-zero, got {mc3000Exit}");
+                Assert(mc3000Log.Contains("MC3000"), $"Expected dotnet test output to contain MC3000, got:\n{mc3000Log}");
+
+                // 2b. Broken XAML with invalid property -> MC3072
+                File.WriteAllText(Path.Combine(wpfDir, "SampleControl.xaml"), @"<UserControl xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation""
+             xmlns:x=""http://schemas.microsoft.com/winfx/2006/xaml""
+             NonExistentAttribute=""123"">
+</UserControl>");
+                var (mc3072Exit, mc3072Log) = RunDotnetProcess($"test \"{wpfCsproj}\" -p:UseSharedCompilation=false", tempDir);
+                Assert(mc3072Exit != 0, $"Expected dotnet test on multi-target WPF project with MC3072 to exit non-zero, got {mc3072Exit}");
+                Assert(mc3072Log.Contains("MC3072"), $"Expected dotnet test output to contain MC3072, got:\n{mc3072Log}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        private static (int ExitCode, string Output) RunDotnetProcess(string arguments, string workingDirectory)
+        {
+            var psi = new ProcessStartInfo("dotnet", arguments)
+            {
+                WorkingDirectory = workingDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            using var proc = Process.Start(psi)!;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            proc.WaitForExit();
+            string combined = stdoutTask.GetAwaiter().GetResult() + "\n" + stderrTask.GetAwaiter().GetResult();
+            return (proc.ExitCode, combined);
         }
     }
 }
