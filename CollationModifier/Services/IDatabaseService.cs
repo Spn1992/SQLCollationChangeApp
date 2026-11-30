@@ -8,7 +8,7 @@ namespace CollationModifier.Services
 {
     public interface IDatabaseService
     {
-        void SetConnectionString(string server, string authType, string username, string password);
+        void SetConnectionString(string server, string authType, string username, string password, bool trustServerCertificate = false);
         Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default);
         Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default);
         Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default);

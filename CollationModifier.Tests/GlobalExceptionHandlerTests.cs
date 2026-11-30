@@ -664,8 +664,7 @@ namespace CollationModifier.Tests
             var (procStatus, procToolTip, procDetailed) = CollationModifier.ErrorFormattingHelper.FormatProcessError(
                 connectionEx,
                 @"C:\SQLBackups\InventoryDb.bak",
-                aggEx,
-                restoreAttempted: true);
+                aggEx);
 
             foreach (string procSurface in new[] { procStatus, procToolTip, procDetailed })
             {
