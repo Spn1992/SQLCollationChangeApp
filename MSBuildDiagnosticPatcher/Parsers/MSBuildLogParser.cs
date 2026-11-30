@@ -23,8 +23,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return new List<CompilerDiagnostic>();
             }
 
-            var seenKeys = new HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>();
-
             using var reader = new StringReader(logContent);
             return ParseStream(reader);
         }
@@ -33,17 +31,13 @@ namespace MSBuildDiagnosticPatcher.Parsers
         {
             if (reader == null)
             {
-                var diag = ParseLine(line);
-                if (diag != null && seenKeys.Add(CreateDiagnosticKey(diag)))
-                {
-                    results.Add(diag);
-                }
+                throw new ArgumentNullException(nameof(reader));
             }
 
             return LogStreamParser.Parse(reader, this, testParser: null).Diagnostics;
         }
 
-        private static (string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath) CreateDiagnosticKey(CompilerDiagnostic diagnostic)
+        internal static (string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath) CreateDiagnosticKey(CompilerDiagnostic diagnostic)
         {
             return (
                 NormalizePath(diagnostic.FilePath),
@@ -98,6 +92,79 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             return null;
+        }
+
+        private static bool HasMSBuildDiagnosticCode(string line)
+        {
+            int searchFrom = 0;
+            while (searchFrom < line.Length)
+            {
+                int colonIdx = line.IndexOf(':', searchFrom);
+                if (colonIdx < 0)
+                {
+                    return false;
+                }
+
+                if (IsPrecededByDiagnosticCode(line, colonIdx))
+                {
+                    return true;
+                }
+
+                searchFrom = colonIdx + 1;
+            }
+
+            return false;
+        }
+
+        private static bool IsPrecededByDiagnosticCode(string line, int colonIdx)
+        {
+            int idx = colonIdx - 1;
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            // Optional single trailing ASCII letter (e.g. MSB4018a)
+            char tail = line[idx];
+            if ((tail >= 'a' && tail <= 'z') || (tail >= 'A' && tail <= 'Z'))
+            {
+                idx--;
+            }
+
+            int digitEnd = idx;
+            while (idx >= 0 && line[idx] >= '0' && line[idx] <= '9')
+            {
+                idx--;
+            }
+
+            int digitCount = digitEnd - idx;
+            if (digitCount < 4 || digitCount > 5)
+            {
+                return false;
+            }
+
+            int prefixEnd = idx + 1;
+            while (idx >= 0 && ((line[idx] >= 'a' && line[idx] <= 'z') || (line[idx] >= 'A' && line[idx] <= 'Z')))
+            {
+                idx--;
+            }
+
+            // Code must be preceded by whitespace
+            if (idx < 0 || !char.IsWhiteSpace(line[idx]))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<char> prefix = line.AsSpan(idx + 1, prefixEnd - (idx + 1));
+            return prefix.Equals("CS", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("BC", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("FS", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("NU", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("MC", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("CA", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("MSB", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("NETSDK", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("SYSLIB", StringComparison.OrdinalIgnoreCase);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)

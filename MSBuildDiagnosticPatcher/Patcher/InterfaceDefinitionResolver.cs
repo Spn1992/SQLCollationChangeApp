@@ -129,7 +129,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string? content = GetOrReadFileContent(interfaceFile);
                 if (content != null)
                 {
-                    var memberInfo = ExtractMemberFromInterfaceSource(content, interfaceName, memberName, expectedParamTypes);
+                    var memberInfo = ExtractMemberFromInterfaceSourceCore(content, interfaceName, memberName, expectedParamTypes, interfaceFile);
                     if (memberInfo != null)
                     {
                         memberInfo.InterfaceFilePath = interfaceFile;
@@ -144,7 +144,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string? contextContent = GetOrReadFileContent(contextFilePath);
                 if (contextContent != null && ContainsInterfaceDeclaration(contextContent, interfaceName))
                 {
-                    var contextMember = ExtractMemberFromInterfaceSource(contextContent, interfaceName, memberName, expectedParamTypes);
+                    var contextMember = ExtractMemberFromInterfaceSourceCore(contextContent, interfaceName, memberName, expectedParamTypes, contextFilePath);
                     if (contextMember != null)
                     {
                         contextMember.InterfaceFilePath = contextFilePath;
@@ -177,7 +177,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private (int Start, int Length) GetOrComputeInterfaceBodyOffsets(string filePath, string interfaceName, string content)
         {
-            string cacheKey = $"{filePath}|{interfaceName}";
+            string shortName = GetShortInterfaceName(interfaceName);
+            string cacheKey = $"{filePath}|{shortName}";
             lock (_cacheLock)
             {
                 if (_interfaceBodyOffsetsCache.TryGetValue(cacheKey, out var cached) &&
@@ -189,13 +190,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            var computed = FindInterfaceBodyOffsets(content.AsSpan(), interfaceName);
+            var computed = FindInterfaceBodyOffsets(content, interfaceName);
             lock (_cacheLock)
             {
                 _interfaceBodyOffsetsCache[cacheKey] = computed;
             }
 
             return computed;
+        }
+
+        internal static (int Start, int Length) FindInterfaceBodyOffsets(string content, string interfaceName)
+        {
+            if (string.IsNullOrEmpty(content))
+            {
+                return (0, 0);
+            }
+
+            var scanned = CSharpLexer.Scan(content);
+            var (bodyStart, bodyLength, _) = LocateInterfaceBodyOffsetsAndTypeParams(scanned, interfaceName);
+            return (bodyStart, bodyLength);
         }
 
         private string? GetOrReadFileContent(string filePath)
@@ -307,13 +320,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string memberName,
             string expectedParamTypes)
         {
+            return ExtractMemberFromInterfaceSourceCore(sourceCode, interfaceName, memberName, expectedParamTypes, cacheFilePath: null);
+        }
+
+        private InterfaceMemberInfo? ExtractMemberFromInterfaceSourceCore(
+            string sourceCode,
+            string interfaceName,
+            string memberName,
+            string expectedParamTypes,
+            string? cacheFilePath)
+        {
             if (string.IsNullOrWhiteSpace(sourceCode) || string.IsNullOrWhiteSpace(memberName))
             {
                 return null;
             }
 
             var scanned = CSharpLexer.Scan(sourceCode);
-            var (bodyStripped, bodyMasked, typeParamMap) = ExtractInterfaceBodySlices(scanned, interfaceName);
+            var (bodyStripped, bodyMasked, typeParamMap) = ExtractInterfaceBodySlices(scanned, interfaceName, cacheFilePath);
 
             var declarations = SplitInterfaceDeclarations(bodyStripped, bodyMasked);
             string targetBaseMemberName = CSharpLexer.StripGenericArity(memberName).TrimStart('@');
@@ -482,8 +505,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            // Exclude default expression-bodied end if '=>' exists at top level
-            int sigEnd = FindTopLevelArrowOrEnd(declMasked, pos, declMasked.Length - 1);
+            // Ignore expression-bodied default interface implementations ('=>')
+            int arrowOrEnd = FindTopLevelArrowOrEnd(declMasked, pos, declMasked.Length - 1);
+            if (arrowOrEnd < declMasked.Length - 1)
+            {
+                return false;
+            }
+            int sigEnd = arrowOrEnd;
 
             // Collect all top-level (...) groups in [pos .. sigEnd)
             var parenGroups = new List<(int Open, int Close)>();
@@ -577,8 +605,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 int ltIdx = FindMatchingOpenAngle(declMasked, pos, cursor - 1);
                 if (ltIdx > pos)
                 {
-                    methodTypeParams = CSharpLexer.CollapseWhitespacePreservingLiterals(
-                        declStripped.Substring(ltIdx, cursor - ltIdx));
+                    methodTypeParams = NormalizeTypeDelimiterSpacing(
+                        CSharpLexer.CollapseWhitespacePreservingLiterals(
+                            declStripped.Substring(ltIdx, cursor - ltIdx)));
                     cursor = TrimRightIndex(declMasked, pos, ltIdx);
                 }
             }
@@ -597,7 +626,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
+            string returnType = NormalizeTypeDelimiterSpacing(CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType));
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -713,7 +742,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
+            string returnType = NormalizeTypeDelimiterSpacing(CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType));
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -738,6 +767,33 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 FullSignature = $"{returnType} {parsedName} {{ {access} }}"
             };
             return true;
+        }
+
+        private static string NormalizeTypeDelimiterSpacing(string typeText)
+        {
+            if (string.IsNullOrEmpty(typeText))
+            {
+                return typeText;
+            }
+
+            var sb = new StringBuilder(typeText.Length);
+            for (int i = 0; i < typeText.Length; i++)
+            {
+                char c = typeText[i];
+                if (c == ' ')
+                {
+                    char prev = sb.Length > 0 ? sb[sb.Length - 1] : '\0';
+                    char next = i + 1 < typeText.Length ? typeText[i + 1] : '\0';
+                    if (prev == '<' || prev == '(' || prev == '[' ||
+                        next == '>' || next == ')' || next == ']' || next == ',')
+                    {
+                        continue;
+                    }
+                }
+                sb.Append(c);
+            }
+
+            return sb.ToString();
         }
 
         private static bool IsBalancedTypeTokens(string typeText)
@@ -1079,7 +1135,44 @@ namespace MSBuildDiagnosticPatcher.Patcher
             };
         }
 
-        private static (string BodyStripped, string BodyMasked, Dictionary<string, string>? TypeParamMap) ExtractInterfaceBodySlices(
+        private (string BodyStripped, string BodyMasked, Dictionary<string, string>? TypeParamMap) ExtractInterfaceBodySlices(
+            ScannedSource scanned,
+            string interfaceName,
+            string? cacheFilePath = null)
+        {
+            string stripped = scanned.CommentStripped;
+            string masked = scanned.CommentsAndLiteralsMasked;
+
+            if (!string.IsNullOrEmpty(cacheFilePath) && !interfaceName.Contains('<'))
+            {
+                var (cachedStart, cachedLen) = GetOrComputeInterfaceBodyOffsets(cacheFilePath!, interfaceName, scanned.Original);
+                if (cachedStart >= 0 && cachedLen >= 0 && cachedStart + cachedLen <= stripped.Length)
+                {
+                    return (
+                        stripped.Substring(cachedStart, cachedLen),
+                        masked.Substring(cachedStart, cachedLen),
+                        null);
+                }
+            }
+
+            var (bodyStart, bodyLen, typeParamMap) = LocateInterfaceBodyOffsetsAndTypeParams(scanned, interfaceName);
+            if (!string.IsNullOrEmpty(cacheFilePath))
+            {
+                string shortName = GetShortInterfaceName(interfaceName);
+                string cacheKey = $"{cacheFilePath}|{shortName}";
+                lock (_cacheLock)
+                {
+                    _interfaceBodyOffsetsCache[cacheKey] = (bodyStart, bodyLen);
+                }
+            }
+
+            return (
+                stripped.Substring(bodyStart, bodyLen),
+                masked.Substring(bodyStart, bodyLen),
+                typeParamMap);
+        }
+
+        private static (int BodyStart, int BodyLength, Dictionary<string, string>? TypeParamMap) LocateInterfaceBodyOffsetsAndTypeParams(
             ScannedSource scanned,
             string interfaceName)
         {
@@ -1089,13 +1182,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             if (string.IsNullOrEmpty(shortName))
             {
-                return (stripped, masked, null);
+                return (0, stripped.Length, null);
             }
 
             var ifaceMatch = Regex.Match(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
             if (!ifaceMatch.Success)
             {
-                return (stripped, masked, null);
+                return (0, stripped.Length, null);
             }
 
             int afterName = ifaceMatch.Index + ifaceMatch.Length;
@@ -1142,7 +1235,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             if (openBrace < 0)
             {
-                return (stripped, masked, null);
+                return (0, stripped.Length, null);
             }
 
             var typeParamMap = BuildInterfaceTypeArgumentMap(interfaceName, declaredTypeParams);
@@ -1151,10 +1244,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             if (closeBrace > openBrace)
             {
                 int len = closeBrace - openBrace - 1;
-                return (stripped.Substring(openBrace + 1, len), masked.Substring(openBrace + 1, len), typeParamMap);
+                return (openBrace + 1, len, typeParamMap);
             }
 
-            return (stripped.Substring(openBrace + 1), masked.Substring(openBrace + 1), typeParamMap);
+            return (openBrace + 1, stripped.Length - (openBrace + 1), typeParamMap);
         }
 
         private static Dictionary<string, string>? BuildInterfaceTypeArgumentMap(

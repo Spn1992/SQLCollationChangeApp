@@ -20,6 +20,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      MSBUILD_PATCHER_FALLBACK_DIR: ${{ runner.temp }}/msbuild-patcher-fallback
+      MSBUILD_PATCHER_FALLBACK_DLL: ${{ runner.temp }}/msbuild-patcher-fallback/MSBuildDiagnosticPatcher.dll
 
     steps:
       - name: Checkout repository
@@ -32,32 +35,32 @@ jobs:
             8.0.x
             10.0.x
 
+      - name: Restore cached MSBuildDiagnosticPatcher fallback binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/msbuild-patcher-fallback
+          key: msbuild-patcher-fallback-${{ runner.os }}-${{ hashFiles('MSBuildDiagnosticPatcher/**/*.cs', 'MSBuildDiagnosticPatcher/**/*.csproj') }}
+          restore-keys: |
+            msbuild-patcher-fallback-${{ runner.os }}-
+
       - name: Restore solution dependencies
         run: dotnet restore SQLCollationChangeApp.sln 2>&1 | tee /tmp/build-and-test.log
+
+      - name: Build MSBuildDiagnosticPatcher
+        run: dotnet build MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
 
       - name: Build solution
         run: dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
 
-      - name: Restore MSBuildDiagnosticPatcher dependencies
-        run: dotnet restore MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj 2>&1 | tee -a /tmp/build-and-test.log
-
-      - name: Restore MSBuildDiagnosticPatcher.Tests dependencies
-        run: dotnet restore MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj 2>&1 | tee -a /tmp/build-and-test.log
-
-      - name: Build MSBuildDiagnosticPatcher
-        run: dotnet build MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
-
-      - name: Build CollationModifier
-        run: dotnet build CollationModifier/CollationModifier.csproj -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
-
       - name: Verify CollationModifier net8.0-windows build
         run: dotnet build CollationModifier/CollationModifier.csproj -f net8.0-windows -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
 
-      - name: Run unit tests
-        run: dotnet run --project CollationModifier.Tests/CollationModifier.Tests.csproj -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
+      - name: Run solution tests
+        run: dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
 
-      - name: Run MSBuildDiagnosticPatcher unit tests
-        run: dotnet run --project MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj -p:UseSharedCompilation=false 2>&1 | tee -a /tmp/build-and-test.log
+      - name: Publish fallback MSBuildDiagnosticPatcher binary
+        if: success()
+        run: dotnet publish MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj -c Release -o "${{ runner.temp }}/msbuild-patcher-fallback" -p:UseSharedCompilation=false
 
       - name: Generate diagnostics and candidate patches
         if: failure()
