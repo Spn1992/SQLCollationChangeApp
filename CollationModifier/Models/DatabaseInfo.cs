@@ -10,7 +10,7 @@ namespace CollationModifier.Models
         private string _owner = string.Empty;
         private string _size = string.Empty;
         private int _userCharacterColumnCount;
-        private string _userCharacterColumns = "0";
+        private string _userCharacterColumns = "Unknown";
         private int _retainedColumnCount;
 
         public string Name
@@ -49,14 +49,8 @@ namespace CollationModifier.Models
             set
             {
                 int normalized = value < 0 ? 0 : value;
-                if (SetProperty(ref _userCharacterColumnCount, normalized))
-                {
-                    UserCharacterColumns = normalized.ToString();
-                }
-                else if (_userCharacterColumns != normalized.ToString() && _userCharacterColumns != "Unknown")
-                {
-                    UserCharacterColumns = normalized.ToString();
-                }
+                SetProperty(ref _userCharacterColumnCount, normalized);
+                UserCharacterColumns = normalized.ToString();
             }
         }
 
