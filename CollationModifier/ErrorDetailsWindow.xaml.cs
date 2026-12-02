@@ -2,6 +2,7 @@ using System;
 using System.Windows;
 using System.Windows.Automation.Peers;
 using System.Windows.Input;
+using CollationModifier.Services;
 
 namespace CollationModifier
 {
@@ -14,7 +15,7 @@ namespace CollationModifier
 
         public ErrorDetailsWindow(string errorDetails) : this()
         {
-            txtErrorDetails.Text = errorDetails;
+            txtErrorDetails.Text = GlobalExceptionHandler.SanitizeExceptionMessage(errorDetails);
         }
 
         private void TxtErrorDetails_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
@@ -44,14 +45,14 @@ namespace CollationModifier
         {
             try
             {
-                Clipboard.SetText(txtErrorDetails.Text);
+                Clipboard.SetText(GlobalExceptionHandler.SanitizeExceptionMessage(txtErrorDetails.Text));
                 lblCopiedStatus.Visibility = Visibility.Visible;
                 var peer = UIElementAutomationPeer.FromElement(lblCopiedStatus) ?? UIElementAutomationPeer.CreatePeerForElement(lblCopiedStatus);
                 peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Could not copy to clipboard: {ex.Message}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show($"Could not copy to clipboard: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
