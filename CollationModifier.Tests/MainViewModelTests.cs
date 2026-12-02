@@ -5342,8 +5342,8 @@ namespace CollationModifier.Tests
                     "btnCancel must bind Command to CancelCommand.");
 
                 var actionPanel = preflightButtons[0].Parent;
-                Assert(actionPanel != null && actionPanel.Name.LocalName == "StackPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
-                    "Action buttons must share a single horizontal StackPanel.");
+                Assert(actionPanel != null && actionPanel.Name.LocalName == "WrapPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
+                    "Action buttons must share a single horizontal WrapPanel.");
                 var actionRowButtonNames = actionPanel!.Elements()
                     .Where(e => e.Name.LocalName == "Button")
                     .Select(e => e.Attribute(xNs + "Name")?.Value)
@@ -7357,6 +7357,300 @@ namespace CollationModifier.Tests
                     $"PreflightCheckAsync must refresh RetainedColumnCount (17) before confirmation prompt, got {confirmedRetainedCount}.");
                 Assert(confirmedPrompt.Contains("17 existing character columns", StringComparison.Ordinal),
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
+            });
+
+            RunSyncTest("MainWindowXaml_ReflowSplitLayout_MinDimensions_BoundedColumns_AndKeyboardGridSplitter_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var root = doc.Root;
+                Assert(root != null && root.Name.LocalName == "Window", "MainWindow.xaml root must be Window.");
+                Assert(root!.Attribute("MinWidth")?.Value == "680",
+                    $"MainWindow.xaml must set MinWidth=\"680\", got '{root.Attribute("MinWidth")?.Value}'");
+                Assert(root.Attribute("MinHeight")?.Value == "520",
+                    $"MainWindow.xaml must set MinHeight=\"520\", got '{root.Attribute("MinHeight")?.Value}'");
+
+                var rootGrid = root.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(rootGrid != null, "MainWindow.xaml must contain root Grid.");
+
+                var mainContentGrid = rootGrid!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" && e.Attribute("Grid.Row")?.Value == "1");
+                Assert(mainContentGrid != null, "MainWindow.xaml must contain Main Content Grid at Grid.Row=\"1\".");
+                Assert(mainContentGrid!.Attribute("Margin") == null,
+                    "Main Content Grid should omit hardcoded bottom margin now that Status Bar occupies an Auto-height row.");
+
+                var colDefs = mainContentGrid.Elements()
+                    .Where(e => e.Name.LocalName == "Grid.ColumnDefinitions")
+                    .SelectMany(e => e.Elements().Where(c => c.Name.LocalName == "ColumnDefinition"))
+                    .ToList();
+                Assert(colDefs.Count == 3, $"Main Content Grid must define 3 columns (Auth, Splitter, Operations), got {colDefs.Count}.");
+
+                string authWidth = colDefs[0].Attribute("Width")?.Value ?? string.Empty;
+                double authMinWidth = double.TryParse(colDefs[0].Attribute("MinWidth")?.Value, out var amw) ? amw : 0;
+                double authMaxWidth = double.TryParse(colDefs[0].Attribute("MaxWidth")?.Value, out var axw) ? axw : 0;
+                Assert(authWidth.EndsWith("*", StringComparison.Ordinal),
+                    $"Authentication column Width must be proportional (*), got '{authWidth}'.");
+                Assert(authMinWidth >= 220 && authMaxWidth >= authMinWidth && authMaxWidth <= 480,
+                    $"Authentication column must define bounded MinWidth/MaxWidth, got MinWidth={authMinWidth}, MaxWidth={authMaxWidth}.");
+
+                Assert(colDefs[1].Attribute("Width")?.Value == "Auto",
+                    $"GridSplitter column must have Width=\"Auto\", got '{colDefs[1].Attribute("Width")?.Value}'.");
+
+                string opsWidth = colDefs[2].Attribute("Width")?.Value ?? string.Empty;
+                double opsMinWidth = double.TryParse(colDefs[2].Attribute("MinWidth")?.Value, out var omw) ? omw : 0;
+                Assert(opsWidth.EndsWith("*", StringComparison.Ordinal),
+                    $"Operations column Width must be proportional (*), got '{opsWidth}'.");
+                Assert(opsMinWidth >= 320,
+                    $"Operations column must enforce MinWidth >= 320, got {opsMinWidth}.");
+
+                var splitter = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "GridSplitter");
+                Assert(splitter != null, "Main Content Grid must declare a GridSplitter.");
+                Assert(splitter!.Attribute("Grid.Column")?.Value == "1", "GridSplitter must be placed in Grid.Column=\"1\".");
+                Assert(splitter.Attribute("ResizeDirection")?.Value == "Columns", "GridSplitter must set ResizeDirection=\"Columns\".");
+                Assert(splitter.Attribute("ResizeBehavior")?.Value == "PreviousAndNext", "GridSplitter must set ResizeBehavior=\"PreviousAndNext\".");
+                Assert(splitter.Attribute("Focusable")?.Value == "True", "GridSplitter must be Focusable=\"True\" for keyboard resizing.");
+                Assert(splitter.Attribute("IsTabStop")?.Value == "True", "GridSplitter must set IsTabStop=\"True\".");
+                double kbIncrement = double.TryParse(splitter.Attribute("KeyboardIncrement")?.Value, out var kbi) ? kbi : 0;
+                Assert(kbIncrement > 0, $"GridSplitter must set positive KeyboardIncrement, got {kbIncrement}.");
+                Assert(splitter.Attribute("FocusVisualStyle")?.Value == "{StaticResource FocusVisualStyle}",
+                    "GridSplitter must use shared FocusVisualStyle.");
+                Assert(!string.IsNullOrWhiteSpace(splitter.Attribute("AutomationProperties.Name")?.Value),
+                    "GridSplitter must set AutomationProperties.Name for screen readers.");
+                Assert(splitter.Attribute(xNs + "Name")?.Value == "MainSplitGridSplitter",
+                    "GridSplitter should declare x:Name=\"MainSplitGridSplitter\".");
+            });
+
+            RunSyncTest("MainWindowXaml_AuthenticationScrollViewer_AndWrappingOperationsActionBar_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var authScrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "AuthScrollViewer");
+                Assert(authScrollViewer != null, "MainWindow.xaml must wrap Authentication controls in AuthScrollViewer.");
+                Assert(authScrollViewer!.Attribute("Focusable")?.Value == "False",
+                    "AuthScrollViewer must set Focusable=\"False\".");
+                Assert(authScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
+                    "AuthScrollViewer must set VerticalScrollBarVisibility=\"Auto\".");
+                Assert(authScrollViewer.Attribute("HorizontalScrollBarVisibility")?.Value == "Disabled",
+                    "AuthScrollViewer must set HorizontalScrollBarVisibility=\"Disabled\".");
+
+                Assert(authScrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "ServerNameInput"),
+                    "AuthScrollViewer must contain ServerNameInput.");
+                Assert(authScrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "btnConnect"),
+                    "AuthScrollViewer must contain btnConnect.");
+                Assert(authScrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "btnCancelConnect"),
+                    "AuthScrollViewer must contain btnCancelConnect.");
+
+                var actionWrapPanel = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "WrapPanel" && e.Attribute(xNs + "Name")?.Value == "OperationsActionPanel");
+                Assert(actionWrapPanel != null, "MainWindow.xaml must wrap operation action buttons in WrapPanel OperationsActionPanel.");
+                Assert(actionWrapPanel!.Attribute("Orientation")?.Value == "Horizontal",
+                    "OperationsActionPanel WrapPanel must set Orientation=\"Horizontal\".");
+
+                var actionButtons = actionWrapPanel.Elements().Where(e => e.Name.LocalName == "Button").ToList();
+                Assert(actionButtons.Count == 3, $"OperationsActionPanel must contain 3 action buttons, found {actionButtons.Count}.");
+                foreach (var btn in actionButtons)
+                {
+                    double minW = double.TryParse(btn.Attribute("MinWidth")?.Value, out var mw) ? mw : 0;
+                    double minH = double.TryParse(btn.Attribute("MinHeight")?.Value, out var mh) ? mh : 0;
+                    Assert(minW >= 80, $"Action button '{btn.Attribute(xNs + "Name")?.Value}' must specify content-sized MinWidth >= 80, got {minW}.");
+                    Assert(minH >= 36, $"Action button '{btn.Attribute(xNs + "Name")?.Value}' must specify MinHeight >= 36, got {minH}.");
+                    Assert(btn.Attribute("Width") == null && btn.Attribute("Height") == null,
+                        $"Action button '{btn.Attribute(xNs + "Name")?.Value}' must omit fixed Width/Height.");
+                }
+            });
+
+            RunSyncTest("MainWindowXaml_StatusBar_AutoHeightRow_MinHeightBorder_AndDynamicUtilityButtons_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var rootGrid = doc.Root!.Elements().First(e => e.Name.LocalName == "Grid");
+                var rowDefs = rootGrid.Elements()
+                    .Where(e => e.Name.LocalName == "Grid.RowDefinitions")
+                    .SelectMany(e => e.Elements().Where(r => r.Name.LocalName == "RowDefinition"))
+                    .Select(r => r.Attribute("Height")?.Value)
+                    .ToList();
+                Assert(rowDefs.SequenceEqual(new[] { "Auto", "*", "Auto" }),
+                    $"Root Grid RowDefinitions must be [Auto, *, Auto], got [{string.Join(", ", rowDefs)}].");
+
+                var statusText = doc.Descendants().First(e => e.Attribute(xNs + "Name")?.Value == "StatusTextBlock");
+                var statusBorder = statusText.Ancestors().FirstOrDefault(e => e.Name.LocalName == "Border");
+                Assert(statusBorder != null, "StatusTextBlock must be enclosed in Status Bar Border.");
+                Assert(statusBorder!.Attribute("Grid.Row")?.Value == "2",
+                    $"Status Bar Border must be placed in Grid.Row=\"2\", got '{statusBorder.Attribute("Grid.Row")?.Value}'.");
+                Assert(statusBorder.Attribute("MinHeight")?.Value == "30",
+                    $"Status Bar Border must set MinHeight=\"30\", got '{statusBorder.Attribute("MinHeight")?.Value}'.");
+                Assert(statusBorder.Attribute("Height") == null,
+                    "Status Bar Border must omit fixed Height attribute so scaled text does not clip.");
+
+                foreach (string buttonName in new[] { "btnOpenLog", "btnErrorDetails" })
+                {
+                    var btn = statusBorder.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == buttonName);
+                    Assert(btn != null, $"Status Bar must contain {buttonName}.");
+                    Assert(btn!.Attribute("MinHeight")?.Value == "24",
+                        $"{buttonName} must set MinHeight=\"24\", got '{btn.Attribute("MinHeight")?.Value}'.");
+                    Assert(btn.Attribute("Height") == null && btn.Attribute("Width") == null,
+                        $"{buttonName} must omit fixed Width/Height attributes.");
+                }
+            });
+
+            RunSyncTest("ErrorDetailsWindow_MinDimensions_WrappingButtons_AndTimedCopiedStatusReset_Configured", () =>
+            {
+                string errorXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                string errorCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var root = doc.Root;
+                Assert(root != null && root.Name.LocalName == "Window", "ErrorDetailsWindow.xaml root must be Window.");
+                Assert(root!.Attribute("MinWidth")?.Value == "420",
+                    $"ErrorDetailsWindow.xaml must set MinWidth=\"420\", got '{root.Attribute("MinWidth")?.Value}'.");
+                Assert(root.Attribute("MinHeight")?.Value == "280",
+                    $"ErrorDetailsWindow.xaml must set MinHeight=\"280\", got '{root.Attribute("MinHeight")?.Value}'.");
+
+                var wrapPanel = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "WrapPanel" && e.Attribute("Grid.Row")?.Value == "2");
+                Assert(wrapPanel != null, "ErrorDetailsWindow.xaml Grid.Row=\"2\" must use a WrapPanel for reflowing dialog actions.");
+                Assert(wrapPanel!.Attribute("Orientation")?.Value == "Horizontal",
+                    "ErrorDetailsWindow action WrapPanel must set Orientation=\"Horizontal\".");
+
+                var btnCopy = wrapPanel.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "btnCopy");
+                var btnClose = wrapPanel.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "btnClose");
+                var lblCopied = wrapPanel.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "lblCopiedStatus");
+                Assert(btnCopy != null && btnClose != null && lblCopied != null,
+                    "ErrorDetailsWindow WrapPanel must contain lblCopiedStatus, btnCopy, and btnClose.");
+
+                double copyMinWidth = double.TryParse(btnCopy!.Attribute("MinWidth")?.Value, out var cmw) ? cmw : 0;
+                double copyMinHeight = double.TryParse(btnCopy.Attribute("MinHeight")?.Value, out var cmh) ? cmh : 0;
+                Assert(copyMinWidth >= 110 && copyMinHeight >= 28,
+                    $"btnCopy must set MinWidth >= 110 and MinHeight >= 28, got {copyMinWidth}x{copyMinHeight}.");
+                Assert(btnCopy.Attribute("Width") == null && btnCopy.Attribute("Height") == null,
+                    "btnCopy must omit fixed Width and Height attributes.");
+
+                double closeMinWidth = double.TryParse(btnClose!.Attribute("MinWidth")?.Value, out var clmw) ? clmw : 0;
+                double closeMinHeight = double.TryParse(btnClose.Attribute("MinHeight")?.Value, out var clmh) ? clmh : 0;
+                Assert(closeMinWidth >= 80 && closeMinHeight >= 28,
+                    $"btnClose must set MinWidth >= 80 and MinHeight >= 28, got {closeMinWidth}x{closeMinHeight}.");
+                Assert(btnClose.Attribute("Width") == null && btnClose.Attribute("Height") == null,
+                    "btnClose must omit fixed Width and Height attributes.");
+
+                string csContent = System.IO.File.ReadAllText(errorCsPath);
+                Assert(csContent.Contains("DispatcherTimer", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must use DispatcherTimer to auto-dismiss lblCopiedStatus.");
+                Assert(csContent.Contains("_copiedStatusTimer.Start()", StringComparison.Ordinal),
+                    "BtnCopy_Click must start _copiedStatusTimer.");
+                Assert(csContent.Contains("lblCopiedStatus.Visibility = Visibility.Collapsed", StringComparison.Ordinal),
+                    "Timer tick handler must collapse lblCopiedStatus.");
+                Assert(csContent.Contains("Closed +=", StringComparison.Ordinal),
+                    "ErrorDetailsWindow must clean up _copiedStatusTimer on Closed.");
+            });
+
+            await RunAsyncTest("MainWindowCodeBehind_BusyFocusHandoffAndRestoration_ConfiguredAndVerified", async () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
+
+                Assert(csContent.Contains("nameof(MainViewModel.IsBusy)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs ViewModel_PropertyChanged must observe MainViewModel.IsBusy.");
+                Assert(csContent.Contains("viewModel.IsConnecting ? btnCancelConnect : btnCancel", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must route busy focus to btnCancelConnect while connecting and btnCancel during connected operations.");
+                Assert(csContent.Contains("_preBusyFocusedElement", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must capture and restore pre-busy focused element across IsBusy transitions.");
+                Assert(csContent.Contains("Keyboard.Focus", StringComparison.Ordinal) &&
+                       csContent.Contains("DispatcherPriority.ContextIdle", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must transfer and restore keyboard focus with DispatcherPriority.ContextIdle follow-up.");
+
+                // Verify ViewModel IsBusy notification states observed by MainWindow.xaml.cs during Connect and Preflight
+                var connectGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var preflightGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "FocusDb", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = new List<string> { "Latin1_General_100_CI_AS" },
+                    OnGetServerInitializationData = async ct =>
+                    {
+                        using (ct.Register(() => connectGate.TrySetCanceled(ct)))
+                        {
+                            await connectGate.Task;
+                        }
+                    },
+                    OnPreflightCheck = async ct =>
+                    {
+                        using (ct.Register(() => preflightGate.TrySetCanceled(ct)))
+                        {
+                            await preflightGate.Task;
+                        }
+                    }
+                };
+
+                var busyCancelTargetsObserved = new List<string>();
+                using var vm = new MainViewModel(mockService);
+                vm.PropertyChanged += (s, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.IsBusy) && s is MainViewModel model)
+                    {
+                        busyCancelTargetsObserved.Add(model.IsBusy
+                            ? (model.IsConnecting ? "btnCancelConnect" : "btnCancel")
+                            : "restore");
+                    }
+                };
+
+                // 1. Connect busy start -> btnCancelConnect, cancel -> restore
+                Task connectTask = vm.ConnectAsync();
+                Assert(vm.IsBusy && vm.IsConnecting, "ConnectAsync must enter IsBusy && IsConnecting.");
+                vm.Cancel();
+                await connectTask;
+                Assert(!vm.IsBusy && !vm.IsConnected, "Cancelled ConnectAsync must exit IsBusy.");
+                Assert(busyCancelTargetsObserved.SequenceEqual(new[] { "btnCancelConnect", "restore" }),
+                    $"Expected connecting busy transitions [btnCancelConnect, restore], got [{string.Join(", ", busyCancelTargetsObserved)}].");
+
+                // 2. Complete connection, then run pre-flight check -> btnCancel, finish -> restore
+                connectGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                connectGate.SetResult(true);
+                busyCancelTargetsObserved.Clear();
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                busyCancelTargetsObserved.Clear();
+
+                Task preflightTask = vm.RunPreflightCheckAsync();
+                Assert(vm.IsBusy && vm.IsConnected && !vm.IsConnecting, "RunPreflightCheckAsync must enter IsBusy with IsConnecting == false.");
+                preflightGate.SetResult(true);
+                await preflightTask;
+                Assert(!vm.IsBusy, "Completed RunPreflightCheckAsync must exit IsBusy.");
+
+                Assert(busyCancelTargetsObserved.SequenceEqual(new[] { "btnCancel", "restore" }),
+                    $"Expected connected busy transitions [btnCancel, restore], got [{string.Join(", ", busyCancelTargetsObserved)}].");
+
+                // 3. Verify compiled net8.0-windows assembly contains focus handoff & timer methods
+                string collationModifierDir = Path.GetDirectoryName(ResolveCollationModifierFilePath("CollationModifier.csproj"))!;
+                string winDebugDll = Path.Combine(collationModifierDir, "bin", "Debug", "net8.0-windows", "CollationModifier.dll");
+                string winReleaseDll = Path.Combine(collationModifierDir, "bin", "Release", "net8.0-windows", "CollationModifier.dll");
+                string? winDllPath = File.Exists(winDebugDll) ? winDebugDll : (File.Exists(winReleaseDll) ? winReleaseDll : null);
+                if (winDllPath != null)
+                {
+                    using var stream = File.OpenRead(winDllPath);
+                    using var peReader = new System.Reflection.PortableExecutable.PEReader(stream);
+                    var metadataReader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(peReader);
+                    var methodNames = metadataReader.MethodDefinitions
+                        .Select(h => metadataReader.GetString(metadataReader.GetMethodDefinition(h).Name))
+                        .ToHashSet(StringComparer.Ordinal);
+                    Assert(methodNames.Contains("HandleBusyFocusTransition"),
+                        "Compiled net8.0-windows MainWindow must include HandleBusyFocusTransition.");
+                    Assert(methodNames.Contains("TryRestorePostBusyFocus"),
+                        "Compiled net8.0-windows MainWindow must include TryRestorePostBusyFocus.");
+                    Assert(methodNames.Contains("CopiedStatusTimer_Tick"),
+                        "Compiled net8.0-windows ErrorDetailsWindow must include CopiedStatusTimer_Tick.");
+                }
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

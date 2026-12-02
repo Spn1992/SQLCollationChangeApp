@@ -3,6 +3,8 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
 using CollationModifier.Services;
 using CollationModifier.ViewModels;
 
@@ -12,6 +14,9 @@ namespace CollationModifier
     {
         private bool _isSyncingPassword;
         private INotifyPropertyChanged? _subscribedViewModel;
+        private bool _wasBusy;
+        private IInputElement? _preBusyFocusedElement;
+        private int _busyFocusVersion;
 
         public MainWindow()
             : this((Application.Current as App)?.Logger)
@@ -36,11 +41,20 @@ namespace CollationModifier
                 _subscribedViewModel = null;
             }
 
+            _wasBusy = false;
+            _preBusyFocusedElement = null;
+            _busyFocusVersion++;
+
             if (e.NewValue is MainViewModel viewModel)
             {
                 _subscribedViewModel = viewModel;
+                _wasBusy = viewModel.IsBusy;
                 _subscribedViewModel.PropertyChanged += ViewModel_PropertyChanged;
                 SyncPasswordBoxFromViewModel(viewModel);
+                if (viewModel.IsBusy)
+                {
+                    FocusActiveCancelButton(viewModel, _busyFocusVersion);
+                }
             }
         }
 
@@ -52,16 +66,135 @@ namespace CollationModifier
                 _subscribedViewModel = null;
             }
 
+            _preBusyFocusedElement = null;
+            _busyFocusVersion++;
+
             (DataContext as IDisposable)?.Dispose();
         }
 
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (sender is MainViewModel viewModel &&
-                (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.Password)))
+            if (sender is MainViewModel viewModel)
             {
-                SyncPasswordBoxFromViewModel(viewModel);
+                if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.Password))
+                {
+                    SyncPasswordBoxFromViewModel(viewModel);
+                }
+
+                if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.IsBusy))
+                {
+                    HandleBusyFocusTransition(viewModel);
+                }
             }
+        }
+
+        private void HandleBusyFocusTransition(MainViewModel viewModel)
+        {
+            if (viewModel.IsBusy == _wasBusy)
+            {
+                return;
+            }
+
+            _wasBusy = viewModel.IsBusy;
+            int transitionVersion = ++_busyFocusVersion;
+
+            if (viewModel.IsBusy)
+            {
+                IInputElement? currentFocus = Keyboard.FocusedElement ?? FocusManager.GetFocusedElement(this);
+                if (currentFocus != null &&
+                    !ReferenceEquals(currentFocus, btnCancel) &&
+                    !ReferenceEquals(currentFocus, btnCancelConnect))
+                {
+                    _preBusyFocusedElement = currentFocus;
+                }
+
+                FocusActiveCancelButton(viewModel, transitionVersion);
+            }
+            else
+            {
+                IInputElement? savedFocus = _preBusyFocusedElement;
+                _preBusyFocusedElement = null;
+
+                TryRestorePostBusyFocus(viewModel, savedFocus);
+
+                Dispatcher.BeginInvoke(
+                    DispatcherPriority.ContextIdle,
+                    new Action(() =>
+                    {
+                        if (_busyFocusVersion != transitionVersion || !ReferenceEquals(DataContext, viewModel) || viewModel.IsBusy)
+                        {
+                            return;
+                        }
+
+                        TryRestorePostBusyFocus(viewModel, savedFocus);
+                    }));
+            }
+        }
+
+        private void FocusActiveCancelButton(MainViewModel viewModel, int transitionVersion)
+        {
+            Button? cancelTarget = ResolveBusyCancelTarget(viewModel);
+            TryMoveKeyboardFocus(cancelTarget);
+
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.ContextIdle,
+                new Action(() =>
+                {
+                    if (_busyFocusVersion != transitionVersion || !ReferenceEquals(DataContext, viewModel) || !viewModel.IsBusy)
+                    {
+                        return;
+                    }
+
+                    TryMoveKeyboardFocus(ResolveBusyCancelTarget(viewModel));
+                }));
+        }
+
+        private Button? ResolveBusyCancelTarget(MainViewModel viewModel)
+        {
+            return viewModel.IsConnecting ? btnCancelConnect : btnCancel;
+        }
+
+        private bool TryRestorePostBusyFocus(MainViewModel viewModel, IInputElement? savedFocus)
+        {
+            if (TryMoveKeyboardFocus(savedFocus))
+            {
+                return true;
+            }
+
+            if (viewModel.IsConnected)
+            {
+                return TryMoveKeyboardFocus(btnRunPreflightCheck)
+                    || TryMoveKeyboardFocus(btnProcessCollationChange)
+                    || TryMoveKeyboardFocus(SelectDatabaseInput)
+                    || TryMoveKeyboardFocus(btnConnect);
+            }
+
+            return TryMoveKeyboardFocus(btnConnect)
+                || TryMoveKeyboardFocus(ServerNameInput);
+        }
+
+        private bool TryMoveKeyboardFocus(IInputElement? element)
+        {
+            if (element == null)
+            {
+                return false;
+            }
+
+            if (element is UIElement uiElement)
+            {
+                if (!uiElement.IsVisible || !uiElement.IsEnabled || !uiElement.Focusable)
+                {
+                    return false;
+                }
+
+                FocusManager.SetFocusedElement(this, uiElement);
+                bool focused = uiElement.Focus();
+                IInputElement? keyboardFocused = Keyboard.Focus(uiElement);
+                return focused || ReferenceEquals(keyboardFocused, uiElement) || uiElement.IsKeyboardFocusWithin;
+            }
+
+            FocusManager.SetFocusedElement(this, element);
+            return ReferenceEquals(Keyboard.Focus(element), element);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)

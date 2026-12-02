@@ -4,6 +4,7 @@
         xml:lang="en"
         Language="en-US"
         Title="Error Details" Height="400" Width="600"
+        MinHeight="280" MinWidth="420"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip"
         FocusManager.FocusedElement="{Binding ElementName=btnClose}">
     <Grid Margin="16">
@@ -22,24 +23,22 @@
                  Margin="0,0,0,12" Padding="8" Background="#F8FAFC"
                  AutomationProperties.Name="Error Details Text" />
 
-        <DockPanel Grid.Row="2">
-            <Button x:Name="btnCopy" Content="Copy Details" Click="BtnCopy_Click" DockPanel.Dock="Left"
+        <WrapPanel x:Name="ErrorDialogActionPanel" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+            <TextBlock x:Name="lblCopiedStatus" Text="Copied to clipboard!" Foreground="{StaticResource StatusSuccessBrush}"
+                       FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,4,12,0" TextWrapping="Wrap" Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite"
+                       AutomationProperties.Name="Copied to clipboard!" />
+            <Button x:Name="btnCopy" Content="Copy Details" Click="BtnCopy_Click"
                     Style="{StaticResource SecondaryButtonSmall}"
-                    Width="110" Height="28" Padding="8,4"
+                    MinWidth="110" MinHeight="28" Padding="10,4" Margin="0,4,8,0"
                     AutomationProperties.Name="Copy Details"
                     AutomationProperties.HelpText="Copy error details to clipboard"
                     ToolTip="Copy error details to clipboard" />
-            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
-                <TextBlock x:Name="lblCopiedStatus" Text="Copied to clipboard!" Foreground="{StaticResource StatusSuccessBrush}"
-                           FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0" Visibility="Collapsed"
-                           AutomationProperties.LiveSetting="Polite"
-                           AutomationProperties.Name="Copied to clipboard!" />
-                <Button x:Name="btnClose" Content="Close" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
-                        Style="{StaticResource SecondaryButtonSmall}"
-                        Width="80" Height="28" Padding="8,4"
-                        AutomationProperties.Name="Close"
-                        AutomationProperties.HelpText="Close error details dialog" />
-            </StackPanel>
-        </DockPanel>
+            <Button x:Name="btnClose" Content="Close" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
+                    Style="{StaticResource SecondaryButtonSmall}"
+                    MinWidth="80" MinHeight="28" Padding="10,4" Margin="0,4,0,0"
+                    AutomationProperties.Name="Close"
+                    AutomationProperties.HelpText="Close error details dialog" />
+        </WrapPanel>
     </Grid>
 </Window>
