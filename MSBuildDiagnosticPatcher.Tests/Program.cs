@@ -141,6 +141,11 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild", Test_Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild);
             RunTest("Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject", Test_Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject);
             RunTest("Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream", Test_Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream);
+            RunTest("Launcher_OutsideRootAndFlagOverrides_PreservesRepoRootHelpAndExplicitFlags", Test_Launcher_OutsideRootAndFlagOverrides_PreservesRepoRootHelpAndExplicitFlags);
+            RunTest("Launcher_StaleSourcesAndBuildProps_RebuildsViaDotnetRun", Test_Launcher_StaleSourcesAndBuildProps_RebuildsViaDotnetRun);
+            RunTest("Launcher_FailedBuildAndStaleObjInputs_ExitsWithCodeOne", Test_Launcher_FailedBuildAndStaleObjInputs_ExitsWithCodeOne);
+            RunTest("Launcher_NewerReleaseBinaryAndIgnoredArtifacts_SelectsFreshReleaseWithoutRebuild", Test_Launcher_NewerReleaseBinaryAndIgnoredArtifacts_SelectsFreshReleaseWithoutRebuild);
+            RunTest("Launcher_EmptyFirstArgAndSpecialCharacterPaths_PreservesTrailingArguments", Test_Launcher_EmptyFirstArgAndSpecialCharacterPaths_PreservesTrailingArguments);
 
             // 9. CI Workflow & VSTest Target Configuration Tests
             RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
@@ -2781,6 +2786,512 @@ public class CustomTask : ICustomTask
                 if (Directory.Exists(outsideCwd)) Directory.Delete(outsideCwd, true);
                 if (Directory.Exists(customProjectRoot)) Directory.Delete(customProjectRoot, true);
             }
+        }
+
+        private static void CreateIsolatedLauncherWorkspace(string workspaceRoot, bool includeDeletableHelper = false)
+        {
+            string sourceBashLauncher = FindLauncherScriptPath();
+            string sourceCmdLauncher = FindLauncherCmdPath();
+            string sourceRepoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceBashLauncher)!, ".."));
+
+            string binDir = Path.Combine(workspaceRoot, "bin");
+            Directory.CreateDirectory(binDir);
+
+            string targetBashLauncher = Path.Combine(binDir, "msbuild-patcher");
+            string targetCmdLauncher = Path.Combine(binDir, "msbuild-patcher.cmd");
+            File.Copy(sourceBashLauncher, targetBashLauncher, overwrite: true);
+            File.Copy(sourceCmdLauncher, targetCmdLauncher, overwrite: true);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(
+                    targetBashLauncher,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+
+            foreach (string rootFile in new[] { "Directory.Build.props", "Directory.Build.targets", "Directory.ConsoleTestRunner.targets", "nuget.config" })
+            {
+                string src = Path.Combine(sourceRepoRoot, rootFile);
+                if (File.Exists(src))
+                {
+                    File.Copy(src, Path.Combine(workspaceRoot, rootFile), overwrite: true);
+                }
+            }
+
+            string patcherDir = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher");
+            string modelsDir = Path.Combine(patcherDir, "Models");
+            Directory.CreateDirectory(modelsDir);
+
+            File.WriteAllText(Path.Combine(patcherDir, "MSBuildDiagnosticPatcher.csproj"), @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+            File.WriteAllText(Path.Combine(patcherDir, "packages.lock.json"), @"{
+  ""version"": 1,
+  ""dependencies"": {
+    ""net8.0"": {}
+  }
+}
+");
+
+            File.WriteAllText(Path.Combine(modelsDir, "Stamp.cs"), @"namespace MSBuildDiagnosticPatcher.Models
+{
+    public static class Stamp
+    {
+        public const string Value = ""v1"";
+    }
+}
+");
+
+            if (includeDeletableHelper)
+            {
+                File.WriteAllText(Path.Combine(modelsDir, "RequiredToken.cs"), @"namespace MSBuildDiagnosticPatcher.Models
+{
+    public static class RequiredToken
+    {
+        public static string Name => ""present"";
+    }
+}
+");
+            }
+
+            string helperLine = includeDeletableHelper
+                ? "Console.WriteLine($\"HELPER={MSBuildDiagnosticPatcher.Models.RequiredToken.Name}\");"
+                : string.Empty;
+
+            File.WriteAllText(Path.Combine(patcherDir, "Program.cs"), $@"using System;
+
+namespace MSBuildDiagnosticPatcher
+{{
+    public static class Program
+    {{
+        public static int Main(string[] args)
+        {{
+#if DEBUG
+            Console.WriteLine(""CONFIG=Debug"");
+#else
+            Console.WriteLine(""CONFIG=Release"");
+#endif
+#if CSPROJ_STAMP
+            Console.WriteLine(""FLAG_CSPROJ=1"");
+#endif
+#if PROPS_STAMP
+            Console.WriteLine(""FLAG_PROPS=1"");
+#endif
+#if TARGETS_STAMP
+            Console.WriteLine(""FLAG_TARGETS=1"");
+#endif
+            Console.WriteLine($""STAMP={{MSBuildDiagnosticPatcher.Models.Stamp.Value}}"");
+            {helperLine}
+            Console.WriteLine($""ARGC={{args.Length}}"");
+            for (int i = 0; i < args.Length; i++)
+            {{
+                Console.WriteLine($""ARG[{{i}}]={{args[i]}}"");
+            }}
+            return 0;
+        }}
+    }}
+}}
+");
+        }
+
+        private static (int ExitCode, string Output) RunIsolatedLauncher(
+            string workspaceRoot,
+            string workingDirectory,
+            IDictionary<string, string?>? environmentOverrides,
+            params string[] launcherArgs)
+        {
+            string bashLauncher = Path.Combine(workspaceRoot, "bin", "msbuild-patcher");
+            string cmdLauncher = Path.Combine(workspaceRoot, "bin", "msbuild-patcher.cmd");
+
+            var psi = new ProcessStartInfo
+            {
+                WorkingDirectory = workingDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            if (OperatingSystem.IsWindows())
+            {
+                psi.FileName = "cmd.exe";
+                string quotedArgs = string.Join(" ", launcherArgs.Select(a => $"\"{a}\""));
+                psi.Arguments = launcherArgs.Length == 0
+                    ? $"/c \"\"{cmdLauncher}\"\""
+                    : $"/c \"\"{cmdLauncher}\" {quotedArgs}\"";
+            }
+            else
+            {
+                psi.FileName = "bash";
+                psi.ArgumentList.Add(bashLauncher);
+                foreach (string arg in launcherArgs)
+                {
+                    psi.ArgumentList.Add(arg);
+                }
+            }
+
+            if (environmentOverrides != null)
+            {
+                foreach (var kvp in environmentOverrides)
+                {
+                    if (kvp.Value == null)
+                    {
+                        psi.Environment.Remove(kvp.Key);
+                    }
+                    else
+                    {
+                        psi.Environment[kvp.Key] = kvp.Value;
+                    }
+                }
+            }
+
+            using var proc = Process.Start(psi)!;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            proc.WaitForExit();
+            string combined = stdoutTask.GetAwaiter().GetResult() + "\n" + stderrTask.GetAwaiter().GetResult();
+            return (proc.ExitCode, combined);
+        }
+
+        static void Test_Launcher_StaleSourcesAndBuildProps_RebuildsViaDotnetRun()
+        {
+            WithTempDirectory("launcher_stale_src", tempRoot =>
+            {
+                string workspaceRoot = Path.Combine(tempRoot, "repo");
+                string outsideCwd = Path.Combine(tempRoot, "cwd");
+                Directory.CreateDirectory(workspaceRoot);
+                Directory.CreateDirectory(outsideCwd);
+
+                CreateIsolatedLauncherWorkspace(workspaceRoot);
+                string patcherCsproj = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher.csproj");
+                string debugDll = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "bin", "Debug", "net8.0", "MSBuildDiagnosticPatcher.dll");
+                string stampCs = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "Models", "Stamp.cs");
+                string dirProps = Path.Combine(workspaceRoot, "Directory.Build.props");
+                string dirTargets = Path.Combine(workspaceRoot, "Directory.Build.targets");
+
+                var (buildExit, buildOut) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Debug -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(buildExit == 0, $"Expected initial Debug build to succeed, got {buildExit}:\n{buildOut}");
+                Assert(File.Exists(debugDll), "Expected Debug DLL to exist after build");
+
+                var freshRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(freshRun.ExitCode == 0, $"Expected fresh launcher run to exit 0, got {freshRun.ExitCode}:\n{freshRun.Output}");
+                Assert(freshRun.Output.Contains("STAMP=v1"), $"Expected STAMP=v1 on fresh run, got:\n{freshRun.Output}");
+
+                // 1a. Nested C# file with timestamp strictly equal to DEBUG_DLL triggers rebuild via dotnet run
+                DateTime dllUtc = File.GetLastWriteTimeUtc(debugDll);
+                File.SetLastWriteTimeUtc(debugDll, dllUtc);
+                File.WriteAllText(stampCs, @"namespace MSBuildDiagnosticPatcher.Models
+{
+    public static class Stamp
+    {
+        public const string Value = ""v2-equal-mtime"";
+    }
+}
+");
+                File.SetLastWriteTimeUtc(stampCs, dllUtc);
+
+                var equalMtimeRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(equalMtimeRun.ExitCode == 0, $"Expected equal-mtime rebuild run to exit 0, got {equalMtimeRun.ExitCode}:\n{equalMtimeRun.Output}");
+                Assert(equalMtimeRun.Output.Contains("STAMP=v2-equal-mtime"),
+                    $"Expected launcher to rebuild when nested .cs mtime equals DLL mtime, got:\n{equalMtimeRun.Output}");
+
+                // 1b. Nested C# file strictly newer than DEBUG_DLL triggers rebuild via dotnet run
+                dllUtc = File.GetLastWriteTimeUtc(debugDll);
+                File.WriteAllText(stampCs, @"namespace MSBuildDiagnosticPatcher.Models
+{
+    public static class Stamp
+    {
+        public const string Value = ""v2-newer-mtime"";
+    }
+}
+");
+                File.SetLastWriteTimeUtc(stampCs, dllUtc.AddSeconds(2));
+
+                var newerMtimeRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(newerMtimeRun.ExitCode == 0, $"Expected newer-mtime rebuild run to exit 0, got {newerMtimeRun.ExitCode}:\n{newerMtimeRun.Output}");
+                Assert(newerMtimeRun.Output.Contains("STAMP=v2-newer-mtime"),
+                    $"Expected launcher to rebuild when nested .cs mtime is newer than DLL mtime, got:\n{newerMtimeRun.Output}");
+
+                // 2. .csproj newer than DEBUG_DLL triggers rebuild even when .cs files are older
+                dllUtc = File.GetLastWriteTimeUtc(debugDll);
+                File.WriteAllText(patcherCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefineConstants>$(DefineConstants);CSPROJ_STAMP</DefineConstants>
+  </PropertyGroup>
+</Project>
+");
+                File.SetLastWriteTimeUtc(patcherCsproj, dllUtc.AddSeconds(2));
+
+                var csprojRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(csprojRun.ExitCode == 0, $"Expected .csproj staleness run to exit 0, got {csprojRun.ExitCode}:\n{csprojRun.Output}");
+                Assert(csprojRun.Output.Contains("FLAG_CSPROJ=1"),
+                    $"Expected launcher to rebuild when MSBuildDiagnosticPatcher.csproj is newer, got:\n{csprojRun.Output}");
+
+                // 3. Directory.Build.props newer than DEBUG_DLL triggers rebuild
+                dllUtc = File.GetLastWriteTimeUtc(debugDll);
+                string propsXml = File.ReadAllText(dirProps).Replace(
+                    "</Project>",
+                    "  <PropertyGroup><DefineConstants>$(DefineConstants);PROPS_STAMP</DefineConstants></PropertyGroup>\n</Project>");
+                File.WriteAllText(dirProps, propsXml);
+                File.SetLastWriteTimeUtc(dirProps, dllUtc.AddSeconds(2));
+
+                var propsRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(propsRun.ExitCode == 0, $"Expected Directory.Build.props staleness run to exit 0, got {propsRun.ExitCode}:\n{propsRun.Output}");
+                Assert(propsRun.Output.Contains("FLAG_PROPS=1"),
+                    $"Expected launcher to rebuild when Directory.Build.props is newer, got:\n{propsRun.Output}");
+
+                // 4. Directory.Build.targets newer than DEBUG_DLL triggers rebuild
+                dllUtc = File.GetLastWriteTimeUtc(debugDll);
+                string targetsXml = File.ReadAllText(dirTargets).Replace(
+                    "</Project>",
+                    "  <PropertyGroup><DefineConstants>$(DefineConstants);TARGETS_STAMP</DefineConstants></PropertyGroup>\n</Project>");
+                File.WriteAllText(dirTargets, targetsXml);
+                File.SetLastWriteTimeUtc(dirTargets, dllUtc.AddSeconds(2));
+
+                var targetsRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(targetsRun.ExitCode == 0, $"Expected Directory.Build.targets staleness run to exit 0, got {targetsRun.ExitCode}:\n{targetsRun.Output}");
+                Assert(targetsRun.Output.Contains("FLAG_TARGETS=1"),
+                    $"Expected launcher to rebuild when Directory.Build.targets is newer, got:\n{targetsRun.Output}");
+            });
+        }
+
+        static void Test_Launcher_FailedBuildAndStaleObjInputs_ExitsWithCodeOne()
+        {
+            WithTempDirectory("launcher_failed_build", tempRoot =>
+            {
+                string workspaceRoot = Path.Combine(tempRoot, "repo");
+                string outsideCwd = Path.Combine(tempRoot, "cwd");
+                Directory.CreateDirectory(workspaceRoot);
+                Directory.CreateDirectory(outsideCwd);
+
+                CreateIsolatedLauncherWorkspace(workspaceRoot, includeDeletableHelper: true);
+                string patcherCsproj = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher.csproj");
+                string debugDll = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "bin", "Debug", "net8.0", "MSBuildDiagnosticPatcher.dll");
+                string releaseDll = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "bin", "Release", "net8.0", "MSBuildDiagnosticPatcher.dll");
+                string requiredTokenCs = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "Models", "RequiredToken.cs");
+                string stampCs = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "Models", "Stamp.cs");
+
+                var (buildExit, buildOut) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Debug -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(buildExit == 0, $"Expected initial Debug build to succeed, got {buildExit}:\n{buildOut}");
+                Assert(File.Exists(debugDll), "Expected Debug DLL to exist after initial build");
+
+                // 1. Delete RequiredToken.cs and run a failing build: remaining .cs/.csproj stay older than DEBUG_DLL,
+                //    while obj/Debug/net8.0/*Inputs.cache advances past DEBUG_DLL. Launcher must fall back to dotnet run and exit 1.
+                File.Delete(requiredTokenCs);
+                var (failedBuildExit, _) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Debug -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(failedBuildExit != 0, "Expected build after deleting RequiredToken.cs to fail");
+                Assert(File.Exists(debugDll), "Expected stale Debug DLL to still exist on disk after failed rebuild");
+
+                var staleCacheRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null, "nonexistent.log");
+                Assert(staleCacheRun.ExitCode == 1,
+                    $"Expected exit code 1 when obj/Debug/net8.0/*Inputs.cache is newer than stale Debug DLL, got {staleCacheRun.ExitCode}:\n{staleCacheRun.Output}");
+                Assert(!staleCacheRun.Output.Contains("HELPER=present"),
+                    $"Stale Debug DLL must not execute after failed rebuild:\n{staleCacheRun.Output}");
+
+                // 2. Restore RequiredToken.cs, build cleanly, then introduce a syntax error in Stamp.cs -> launcher exits 1
+                File.WriteAllText(requiredTokenCs, @"namespace MSBuildDiagnosticPatcher.Models
+{
+    public static class RequiredToken
+    {
+        public static string Name => ""restored"";
+    }
+}
+");
+                var (rebuildExit, rebuildOut) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Debug -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(rebuildExit == 0, $"Expected restored Debug build to succeed, got {rebuildExit}:\n{rebuildOut}");
+
+                DateTime restoredDllUtc = File.GetLastWriteTimeUtc(debugDll);
+                File.WriteAllText(stampCs, "namespace MSBuildDiagnosticPatcher.Models { public static class Stamp { SYNTAX_ERROR } }");
+                File.SetLastWriteTimeUtc(stampCs, restoredDllUtc.AddSeconds(2));
+
+                var syntaxErrRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(syntaxErrRun.ExitCode == 1,
+                    $"Expected exit code 1 when C# source has syntax error and stale DLL exists, got {syntaxErrRun.ExitCode}:\n{syntaxErrRun.Output}");
+
+                // 3. Generated .cs inside obj/<Config>/net8.0 with mtime >= DLL clears candidate and triggers dotnet run
+                File.WriteAllText(stampCs, @"namespace MSBuildDiagnosticPatcher.Models
+{
+    public static class Stamp
+    {
+        public const string Value = ""v-clean"";
+    }
+}
+");
+                var (relExit, relOut) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Release -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(relExit == 0, $"Expected Release build to succeed, got {relExit}:\n{relOut}");
+                DateTime relDllUtc = File.GetLastWriteTimeUtc(releaseDll);
+                if (File.Exists(debugDll) && relDllUtc <= File.GetLastWriteTimeUtc(debugDll))
+                {
+                    relDllUtc = File.GetLastWriteTimeUtc(debugDll).AddSeconds(2);
+                }
+                File.SetLastWriteTimeUtc(releaseDll, relDllUtc);
+
+                string objAttrCs = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "obj", "Release", "net8.0", ".NETCoreApp,Version=v8.0.AssemblyAttributes.cs");
+                Assert(File.Exists(objAttrCs), $"Expected generated AssemblyAttributes.cs at {objAttrCs}");
+                File.SetLastWriteTimeUtc(objAttrCs, relDllUtc);
+
+                var staleObjCsRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(staleObjCsRun.ExitCode == 0, $"Expected fallback dotnet run to succeed, got {staleObjCsRun.ExitCode}:\n{staleObjCsRun.Output}");
+                Assert(staleObjCsRun.Output.Contains("CONFIG=Debug"),
+                    $"Expected stale obj/Release/net8.0/*.cs to clear Release candidate and run Debug via dotnet run, got:\n{staleObjCsRun.Output}");
+            });
+        }
+
+        static void Test_Launcher_NewerReleaseBinaryAndIgnoredArtifacts_SelectsFreshReleaseWithoutRebuild()
+        {
+            WithTempDirectory("launcher_release_prec", tempRoot =>
+            {
+                string workspaceRoot = Path.Combine(tempRoot, "repo");
+                string outsideCwd = Path.Combine(tempRoot, "cwd");
+                Directory.CreateDirectory(workspaceRoot);
+                Directory.CreateDirectory(outsideCwd);
+
+                CreateIsolatedLauncherWorkspace(workspaceRoot);
+                string patcherDir = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher");
+                string patcherCsproj = Path.Combine(patcherDir, "MSBuildDiagnosticPatcher.csproj");
+                string debugDll = Path.Combine(patcherDir, "bin", "Debug", "net8.0", "MSBuildDiagnosticPatcher.dll");
+                string releaseDll = Path.Combine(patcherDir, "bin", "Release", "net8.0", "MSBuildDiagnosticPatcher.dll");
+
+                var (dbgExit, dbgOut) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Debug -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(dbgExit == 0, $"Expected Debug build to succeed, got {dbgExit}:\n{dbgOut}");
+
+                var (relExit, relOut) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Release -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(relExit == 0, $"Expected Release build to succeed, got {relExit}:\n{relOut}");
+
+                DateTime dbgUtc = File.GetLastWriteTimeUtc(debugDll);
+                DateTime relUtc = File.GetLastWriteTimeUtc(releaseDll);
+                if (relUtc <= dbgUtc)
+                {
+                    relUtc = dbgUtc.AddSeconds(2);
+                    File.SetLastWriteTimeUtc(releaseDll, relUtc);
+                }
+
+                // Write newer files inside excluded bin/ and obj/ roots plus post-compile genruntimeconfig.cache
+                DateTime futureUtc = relUtc.AddSeconds(10);
+                string strayBinCs = Path.Combine(patcherDir, "bin", "StrayGenerated.cs");
+                string strayObjCs = Path.Combine(patcherDir, "obj", "StrayGenerated.cs");
+                File.WriteAllText(strayBinCs, "// ignored inside bin/");
+                File.WriteAllText(strayObjCs, "// ignored inside obj/");
+                File.SetLastWriteTimeUtc(strayBinCs, futureUtc);
+                File.SetLastWriteTimeUtc(strayObjCs, futureUtc);
+
+                string genRuntimeCache = Path.Combine(patcherDir, "obj", "Release", "net8.0", "MSBuildDiagnosticPatcher.genruntimeconfig.cache");
+                if (File.Exists(genRuntimeCache))
+                {
+                    File.SetLastWriteTimeUtc(genRuntimeCache, futureUtc);
+                }
+
+                // 1. Newer fresh Release DLL runs directly (neither older Debug DLL nor dotnet run Debug executes)
+                var releaseRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(releaseRun.ExitCode == 0, $"Expected fresh Release launcher run to exit 0, got {releaseRun.ExitCode}:\n{releaseRun.Output}");
+                Assert(releaseRun.Output.Contains("CONFIG=Release"),
+                    $"Expected newer fresh Release binary to execute without falling back to Debug/dotnet run, got:\n{releaseRun.Output}");
+
+                if (OperatingSystem.IsWindows())
+                {
+                    string filteredPath = string.Join(
+                        Path.PathSeparator,
+                        (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+                            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                            .Where(segment => !segment.Contains("PowerShell", StringComparison.OrdinalIgnoreCase)));
+                    var noPsRun = RunIsolatedLauncher(
+                        workspaceRoot,
+                        outsideCwd,
+                        new Dictionary<string, string?> { ["PATH"] = filteredPath });
+                    Assert(noPsRun.ExitCode == 0, $"Expected fallback to dotnet run when powershell fails, got {noPsRun.ExitCode}:\n{noPsRun.Output}");
+                    Assert(noPsRun.Output.Contains("CONFIG=Debug"),
+                        $"Expected dotnet run (Debug) fallback when powershell is unavailable, got:\n{noPsRun.Output}");
+
+                    // Restore newer Release mtime after dotnet run rebuilt Debug
+                    relUtc = File.GetLastWriteTimeUtc(debugDll).AddSeconds(2);
+                    File.SetLastWriteTimeUtc(releaseDll, relUtc);
+                }
+
+                // 2. When Debug DLL is newer than Release DLL and fresh, Debug DLL is selected
+                File.SetLastWriteTimeUtc(debugDll, relUtc.AddSeconds(5));
+                var debugRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(debugRun.ExitCode == 0, $"Expected newer Debug launcher run to exit 0, got {debugRun.ExitCode}:\n{debugRun.Output}");
+                Assert(debugRun.Output.Contains("CONFIG=Debug"),
+                    $"Expected newer Debug binary to execute, got:\n{debugRun.Output}");
+            });
+        }
+
+        static void Test_Launcher_EmptyFirstArgAndSpecialCharacterPaths_PreservesTrailingArguments()
+        {
+            WithTempDirectory("launcher_empty_arg", tempRoot =>
+            {
+                // Verify batch launcher structural invariants for Windows cmd.exe safety
+                string cmdLauncherPath = FindLauncherCmdPath();
+                string cmdContent = File.ReadAllText(cmdLauncherPath);
+                Assert(cmdContent.Contains("set \"HAS_ARGS=%~1\""),
+                    "bin/msbuild-patcher.cmd must assign HAS_ARGS from %~1");
+                Assert(cmdContent.Contains("if not defined HAS_ARGS if not [%1]==[] set \"HAS_ARGS=1\""),
+                    "bin/msbuild-patcher.cmd must detect quoted empty first argument \"\" via [%1]");
+                Assert(!cmdContent.Contains("if \"%~1\"==\"\""),
+                    "bin/msbuild-patcher.cmd must not use if \"%~1\"==\"\" which drops trailing %* args after \"\"");
+                Assert(cmdContent.Contains("powershell -NoProfile"),
+                    "bin/msbuild-patcher.cmd must invoke powershell -NoProfile for Utc timestamp checks");
+                Assert(cmdContent.Contains("GetLastWriteTimeUtc") && cmdContent.Contains("GetFullPath"),
+                    "bin/msbuild-patcher.cmd must check GetLastWriteTimeUtc and normalize drive roots with GetFullPath");
+
+                // 1. Isolated workspace inside path with (x86) and &
+                string workspaceRoot = Path.Combine(tempRoot, "Tools (x86) & SDK", "repo");
+                string outsideCwd = Path.Combine(tempRoot, "Work (x86) & Logs");
+                Directory.CreateDirectory(workspaceRoot);
+                Directory.CreateDirectory(outsideCwd);
+
+                CreateIsolatedLauncherWorkspace(workspaceRoot);
+                string patcherCsproj = Path.Combine(workspaceRoot, "MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher.csproj");
+                var (buildExit, buildOut) = RunDotnetProcess($"build \"{patcherCsproj}\" -c Debug -p:UseSharedCompilation=false", workspaceRoot);
+                Assert(buildExit == 0, $"Expected Debug build in (x86) & path to succeed, got {buildExit}:\n{buildOut}");
+
+                // Zero arguments -> ARGC=0 (does not inject --project-root)
+                var zeroArgRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null);
+                Assert(zeroArgRun.ExitCode == 0, $"Expected zero-arg run to exit 0, got {zeroArgRun.ExitCode}:\n{zeroArgRun.Output}");
+                Assert(zeroArgRun.Output.Contains("ARGC=0"), $"Expected ARGC=0 for zero-arg invocation, got:\n{zeroArgRun.Output}");
+
+                // Empty first argument "" followed by trailing arguments with (x86) and & paths
+                string specialLog = Path.Combine(outsideCwd, "Sub (x86) & Dir", "build.log");
+                string specialOut = Path.Combine(outsideCwd, "Out (x86) & Reports");
+                var emptyFirstRun = RunIsolatedLauncher(workspaceRoot, outsideCwd, null, "", specialLog, "-o", specialOut);
+                Assert(emptyFirstRun.ExitCode == 0,
+                    $"Expected \"\" + trailing args run to exit 0, got {emptyFirstRun.ExitCode}:\n{emptyFirstRun.Output}");
+                Assert(emptyFirstRun.Output.Contains("ARGC=6"),
+                    $"Expected all 6 arguments (--project-root, root, \"\", log, -o, out) forwarded, got:\n{emptyFirstRun.Output}");
+                Assert(emptyFirstRun.Output.Contains("ARG[0]=--project-root"),
+                    $"Expected ARG[0]=--project-root, got:\n{emptyFirstRun.Output}");
+                Assert(emptyFirstRun.Output.Contains("Tools (x86) & SDK"),
+                    $"Expected REPO_ROOT with (x86) & SDK preserved in ARG[1], got:\n{emptyFirstRun.Output}");
+                Assert(emptyFirstRun.Output.Contains("ARG[2]=") &&
+                       emptyFirstRun.Output.Contains($"ARG[3]={specialLog}") &&
+                       emptyFirstRun.Output.Contains("ARG[4]=-o") &&
+                       emptyFirstRun.Output.Contains($"ARG[5]={specialOut}"),
+                    $"Expected empty ARG[2] and intact trailing arguments after \"\", got:\n{emptyFirstRun.Output}");
+
+                // 2. Real repository launcher with "" followed by clean log and -o output path writes diagnostic report
+                string realRepoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(cmdLauncherPath)!, ".."));
+                Directory.CreateDirectory(Path.GetDirectoryName(specialLog)!);
+                File.WriteAllText(specialLog, "Build succeeded.\n    0 Warning(s)\n    0 Error(s)\n");
+
+                var realRun = RunIsolatedLauncher(realRepoRoot, outsideCwd, null, "", specialLog, "-o", specialOut);
+                Assert(realRun.ExitCode == 0,
+                    $"Expected real launcher with \"\" + clean log to exit 0, got {realRun.ExitCode}:\n{realRun.Output}");
+                Assert(File.Exists(Path.Combine(specialOut, "diagnostic-report.json")),
+                    $"Expected real launcher to process trailing log and -o arguments after \"\", Output:\n{realRun.Output}");
+            });
         }
 
         // 5. PatchApplicator Tests
