@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -43,7 +45,7 @@ namespace CollationModifier.Services
                 catch (Exception ex)
                 {
                     _logFilePath = $"log_{DateTime.Now:yyyyMMdd}.txt";
-                    System.Diagnostics.Debug.WriteLine($"Failed to resolve app log directory: {ex.Message}");
+                    System.Diagnostics.Debug.WriteLine($"Failed to resolve app log directory: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}");
                 }
             }
 
@@ -70,91 +72,76 @@ namespace CollationModifier.Services
 
         public void LogError(string message, Exception? ex = null)
         {
-            Log("ERROR", FormatRedactedErrorLog(message, ex));
-        }
-
-        private static string FormatRedactedErrorLog(string message, Exception? ex)
-        {
-            string safeMessage = GlobalExceptionHandler.SanitizeExceptionMessage(message);
+            var safeMessage = GlobalExceptionHandler.SanitizeExceptionMessage(message);
             if (ex == null)
             {
-                return safeMessage;
+                Log("ERROR", safeMessage);
+                return;
             }
 
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             sb.Append(safeMessage);
             sb.Append(" Exception: ");
             sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message));
             sb.Append("\nStackTrace: ");
             sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(ex.StackTrace));
 
-            AppendInnerExceptionsForLog(sb, ex);
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance) { ex };
+            AppendSanitizedExceptionChain(sb, ex, visited);
 
-            return GlobalExceptionHandler.SanitizeExceptionMessage(sb.ToString());
+            Log("ERROR", sb.ToString());
         }
 
-        private static void AppendInnerExceptionsForLog(System.Text.StringBuilder sb, Exception ex)
+        private static void AppendSanitizedExceptionChain(StringBuilder sb, Exception current, HashSet<Exception> visited)
         {
-            if (ex is AggregateException aggEx)
+            if (current is AggregateException aggEx)
             {
                 var flattened = aggEx.Flatten().InnerExceptions;
                 for (int i = 0; i < flattened.Count; i++)
                 {
                     var inner = flattened[i];
-                    sb.Append($"\nInnerException[{i + 1}] ({inner.GetType().FullName}): ");
-                    sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message));
+                    if (inner == null || !visited.Add(inner))
+                    {
+                        continue;
+                    }
+
+                    sb.Append($"\nInnerException[{i}]: ({inner.GetType().FullName}) {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
                     if (!string.IsNullOrWhiteSpace(inner.StackTrace))
                     {
-                        sb.Append("\nInnerStackTrace: ");
-                        sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace));
+                        sb.Append($"\nInnerStackTrace[{i}]: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
                     }
-                    if (inner.InnerException != null)
-                    {
-                        AppendInnerExceptionsForLog(sb, inner);
-                    }
+
+                    AppendSanitizedExceptionChain(sb, inner, visited);
                 }
             }
-            else if (ex.InnerException != null)
+            else if (current.InnerException != null && visited.Add(current.InnerException))
             {
-                var current = ex.InnerException;
-                int depth = 1;
-                while (current != null && depth <= 10)
+                var inner = current.InnerException;
+                sb.Append($"\nInnerException: ({inner.GetType().FullName}) {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
+                if (!string.IsNullOrWhiteSpace(inner.StackTrace))
                 {
-                    sb.Append($"\nInnerException[{depth}] ({current.GetType().FullName}): ");
-                    sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(current.Message));
-                    if (!string.IsNullOrWhiteSpace(current.StackTrace))
-                    {
-                        sb.Append("\nInnerStackTrace: ");
-                        sb.Append(GlobalExceptionHandler.SanitizeExceptionMessage(current.StackTrace));
-                    }
-
-                    if (current is AggregateException nestedAgg)
-                    {
-                        AppendInnerExceptionsForLog(sb, nestedAgg);
-                        break;
-                    }
-
-                    current = current.InnerException;
-                    depth++;
+                    sb.Append($"\nInnerStackTrace: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
                 }
+
+                AppendSanitizedExceptionChain(sb, inner, visited);
             }
         }
 
         private void Log(string level, string message)
         {
-            string safeMessage = GlobalExceptionHandler.SanitizeExceptionMessage(message);
+            var sanitizedMessage = GlobalExceptionHandler.SanitizeExceptionMessage(message);
             try
             {
-                var logEntry = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {safeMessage}{Environment.NewLine}";
+                var logEntry = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {sanitizedMessage}{Environment.NewLine}";
                 if (!_logChannel.Writer.TryWrite(logEntry))
                 {
-                    System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {safeMessage}");
+                    System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {sanitizedMessage}");
                 }
             }
             catch
             {
                 // Fallback for logger failure (e.g., debug output)
-                System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {safeMessage}");
+                System.Diagnostics.Debug.WriteLine($"Failed to log: {level} - {sanitizedMessage}");
             }
         }
 
@@ -239,7 +226,7 @@ namespace CollationModifier.Services
                     _logFilePath,
                     FileMode.Append,
                     FileAccess.Write,
-                    FileShare.ReadWrite,
+                    FileShare.Read,
                     bufferSize: 4096,
                     useAsync: true);
 

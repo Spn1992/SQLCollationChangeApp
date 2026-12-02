@@ -44,36 +44,45 @@ namespace CollationModifier
                 message = ex.GetType().Name;
             }
 
-            if (ex is AggregateException aggEx)
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance) { ex };
+            AppendSafeInnerMessages(ref message, ex, visited);
+
+            return GlobalExceptionHandler.SanitizeExceptionMessage(message);
+        }
+
+        private static void AppendSafeInnerMessages(ref string message, Exception current, HashSet<Exception> visited)
+        {
+            if (current is AggregateException aggEx)
             {
                 foreach (var inner in aggEx.Flatten().InnerExceptions)
                 {
-                    string innerSafe = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
-                    if (!string.IsNullOrWhiteSpace(innerSafe) &&
-                        message.IndexOf(innerSafe, StringComparison.OrdinalIgnoreCase) < 0)
+                    if (inner == null || !visited.Add(inner))
                     {
-                        message += $" ({innerSafe})";
+                        continue;
                     }
-                }
-            }
-            else if (ex.InnerException != null)
-            {
-                var current = ex.InnerException;
-                int depth = 0;
-                while (current != null && depth < 5)
-                {
-                    string innerSafe = GlobalExceptionHandler.SanitizeExceptionMessage(current.Message);
-                    if (!string.IsNullOrWhiteSpace(innerSafe) &&
-                        message.IndexOf(innerSafe, StringComparison.OrdinalIgnoreCase) < 0)
-                    {
-                        message += $" ({innerSafe})";
-                    }
-                    current = current.InnerException;
-                    depth++;
-                }
-            }
 
-            return GlobalExceptionHandler.SanitizeExceptionMessage(message);
+                    string safeInner = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
+                    if (!string.IsNullOrWhiteSpace(safeInner) &&
+                        !message.Contains(safeInner, StringComparison.Ordinal))
+                    {
+                        message += $" ({safeInner})";
+                    }
+
+                    AppendSafeInnerMessages(ref message, inner, visited);
+                }
+            }
+            else if (current.InnerException != null && visited.Add(current.InnerException))
+            {
+                var inner = current.InnerException;
+                string safeInner = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
+                if (!string.IsNullOrWhiteSpace(safeInner) &&
+                    !message.Contains(safeInner, StringComparison.Ordinal))
+                {
+                    message += $" ({safeInner})";
+                }
+
+                AppendSafeInnerMessages(ref message, inner, visited);
+            }
         }
 
         public static string GetDetailedErrorText(Exception? ex)
@@ -84,18 +93,20 @@ namespace CollationModifier
             {
                 if (preflightEx.Report != null)
                 {
-                    return GlobalExceptionHandler.SanitizeExceptionMessage(preflightEx.Report.GetDiagnosticSummary().TrimEnd());
+                    return GlobalExceptionHandler.SanitizeExceptionMessage(preflightEx.Report.GetDiagnosticSummary()).TrimEnd();
                 }
 
-                string rawPreflightMsg = !string.IsNullOrWhiteSpace(preflightEx.Message)
-                    ? preflightEx.Message.TrimEnd()
+                string safePreflightMessage = GlobalExceptionHandler.SanitizeExceptionMessage(preflightEx.Message);
+                return !string.IsNullOrWhiteSpace(safePreflightMessage)
+                    ? safePreflightMessage.TrimEnd()
                     : "Pre-flight validation failed.";
-                return GlobalExceptionHandler.SanitizeExceptionMessage(rawPreflightMsg);
             }
 
             var sb = new StringBuilder();
             sb.AppendLine($"Error Type: {ex.GetType().FullName}");
             sb.AppendLine($"Message: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}");
+
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance) { ex };
 
             if (ex is AggregateException aggEx)
             {
@@ -107,13 +118,18 @@ namespace CollationModifier
                     int index = 1;
                     foreach (var inner in innerExceptions)
                     {
+                        if (inner == null || !visited.Add(inner))
+                        {
+                            continue;
+                        }
+
                         sb.AppendLine($"  [{index++}] {inner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
                         if (!string.IsNullOrWhiteSpace(inner.StackTrace))
                         {
                             sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
                         }
 
-                        AppendNestedInnerChain(sb, inner.InnerException, "      ");
+                        AppendNestedDetailedInnerExceptions(sb, inner, visited, ref index);
                     }
                 }
             }
@@ -121,7 +137,7 @@ namespace CollationModifier
             {
                 sb.AppendLine();
                 sb.AppendLine("Inner Exception:");
-                AppendNestedInnerChain(sb, ex.InnerException, "  ");
+                AppendChainedDetailedInnerExceptions(sb, ex.InnerException, visited);
             }
 
             if (!string.IsNullOrWhiteSpace(ex.StackTrace))
@@ -134,54 +150,29 @@ namespace CollationModifier
             return GlobalExceptionHandler.SanitizeExceptionMessage(sb.ToString().TrimEnd());
         }
 
-        private static void AppendNestedInnerChain(StringBuilder sb, Exception? inner, string indent)
-        {
-            int depth = 0;
-            var current = inner;
-            while (current != null && depth < 10)
-            {
-                sb.AppendLine($"{indent}{current.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(current.Message)}");
-                if (!string.IsNullOrWhiteSpace(current.StackTrace))
-                {
-                    sb.AppendLine($"{indent}Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(current.StackTrace)}");
-                }
-
-                if (current is AggregateException nestedAgg)
-                {
-                    int idx = 1;
-                    foreach (var aggInner in nestedAgg.Flatten().InnerExceptions)
-                    {
-                        sb.AppendLine($"{indent}  [{idx++}] {aggInner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(aggInner.Message)}");
-                        if (!string.IsNullOrWhiteSpace(aggInner.StackTrace))
-                        {
-                            sb.AppendLine($"{indent}      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(aggInner.StackTrace)}");
-                        }
-                    }
-                    break;
-                }
-
-                current = current.InnerException;
-                depth++;
-            }
-        }
-
         public static SqlException? FindSqlException(Exception? ex)
         {
             if (ex == null) return null;
+            return FindSqlExceptionCore(ex, new HashSet<Exception>(ReferenceEqualityComparer.Instance));
+        }
+
+        private static SqlException? FindSqlExceptionCore(Exception? ex, HashSet<Exception> visited)
+        {
+            if (ex == null || !visited.Add(ex)) return null;
             if (ex is SqlException sqlEx) return sqlEx;
 
             if (ex is AggregateException aggEx)
             {
                 foreach (var inner in aggEx.Flatten().InnerExceptions)
                 {
-                    var found = FindSqlException(inner);
+                    var found = FindSqlExceptionCore(inner, visited);
                     if (found != null) return found;
                 }
             }
 
             if (ex.InnerException != null)
             {
-                return FindSqlException(ex.InnerException);
+                return FindSqlExceptionCore(ex.InnerException, visited);
             }
 
             return null;
@@ -217,6 +208,12 @@ namespace CollationModifier
         private static bool ExceptionChainContainsCredentials(Exception? ex)
         {
             if (ex == null) return false;
+            return ExceptionChainContainsCredentialsCore(ex, new HashSet<Exception>(ReferenceEqualityComparer.Instance));
+        }
+
+        private static bool ExceptionChainContainsCredentialsCore(Exception? ex, HashSet<Exception> visited)
+        {
+            if (ex == null || !visited.Add(ex)) return false;
             if (GlobalExceptionHandler.ContainsCredentialMarkers(ex.Message) ||
                 GlobalExceptionHandler.ContainsCredentialMarkers(ex.StackTrace))
             {
@@ -227,11 +224,11 @@ namespace CollationModifier
             {
                 foreach (var inner in aggEx.Flatten().InnerExceptions)
                 {
-                    if (ExceptionChainContainsCredentials(inner)) return true;
+                    if (ExceptionChainContainsCredentialsCore(inner, visited)) return true;
                 }
             }
 
-            return ExceptionChainContainsCredentials(ex.InnerException);
+            return ExceptionChainContainsCredentialsCore(ex.InnerException, visited);
         }
 
         private static (string ConnectionStatus, string CatalogStatus, string CauseSummary, IReadOnlyList<string> Steps, string SeverityMeta, string StateBadge)? GetMappedSqlRemediation(Exception? ex)
@@ -587,6 +584,84 @@ namespace CollationModifier
             return GlobalExceptionHandler.SanitizeExceptionMessage(sb.ToString().TrimEnd());
         }
 
+        private static void AppendNestedDetailedInnerExceptions(
+            StringBuilder sb,
+            Exception parent,
+            HashSet<Exception> visited,
+            ref int index)
+        {
+            var inner = parent.InnerException;
+            while (inner != null && visited.Add(inner))
+            {
+                if (inner is AggregateException nestedAgg)
+                {
+                    foreach (var flatInner in nestedAgg.Flatten().InnerExceptions)
+                    {
+                        if (flatInner == null || !visited.Add(flatInner))
+                        {
+                            continue;
+                        }
+
+                        sb.AppendLine($"  [{index++}] {flatInner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.Message)}");
+                        if (!string.IsNullOrWhiteSpace(flatInner.StackTrace))
+                        {
+                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.StackTrace)}");
+                        }
+
+                        AppendNestedDetailedInnerExceptions(sb, flatInner, visited, ref index);
+                    }
+                    break;
+                }
+
+                sb.AppendLine($"  [{index++}] {inner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
+                if (!string.IsNullOrWhiteSpace(inner.StackTrace))
+                {
+                    sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
+                }
+
+                inner = inner.InnerException;
+            }
+        }
+
+        private static void AppendChainedDetailedInnerExceptions(
+            StringBuilder sb,
+            Exception? firstInner,
+            HashSet<Exception> visited)
+        {
+            var current = firstInner;
+            while (current != null && visited.Add(current))
+            {
+                sb.AppendLine($"  {current.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(current.Message)}");
+                if (!string.IsNullOrWhiteSpace(current.StackTrace))
+                {
+                    sb.AppendLine($"  Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(current.StackTrace)}");
+                }
+
+                if (current is AggregateException nestedAgg)
+                {
+                    int index = 1;
+                    foreach (var flatInner in nestedAgg.Flatten().InnerExceptions)
+                    {
+                        if (flatInner == null || !visited.Add(flatInner))
+                        {
+                            continue;
+                        }
+
+                        sb.AppendLine($"  [{index++}] {flatInner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.Message)}");
+                        if (!string.IsNullOrWhiteSpace(flatInner.StackTrace))
+                        {
+                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.StackTrace)}");
+                        }
+
+                        AppendNestedDetailedInnerExceptions(sb, flatInner, visited, ref index);
+                    }
+                    break;
+                }
+
+                current = current.InnerException;
+            }
+        }
+
         public static (string StatusText, string ToolTipText, string DetailedError) FormatConnectionError(Exception ex)
         {
             string summary = GetSafeErrorMessage(ex);
@@ -614,7 +689,7 @@ namespace CollationModifier
             var sqlEx = FindSqlException(ex);
             string statusText = sqlEx != null && sqlEx.Number != 0
                 ? $"SQL connection error (Error {sqlEx.Number}). Check server settings and credentials."
-                : "Connection error occurred. Check server address and credentials.";
+                : "Connection error occurred.";
 
             string plainSummary = sqlEx != null && sqlEx.Number != 0
                 ? $"Could not connect to SQL Server (SQL Error {sqlEx.Number}): {summary}"
@@ -787,14 +862,20 @@ namespace CollationModifier
         public static bool IsSingleUserLockState(Exception? ex)
         {
             if (ex == null) return false;
+            return IsSingleUserLockStateCore(ex, new HashSet<Exception>(ReferenceEqualityComparer.Instance));
+        }
+
+        private static bool IsSingleUserLockStateCore(Exception? ex, HashSet<Exception> visited)
+        {
+            if (ex == null || !visited.Add(ex)) return false;
             if (ex is AggregateException aggEx)
             {
                 foreach (var inner in aggEx.Flatten().InnerExceptions)
                 {
-                    if (IsSingleUserLockState(inner)) return true;
+                    if (IsSingleUserLockStateCore(inner, visited)) return true;
                 }
             }
-            if (ex.InnerException != null && IsSingleUserLockState(ex.InnerException))
+            if (ex.InnerException != null && IsSingleUserLockStateCore(ex.InnerException, visited))
             {
                 return true;
             }
@@ -804,7 +885,7 @@ namespace CollationModifier
                    msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null, bool restoreAttempted = false)
+        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null)
         {
             string primarySummary = GetSafeErrorMessage(ex);
             string detailedPrimary = GetDetailedErrorText(ex);
@@ -814,31 +895,52 @@ namespace CollationModifier
 
             if (safeBackupFile != null)
             {
-                if (restoreAttempted)
+                if (restoreEx != null)
                 {
-                    if (restoreEx != null)
+                    string restoreSummary = GetSafeErrorMessage(restoreEx);
+                    string detailedRestore = GetDetailedErrorText(restoreEx);
+                    string lockWarning = isSingleUserLocked ? " WARNING: Database remains locked in SINGLE_USER mode." : "";
+                    string status = $"Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}.{lockWarning}";
+                    string rawTrace = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({safeBackupFile}) ===\n{detailedRestore}\n\n{lockWarning.Trim()}".Trim();
+
+                    var steps = new List<string>();
+                    if (isSingleUserLocked)
                     {
-                        string restoreSummary = GetSafeErrorMessage(restoreEx);
-                        string detailedRestore = GetDetailedErrorText(restoreEx);
-                        string lockWarning = isSingleUserLocked ? " WARNING: Database remains locked in SINGLE_USER mode." : "";
-                        string status = $"Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}.{lockWarning}";
-                        string rawTrace = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({safeBackupFile}) ===\n{detailedRestore}\n\n{lockWarning.Trim()}".Trim();
+                        steps.Add("Connect to master as sysadmin and run ALTER DATABASE [<DatabaseName>] SET MULTI_USER WITH ROLLBACK IMMEDIATE; once safe.");
+                    }
+                    steps.Add($"Manually restore the database from backup file '{safeBackupFile}' using RESTORE DATABASE ... WITH REPLACE.");
+                    steps.Add("Check SQL Server disk space, backup path permissions, and active sessions before retrying.");
 
-                        var steps = new List<string>();
-                        if (isSingleUserLocked)
-                        {
-                            steps.Add("Connect to master as sysadmin and run ALTER DATABASE [<DatabaseName>] SET MULTI_USER WITH ROLLBACK IMMEDIATE; once safe.");
-                        }
-                        steps.Add($"Manually restore the database from backup file '{safeBackupFile}' using RESTORE DATABASE ... WITH REPLACE.");
-                        steps.Add("Check SQL Server disk space, backup path permissions, and active sessions before retrying.");
-
+                    var details = new ErrorRemediationDetails
+                    {
+                        Summary = $"Collation change failed and automatic rollback from '{safeBackupFile}' also failed.{lockWarning}",
+                        MaskingNotice = hasCredentials ? DefaultMaskingNotice : string.Empty,
+                        SeverityAndProvider = "Severity: Critical • Provider: Database Rollback Recovery",
+                        StateBadge = isSingleUserLocked ? "SINGLE_USER LOCK" : "ROLLBACK FAILED",
+                        RemediationSteps = steps,
+                        TechnicalTrace = rawTrace,
+                        CredentialsWereMasked = hasCredentials
+                    };
+                    return (status, status, FormatStructuredDetailedError(details));
+                }
+                else
+                {
+                    if (isSingleUserLocked)
+                    {
+                        string status = $"Process failed: {primarySummary}. WARNING: Database remains locked in SINGLE_USER mode.";
+                        string rawTrace = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nWARNING: Database remains locked in SINGLE_USER mode.";
                         var details = new ErrorRemediationDetails
                         {
-                            Summary = $"Collation change failed and automatic rollback from '{safeBackupFile}' also failed.{lockWarning}",
+                            Summary = $"Collation change failed ({primarySummary}). WARNING: Database remains locked in SINGLE_USER mode.",
                             MaskingNotice = hasCredentials ? DefaultMaskingNotice : string.Empty,
                             SeverityAndProvider = "Severity: Critical • Provider: Database Rollback Recovery",
-                            StateBadge = isSingleUserLocked ? "SINGLE_USER LOCK" : "ROLLBACK FAILED",
-                            RemediationSteps = steps,
+                            StateBadge = "SINGLE_USER LOCK",
+                            RemediationSteps = new[]
+                            {
+                                "Connect to master with a sysadmin account and identify any session holding the single-user lock in sys.dm_exec_sessions.",
+                                "Execute ALTER DATABASE [<DatabaseName>] SET MULTI_USER WITH ROLLBACK IMMEDIATE; to restore multi-user access.",
+                                "Resolve the underlying collation conflict before attempting the change again."
+                            },
                             TechnicalTrace = rawTrace,
                             CredentialsWereMasked = hasCredentials
                         };
@@ -846,68 +948,25 @@ namespace CollationModifier
                     }
                     else
                     {
-                        if (isSingleUserLocked)
+                        string status = $"Process failed: {primarySummary}. Database restored to MULTI_USER mode successfully.";
+                        string rawTrace = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {safeBackupFile}";
+                        var details = new ErrorRemediationDetails
                         {
-                            string status = $"Process failed: {primarySummary}. WARNING: Database remains locked in SINGLE_USER mode.";
-                            string rawTrace = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nWARNING: Database remains locked in SINGLE_USER mode.";
-                            var details = new ErrorRemediationDetails
+                            Summary = $"Collation change could not be completed ({primarySummary}). Your database was automatically restored from backup and returned to MULTI_USER mode.",
+                            MaskingNotice = hasCredentials ? DefaultMaskingNotice : string.Empty,
+                            SeverityAndProvider = "Severity: Error (Rolled Back Safely) • Provider: CollationModifier",
+                            StateBadge = "MULTI_USER RESTORED",
+                            RemediationSteps = new[]
                             {
-                                Summary = $"Collation change failed ({primarySummary}). WARNING: Database remains locked in SINGLE_USER mode.",
-                                MaskingNotice = hasCredentials ? DefaultMaskingNotice : string.Empty,
-                                SeverityAndProvider = "Severity: Critical • Provider: Database Rollback Recovery",
-                                StateBadge = "SINGLE_USER LOCK",
-                                RemediationSteps = new[]
-                                {
-                                    "Connect to master with a sysadmin account and identify any session holding the single-user lock in sys.dm_exec_sessions.",
-                                    "Execute ALTER DATABASE [<DatabaseName>] SET MULTI_USER WITH ROLLBACK IMMEDIATE; to restore multi-user access.",
-                                    "Resolve the underlying collation conflict before attempting the change again."
-                                },
-                                TechnicalTrace = rawTrace,
-                                CredentialsWereMasked = hasCredentials
-                            };
-                            return (status, status, FormatStructuredDetailedError(details));
-                        }
-                        else
-                        {
-                            string status = $"Process failed: {primarySummary}. Database restored to MULTI_USER mode successfully.";
-                            string rawTrace = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {safeBackupFile}";
-                            var details = new ErrorRemediationDetails
-                            {
-                                Summary = $"Collation change could not be completed ({primarySummary}). Your database was automatically restored from backup and returned to MULTI_USER mode.",
-                                MaskingNotice = hasCredentials ? DefaultMaskingNotice : string.Empty,
-                                SeverityAndProvider = "Severity: Error (Rolled Back Safely) • Provider: CollationModifier",
-                                StateBadge = "MULTI_USER RESTORED",
-                                RemediationSteps = new[]
-                                {
-                                    "Confirm client applications can connect normally (multi-user access has been restored).",
-                                    "Inspect any dependent indexes, constraints, or schema-bound objects that blocked the collation change.",
-                                    "Drop or script out blocking objects before running Process Collation Change again."
-                                },
-                                TechnicalTrace = rawTrace,
-                                CredentialsWereMasked = hasCredentials
-                            };
-                            return (status, status, FormatStructuredDetailedError(details));
-                        }
+                                "Confirm client applications can connect normally (multi-user access has been restored).",
+                                "Inspect any dependent indexes, constraints, or schema-bound objects that blocked the collation change.",
+                                "Drop or script out blocking objects before running Process Collation Change again."
+                            },
+                            TechnicalTrace = rawTrace,
+                            CredentialsWereMasked = hasCredentials
+                        };
+                        return (status, status, FormatStructuredDetailedError(details));
                     }
-                }
-                else
-                {
-                    string status = $"Process failed: {primarySummary}. Attempting to restore from backup...";
-                    string rawTrace = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nAttempting to restore from backup: {safeBackupFile}...";
-                    var details = new ErrorRemediationDetails
-                    {
-                        Summary = $"Collation change encountered an error ({primarySummary}). Attempting automatic restore from '{safeBackupFile}'.",
-                        MaskingNotice = hasCredentials ? DefaultMaskingNotice : string.Empty,
-                        SeverityAndProvider = "Severity: Warning • Provider: Database Rollback Recovery",
-                        RemediationSteps = new[]
-                        {
-                            "Wait for the automated backup restore and MULTI_USER recovery step to finish.",
-                            $"Keep backup file '{safeBackupFile}' intact until database state is verified."
-                        },
-                        TechnicalTrace = rawTrace,
-                        CredentialsWereMasked = hasCredentials
-                    };
-                    return (status, status, FormatStructuredDetailedError(details));
                 }
             }
             else

@@ -28,6 +28,7 @@ namespace CollationModifier
 
         private void ApplyErrorDetails(string? errorDetails)
         {
+            string sanitizedInput = GlobalExceptionHandler.SanitizeExceptionMessage(errorDetails);
             _remediationDetails = ErrorFormattingHelper.ParseErrorDetails(errorDetails);
 
             txtErrorSummary.Text = _remediationDetails.Summary;
@@ -64,7 +65,9 @@ namespace CollationModifier
             }
             lstRemediationSteps.ItemsSource = stepItems;
 
-            txtErrorDetails.Text = _remediationDetails.TechnicalTrace;
+            txtErrorDetails.Text = string.IsNullOrWhiteSpace(_remediationDetails.TechnicalTrace)
+                ? sanitizedInput
+                : _remediationDetails.TechnicalTrace;
             expTechnicalTrace.IsExpanded = false;
             UpdateTraceClipboardHint();
         }
@@ -96,15 +99,14 @@ namespace CollationModifier
                     includeTechnicalTrace,
                     txtErrorDetails.Text);
 
-                Clipboard.SetText(clipboardPayload);
+                Clipboard.SetText(GlobalExceptionHandler.SanitizeExceptionMessage(clipboardPayload));
                 lblCopiedStatus.Visibility = Visibility.Visible;
                 var peer = UIElementAutomationPeer.FromElement(lblCopiedStatus) ?? UIElementAutomationPeer.CreatePeerForElement(lblCopiedStatus);
                 peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             }
             catch (Exception ex)
             {
-                string safeMsg = GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message);
-                MessageBox.Show($"Could not copy to clipboard: {safeMsg}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show($"Could not copy to clipboard: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 

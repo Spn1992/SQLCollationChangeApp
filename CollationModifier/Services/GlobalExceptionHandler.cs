@@ -9,33 +9,22 @@ namespace CollationModifier.Services
     {
         private static readonly char[] RedactionTriggerChars = { '=', ':', '\'', '"' };
 
-        private static readonly Regex QuotedEqualsCredentialRegex = new Regex(
-            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*=\s*(?:'(?:''|[^'\r\n])*'|""(?:""""|[^""\r\n])*"")",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        internal static readonly TimeSpan RedactionRegexTimeout = TimeSpan.FromMilliseconds(250);
 
-        private static readonly Regex SemicolonDelimitedCredentialRegex = new Regex(
-            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*=\s*(?!\*{8}\s*;)([^;\r\n'""\)]+?)(?=\s*;)",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-        private static readonly Regex TrailingEqualsCredentialRegex = new Regex(
-            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*=\s*(?!\*{8}(?:[\s.;,!?)\]}\r\n'""]|$))([^\s;,)\]}\r\n'""]+)",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-        private static readonly Regex QuotedColonCredentialRegex = new Regex(
-            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*:\s*(?:'(?:''|[^'\r\n])*'|""(?:""""|[^""\r\n])*"")",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-        private static readonly Regex UnquotedColonCredentialRegex = new Regex(
-            @"(?<![A-Za-z0-9])(password|pwd|user\s*id|uid)\s*:\s*(?!\*{8}(?:[\s.;,!?)\]}\r\n'""]|$))([^,;\r\n'""\)]+)",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        internal static readonly Regex CredentialRedactionRegex = new Regex(
+            @"(?<![A-Za-z0-9])(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?!\*{8}(?:$|[\s,;.:!?\)\]}'""]))(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^;'""\r\n]+|[^;'""\r\n)]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?!\*{8}(?:$|[\s,;.:!?\)\]}'""]))(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^,\r\n)'""]+|[^\s,)\r\n'""]+))",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            RedactionRegexTimeout);
 
         private static readonly Regex SqlLoginFailedUserRegex = new Regex(
             @"(Login\s+failed\s+for\s+user\s+)(?:'(?!\*{8}')[^'\r\n]*'|""(?!\*{8}"")[^""\r\n]*"")",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            RedactionRegexTimeout);
 
         private static readonly Regex MaskedCredentialMarkerRegex = new Regex(
             @"(?:(?<![A-Za-z0-9])(?:password|pwd|user\s*id|uid)\s*[=:]\s*\*{8}|Login\s+failed\s+for\s+user\s+['""]\*{8}['""])",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            RedactionRegexTimeout);
 
         public static string SanitizeExceptionMessage(string? message)
         {
@@ -46,23 +35,20 @@ namespace CollationModifier.Services
                 return message;
             }
 
-            // 1. Mask quoted password/pwd/user id/uid parameters in connection strings
-            var sanitized = QuotedEqualsCredentialRegex.Replace(message, "$1=********");
+            try
+            {
+                string sanitized = CredentialRedactionRegex.Replace(
+                    message,
+                    static match => match.Groups["eqKey"].Success
+                        ? $"{match.Groups["eqKey"].Value}=********"
+                        : $"{match.Groups["colonKey"].Value}: ********");
 
-            // 2. Mask semicolon-delimited unquoted connection string credentials (supports spaces inside values)
-            sanitized = SemicolonDelimitedCredentialRegex.Replace(sanitized, "$1=********");
-
-            // 3. Mask trailing or standalone unquoted key=value credentials in messages and stack traces
-            sanitized = TrailingEqualsCredentialRegex.Replace(sanitized, "$1=********");
-
-            // 4. Mask quoted and unquoted key: value credentials (password, pwd, user id, uid)
-            sanitized = QuotedColonCredentialRegex.Replace(sanitized, "$1: ********");
-            sanitized = UnquotedColonCredentialRegex.Replace(sanitized, "$1: ********");
-
-            // 5. Mask SQL Server login failure usernames (e.g., Login failed for user 'sa'.)
-            sanitized = SqlLoginFailedUserRegex.Replace(sanitized, "${1}'********'");
-
-            return sanitized;
+                return SqlLoginFailedUserRegex.Replace(sanitized, "${1}'********'");
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return "[Redacted error message: credential sanitization timed out]";
+            }
         }
 
         public static bool ContainsSensitiveCredentials(string? message)
@@ -87,7 +73,14 @@ namespace CollationModifier.Services
                 return true;
             }
 
-            return MaskedCredentialMarkerRegex.IsMatch(message);
+            try
+            {
+                return MaskedCredentialMarkerRegex.IsMatch(message);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return true;
+            }
         }
 
         public static bool IsFatalException(Exception? ex)
@@ -134,7 +127,7 @@ namespace CollationModifier.Services
 
             logger.LogError("Unhandled UI thread exception caught by DispatcherUnhandledException pipeline.", ex);
 
-            string safeMessage = SanitizeExceptionMessage(ex.Message);
+            string safeMessage = ErrorFormattingHelper.GetSafeErrorMessage(ex);
             string dialogMessage =
                 $"An unexpected application error occurred:\n\n{safeMessage}\n\n" +
                 "Would you like to attempt to continue working?\n" +
@@ -166,7 +159,8 @@ namespace CollationModifier.Services
             bool isTerminating,
             LoggerService logger)
         {
-            var ex = exceptionObject as Exception ?? new Exception($"Unhandled AppDomain error: {exceptionObject}");
+            var ex = exceptionObject as Exception
+                ?? new Exception($"Unhandled AppDomain error: {SanitizeExceptionMessage(exceptionObject?.ToString())}");
             logger.LogError($"Unhandled AppDomain exception encountered. IsTerminating={isTerminating}", ex);
             FlushLogger(logger, TimeSpan.FromSeconds(5));
         }
@@ -195,7 +189,7 @@ namespace CollationModifier.Services
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Failed to flush logger: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"Failed to flush logger: {SanitizeExceptionMessage(ex.Message)}");
             }
         }
     }
