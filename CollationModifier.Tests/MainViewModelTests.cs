@@ -3939,6 +3939,216 @@ namespace CollationModifier.Tests
                 var cardHeaderSetter = cardHeaderStyle!.Elements().FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.HeadingLevel");
                 Assert(cardHeaderSetter != null, "CardHeader style must assign AutomationProperties.HeadingLevel");
                 Assert(cardHeaderSetter!.Attribute("Value")?.Value == "Level2", "CardHeader style must assign AutomationProperties.HeadingLevel with value Level2");
+
+                // 4. HeadingLevel3 and CardSubheader styles
+                var heading3Style = styles.FirstOrDefault(s => s.Attribute(System.Xml.Linq.XName.Get("Key", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == "HeadingLevel3");
+                Assert(heading3Style != null, "App.xaml should declare reusable HeadingLevel3 style");
+                var heading3Setter = heading3Style!.Elements().FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.HeadingLevel");
+                Assert(heading3Setter != null && heading3Setter.Attribute("Value")?.Value == "Level3",
+                    "HeadingLevel3 style should set AutomationProperties.HeadingLevel to Level3");
+
+                var cardSubheaderStyle = styles.FirstOrDefault(s => s.Attribute(System.Xml.Linq.XName.Get("Key", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == "CardSubheader");
+                Assert(cardSubheaderStyle != null, "App.xaml should define CardSubheader style");
+                Assert(cardSubheaderStyle!.Attribute("TargetType")?.Value == "TextBlock", "CardSubheader style should target TextBlock");
+                Assert(cardSubheaderStyle.Attribute("BasedOn")?.Value == "{StaticResource HeadingLevel3}", "CardSubheader style should inherit from HeadingLevel3");
+                var cardSubheaderHeadingSetter = cardSubheaderStyle.Elements().FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.HeadingLevel");
+                Assert(cardSubheaderHeadingSetter != null && cardSubheaderHeadingSetter.Attribute("Value")?.Value == "Level3",
+                    "CardSubheader style must set AutomationProperties.HeadingLevel to Level3");
+            });
+
+            RunSyncTest("AppXaml_CardContainerGroupBoxAndReadOnlyChecklistListBox_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string content = System.IO.File.ReadAllText(appXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var styles = doc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
+
+                var groupBoxStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "CardContainerGroupBox");
+                Assert(groupBoxStyle != null, "App.xaml must declare CardContainerGroupBox style.");
+                Assert(groupBoxStyle!.Attribute("TargetType")?.Value == "GroupBox",
+                    "CardContainerGroupBox must target GroupBox so WPF exposes GroupBoxAutomationPeer.");
+                Assert(groupBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Focusable" && e.Attribute("Value")?.Value == "False"),
+                    "CardContainerGroupBox must set Focusable='False'.");
+                Assert(groupBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "IsTabStop" && e.Attribute("Value")?.Value == "False"),
+                    "CardContainerGroupBox must set IsTabStop='False'.");
+                var groupBoxTemplate = groupBoxStyle.Descendants().FirstOrDefault(e => e.Name.LocalName == "ControlTemplate" && e.Attribute("TargetType")?.Value == "GroupBox");
+                Assert(groupBoxTemplate != null, "CardContainerGroupBox must define a flat ControlTemplate for GroupBox.");
+                Assert(groupBoxTemplate!.Descendants().Any(e => e.Name.LocalName == "Border" && e.Attribute("CornerRadius")?.Value == "8"),
+                    "CardContainerGroupBox template must preserve flat rounded card Border with CornerRadius='8'.");
+                Assert(groupBoxTemplate.Descendants().Any(e => e.Name.LocalName == "ContentPresenter"),
+                    "CardContainerGroupBox template must include ContentPresenter.");
+
+                var listBoxStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "ReadOnlyChecklistListBox");
+                Assert(listBoxStyle != null, "App.xaml must declare ReadOnlyChecklistListBox style.");
+                Assert(listBoxStyle!.Attribute("TargetType")?.Value == "ListBox",
+                    "ReadOnlyChecklistListBox must target ListBox so WPF exposes ListBoxAutomationPeer.");
+                Assert(listBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Focusable" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox must set Focusable='False'.");
+                Assert(listBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "IsTabStop" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox must set IsTabStop='False'.");
+                Assert(listBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "KeyboardNavigation.TabNavigation" && e.Attribute("Value")?.Value == "None"),
+                    "ReadOnlyChecklistListBox must set KeyboardNavigation.TabNavigation='None'.");
+                var listBoxTemplate = listBoxStyle.Descendants().FirstOrDefault(e => e.Name.LocalName == "ControlTemplate" && e.Attribute("TargetType")?.Value == "ListBox");
+                Assert(listBoxTemplate != null && listBoxTemplate.Descendants().Any(e => e.Name.LocalName == "ItemsPresenter") &&
+                       !listBoxTemplate.Descendants().Any(e => e.Name.LocalName == "ScrollViewer"),
+                    "ReadOnlyChecklistListBox template must use a flat ItemsPresenter without nested ScrollViewer.");
+
+                var itemStyle = listBoxStyle.Descendants().FirstOrDefault(e => e.Name.LocalName == "Style" && e.Attribute("TargetType")?.Value == "ListBoxItem");
+                Assert(itemStyle != null, "ReadOnlyChecklistListBox must configure ListBoxItem ItemContainerStyle.");
+                Assert(itemStyle!.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Focusable" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox item container style must set Focusable='False'.");
+                Assert(itemStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "IsTabStop" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox item container style must set IsTabStop='False'.");
+                Assert(itemStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.Name"),
+                    "ReadOnlyChecklistListBox item container style must bind clean AutomationProperties.Name.");
+            });
+
+            RunSyncTest("MainWindowXaml_PreflightReadinessCard_GroupBoxGridSequenceSubheadersAndLists_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var card = doc.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
+                Assert(card != null && card.Name.LocalName == "GroupBox",
+                    "PreflightReadinessCard must be a GroupBox exposing GroupBoxAutomationPeer rather than a peerless Border.");
+                Assert(card!.Attribute("Style")?.Value == "{StaticResource CardContainerGroupBox}",
+                    "PreflightReadinessCard must apply CardContainerGroupBox style.");
+                Assert(card.Attribute("AutomationProperties.LabeledBy")?.Value == "{Binding ElementName=PreflightCardTitle}",
+                    "PreflightReadinessCard must set AutomationProperties.LabeledBy to PreflightCardTitle per ARIA13.");
+                Assert(card.Attribute("AutomationProperties.HeadingLevel") == null,
+                    "PreflightReadinessCard GroupBox container must not duplicate HeadingLevel on the group wrapper.");
+
+                var cardStack = card.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
+                Assert(cardStack != null, "PreflightReadinessCard must contain a StackPanel layout root.");
+                Assert(!cardStack!.Elements().Any(e => e.Name.LocalName == "DockPanel"),
+                    "PreflightReadinessCard header must not use a right-docked DockPanel.");
+
+                var headerGrid = cardStack.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(headerGrid != null, "PreflightReadinessCard header must use a two-column Grid.");
+                var colDefs = headerGrid!.Descendants().Where(e => e.Name.LocalName == "ColumnDefinition").ToList();
+                Assert(colDefs.Count == 2 && colDefs[0].Attribute("Width")?.Value == "*" && colDefs[1].Attribute("Width")?.Value == "Auto",
+                    "PreflightReadinessCard header Grid must define '*' and 'Auto' columns.");
+
+                var headerElements = headerGrid.Elements().Where(e => e.Name.LocalName != "Grid.ColumnDefinitions").ToList();
+                Assert(headerElements.Count == 2, $"Expected 2 header child elements in Grid, found {headerElements.Count}.");
+                Assert(headerElements[0].Attribute(xNs + "Name")?.Value == "PreflightCardTitle" &&
+                       headerElements[0].Attribute("Grid.Column")?.Value == "0" &&
+                       headerElements[0].Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
+                    "PreflightCardTitle must precede PreflightStatusPill in Grid.Column='0' with HeadingLevel='Level2' per WCAG 1.3.2 / G57.");
+                Assert(headerElements[1].Attribute(xNs + "Name")?.Value == "PreflightStatusPill" &&
+                       headerElements[1].Attribute("Grid.Column")?.Value == "1",
+                    "PreflightStatusPill must follow PreflightCardTitle in Grid.Column='1'.");
+
+                var blockerHeaderNames = new[]
+                {
+                    "ActiveSessionsHeader",
+                    "SchemaDependenciesHeader",
+                    "MissingPermissionsHeader",
+                    "ValidationErrorsHeader"
+                };
+                foreach (var headerName in blockerHeaderNames)
+                {
+                    var headerTb = card.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == headerName);
+                    Assert(headerTb != null, $"PreflightReadinessCard must declare TextBlock '{headerName}'.");
+                    Assert(headerTb!.Attribute("Style")?.Value == "{StaticResource CardSubheader}",
+                        $"Blocker header '{headerName}' must apply CardSubheader style.");
+                    Assert(headerTb.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level3",
+                        $"Blocker header '{headerName}' must expose AutomationProperties.HeadingLevel='Level3'.");
+                }
+
+                Assert(!card.Descendants().Any(e => e.Name.LocalName == "ItemsControl"),
+                    "PreflightReadinessCard must convert all ItemsControl lists to ReadOnlyChecklistListBox ListBox controls.");
+
+                var expectedLists = new (string ListName, string ExpectedItemAutoName)[]
+                {
+                    ("PassedChecksList", "{Binding Path=.}"),
+                    ("ActiveSessionsList", "{Binding DisplaySummary}"),
+                    ("SchemaDependenciesList", "{Binding DisplaySummary}"),
+                    ("MissingPermissionsList", "{Binding Path=.}"),
+                    ("ValidationErrorsList", "{Binding Path=.}")
+                };
+                foreach (var (listName, expectedItemAutoName) in expectedLists)
+                {
+                    var listBox = card.Descendants().FirstOrDefault(e => e.Name.LocalName == "ListBox" && e.Attribute(xNs + "Name")?.Value == listName);
+                    Assert(listBox != null, $"PreflightReadinessCard must declare ListBox '{listName}'.");
+                    Assert(listBox!.Attribute("Style")?.Value == "{StaticResource ReadOnlyChecklistListBox}",
+                        $"ListBox '{listName}' must use ReadOnlyChecklistListBox style.");
+                    Assert(listBox.Attribute("Focusable")?.Value == "False" && listBox.Attribute("IsTabStop")?.Value == "False",
+                        $"ListBox '{listName}' must set Focusable='False' and IsTabStop='False'.");
+
+                    var itemTb = listBox.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock");
+                    Assert(itemTb != null, $"ListBox '{listName}' DataTemplate must contain a TextBlock.");
+                    string? itemAutoName = itemTb!.Attribute("AutomationProperties.Name")?.Value;
+                    Assert(itemAutoName == expectedItemAutoName && itemAutoName?.Contains("•") == false,
+                        $"ListBox '{listName}' item TextBlock must bind clean bullet-free AutomationProperties.Name='{expectedItemAutoName}', got '{itemAutoName}'.");
+                }
+            });
+
+            await RunAsyncTest("MainWindowCodeBehind_CurrentPreflightReport_DispatchesPoliteLiveRegionChangedWithGuards", async () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csCode = System.IO.File.ReadAllText(mainWindowCsPath);
+
+                Assert(csCode.Contains("using System.Windows.Automation.Peers;", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must import System.Windows.Automation.Peers.");
+                Assert(csCode.Contains("using System.Windows.Threading;", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must import System.Windows.Threading.");
+                Assert(csCode.Contains("nameof(MainViewModel.CurrentPreflightReport)", StringComparison.Ordinal),
+                    "ViewModel_PropertyChanged must observe nameof(MainViewModel.CurrentPreflightReport).");
+                Assert(csCode.Contains("viewModel.CurrentPreflightReport != null", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must skip LiveRegionChanged when CurrentPreflightReport is reset to null and guard inside Dispatcher callback.");
+                Assert(csCode.Contains("Dispatcher.BeginInvoke(DispatcherPriority.Background", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must queue LiveRegionChanged announcements at DispatcherPriority.Background.");
+                Assert(csCode.Contains(".IsVisible", StringComparison.Ordinal),
+                    "Dispatcher callback must verify IsVisible before raising LiveRegionChanged.");
+                Assert(csCode.Contains("UIElementAutomationPeer.FromElement", StringComparison.Ordinal) &&
+                       csCode.Contains("UIElementAutomationPeer.CreatePeerForElement", StringComparison.Ordinal) &&
+                       csCode.Contains("RaiseAutomationEvent(AutomationEvents.LiveRegionChanged)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must resolve or create UIElementAutomationPeer and raise AutomationEvents.LiveRegionChanged.");
+
+                int badgeRaiseIdx = csCode.IndexOf("RaiseLiveRegionChanged(PreflightStatusBadge);", StringComparison.Ordinal);
+                int summaryRaiseIdx = csCode.IndexOf("RaiseLiveRegionChanged(PreflightSummaryText);", StringComparison.Ordinal);
+                Assert(badgeRaiseIdx >= 0 && summaryRaiseIdx > badgeRaiseIdx,
+                    "MainWindow.xaml.cs must announce PreflightStatusBadge before PreflightSummaryText.");
+
+                // Verify MainViewModel PropertyChanged notifications distinguish non-null report arrival vs null reset
+                var db = new DatabaseInfo { Name = "LiveAnnounceDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "LiveAnnounceDB",
+                        MissingPermissions = new List<string> { "ALTER permission missing." }
+                    }
+                };
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                var observedReportTransitions = new List<bool>();
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+                    {
+                        observedReportTransitions.Add(vm.CurrentPreflightReport != null);
+                    }
+                };
+
+                await vm.RunPreflightCheckAsync();
+                Assert(observedReportTransitions.Count == 1 && observedReportTransitions[0],
+                    "RunPreflightCheckAsync from clean state must notify CurrentPreflightReport once with non-null report.");
+                Assert(vm.CurrentPreflightReport!.StatusBadgeText == "BLOCKED" &&
+                       vm.CurrentPreflightReport.SummaryMessage.Contains("LiveAnnounceDB", StringComparison.Ordinal),
+                    "Arriving CurrentPreflightReport must expose StatusBadgeText and SummaryMessage for live announcements.");
+
+                vm.TargetCollation = "Latin1_General_100_BIN2";
+                Assert(observedReportTransitions.Count == 2 && !observedReportTransitions[1] && vm.CurrentPreflightReport == null,
+                    "Changing TargetCollation must reset CurrentPreflightReport to null (which MainWindow.xaml.cs skips announcing).");
             });
 
             RunSyncTest("MainWindowXaml_HeadingLevels_ConfiguredCorrectly", () =>
@@ -5352,8 +5562,8 @@ namespace CollationModifier.Tests
                     $"Action row button order must be [btnRunPreflightCheck, btnProcessCollationChange, btnCancel], got [{string.Join(", ", actionRowButtonNames)}]");
 
                 var preflightCard = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
-                Assert(preflightCard != null, "MainWindow.xaml must include PreflightReadinessCard.");
+                    .FirstOrDefault(e => e.Name.LocalName == "GroupBox" && e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
+                Assert(preflightCard != null, "MainWindow.xaml must include PreflightReadinessCard GroupBox.");
                 Assert(preflightCard!.Attribute("Visibility")?.Value == "{Binding HasPreflightReport, Converter={StaticResource BooleanToVisibilityConverter}}",
                     "PreflightReadinessCard Visibility must bind to HasPreflightReport.");
                 Assert(preflightCard.Attribute("Background")?.Value == "{StaticResource CardBackgroundBrush}",
@@ -6247,10 +6457,16 @@ namespace CollationModifier.Tests
 
                 // 3. Verify Inline Pre-flight Readiness Card and WCAG 2.2 attributes
                 var card = scrollViewer.Descendants().FirstOrDefault(e =>
-                    e.Name.LocalName == "Border" && e.Attribute(xName)?.Value == "PreflightReadinessCard");
-                Assert(card != null, "OperationsScrollViewer must contain PreflightReadinessCard Border.");
-                Assert(card!.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
-                    "PreflightReadinessCard must set AutomationProperties.HeadingLevel='Level2'.");
+                    e.Name.LocalName == "GroupBox" && e.Attribute(xName)?.Value == "PreflightReadinessCard");
+                Assert(card != null, "OperationsScrollViewer must contain PreflightReadinessCard GroupBox.");
+                Assert(card!.Attribute("Style")?.Value == "{StaticResource CardContainerGroupBox}",
+                    "PreflightReadinessCard must use CardContainerGroupBox style.");
+                Assert(card.Attribute("AutomationProperties.LabeledBy")?.Value == "{Binding ElementName=PreflightCardTitle}",
+                    "PreflightReadinessCard must set AutomationProperties.LabeledBy to PreflightCardTitle.");
+                var cardTitle = card.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Label" && e.Attribute(xName)?.Value == "PreflightCardTitle");
+                Assert(cardTitle != null && cardTitle.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
+                    "PreflightCardTitle inside PreflightReadinessCard must set AutomationProperties.HeadingLevel='Level2'.");
                 Assert(card.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
                     "PreflightReadinessCard must set AutomationProperties.LiveSetting='Polite'.");
                 Assert(card.Attribute("BorderBrush")?.Value == "{StaticResource InputRestingBorderBrush}",
