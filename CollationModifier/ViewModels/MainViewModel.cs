@@ -405,7 +405,7 @@ namespace CollationModifier.ViewModels
         }
 
         private bool _hasCustomBackupDirectory;
-        private string _backupDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "SQLBackups");
+        private string _backupDirectory = string.Empty;
         public string BackupDirectory
         {
             get => _backupDirectory;
@@ -415,6 +415,7 @@ namespace CollationModifier.ViewModels
                 {
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
+                    InvalidateRequerySuggested();
                 }
                 _hasCustomBackupDirectory = !string.IsNullOrWhiteSpace(value);
             }
@@ -653,18 +654,19 @@ namespace CollationModifier.ViewModels
                 }
                 else if (!string.IsNullOrWhiteSpace(initData.DefaultBackupDirectory))
                 {
-                    SetProperty(ref _backupDirectory, initData.DefaultBackupDirectory, nameof(BackupDirectory));
+                    if (SetProperty(ref _backupDirectory, initData.DefaultBackupDirectory, nameof(BackupDirectory)))
+                    {
+                        InvalidateRequerySuggested();
+                    }
                     _logger.LogInfo($"Auto-populated backup directory from target SQL Server instance: {initData.DefaultBackupDirectory}");
-                }
-                else if (string.IsNullOrWhiteSpace(BackupDirectory))
-                {
-                    string defaultLocalBackupDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "SQLBackups");
-                    SetProperty(ref _backupDirectory, defaultLocalBackupDirectory, nameof(BackupDirectory));
-                    _logger.LogWarning($"Could not retrieve default backup path from server. Restored default backup directory: {defaultLocalBackupDirectory}");
                 }
                 else
                 {
-                    _logger.LogWarning("Could not retrieve default backup path from server. Preserving current backup directory entry.");
+                    if (SetProperty(ref _backupDirectory, string.Empty, nameof(BackupDirectory)))
+                    {
+                        InvalidateRequerySuggested();
+                    }
+                    _logger.LogWarning("Could not retrieve default backup path from server. Leaving backup directory blank for explicit server path entry.");
                 }
 
                 Databases.ReplaceRange(initData.Databases);
@@ -950,7 +952,9 @@ namespace CollationModifier.ViewModels
 
         private bool CanProcessCollationChange()
         {
-            if (!IsConnected || IsBusy || SelectedDatabase == null || string.IsNullOrWhiteSpace(TargetCollation))
+            if (!IsConnected || IsBusy || SelectedDatabase == null ||
+                string.IsNullOrWhiteSpace(TargetCollation) ||
+                string.IsNullOrWhiteSpace(BackupDirectory))
             {
                 return false;
             }

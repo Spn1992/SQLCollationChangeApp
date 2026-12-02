@@ -38,18 +38,16 @@ namespace CollationModifier.Models
 
     public class PreflightReport
     {
-        private static readonly IReadOnlyList<string> DefaultPassedChecks = new[]
-        {
-            "Required database permissions verified (ALTER, BACKUP DATABASE).",
-            "No active user sessions blocking SINGLE_USER mode.",
-            "No blocking schema dependencies detected.",
-            "Backup path and collation configuration validated."
-        };
-
         public string DatabaseName { get; set; } = string.Empty;
         public string TargetCollation { get; set; } = string.Empty;
+        public string BackupDirectory { get; set; } = string.Empty;
         public int UserCharacterColumnCount { get; set; }
         public int RetainedColumnCount { get; set; }
+        public bool PermissionsVerified { get; set; }
+        public bool ActiveSessionsVerified { get; set; }
+        public bool SchemaDependenciesVerified { get; set; }
+        public bool CollationVerified { get; set; }
+        public bool BackupDirectoryVerified { get; set; }
         public List<ActiveSessionInfo> ActiveSessions { get; set; } = new();
         public List<SchemaDependencyInfo> SchemaDependencies { get; set; } = new();
         public List<string> MissingPermissions { get; set; } = new();
@@ -69,7 +67,40 @@ namespace CollationModifier.Models
             ? $"All pre-flight readiness checks passed for database '{DatabaseName}'."
             : $"Blocking conditions detected for database '{DatabaseName}'. Resolve the items below before changing collation.";
 
-        public IReadOnlyList<string> PassedChecks => IsValid ? DefaultPassedChecks : System.Array.Empty<string>();
+        public IReadOnlyList<string> PassedChecks
+        {
+            get
+            {
+                if (!IsValid)
+                {
+                    return System.Array.Empty<string>();
+                }
+
+                var checks = new List<string>(5);
+                if (PermissionsVerified && !HasMissingPermissions)
+                {
+                    checks.Add("Required database permissions verified (ALTER, BACKUP DATABASE).");
+                }
+                if (ActiveSessionsVerified && !HasActiveSessions)
+                {
+                    checks.Add("No active user sessions blocking SINGLE_USER mode.");
+                }
+                if (SchemaDependenciesVerified && !HasSchemaDependencies)
+                {
+                    checks.Add("No blocking schema dependencies detected.");
+                }
+                if (CollationVerified && !string.IsNullOrWhiteSpace(TargetCollation))
+                {
+                    checks.Add($"Target collation '{TargetCollation.Trim()}' verified on SQL Server.");
+                }
+                if (BackupDirectoryVerified && !string.IsNullOrWhiteSpace(BackupDirectory))
+                {
+                    checks.Add($"Backup directory '{BackupDirectory.Trim()}' verified on SQL Server host.");
+                }
+
+                return checks;
+            }
+        }
 
         public string GetDiagnosticSummary()
         {
@@ -84,6 +115,16 @@ namespace CollationModifier.Models
             sb.AppendLine($"  - User Table Character Columns: {UserCharacterColumnCount}");
             sb.AppendLine($"  - User Columns Retaining Prior Collations{targetCollationDetail}: {RetainedColumnCount}");
             sb.AppendLine("  - Scope Note: ALTER DATABASE COLLATE changes only the database default collation and leaves existing user columns unchanged.");
+
+            var passedChecks = PassedChecks;
+            if (IsValid && passedChecks.Count > 0)
+            {
+                sb.AppendLine($"\n[Passed Checks ({passedChecks.Count})]");
+                foreach (var check in passedChecks)
+                {
+                    sb.AppendLine($"  - {check}");
+                }
+            }
 
             if (HasActiveSessions)
             {
