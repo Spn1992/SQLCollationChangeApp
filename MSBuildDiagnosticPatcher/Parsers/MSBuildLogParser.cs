@@ -61,7 +61,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return null;
             }
 
-            // Clean ANSI escape sequences
             string cleanLine = AnsiCleaner.Clean(rawLine);
             return ParseCleanedLine(rawLine, cleanLine);
         }

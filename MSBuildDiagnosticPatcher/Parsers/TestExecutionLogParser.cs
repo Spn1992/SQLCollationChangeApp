@@ -379,6 +379,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
                 return IsStackFrameOrBoundaryLine(peek) || IsInnerExceptionHeader(peek);
             }
+
             return false;
         }
 
