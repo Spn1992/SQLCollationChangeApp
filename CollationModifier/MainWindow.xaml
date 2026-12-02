@@ -3,7 +3,6 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        xmlns:viewmodels="clr-namespace:CollationModifier.ViewModels"
         mc:Ignorable="d"
         xml:lang="en"
         Language="en-US"
@@ -14,13 +13,24 @@
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
     </Window.Resources>
 
-    <Window.DataContext>
-        <viewmodels:MainViewModel />
-    </Window.DataContext>
-
     <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Window Header -->
+        <Border Grid.Row="0" Background="{StaticResource CardBackgroundBrush}" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="24,12">
+            <Label x:Name="WindowHeaderLabel"
+                   Content="Collation Modifier Utility"
+                   Style="{StaticResource CardHeaderLevel1}"
+                   AutomationProperties.HeadingLevel="Level1"
+                   Margin="0"
+                   Padding="0" />
+        </Border>
+
         <!-- Main Content Area -->
-        <Grid Margin="0,0,0,30">
+        <Grid Grid.Row="1" Margin="0,0,0,30">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="350" />
                 <ColumnDefinition Width="*" />
@@ -104,12 +114,15 @@
                     </Border>
 
                     <ScrollViewer x:Name="OperationsScrollViewer"
+                                  Focusable="False"
+                                  IsEnabled="{Binding IsConnected}"
+                                  Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
                         <StackPanel IsEnabled="{Binding IsConnected}"
                                     Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                     AutomationProperties.Name="Database Operations">
-                            <Label Content="Database Operations" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level1" FontSize="20" Margin="0,0,0,24" />
+                            <Label Content="Database Operations" Style="{StaticResource CardHeaderLevel1}" AutomationProperties.HeadingLevel="Level1" FontSize="20" Margin="0,0,0,24" />
 
                             <!-- Database Selector -->
                             <Label x:Name="SelectDatabaseLabel" Content="Select _Database" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=SelectDatabaseInput}" Margin="0,0,0,8" FontWeight="SemiBold" />
@@ -214,9 +227,8 @@
                                 </Grid>
                             </Border>
 
-                            <!-- Action Area -->
+                            <!-- Target Configuration -->
                             <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
-
                             <StackPanel Margin="0,0,0,24">
                                 <StackPanel Margin="0,0,0,16">
                                     <Label x:Name="TargetCollationLabel" Content="_New Collation Name" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=TargetCollationInput}" Margin="0,0,0,4" />
@@ -253,7 +265,21 @@
                             </StackPanel>
 
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
-                                <Button Content="_Process Collation Change" Command="{Binding ProcessCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,12,0"
+                                <Button x:Name="btnRunPreflightCheck"
+                                        Content="Run Pre-flight Check"
+                                        Command="{Binding RunPreflightCheckCommand}"
+                                        Style="{StaticResource SecondaryButton}"
+                                        MinHeight="36"
+                                        Margin="0,0,12,0"
+                                        AutomationProperties.Name="Run Pre-flight Check"
+                                        AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
+                                        ToolTip="Run read-only pre-flight checks without modifying the database" />
+                                <Button x:Name="btnProcessCollationChange"
+                                        Content="_Process Collation Change"
+                                        Command="{Binding ProcessCommand}"
+                                        Style="{StaticResource PrimaryButton}"
+                                        MinHeight="36"
+                                        Margin="0,0,12,0"
                                         AutomationProperties.Name="Process Collation Change"
                                         AutomationProperties.HelpText="{Binding ElementName=lblWarning, Path=Text, FallbackValue='Warning: Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections.'}" />
                                 <Button x:Name="btnCancel" Content="Cance_l" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}"
@@ -267,7 +293,173 @@
                                        AutomationProperties.Name="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
                                        AutomationProperties.HelpText="Database default collation scope and single user mode warning message."
                                        AutomationProperties.LiveSetting="Assertive"
-                                       Foreground="#B91C1C" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
+                                       Foreground="{StaticResource StatusErrorBrush}" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
+
+                            <!-- Inline Pre-flight Readiness Card -->
+                            <Border x:Name="PreflightReadinessCard"
+                                    Background="{StaticResource CardBackgroundBrush}"
+                                    BorderBrush="{StaticResource InputRestingBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="20"
+                                    Margin="0,16,0,0"
+                                    Visibility="{Binding HasPreflightReport, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                    AutomationProperties.Name="Pre-flight Readiness"
+                                    AutomationProperties.HeadingLevel="Level2"
+                                    AutomationProperties.LiveSetting="Polite">
+                                <StackPanel>
+                                    <DockPanel LastChildFill="True">
+                                        <Border x:Name="PreflightStatusPill"
+                                                DockPanel.Dock="Right"
+                                                CornerRadius="4"
+                                                Padding="10,4"
+                                                VerticalAlignment="Center">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource StatusSuccessBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding CurrentPreflightReport.HasBlockingConditions}" Value="True">
+                                                            <Setter Property="Background" Value="{StaticResource StatusErrorBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <TextBlock x:Name="PreflightStatusBadge"
+                                                       Text="{Binding CurrentPreflightReport.StatusBadgeText, FallbackValue='PASSED'}"
+                                                       Foreground="#FFFFFF"
+                                                       FontWeight="Bold"
+                                                       FontSize="12"
+                                                       AutomationProperties.LiveSetting="Polite">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="AutomationProperties.Name" Value="Pre-flight status: PASSED" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding CurrentPreflightReport.IsValid}" Value="True">
+                                                                <Setter Property="AutomationProperties.Name" Value="Pre-flight status: PASSED" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding CurrentPreflightReport.HasBlockingConditions}" Value="True">
+                                                                <Setter Property="AutomationProperties.Name" Value="Pre-flight status: BLOCKED" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Border>
+
+                                        <Label x:Name="PreflightCardTitle"
+                                               Content="Pre-flight Readiness"
+                                               Style="{StaticResource CardHeader}"
+                                               AutomationProperties.HeadingLevel="Level2"
+                                               Foreground="{StaticResource CardPrimaryTextBrush}"
+                                               Margin="0"
+                                               Padding="0"
+                                               VerticalAlignment="Center" />
+                                    </DockPanel>
+
+                                    <TextBlock x:Name="PreflightSummaryText"
+                                               Text="{Binding CurrentPreflightReport.SummaryMessage}"
+                                               Foreground="{StaticResource CardSecondaryTextBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,8,0,0"
+                                               AutomationProperties.LiveSetting="Polite" />
+
+                                    <!-- Passed Checks List -->
+                                    <StackPanel x:Name="PreflightPassedSection"
+                                                Margin="0,12,0,0"
+                                                Visibility="{Binding CurrentPreflightReport.IsValid, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <ItemsControl x:Name="PassedChecksList" ItemsSource="{Binding CurrentPreflightReport.PassedChecks}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <TextBlock Text="{Binding Path=., StringFormat='• {0}'}"
+                                                               Foreground="{StaticResource StatusSuccessBrush}"
+                                                               TextWrapping="Wrap"
+                                                               Margin="4,2,0,2" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+
+                                    <!-- Categorized Blockers -->
+                                    <StackPanel x:Name="PreflightBlockersSection"
+                                                Margin="0,12,0,0"
+                                                Visibility="{Binding CurrentPreflightReport.HasBlockingConditions, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <StackPanel x:Name="ActiveSessionsGroup"
+                                                    Margin="0,0,0,12"
+                                                    Visibility="{Binding CurrentPreflightReport.HasActiveSessions, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                            <TextBlock Text="{Binding CurrentPreflightReport.ActiveSessions.Count, StringFormat='Active User Sessions ({0})'}"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource StatusErrorBrush}"
+                                                       Margin="0,0,0,4" />
+                                            <ItemsControl x:Name="ActiveSessionsList" ItemsSource="{Binding CurrentPreflightReport.ActiveSessions}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding DisplaySummary, StringFormat='• {0}'}"
+                                                                   Foreground="{StaticResource CardSecondaryTextBrush}"
+                                                                   TextWrapping="Wrap"
+                                                                   Margin="8,2,0,2" />
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+
+                                        <StackPanel x:Name="SchemaDependenciesGroup"
+                                                    Margin="0,0,0,12"
+                                                    Visibility="{Binding CurrentPreflightReport.HasSchemaDependencies, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                            <TextBlock Text="{Binding CurrentPreflightReport.SchemaDependencies.Count, StringFormat='Schema Dependencies ({0})'}"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource StatusErrorBrush}"
+                                                       Margin="0,0,0,4" />
+                                            <ItemsControl x:Name="SchemaDependenciesList" ItemsSource="{Binding CurrentPreflightReport.SchemaDependencies}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding DisplaySummary, StringFormat='• {0}'}"
+                                                                   Foreground="{StaticResource CardSecondaryTextBrush}"
+                                                                   TextWrapping="Wrap"
+                                                                   Margin="8,2,0,2" />
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+
+                                        <StackPanel x:Name="MissingPermissionsGroup"
+                                                    Margin="0,0,0,12"
+                                                    Visibility="{Binding CurrentPreflightReport.HasMissingPermissions, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                            <TextBlock Text="{Binding CurrentPreflightReport.MissingPermissions.Count, StringFormat='Missing Permissions ({0})'}"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource StatusErrorBrush}"
+                                                       Margin="0,0,0,4" />
+                                            <ItemsControl x:Name="MissingPermissionsList" ItemsSource="{Binding CurrentPreflightReport.MissingPermissions}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding Path=., StringFormat='• {0}'}"
+                                                                   Foreground="{StaticResource CardSecondaryTextBrush}"
+                                                                   TextWrapping="Wrap"
+                                                                   Margin="8,2,0,2" />
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+
+                                        <StackPanel x:Name="ValidationErrorsGroup"
+                                                    Visibility="{Binding CurrentPreflightReport.HasValidationErrors, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                            <TextBlock Text="{Binding CurrentPreflightReport.ValidationErrors.Count, StringFormat='Validation Errors ({0})'}"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource StatusErrorBrush}"
+                                                       Margin="0,0,0,4" />
+                                            <ItemsControl x:Name="ValidationErrorsList" ItemsSource="{Binding CurrentPreflightReport.ValidationErrors}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding Path=., StringFormat='• {0}'}"
+                                                                   Foreground="{StaticResource CardSecondaryTextBrush}"
+                                                                   TextWrapping="Wrap"
+                                                                   Margin="8,2,0,2" />
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                     </ScrollViewer>
                 </Grid>
@@ -275,7 +467,7 @@
         </Grid>
 
         <!-- Status Bar at the bottom -->
-        <Border Background="#E2E8F0" Height="30" VerticalAlignment="Bottom" Grid.ZIndex="10">
+        <Border Background="#E2E8F0" Grid.Row="1" Height="30" VerticalAlignment="Bottom" Grid.ZIndex="10">
             <DockPanel Margin="10,0">
                 <Button x:Name="btnOpenLog" Content="_Open Log File" Command="{Binding OpenLogCommand}"
                         Style="{StaticResource SecondaryButtonSmall}"
