@@ -3162,6 +3162,81 @@ namespace CollationModifier.Tests
                     "DatabaseService must not declare TestConnectionAsync.");
                 Assert(typeof(DatabaseService).GetMethods(flags).All(m => m.Name != "GetDefaultBackupDirectoryAsync"),
                     "DatabaseService must not declare GetDefaultBackupDirectoryAsync.");
+                Assert(typeof(DatabaseService).GetMethods(flags).All(m => m.Name != "EvaluateColumnCollations"),
+                    "DatabaseService must not declare unused EvaluateColumnCollations.");
+            });
+
+            RunSyncTest("DatabaseService_EvaluateColumnCollationCounts_ClampsNegativeAndRetainedCounts_AndHandlesBlankTargets", () =>
+            {
+                bool threwOnNullReport = false;
+                try
+                {
+                    DatabaseService.EvaluateColumnCollationCounts(5, 2, "Latin1_General_100_CI_AS", null!);
+                }
+                catch (ArgumentNullException ex) when (ex.ParamName == "report")
+                {
+                    threwOnNullReport = true;
+                }
+                Assert(threwOnNullReport, "EvaluateColumnCollationCounts must throw ArgumentNullException when report is null.");
+
+                var report = new PreflightReport { DatabaseName = "ScopeCountsDB" };
+
+                // Negative total and negative retained counts clamp to zero; target collation trims whitespace
+                DatabaseService.EvaluateColumnCollationCounts(-10, -4, "  Latin1_General_100_CI_AS  ", report);
+                Assert(report.TargetCollation == "Latin1_General_100_CI_AS",
+                    $"Expected trimmed TargetCollation 'Latin1_General_100_CI_AS', got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 0,
+                    $"Expected negative total count to clamp to 0, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected negative retained count to clamp to 0, got {report.RetainedColumnCount}.");
+
+                // Positive total with negative retained clamps retained to zero
+                DatabaseService.EvaluateColumnCollationCounts(18, -3, "Latin1_General_100_CI_AS", report);
+                Assert(report.UserCharacterColumnCount == 18,
+                    $"Expected UserCharacterColumnCount 18, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected negative retained count to clamp to 0 when total is positive, got {report.RetainedColumnCount}.");
+
+                // Retained count exceeding total count clamps to normalized total count
+                DatabaseService.EvaluateColumnCollationCounts(12, 29, "Latin1_General_100_CI_AS", report);
+                Assert(report.UserCharacterColumnCount == 12,
+                    $"Expected UserCharacterColumnCount 12, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 12,
+                    $"Expected RetainedColumnCount clamped to total (12), got {report.RetainedColumnCount}.");
+
+                // Valid in-range counts are preserved
+                DatabaseService.EvaluateColumnCollationCounts(25, 9, "SQL_Latin1_General_CP1_CS_AS", report);
+                Assert(report.TargetCollation == "SQL_Latin1_General_CP1_CS_AS",
+                    $"Expected TargetCollation 'SQL_Latin1_General_CP1_CS_AS', got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 25,
+                    $"Expected UserCharacterColumnCount 25, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 9,
+                    $"Expected RetainedColumnCount 9, got {report.RetainedColumnCount}.");
+
+                // Blank, whitespace, and null target collations reset RetainedColumnCount to 0 and normalize TargetCollation to empty
+                DatabaseService.EvaluateColumnCollationCounts(25, 14, "", report);
+                Assert(report.TargetCollation == string.Empty,
+                    $"Expected empty TargetCollation for empty input, got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 25,
+                    $"Expected UserCharacterColumnCount 25 for empty target, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected RetainedColumnCount 0 for empty target, got {report.RetainedColumnCount}.");
+
+                DatabaseService.EvaluateColumnCollationCounts(19, 11, "   \t  ", report);
+                Assert(report.TargetCollation == string.Empty,
+                    $"Expected empty TargetCollation for whitespace input, got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 19,
+                    $"Expected UserCharacterColumnCount 19 for whitespace target, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected RetainedColumnCount 0 for whitespace target, got {report.RetainedColumnCount}.");
+
+                DatabaseService.EvaluateColumnCollationCounts(-5, 8, null, report);
+                Assert(report.TargetCollation == string.Empty,
+                    $"Expected empty TargetCollation for null input, got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 0,
+                    $"Expected negative total count to clamp to 0 for null target, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected RetainedColumnCount 0 for null target, got {report.RetainedColumnCount}.");
             });
 
             RunSyncTest("ServerInitializationData_DoesNotExposeObsoletePropertyShims", () =>
