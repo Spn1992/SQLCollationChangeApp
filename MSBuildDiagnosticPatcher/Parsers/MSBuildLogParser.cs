@@ -61,7 +61,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return null;
             }
 
-            // Clean ANSI escape sequences
             string cleanLine = AnsiCleaner.Clean(rawLine);
             return ParseCleanedLine(rawLine, cleanLine);
         }
@@ -99,36 +98,38 @@ namespace MSBuildDiagnosticPatcher.Parsers
             int searchFrom = 0;
             while (searchFrom < line.Length)
             {
-                int colonIdx = line.IndexOf(':', searchFrom);
-                if (colonIdx < 0)
+                int codeColon = line.IndexOf(':', searchFrom);
+                if (codeColon < 0)
                 {
                     return false;
                 }
 
-                if (IsLikelyDiagnosticCodeBeforeColon(line, colonIdx))
+                if (IsDiagnosticCodeBeforeColon(line, codeColon))
                 {
                     return true;
                 }
 
-                searchFrom = colonIdx + 1;
+                searchFrom = codeColon + 1;
             }
 
             return false;
         }
 
-        private static bool IsLikelyDiagnosticCodeBeforeColon(string line, int colonIdx)
+        private static bool IsDiagnosticCodeBeforeColon(string line, int codeColon)
         {
-            int p = colonIdx - 1;
+            int p = codeColon - 1;
             if (p <= 0)
             {
                 return false;
             }
 
+            // Optional trailing letter [a-zA-Z]?
             if (char.IsLetter(line[p]))
             {
                 p--;
             }
 
+            // 4 or 5 digits \d{4,5}
             int digits = 0;
             while (p >= 0 && char.IsDigit(line[p]))
             {
@@ -136,19 +137,39 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 p--;
             }
 
-            if (digits < 3 || digits > 5)
+            if (digits < 4 || digits > 5 || p < 1)
             {
                 return false;
             }
 
-            int letters = 0;
-            while (p >= 0 && char.IsLetter(line[p]))
+            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, and SYSLIB code prefixes case-insensitively
+            ReadOnlySpan<char> prefixSpan = line.AsSpan(0, p + 1);
+            int codeStart;
+            if (prefixSpan.EndsWith("CS", StringComparison.OrdinalIgnoreCase) ||
+                prefixSpan.EndsWith("BC", StringComparison.OrdinalIgnoreCase) ||
+                prefixSpan.EndsWith("FS", StringComparison.OrdinalIgnoreCase) ||
+                prefixSpan.EndsWith("NU", StringComparison.OrdinalIgnoreCase) ||
+                prefixSpan.EndsWith("MC", StringComparison.OrdinalIgnoreCase) ||
+                prefixSpan.EndsWith("CA", StringComparison.OrdinalIgnoreCase))
             {
-                letters++;
-                p--;
+                codeStart = p - 1;
+            }
+            else if (prefixSpan.EndsWith("MSB", StringComparison.OrdinalIgnoreCase))
+            {
+                codeStart = p - 2;
+            }
+            else if (prefixSpan.EndsWith("NETSDK", StringComparison.OrdinalIgnoreCase) ||
+                     prefixSpan.EndsWith("SYSLIB", StringComparison.OrdinalIgnoreCase))
+            {
+                codeStart = p - 5;
+            }
+            else
+            {
+                return false;
             }
 
-            return letters >= 2 && letters <= 8 && p >= 0 && char.IsWhiteSpace(line[p]);
+            int ws = codeStart - 1;
+            return ws > 0 && char.IsWhiteSpace(line[ws]);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)

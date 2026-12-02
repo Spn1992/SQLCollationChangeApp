@@ -10,8 +10,9 @@ namespace CollationModifier
 {
     public partial class MainWindow : Window
     {
-        private TextBox? _editableCollationTextBox;
+        private bool _isSyncingPassword;
         private MainViewModel? _attachedViewModel;
+        private TextBox? _editableCollationTextBox;
         private bool _preserveEditableStateOnReset;
         private bool _isRestoringEditableState;
         private string _pendingPreservedText = string.Empty;
@@ -26,9 +27,11 @@ namespace CollationModifier
         public MainWindow(LoggerService? logger)
         {
             InitializeComponent();
+            (DataContext as IDisposable)?.Dispose();
             DataContextChanged += MainWindow_DataContextChanged;
             DataContext = new MainViewModel(logger: logger);
             AttachViewModel(DataContext as MainViewModel);
+            Closing += MainWindow_Closing;
             Closed += MainWindow_Closed;
         }
 
@@ -56,7 +59,7 @@ namespace CollationModifier
             {
                 _attachedViewModel.UpdatingFilteredCollations -= OnViewModelUpdatingFilteredCollations;
                 _attachedViewModel.UpdatedFilteredCollations -= OnViewModelUpdatedFilteredCollations;
-                _attachedViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+                _attachedViewModel.PropertyChanged -= ViewModel_PropertyChanged;
             }
 
             _attachedViewModel = viewModel;
@@ -65,12 +68,19 @@ namespace CollationModifier
             {
                 _attachedViewModel.UpdatingFilteredCollations += OnViewModelUpdatingFilteredCollations;
                 _attachedViewModel.UpdatedFilteredCollations += OnViewModelUpdatedFilteredCollations;
-                _attachedViewModel.PropertyChanged += OnViewModelPropertyChanged;
+                _attachedViewModel.PropertyChanged += ViewModel_PropertyChanged;
+                SyncPasswordBoxFromViewModel(_attachedViewModel);
             }
         }
 
-        private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (sender is MainViewModel viewModel &&
+                (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.Password)))
+            {
+                SyncPasswordBoxFromViewModel(viewModel);
+            }
+
             if (_editableCollationTextBox != null &&
                 TargetCollationInput != null &&
                 (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CollationValidationMessage)))
@@ -81,11 +91,60 @@ namespace CollationModifier
             }
         }
 
+        private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
+        {
+            if (_isSyncingPassword || PasswordBoxInput == null)
+            {
+                return;
+            }
+
+            string targetPassword = viewModel.Password ?? string.Empty;
+            if (PasswordBoxInput.Password == targetPassword)
+            {
+                return;
+            }
+
+            try
+            {
+                _isSyncingPassword = true;
+                PasswordBoxInput.Password = targetPassword;
+            }
+            finally
+            {
+                _isSyncingPassword = false;
+            }
+        }
+
+        private void MainWindow_Closing(object? sender, CancelEventArgs e)
+        {
+            if (DataContext is MainViewModel viewModel && viewModel.IsBusy && !viewModel.CanCloseWindow())
+            {
+                e.Cancel = true;
+            }
+        }
+
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
         {
-            if (this.DataContext is ViewModels.MainViewModel viewModel)
+            if (_isSyncingPassword)
             {
-                viewModel.Password = ((System.Windows.Controls.PasswordBox)sender).Password;
+                return;
+            }
+
+            if (this.DataContext is ViewModels.MainViewModel viewModel &&
+                sender is System.Windows.Controls.PasswordBox passwordBox)
+            {
+                try
+                {
+                    _isSyncingPassword = true;
+                    if (viewModel.Password != passwordBox.Password)
+                    {
+                        viewModel.Password = passwordBox.Password;
+                    }
+                }
+                finally
+                {
+                    _isSyncingPassword = false;
+                }
             }
         }
 

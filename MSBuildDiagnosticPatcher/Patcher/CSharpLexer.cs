@@ -78,12 +78,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             char[] masked = source.ToCharArray();
             bool[] literalMask = new bool[source.Length];
 
-            if (stripped[0] == '\uFEFF')
-            {
-                stripped[0] = ' ';
-                masked[0] = ' ';
-            }
-
             ScanRange(source, stripped, masked, literalMask, 0, source.Length, closingBraceRunRequired: 0, out _);
 
             return new ScannedSource(source, new string(stripped), new string(masked), literalMask);
