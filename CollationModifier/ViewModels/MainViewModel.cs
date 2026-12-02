@@ -966,7 +966,7 @@ namespace CollationModifier.ViewModels
 
         public async Task RunPreflightCheckAsync()
         {
-            if (SelectedDatabase == null) return;
+            if (SelectedDatabase == null || IsBusy) return;
 
             IsCancelling = false;
             IsInDestructivePhase = false;
@@ -976,9 +976,9 @@ namespace CollationModifier.ViewModels
 
             string dbName = SelectedDatabase.Name;
             _logger.LogInfo($"Running standalone pre-flight check for database: {dbName}");
-            StatusMessage = $"Running pre-flight checks for '{dbName}'...";
             ProgressPercent = 0;
             IsIndeterminateProgress = true;
+            SetStatus($"Running pre-flight checks for '{dbName}'...");
 
             try
             {
@@ -1053,17 +1053,17 @@ namespace CollationModifier.ViewModels
             {
                 token.ThrowIfCancellationRequested();
 
-                // 1. Pre-flight (validates collation against server catalog, user permissions & column scope)
+                // 1. Pre-flight (validates collation against server catalog, user permissions & column scope before SINGLE_USER confirmation)
                 StatusMessage = "Running pre-flight checks...";
                 ClearPreflightReport();
                 var preflightReport = await _databaseService.PreflightCheckAsync(SelectedDatabase.Name, BackupDirectory, TargetCollation, token);
-                CurrentPreflightReport = preflightReport;
                 if (!preflightReport.HasValidationErrors)
                 {
                     SelectedDatabase.UserCharacterColumnCount = preflightReport.UserCharacterColumnCount;
                     SelectedDatabase.RetainedColumnCount = preflightReport.RetainedColumnCount;
                 }
 
+                CurrentPreflightReport = preflightReport;
                 if (preflightReport.HasBlockingConditions)
                 {
                     var summary = preflightReport.GetDiagnosticSummary();
@@ -1079,7 +1079,7 @@ namespace CollationModifier.ViewModels
 
                 token.ThrowIfCancellationRequested();
 
-                // 2. Confirm SINGLE_USER transition & column scope only after pre-flight checks pass
+                // 2. Confirm SINGLE_USER transition & column scope once after pre-flight checks pass
                 string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns);
                 LastConfirmationMessage = confirmationMessage;
 
@@ -1229,6 +1229,10 @@ namespace CollationModifier.ViewModels
                 }
                 else
                 {
+                    if (!string.IsNullOrEmpty(backupFile))
+                    {
+                        _logger.LogInfo($"Skipping database restore because collation alteration had not started. Unused backup file retained at: {backupFile}");
+                    }
                     var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, null);
                     SetStatus(statusText, toolTipText, detailedError);
                 }
