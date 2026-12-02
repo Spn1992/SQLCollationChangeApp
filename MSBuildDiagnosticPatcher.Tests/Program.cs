@@ -139,6 +139,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             // 9. CI Workflow & VSTest Target Configuration Tests
             RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
             RunTest("Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix", Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix);
+            RunTest("Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles", Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
             Console.WriteLine("=================================================");
@@ -3887,7 +3888,7 @@ Time Elapsed 00:00:01.42
 
             // Requirement 1: Create build-diagnostics/ first and pipe all build/test output to build-diagnostics/build-and-test.log in order
             string mkdirCmd = "mkdir -p build-diagnostics";
-            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln 2>&1 | tee build-diagnostics/build-and-test.log";
+            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
             string buildCmd = "dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
             string testCmd = "dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
 
@@ -3948,6 +3949,158 @@ Time Elapsed 00:00:01.42
             int windowsBuildIndex = content.IndexOf("dotnet build CollationModifier/CollationModifier.csproj -f net8.0-windows", StringComparison.Ordinal);
             Assert(patcherBuildIndex != -1 && windowsBuildIndex != -1 && patcherBuildIndex < windowsBuildIndex,
                 "Workflow must build MSBuildDiagnosticPatcher before net8.0-windows verification step");
+        }
+
+        static void Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles()
+        {
+            string workflowPath = FindWorkflowPath();
+            string repoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(workflowPath)!, "..", ".."));
+            string workflow = File.ReadAllText(workflowPath);
+
+            // Post-merge trigger guardrails
+            Assert(workflow.Contains("push:") && workflow.Contains("- main") && workflow.Contains("- feature/collation-modifier-app-7995951850818249286"),
+                "Workflow must retain post-merge push triggers on main and feature branch");
+            Assert(workflow.Contains("workflow_dispatch:"), "Workflow must retain workflow_dispatch trigger");
+            Assert(!workflow.Contains("pull_request"), "Workflow must not add pre-merge pull_request triggers");
+
+            // NuGet V3 configuration in nuget.config
+            string nugetConfigPath = Path.Combine(repoRoot, "nuget.config");
+            Assert(File.Exists(nugetConfigPath), "Root nuget.config must exist");
+            string nugetConfig = File.ReadAllText(nugetConfigPath);
+            Assert(nugetConfig.Contains("<clear />"), "nuget.config must clear inherited package sources");
+            Assert(nugetConfig.Contains("https://api.nuget.org/v3/index.json"), "nuget.config must register NuGet V3 index endpoint");
+            Assert(nugetConfig.Contains("protocolVersion=\"3\""), "nuget.config must specify protocolVersion=\"3\"");
+            Assert(!nugetConfig.Contains("api/v2"), "nuget.config must not reference legacy NuGet V2 feed");
+
+            // Directory.Build.props audits and lockfile settings (RestoreLockedMode left unset for local restores)
+            string dirBuildPropsPath = Path.Combine(repoRoot, "Directory.Build.props");
+            Assert(File.Exists(dirBuildPropsPath), "Root Directory.Build.props must exist");
+            string dirBuildProps = File.ReadAllText(dirBuildPropsPath);
+            Assert(dirBuildProps.Contains("<NuGetAudit>true</NuGetAudit>"), "Directory.Build.props must set NuGetAudit=true");
+            Assert(dirBuildProps.Contains("<NuGetAuditMode>all</NuGetAuditMode>"), "Directory.Build.props must set NuGetAuditMode=all");
+            Assert(dirBuildProps.Contains("<NuGetAuditLevel>low</NuGetAuditLevel>"), "Directory.Build.props must set NuGetAuditLevel=low");
+            foreach (string code in new[] { "NU1901", "NU1902", "NU1903", "NU1904" })
+            {
+                Assert(dirBuildProps.Contains(code), $"Directory.Build.props WarningsAsErrors must include {code}");
+            }
+            Assert(dirBuildProps.Contains("<RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>"),
+                "Directory.Build.props must set RestorePackagesWithLockFile=true");
+            Assert(!dirBuildProps.Contains("RestoreLockedMode"),
+                "Directory.Build.props must leave RestoreLockedMode unset so developers can update lockfiles locally");
+
+            // CollationModifier.csproj must omit NuGetLockFilePath with $(TargetFramework)
+            string collationCsproj = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "CollationModifier.csproj"));
+            Assert(!collationCsproj.Contains("NuGetLockFilePath"),
+                "CollationModifier.csproj must omit NuGetLockFilePath so multi-target restores use unified packages.lock.json");
+
+            // Unified lockfiles exist for all four projects; orphaned per-framework lockfiles are deleted
+            string[] expectedLockFiles =
+            {
+                "MSBuildDiagnosticPatcher/packages.lock.json",
+                "CollationModifier/packages.lock.json",
+                "CollationModifier.Tests/packages.lock.json",
+                "MSBuildDiagnosticPatcher.Tests/packages.lock.json"
+            };
+            foreach (string relLockFile in expectedLockFiles)
+            {
+                string fullLockPath = Path.Combine(repoRoot, relLockFile.Replace('/', Path.DirectorySeparatorChar));
+                Assert(File.Exists(fullLockPath), $"Expected unified lockfile to exist: {fullLockPath}");
+                Assert(workflow.Contains($"\"{relLockFile}\""), $"Pre-restore workflow check must verify '{relLockFile}'");
+            }
+
+            string[] orphanedLockFiles =
+            {
+                Path.Combine(repoRoot, "CollationModifier", "packages.net48.lock.json"),
+                Path.Combine(repoRoot, "CollationModifier", "packages.net8.0.lock.json"),
+                Path.Combine(repoRoot, "CollationModifier", "packages..lock.json")
+            };
+            foreach (string orphan in orphanedLockFiles)
+            {
+                Assert(!File.Exists(orphan), $"Orphaned per-framework lockfile must not exist: {orphan}");
+            }
+
+            // Validate unified CollationModifier/packages.lock.json pins 2 Direct and 33 Transitive packages for net8.0 and net8.0-windows7.0
+            string collationLockJson = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "packages.lock.json"));
+            using (var lockDoc = System.Text.Json.JsonDocument.Parse(collationLockJson))
+            {
+                var depsElement = lockDoc.RootElement.GetProperty("dependencies");
+                foreach (string tfm in new[] { "net8.0", "net8.0-windows7.0" })
+                {
+                    Assert(depsElement.TryGetProperty(tfm, out var tfmPackages),
+                        $"CollationModifier/packages.lock.json must contain '{tfm}' target framework section");
+
+                    int directCount = 0;
+                    int transitiveCount = 0;
+                    foreach (var pkg in tfmPackages.EnumerateObject())
+                    {
+                        string pkgType = pkg.Value.GetProperty("type").GetString() ?? string.Empty;
+                        string hash = pkg.Value.GetProperty("contentHash").GetString() ?? string.Empty;
+                        Assert(!string.IsNullOrWhiteSpace(hash), $"Package '{pkg.Name}' under '{tfm}' must record a non-empty contentHash");
+
+                        if (pkgType == "Direct") directCount++;
+                        else if (pkgType == "Transitive") transitiveCount++;
+                    }
+
+                    Assert(directCount == 2, $"Expected 2 Direct packages under '{tfm}', found {directCount}");
+                    Assert(transitiveCount == 33, $"Expected 33 Transitive packages under '{tfm}', found {transitiveCount}");
+                    Assert(tfmPackages.GetProperty("Microsoft.Data.SqlClient").GetProperty("resolved").GetString() == "5.2.2",
+                        $"Expected Microsoft.Data.SqlClient 5.2.2 under '{tfm}'");
+                    Assert(tfmPackages.GetProperty("System.Threading.Channels").GetProperty("resolved").GetString() == "8.0.0",
+                        $"Expected System.Threading.Channels 8.0.0 under '{tfm}'");
+                }
+            }
+
+            // Verify all three workflow restore commands pass --locked-mode and log to build-diagnostics/build-and-test.log
+            string slnRestore = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
+            string patcherRestore = "dotnet restore MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
+            string patcherTestsRestore = "dotnet restore MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
+
+            Assert(workflow.Contains(slnRestore), "Workflow must run locked restore on SQLCollationChangeApp.sln");
+            Assert(workflow.Contains(patcherRestore), "Workflow must run locked restore on MSBuildDiagnosticPatcher.csproj");
+            Assert(workflow.Contains(patcherTestsRestore), "Workflow must run locked restore on MSBuildDiagnosticPatcher.Tests.csproj");
+
+            foreach (string rawLine in workflow.Split('\n'))
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.StartsWith("run: dotnet restore", StringComparison.Ordinal) ||
+                    trimmed.StartsWith("dotnet restore", StringComparison.Ordinal))
+                {
+                    Assert(trimmed.Contains("--locked-mode", StringComparison.Ordinal),
+                        $"Every dotnet restore command in workflow must pass --locked-mode, found: '{trimmed}'");
+                    Assert(trimmed.Contains("build-diagnostics/build-and-test.log", StringComparison.Ordinal),
+                        $"Every dotnet restore command in workflow must redirect output to build-diagnostics/build-and-test.log, found: '{trimmed}'");
+                }
+            }
+
+            // Verify pre-restore and post-restore checks surround the restore steps and log NU1004 to build-diagnostics/build-and-test.log
+            int preCheckIdx = workflow.IndexOf("Verify NuGet lockfiles exist before restore", StringComparison.Ordinal);
+            int firstRestoreIdx = workflow.IndexOf(slnRestore, StringComparison.Ordinal);
+            int lastRestoreIdx = workflow.IndexOf(patcherTestsRestore, StringComparison.Ordinal);
+            int postCheckIdx = workflow.IndexOf("Verify lockfiles remain clean after restore", StringComparison.Ordinal);
+            int slnBuildIdx = workflow.IndexOf("dotnet build SQLCollationChangeApp.sln --no-restore", StringComparison.Ordinal);
+
+            Assert(preCheckIdx != -1 && preCheckIdx < firstRestoreIdx,
+                "Pre-restore lockfile existence check must run before the first dotnet restore step");
+            Assert(postCheckIdx != -1 && lastRestoreIdx < postCheckIdx && postCheckIdx < slnBuildIdx,
+                "Post-restore git status check must run after all dotnet restore steps and before solution build");
+            Assert(workflow.Contains("git status --porcelain"),
+                "Post-restore check must inspect git status --porcelain for dirty or untracked lockfiles");
+            Assert(workflow.Contains("error NU1004:"),
+                "Pre-restore and post-restore checks must emit MSBuild-formatted error NU1004 lines into build-diagnostics/build-and-test.log");
+
+            // Verify MSBuildLogParser parses NU1004 and NU1403 lockfile/hash diagnostics on Linux and Windows paths
+            var parser = new MSBuildLogParser();
+            var missingLockDiag = parser.ParseLine("CollationModifier/CollationModifier.csproj : error NU1004: Required NuGet lock file 'CollationModifier/packages.lock.json' is missing. Run 'dotnet restore' and commit 'CollationModifier/packages.lock.json'. [CollationModifier/CollationModifier.csproj]");
+            Assert(missingLockDiag != null && missingLockDiag.Code == "NU1004" && missingLockDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse pre-restore missing lockfile NU1004 error");
+
+            var dirtyLockDiag = parser.ParseLine("CollationModifier/packages.lock.json : error NU1004: NuGet restore left untracked or modified lock file 'CollationModifier/packages.lock.json' (?? CollationModifier/packages.lock.json). Commit updated packages.lock.json changes. [CollationModifier/packages.lock.json]");
+            Assert(dirtyLockDiag != null && dirtyLockDiag.Code == "NU1004" && dirtyLockDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse post-restore dirty lockfile NU1004 error");
+
+            var hashTamperDiag = parser.ParseLine(@"D:\a\SQLCollationChangeApp\SQLCollationChangeApp\CollationModifier\CollationModifier.csproj : error NU1403: Package content hash validation failed for System.Threading.Channels.8.0.0. The package is different than the last restore. [D:\a\SQLCollationChangeApp\SQLCollationChangeApp\SQLCollationChangeApp.sln]");
+            Assert(hashTamperDiag != null && hashTamperDiag.Code == "NU1403" && hashTamperDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse NU1403 content hash validation error on Windows and Linux");
         }
 
         private static string FindWorkflowPath()
