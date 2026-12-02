@@ -11,6 +11,7 @@ namespace CollationModifier
 {
     public partial class MainWindow : Window
     {
+        private bool _isSyncingPassword;
         private MainViewModel? _subscribedViewModel;
         private DependencyPropertyDescriptor? _targetCollationTemplateDescriptor;
         private bool _isClosed;
@@ -28,17 +29,22 @@ namespace CollationModifier
         {
             InitializeComponent();
             CacheTargetCollationInputAutomationProperties();
+            RegisterTargetCollationTemplateObserver();
+            (DataContext as IDisposable)?.Dispose();
             DataContextChanged += MainWindow_DataContextChanged;
+            DataContext = new MainViewModel(logger: logger);
+            AttachViewModel(DataContext as MainViewModel);
+            Closing += MainWindow_Closing;
             Closed += MainWindow_Closed;
+        }
 
+        private void RegisterTargetCollationTemplateObserver()
+        {
             if (TargetCollationInput != null)
             {
                 _targetCollationTemplateDescriptor = DependencyPropertyDescriptor.FromProperty(Control.TemplateProperty, typeof(ComboBox));
                 _targetCollationTemplateDescriptor?.AddValueChanged(TargetCollationInput, TargetCollationInput_TemplateChanged);
             }
-
-            DataContext = new MainViewModel(logger: logger);
-            AttachViewModel(DataContext as MainViewModel);
         }
 
         private void MainWindow_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -68,23 +74,61 @@ namespace CollationModifier
             {
                 _subscribedViewModel = viewModel;
                 _subscribedViewModel.PropertyChanged += ViewModel_PropertyChanged;
+                SyncPasswordBoxFromViewModel(viewModel);
             }
         }
 
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (!string.IsNullOrEmpty(e.PropertyName) && e.PropertyName != nameof(MainViewModel.StatusMessage))
+            bool isAllProperties = string.IsNullOrEmpty(e.PropertyName);
+
+            if (sender is MainViewModel viewModel &&
+                (isAllProperties || e.PropertyName == nameof(MainViewModel.Password)))
+            {
+                if (Dispatcher.CheckAccess())
+                {
+                    SyncPasswordBoxFromViewModel(viewModel);
+                }
+                else
+                {
+                    Dispatcher.BeginInvoke(new Action(() => SyncPasswordBoxFromViewModel(viewModel)));
+                }
+            }
+
+            if (isAllProperties || e.PropertyName == nameof(MainViewModel.StatusMessage))
+            {
+                if (Dispatcher.CheckAccess())
+                {
+                    RaiseStatusLiveRegionChanged();
+                }
+                else
+                {
+                    Dispatcher.BeginInvoke(new Action(RaiseStatusLiveRegionChanged));
+                }
+            }
+        }
+
+        private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
+        {
+            if (_isClosed || _isSyncingPassword || PasswordBoxInput == null)
             {
                 return;
             }
 
-            if (Dispatcher.CheckAccess())
+            string targetPassword = viewModel.Password ?? string.Empty;
+            if (PasswordBoxInput.Password == targetPassword)
             {
-                RaiseStatusLiveRegionChanged();
+                return;
             }
-            else
+
+            try
             {
-                Dispatcher.BeginInvoke(new Action(RaiseStatusLiveRegionChanged));
+                _isSyncingPassword = true;
+                PasswordBoxInput.Password = targetPassword;
+            }
+            finally
+            {
+                _isSyncingPassword = false;
             }
         }
 
@@ -100,9 +144,18 @@ namespace CollationModifier
             peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
+        private void MainWindow_Closing(object? sender, CancelEventArgs e)
+        {
+            if (DataContext is MainViewModel viewModel && viewModel.IsBusy && !viewModel.CanCloseWindow())
+            {
+                e.Cancel = true;
+            }
+        }
+
         private void MainWindow_Closed(object? sender, EventArgs e)
         {
             _isClosed = true;
+            Closing -= MainWindow_Closing;
             Closed -= MainWindow_Closed;
             DataContextChanged -= MainWindow_DataContextChanged;
 
@@ -123,9 +176,26 @@ namespace CollationModifier
 
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
         {
-            if (this.DataContext is ViewModels.MainViewModel viewModel)
+            if (_isSyncingPassword)
             {
-                viewModel.Password = ((System.Windows.Controls.PasswordBox)sender).Password;
+                return;
+            }
+
+            if (this.DataContext is ViewModels.MainViewModel viewModel &&
+                sender is System.Windows.Controls.PasswordBox passwordBox)
+            {
+                try
+                {
+                    _isSyncingPassword = true;
+                    if (viewModel.Password != passwordBox.Password)
+                    {
+                        viewModel.Password = passwordBox.Password;
+                    }
+                }
+                finally
+                {
+                    _isSyncingPassword = false;
+                }
             }
         }
 
@@ -224,5 +294,12 @@ namespace CollationModifier
 
             protected override bool IsContentElementCore() => false;
         }
+    }
+}
+
+namespace CollationModifier.Controls
+{
+    public class TextBlock : CollationModifier.RawViewTextBlock
+    {
     }
 }
