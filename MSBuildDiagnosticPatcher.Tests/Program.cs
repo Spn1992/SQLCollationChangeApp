@@ -100,6 +100,12 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("PatchGenerator_OmitsVirtualForSealedClassesAndStructs_KeepsVirtualForUnsealed", Test_PatchGenerator_OmitsVirtualForSealedClassesAndStructs_KeepsVirtualForUnsealed);
             RunTest("PatchGenerator_FindClassInsertionPoint_WalksNestedScopesAndIgnoresLiteralBraces", Test_PatchGenerator_FindClassInsertionPoint_WalksNestedScopesAndIgnoresLiteralBraces);
             RunTest("PatchGenerator_MultiClassFile_GroupsByTypeWithUniquePatchNamesAndAppliesCleanly", Test_PatchGenerator_MultiClassFile_GroupsByTypeWithUniquePatchNamesAndAppliesCleanly);
+            RunTest("CSharpSourceSanitizer_TryGetStringLiteralPrefix_ReturnsDollarAndQuoteCounts", Test_CSharpSourceSanitizer_TryGetStringLiteralPrefix_ReturnsDollarAndQuoteCounts);
+            RunTest("CSharpSourceSanitizer_MasksInterpolatedStringsFormatSpecifiersGlobalQualifiersAndPreprocessorLines", Test_CSharpSourceSanitizer_MasksInterpolatedStringsFormatSpecifiersGlobalQualifiersAndPreprocessorLines);
+            RunTest("PatchGenerator_FindClassesImplementingInterfaces_SupportsStructsRecordsPositionalAndScopedGenerics", Test_PatchGenerator_FindClassesImplementingInterfaces_SupportsStructsRecordsPositionalAndScopedGenerics);
+            RunTest("PatchGenerator_DownstreamDiscovery_StructsRecordsPositionalAndGenericArityMatching", Test_PatchGenerator_DownstreamDiscovery_StructsRecordsPositionalAndGenericArityMatching);
+            RunTest("PatchGenerator_DownstreamDiscovery_IndirectDerivedInterfacesAndSimultaneousTypeArgSubstitution", Test_PatchGenerator_DownstreamDiscovery_IndirectDerivedInterfacesAndSimultaneousTypeArgSubstitution);
+            RunTest("PatchGenerator_NestedAndArityCollisions_MultiTypeFileNamesAndSequentialGitApply", Test_PatchGenerator_NestedAndArityCollisions_MultiTypeFileNamesAndSequentialGitApply);
 
             // 5. PatchApplicator Tests
             RunTest("PatchApplicator_ApplyPatch_InsertsCodeWithoutDamagingComments", Test_PatchApplicator_ApplyPatch);
@@ -4556,6 +4562,671 @@ public sealed class SecondHandler : ISharedHandler
                 string finalSource = File.ReadAllText(multiFile);
                 int occurrences = finalSource.Split(new[] { "Handle(string input)" }, StringSplitOptions.None).Length - 1;
                 Assert(occurrences == 3, $"Expected 3 occurrences of Handle(string input) (1 interface + 2 classes), found {occurrences}:\n{finalSource}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_CSharpSourceSanitizer_TryGetStringLiteralPrefix_ReturnsDollarAndQuoteCounts()
+        {
+            var validCases = new (string Input, int ExpectedPrefixLen, bool ExpectedVerbatim, int ExpectedQuotes, int ExpectedDollars)[]
+            {
+                ("\"plain\"", 1, false, 1, 0),
+                ("@\"verbatim\"", 2, true, 1, 0),
+                ("$\"interp {x}\"", 2, false, 1, 1),
+                ("$@\"verbatim interp {x}\"", 3, true, 1, 1),
+                ("@$\"verbatim interp2 {x}\"", 3, true, 1, 1),
+                ("\"\"\"raw\"\"\"", 3, false, 3, 0),
+                ("$\"\"\"raw1 {x}\"\"\"", 4, false, 3, 1),
+                ("$$\"\"\"raw2 {{x}}\"\"\"", 5, false, 3, 2),
+                ("$$$\"\"\"\"raw3 {{{x}}}\"\"\"\"", 7, false, 4, 3)
+            };
+
+            foreach (var tc in validCases)
+            {
+                bool ok = CSharpSourceSanitizer.TryGetStringLiteralPrefix(
+                    tc.Input,
+                    0,
+                    out int prefixLen,
+                    out bool isVerbatim,
+                    out int quoteCount,
+                    out int dollarCount);
+
+                Assert(ok, $"Expected TryGetStringLiteralPrefix to succeed for: {tc.Input}");
+                Assert(prefixLen == tc.ExpectedPrefixLen, $"PrefixLen mismatch for {tc.Input}: expected {tc.ExpectedPrefixLen}, got {prefixLen}");
+                Assert(isVerbatim == tc.ExpectedVerbatim, $"IsVerbatim mismatch for {tc.Input}: expected {tc.ExpectedVerbatim}, got {isVerbatim}");
+                Assert(quoteCount == tc.ExpectedQuotes, $"QuoteCount mismatch for {tc.Input}: expected {tc.ExpectedQuotes}, got {quoteCount}");
+                Assert(dollarCount == tc.ExpectedDollars, $"DollarCount mismatch for {tc.Input}: expected {tc.ExpectedDollars}, got {dollarCount}");
+            }
+
+            // Invalid prefixes must return false and reset dollarCount to 0
+            foreach (string invalid in new[] { "$$\"nonRawMultiDollar\"", "$$@\"badVerbatim\"", "$@@\"doubleAt\"", "identifier" })
+            {
+                bool ok = CSharpSourceSanitizer.TryGetStringLiteralPrefix(
+                    invalid,
+                    0,
+                    out _,
+                    out _,
+                    out _,
+                    out int dollarCount);
+                Assert(!ok, $"Expected TryGetStringLiteralPrefix to reject: {invalid}");
+                Assert(dollarCount == 0, $"Expected dollarCount 0 on rejected input '{invalid}', got {dollarCount}");
+            }
+        }
+
+        static void Test_CSharpSourceSanitizer_MasksInterpolatedStringsFormatSpecifiersGlobalQualifiersAndPreprocessorLines()
+        {
+            string source =
+                "#region TrickPreprocessor { } \"unclosed quote ; //\r\n" +
+                "#if NET8_0_OR_GREATER /* { */\r\n" +
+                "public class InterpolationTorture\r\n" +
+                "{\r\n" +
+                "    public string Regular(int x, bool flag) => $\"escaped {{ and }} hole {GetVal(\"inner } // /* \\\" quote\", '}')} fmt {(flag ? \"}\" : \"{\"):G} {x:0';'\\\"}\\\"///*fmt*/}\";\r\n" +
+                "    public string VerbatimA(DateTime dt) => $@\"line1 \"\"q\"\" {{\r\n" +
+                "        {dt:yyyy-MM-dd \"\"at\"\" HH:mm ';' // /*}\r\n" +
+                "        {global::System.String.Concat(\"}\", /* } */ \"{\")} }}\";\r\n" +
+                "    public string VerbatimB(int[] arr) => @$\"idx {arr[arr.Length > 0 ? 0 : 0]:X2} and {new { A = \"}\", B = ';' }}\";\r\n" +
+                "    public string RawSingle(int n) => $\"\"\"\r\n" +
+                "        { \"json_brace\": \"} } }\" }\r\n" +
+                "        nested: { $\"inner {n:000}\" } and // not comment\r\n" +
+                "        \"\"\";\r\n" +
+                "    public string RawDouble(decimal price) => $$\"\"\"\r\n" +
+                "        single { and } stay literal in $$ raw string\r\n" +
+                "        hole: {{global::System.Math.Round(price, 2):#,##0.00 \";\" \"//\" \"/*\"}}\r\n" +
+                "        triple_braces: {{{price:0.0}}}\r\n" +
+                "        \"\"\";\r\n" +
+                "#pragma warning disable CS0168 // { } \"unclosed\r\n" +
+                "    private static string GetVal(string s, char c) { return s + c; }\r\n" +
+                "}\r\n" +
+                "#endif\r\n" +
+                "#endregion\r\n";
+
+            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(source);
+            Assert(sanitized.Length == source.Length,
+                $"SanitizePreserveLength must preserve exact length ({source.Length}), got {sanitized.Length}");
+
+            for (int i = 0; i < source.Length; i++)
+            {
+                if (source[i] == '\r' || source[i] == '\n')
+                {
+                    Assert(sanitized[i] == source[i], $"Line break mismatch at index {i}");
+                }
+                else if (sanitized[i] != ' ')
+                {
+                    Assert(sanitized[i] == source[i], $"Non-masked char at index {i} altered from '{source[i]}' to '{sanitized[i]}'");
+                }
+            }
+
+            Assert(!sanitized.Contains("#region") && !sanitized.Contains("#pragma") && !sanitized.Contains("#if"),
+                $"Preprocessor lines must be masked completely:\n{sanitized}");
+
+            int classOpenBrace = source.IndexOf("\r\n{\r\n", StringComparison.Ordinal) + 2;
+            int expectedClassCloseBrace = source.LastIndexOf("}\r\n#endif", StringComparison.Ordinal);
+            int actualCloseBrace = CSharpSourceSanitizer.FindMatchingBrace(sanitized, classOpenBrace);
+            Assert(actualCloseBrace == expectedClassCloseBrace,
+                $"Expected class closing brace at {expectedClassCloseBrace}, got {actualCloseBrace}.\nSanitized:\n{sanitized}");
+
+            string sanBody = sanitized.Substring(classOpenBrace + 1, actualCloseBrace - classOpenBrace - 1);
+            var memberSpans = CSharpSourceSanitizer.SplitTopLevelMemberSpans(sanBody, 0, sanBody.Length);
+            Assert(memberSpans.Count == 6,
+                $"Expected exactly 6 top-level member spans inside InterpolationTorture, got {memberSpans.Count}.\nSanitized body:\n{sanBody}");
+        }
+
+        static void Test_PatchGenerator_FindClassesImplementingInterfaces_SupportsStructsRecordsPositionalAndScopedGenerics()
+        {
+            string source = @"
+namespace Alpha.Core;
+
+public struct StructAdapter : ITarget<int>
+{
+}
+
+public readonly struct ReadonlyStructAdapter : global::Contracts.ITarget<string>
+{
+}
+
+public record OpenRecord(int Id) : ITarget<long>
+{
+}
+
+public sealed record class SealedRecordClass(int Id, string Title) : ITarget<double>
+{
+}
+
+public record struct ValueRecordStruct(Guid Key) : ITarget<Guid>;
+
+public class PlainPrimaryCtorClass(int Id) : ITarget<byte>
+{
+}
+
+public class NonMatchingArityZero : ITarget
+{
+}
+
+public class NonMatchingArityTwo : ITarget<int, string>
+{
+}
+
+public partial class OuterHost<TOuter>
+{
+    private sealed class NestedGenericImpl<TInner> : ITarget<(TOuter, TInner)>
+    {
+    }
+}
+";
+            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(source);
+            var targetSet = new HashSet<string>(StringComparer.Ordinal) { "Contracts.ITarget<Order>" };
+
+            var matches = PatchGenerator.FindClassesImplementingInterfaces(source, sanitized, targetSet);
+            Assert(matches.Count == 7, $"Expected 7 types implementing ITarget`1 (excluding arity 0 and 2), got {matches.Count}: {string.Join(", ", matches.Select(m => m.ClassName))}");
+
+            var byName = matches.ToDictionary(m => m.ClassName, StringComparer.Ordinal);
+            Assert(byName["StructAdapter"].IsStruct && !byName["StructAdapter"].IsSealed, "StructAdapter flags mismatch");
+            Assert(byName["ReadonlyStructAdapter"].IsStruct, "ReadonlyStructAdapter must be marked IsStruct");
+            Assert(!byName["OpenRecord"].IsSealed && !byName["OpenRecord"].IsStruct, "OpenRecord should be unsealed reference record");
+            Assert(byName["SealedRecordClass"].IsSealed && !byName["SealedRecordClass"].IsStruct, "SealedRecordClass should be sealed non-struct");
+            Assert(byName["ValueRecordStruct"].IsStruct && byName["ValueRecordStruct"].OpenBrace == -1, "ValueRecordStruct should be semicolon-terminated struct");
+            Assert(byName.ContainsKey("OuterHost<TOuter>.NestedGenericImpl<TInner>"), "Expected OuterHost<TOuter>.NestedGenericImpl<TInner> qualified name");
+            Assert(byName["OuterHost<TOuter>.NestedGenericImpl<TInner>"].IsSealed, "NestedGenericImpl<TInner> must be marked IsSealed");
+
+            var (decls, _) = PatchGenerator.WalkSourceDeclarations(source, sanitized);
+            var openRecordDecl = decls.First(d => d.ShortName == "OpenRecord");
+            var plainCtorDecl = decls.First(d => d.ShortName == "PlainPrimaryCtorClass");
+            Assert(openRecordDecl.SynthesizedProperties.Contains("Id"), "Positional record must record synthesized property 'Id'.");
+            Assert(!plainCtorDecl.SynthesizedProperties.Contains("Id"), "Plain C# 12 primary-constructor class must NOT treat parameter 'Id' as a public property.");
+        }
+
+        static void Test_PatchGenerator_DownstreamDiscovery_StructsRecordsPositionalAndGenericArityMatching()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"downstream_types_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "DomainModels.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "DomainTypes.cs"), @"namespace DomainModels;
+
+public record User(int Id);
+public record Order(int Id);
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "IRepository.cs"), @"namespace DomainModels;
+
+public interface IRepository<TEntity>
+{
+    TEntity? FindById(int id);
+    IReadOnlyList<TEntity> GetAll();
+}
+
+public interface IRepository
+{
+    void PingNonGeneric();
+}
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "IIdentifiableRecord.cs"), @"namespace DomainModels;
+
+public interface IIdentifiableRecord
+{
+    int Id { get; }
+    string Code { get; }
+    string FormatTag();
+}
+");
+
+                string upstreamPath = Path.Combine(tempDir, "UpstreamImpls.cs");
+                File.WriteAllText(upstreamPath, @"namespace DomainModels;
+
+public sealed class UserRepository : IRepository<User>
+{
+    public User? FindById(int id) => new User(id);
+}
+
+public class PrimaryRecord(int Id, string Code) : IIdentifiableRecord
+{
+    public int Id { get; } = Id;
+    public string Code { get; } = Code;
+}
+");
+
+                string downstreamPath = Path.Combine(tempDir, "DownstreamImpls.cs");
+                File.WriteAllText(downstreamPath, @"namespace DomainModels;
+
+public struct OrderStructRepository : IRepository<Order>
+{
+    private string LogFmt(int id) => $""lookup {{ {id:000';'} }} \""}}"";
+}
+
+public class OpenGenericRepository<TModel> : IRepository<TModel>
+{
+    public TModel? FindById(int id) => default;
+}
+
+public record UnsealedPositionalEntity(int Id, string Code) : IIdentifiableRecord
+{
+}
+
+public sealed record class SealedPositionalEntity(int Id, string Code) : IIdentifiableRecord
+{
+}
+
+public readonly record struct SemicolonRecordStructEntity(int Id, string Code) : IIdentifiableRecord;
+
+public class UnrelatedZeroArityRepository : IRepository
+{
+    public void PingNonGeneric() { }
+}
+");
+
+                // Simulate upstream build log containing ONLY UpstreamImpls.cs diagnostics (e.g. DownstreamImpls was in a downstream project)
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = upstreamPath,
+                        LineNumber = 3,
+                        ColumnNumber = 21,
+                        Message = "'UserRepository' does not implement interface member 'IRepository<User>.GetAll()'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = upstreamPath,
+                        LineNumber = 8,
+                        ColumnNumber = 14,
+                        Message = "'PrimaryRecord' does not implement interface member 'IIdentifiableRecord.FormatTag()'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                // Expect 2 upstream patches + 5 downstream patches (UnrelatedZeroArityRepository must NOT match IRepository<T>)
+                Assert(patches.Count == 7,
+                    $"Expected 7 patches (2 upstream + 5 downstream), got {patches.Count}: {string.Join(", ", patches.Select(p => p.TargetTypeName))}");
+                Assert(!patches.Any(p => p.TargetTypeName.Contains("UnrelatedZeroArityRepository")),
+                    "Arity-0 IRepository implementation must not match arity-1 IRepository<TEntity>.");
+
+                var structPatch = patches.First(p => p.TargetTypeName == "OrderStructRepository");
+                Assert(structPatch.GeneratedCode.Contains("public Order? FindById(int id)") &&
+                       structPatch.GeneratedCode.Contains("public IReadOnlyList<Order> GetAll()") &&
+                       !structPatch.GeneratedCode.Contains("virtual"),
+                    $"Struct downstream patch must substitute Order and omit virtual:\n{structPatch.GeneratedCode}");
+
+                var openGenericPatch = patches.First(p => p.TargetTypeName == "OpenGenericRepository<TModel>");
+                Assert(openGenericPatch.GeneratedCode.Contains("public virtual IReadOnlyList<TModel> GetAll()") &&
+                       !openGenericPatch.GeneratedCode.Contains("FindById"),
+                    $"OpenGenericRepository<TModel> should only receive missing GetAll() with TModel:\n{openGenericPatch.GeneratedCode}");
+
+                var unsealedRecPatch = patches.First(p => p.TargetTypeName == "UnsealedPositionalEntity");
+                Assert(unsealedRecPatch.GeneratedCode.Contains("public virtual string FormatTag()") &&
+                       !unsealedRecPatch.GeneratedCode.Contains(" int Id") &&
+                       !unsealedRecPatch.GeneratedCode.Contains(" string Code"),
+                    $"Positional record must skip synthesized Id/Code properties and keep virtual:\n{unsealedRecPatch.GeneratedCode}");
+
+                var sealedRecPatch = patches.First(p => p.TargetTypeName == "SealedPositionalEntity");
+                Assert(sealedRecPatch.GeneratedCode.Contains("public string FormatTag()") &&
+                       !sealedRecPatch.GeneratedCode.Contains("virtual") &&
+                       !sealedRecPatch.GeneratedCode.Contains(" int Id"),
+                    $"Sealed positional record class must skip synthesized properties and omit virtual:\n{sealedRecPatch.GeneratedCode}");
+
+                var semiRecStructPatch = patches.First(p => p.TargetTypeName == "SemicolonRecordStructEntity");
+                Assert(semiRecStructPatch.GeneratedCode.Contains("public string FormatTag()") &&
+                       !semiRecStructPatch.GeneratedCode.Contains("virtual") &&
+                       !semiRecStructPatch.GeneratedCode.Contains(" int Id"),
+                    $"Semicolon-terminated positional record struct must skip synthesized properties and omit virtual:\n{semiRecStructPatch.GeneratedCode}");
+
+                var applicator = new PatchApplicator();
+                foreach (var patch in patches)
+                {
+                    Assert(applicator.ApplyPatch(patch, requireConfirmation: false),
+                        $"Expected PatchApplicator to apply patch for {patch.TargetTypeName}");
+                }
+
+                bool buildsCleanly = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
+                Assert(buildsCleanly, $"Expected patched project with structs, records, and generics to compile cleanly:\n{buildLog}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_DownstreamDiscovery_IndirectDerivedInterfacesAndSimultaneousTypeArgSubstitution()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"indirect_generics_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "IndirectContracts.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "IBasePair.cs"), @"namespace IndirectContracts;
+
+public interface IBasePair<TKey, TValue>
+{
+    (TKey Key, TValue Value) ReadPair(TKey key);
+    TValue LatestValue { get; }
+}
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "DerivedHierarchy.cs"), @"namespace IndirectContracts;
+
+// Swaps TLeft and TRight into IBasePair<TRight, TLeft> to verify simultaneous substitution!
+public interface ISwappedMiddle<TLeft, TRight> : IBasePair<TRight, TLeft>
+{
+    void AcceptSwapped(TLeft left, TRight right);
+}
+
+public interface IDerivedBinaryStore<TPayload> : ISwappedMiddle<TPayload, string>
+{
+    int Count { get; }
+}
+");
+
+                string upstreamFile = Path.Combine(tempDir, "DirectStore.cs");
+                File.WriteAllText(upstreamFile, @"namespace IndirectContracts;
+
+public sealed class DirectPairStore : IBasePair<int, bool>
+{
+    public bool LatestValue => true;
+}
+");
+
+                string downstreamFile = Path.Combine(tempDir, "DerivedStore.cs");
+                File.WriteAllText(downstreamFile, @"namespace IndirectContracts;
+
+public sealed class ConcreteBinaryStore : IDerivedBinaryStore<byte[]>
+{
+    public int Count => 0;
+    public void AcceptSwapped(byte[] left, string right) { }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = upstreamFile,
+                        LineNumber = 3,
+                        ColumnNumber = 21,
+                        Message = "'DirectPairStore' does not implement interface member 'IBasePair<int, bool>.ReadPair(int)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var derivedPatch = patches.FirstOrDefault(p => p.TargetTypeName == "ConcreteBinaryStore");
+                Assert(derivedPatch != null, "Expected ConcreteBinaryStore implementing IDerivedBinaryStore<byte[]> -> ISwappedMiddle -> IBasePair to be discovered.");
+                Assert(derivedPatch!.GeneratedCode.Contains("public (string Key, byte[] Value) ReadPair(string key)"),
+                    $"Expected simultaneous type argument substitution (TKey=string, TValue=byte[]), got:\n{derivedPatch.GeneratedCode}");
+                Assert(derivedPatch.GeneratedCode.Contains("public byte[] LatestValue"),
+                    $"Expected LatestValue property of type byte[], got:\n{derivedPatch.GeneratedCode}");
+                Assert(!derivedPatch.GeneratedCode.Contains("AcceptSwapped") && !derivedPatch.GeneratedCode.Contains(" int Count"),
+                    $"Already-implemented derived interface members must be skipped:\n{derivedPatch.GeneratedCode}");
+
+                var applicator = new PatchApplicator();
+                foreach (var p in patches)
+                {
+                    Assert(applicator.ApplyPatch(p, requireConfirmation: false), $"Failed to apply {p.TargetTypeName}");
+                }
+                Assert(applicator.VerifyProjectBuild(csprojPath, out string buildOutput),
+                    $"Expected indirect generic hierarchy project to build cleanly:\n{buildOutput}");
+
+                // Part 2: External interface fallback when interface .cs file does NOT exist on disk
+                string extDir = Path.Combine(tempDir, "ExternalFallbackCase");
+                Directory.CreateDirectory(extDir);
+                string extUpstream = Path.Combine(extDir, "CustomerConsumer.cs");
+                string extDownstream = Path.Combine(extDir, "InvoiceConsumer.cs");
+
+                File.WriteAllText(extUpstream, @"namespace ExternalCase;
+public sealed class CustomerDto { }
+public sealed class CustomerConsumer : ExternalSdk.IMessageSink<CustomerDto>
+{
+}
+");
+                File.WriteAllText(extDownstream, @"namespace ExternalCase;
+public sealed class InvoiceDto { }
+public struct InvoiceConsumer : ExternalSdk.IMessageSink<InvoiceDto>
+{
+}
+");
+
+                var extDiags = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = extUpstream,
+                        LineNumber = 3,
+                        ColumnNumber = 21,
+                        Message = "'CustomerConsumer' does not implement interface member 'ExternalSdk.IMessageSink<CustomerDto>.Consume(CustomerDto, int)'"
+                    }
+                };
+
+                var extPatches = new PatchGenerator(new InterfaceDefinitionResolver()).GeneratePatches(extDiags, extDir);
+                var invoicePatch = extPatches.FirstOrDefault(p => p.TargetTypeName == "InvoiceConsumer");
+                Assert(invoicePatch != null, "Expected downstream InvoiceConsumer to be discovered using external diagnostic member fallback.");
+                Assert(invoicePatch!.GeneratedCode.Contains("public void Consume(InvoiceDto param1, int param2)"),
+                    $"Expected normalized external diagnostic member to substitute InvoiceDto for CustomerDto, got:\n{invoicePatch.GeneratedCode}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_NestedAndArityCollisions_MultiTypeFileNamesAndSequentialGitApply()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"seq_git_apply_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "ScopedSuite.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "IJobRunner.cs"), @"namespace ScopedSuite;
+
+public interface IJobRunner
+{
+    string Execute(string payload);
+}
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "DerivedContracts.cs"), @"namespace ScopedSuite;
+
+public interface IAdvancedJobRunner : IJobRunner
+{
+}
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "IBoxedContract.cs"), @"namespace ScopedSuite;
+
+public interface IBoxedContract<T>
+{
+    T Unbox();
+}
+");
+
+                // 1. Single-type file -> must keep exact '<FileName>.patch' naming
+                string singleFile = Path.Combine(tempDir, "SingleWorker.cs");
+                File.WriteAllText(singleFile, @"namespace ScopedSuite;
+
+public sealed class StandaloneWorker : IJobRunner
+{
+}
+");
+
+                // 2. Multi-scope nested collision + UTF-8 BOM + CRLF + heavy interpolation & #region directives
+                string nestedBomCrlfFile = Path.Combine(tempDir, "ScopedWorkers.cs");
+                string nestedCrlfContent = string.Join("\r\n", new[]
+                {
+                    "#region Outer Containers { } \"unclosed",
+                    "namespace ScopedSuite;",
+                    "",
+                    "public static class OuterAlpha",
+                    "{",
+                    "    public sealed class Worker : IJobRunner",
+                    "    {",
+                    "        public string Banner(decimal v) => $$\"\"\"",
+                    "            { literal_brace_in_raw }",
+                    "            {{(global::System.Math.Abs(v))}} | {{v:0.00 ';' '//' '/*'}}",
+                    "            {{{v}}}",
+                    "            \"\"\";",
+                    "    }",
+                    "}",
+                    "",
+                    "public static class OuterBeta",
+                    "{",
+                    "    public class Worker : IAdvancedJobRunner",
+                    "    {",
+                    "        public string Note(int x) => $\"escaped {{ {x:X4} }} and {(\"}\" + '{')}\";",
+                    "    }",
+                    "}",
+                    "#endregion",
+                    ""
+                });
+                File.WriteAllBytes(
+                    nestedBomCrlfFile,
+                    new UTF8Encoding(encoderShouldEmitUTF8Identifier: true).GetPreamble()
+                        .Concat(Encoding.UTF8.GetBytes(nestedCrlfContent))
+                        .ToArray());
+
+                // 3. Generic arity collision in same file: Box (arity 0) vs Box<T> (arity 1)
+                string arityCollisionFile = Path.Combine(tempDir, "Boxes.cs");
+                File.WriteAllText(arityCollisionFile, @"namespace ScopedSuite;
+
+public sealed class Box : IBoxedContract<string>
+{
+}
+
+public class Box<T> : IBoxedContract<T>
+{
+}
+");
+
+                // Initialize real git repository and commit initial files
+                RunGitCommand(tempDir, "init");
+                RunGitCommand(tempDir, "config user.email \"test@example.com\"");
+                RunGitCommand(tempDir, "config user.name \"Patcher Test\"");
+                RunGitCommand(tempDir, "config core.autocrlf false");
+                RunGitCommand(tempDir, "add .");
+                RunGitCommand(tempDir, "commit -m \"Initial unpatched state\"");
+
+                // Upstream diagnostics report StandaloneWorker, OuterAlpha.Worker, and non-generic Box;
+                // OuterBeta.Worker (via IAdvancedJobRunner) and Box<T> must be discovered downstream without short-name/arity collisions!
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = singleFile,
+                        LineNumber = 3,
+                        ColumnNumber = 21,
+                        Message = "'StandaloneWorker' does not implement interface member 'IJobRunner.Execute(string)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = nestedBomCrlfFile,
+                        LineNumber = 6,
+                        ColumnNumber = 25,
+                        Message = "'OuterAlpha.Worker' does not implement interface member 'IJobRunner.Execute(string)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = arityCollisionFile,
+                        LineNumber = 3,
+                        ColumnNumber = 21,
+                        Message = "'Box' does not implement interface member 'IBoxedContract<string>.Unbox()'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                Assert(patches.Count == 5,
+                    $"Expected 5 patches (StandaloneWorker, OuterAlpha.Worker, OuterBeta.Worker, Box, Box<T>), got {patches.Count}: {string.Join(", ", patches.Select(p => $"{p.TargetTypeName}=>{p.PatchFileName}"))}");
+
+                // Single-type file keeps SingleWorker.patch
+                var singlePatch = patches.First(p => p.TargetFilePath == singleFile);
+                Assert(singlePatch.PatchFileName == "SingleWorker.patch",
+                    $"Single-type file patch name must remain 'SingleWorker.patch', got '{singlePatch.PatchFileName}'");
+
+                // Multi-type files receive type-disambiguated unique .patch names
+                var scopedWorkerPatches = patches.Where(p => p.TargetFilePath == nestedBomCrlfFile).ToList();
+                Assert(scopedWorkerPatches.Count == 2, $"Expected 2 patches for ScopedWorkers.cs, got {scopedWorkerPatches.Count}");
+                Assert(scopedWorkerPatches.All(p => p.PatchFileName != "ScopedWorkers.patch"),
+                    $"Multi-type ScopedWorkers.cs patches must include type names: {string.Join(", ", scopedWorkerPatches.Select(p => p.PatchFileName))}");
+
+                var boxPatches = patches.Where(p => p.TargetFilePath == arityCollisionFile).ToList();
+                Assert(boxPatches.Count == 2, $"Expected 2 patches for Boxes.cs (Box and Box<T>), got {boxPatches.Count}");
+                Assert(boxPatches[0].PatchFileName != boxPatches[1].PatchFileName,
+                    $"Expected distinct patch file names for Box and Box<T>, got '{boxPatches[0].PatchFileName}' and '{boxPatches[1].PatchFileName}'");
+
+                // Write all .patch files and apply every single one sequentially with real 'git apply'
+                string patchOutDir = Path.Combine(tempDir, "patches-out");
+                Directory.CreateDirectory(patchOutDir);
+                var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+                foreach (var patch in patches)
+                {
+                    string patchPath = Path.Combine(patchOutDir, patch.PatchFileName);
+                    Assert(!File.Exists(patchPath), $"Duplicate patch file name collision: {patch.PatchFileName}");
+                    File.WriteAllText(patchPath, patch.UnifiedDiff, utf8NoBom);
+                    RunGitCommand(tempDir, $"apply --whitespace=nowarn \"{patchPath}\"");
+                }
+
+                // Verify UTF-8 BOM bytes and CRLF endings preserved on ScopedWorkers.cs after sequential git apply
+                byte[] appliedScopedBytes = File.ReadAllBytes(nestedBomCrlfFile);
+                Assert(appliedScopedBytes.Length >= 3 &&
+                       appliedScopedBytes[0] == 0xEF &&
+                       appliedScopedBytes[1] == 0xBB &&
+                       appliedScopedBytes[2] == 0xBF,
+                    "Expected UTF-8 BOM (EF BB BF) to be preserved on ScopedWorkers.cs after sequential git apply.");
+
+                string appliedScopedText = new UTF8Encoding(true).GetString(appliedScopedBytes, 3, appliedScopedBytes.Length - 3);
+                AssertNoBareLf(appliedScopedText, "ScopedWorkers.cs after sequential git apply");
+
+                // Verify patched repository compiles cleanly with zero errors
+                var applicator = new PatchApplicator();
+                Assert(applicator.VerifyProjectBuild(csprojPath, out string buildLog),
+                    $"Expected sequentially git-applied repository to compile cleanly:\n{buildLog}");
             }
             finally
             {
