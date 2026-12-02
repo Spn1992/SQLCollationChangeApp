@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Data;
 using Microsoft.Data.SqlClient;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1001,54 +1002,14 @@ END CATCH;";
                 }
                 _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
             }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo($"Restore cancelled for database: {databaseName}");
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following restore cancellation on {databaseName}", resetEx);
-                    throw new AggregateException(
-                        $"Restore cancelled for database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                        new OperationCanceledException($"Restore cancelled for database: {databaseName}", ex, cancellationToken), resetEx);
-                }
-                throw new OperationCanceledException($"Restore cancelled for database: {databaseName}", ex, cancellationToken);
-            }
-            catch (OperationCanceledException oce)
-            {
-                _logger.LogInfo($"Restore cancelled for database: {databaseName}");
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following restore cancellation on {databaseName}", resetEx);
-                    throw new AggregateException(
-                        $"Restore cancelled for database '{databaseName}' ({oce.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                        oce, resetEx);
-                }
-                throw;
-            }
             catch (Exception ex)
             {
-                _logger.LogError($"Restore failed for database: {databaseName} from {backupFile}", ex);
-                // Attempt emergency MULTI_USER reset if batch execution failed
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following restore error on {databaseName}", resetEx);
-                    throw new AggregateException(
-                        $"Failed to restore database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                        ex, resetEx);
-                }
-                throw;
+                await ExecuteEmergencyMultiUserResetAsync(
+                    databaseName,
+                    ex,
+                    $"Restore failed for database: {databaseName} from {backupFile}",
+                    "restore",
+                    "restore database");
             }
         }
 
@@ -1113,27 +1074,13 @@ END CATCH;";
             }
             catch (Exception ex)
             {
-                if (ex is OperationCanceledException)
-                {
-                    _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
-                }
-                else
-                {
-                    _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
-                }
-                // Attempt to put it back to multi-user if it failed mid-way
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following collation error on {databaseName}", resetEx);
-                    throw new AggregateException(
-                        $"Failed to alter collation for database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                        ex, resetEx);
-                }
-                throw;
+                await ExecuteEmergencyMultiUserResetAsync(
+                    databaseName,
+                    ex,
+                    $"Failed to alter collation for database: {databaseName}",
+                    "collation",
+                    "alter collation for database",
+                    $"Collation alteration cancelled for database: {databaseName}");
             }
         }
 
@@ -1154,6 +1101,38 @@ END CATCH;";
             }
         }
 
+        private async Task ExecuteEmergencyMultiUserResetAsync(
+            string databaseName,
+            Exception ex,
+            string primaryMessage,
+            string operationContext,
+            string actionDescription,
+            string? cancellationMessage = null)
+        {
+            if (ex is OperationCanceledException && cancellationMessage != null)
+            {
+                _logger.LogInfo(cancellationMessage);
+            }
+            else
+            {
+                _logger.LogError(primaryMessage, ex);
+            }
+
+            try
+            {
+                await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+            }
+            catch (Exception resetEx)
+            {
+                _logger.LogError($"Emergency MULTI_USER reset failed following {operationContext} error on {databaseName}", resetEx);
+                throw new AggregateException(
+                    $"Failed to {actionDescription} '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                    ex, resetEx);
+            }
+
+            ExceptionDispatchInfo.Capture(ex).Throw();
+        }
+
         private static string EscapeIdentifier(string identifier)
         {
             return identifier.Replace("]", "]]");
@@ -1166,18 +1145,6 @@ END CATCH;";
             CancellationToken cancellationToken = default)
         {
             return connection.OpenAsync(cancellationToken);
-        }
-
-        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(
-            SqlCommand command,
-            CancellationToken cancellationToken = default)
-        {
-            if (NonQueryCommandExecutor != null)
-            {
-                return NonQueryCommandExecutor(command, cancellationToken);
-            }
-
-            return command.ExecuteNonQueryAsync(cancellationToken);
         }
 
         protected internal virtual async Task<int> ExecuteNonQueryAsync(
@@ -1205,7 +1172,7 @@ END CATCH;";
                         return await NonQueryCommandExecutor(command, cancellationToken);
                     }
 
-                    return await ExecuteCommandNonQueryAsync(command, cancellationToken);
+                    return await command.ExecuteNonQueryAsync(cancellationToken);
                 }
                 catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
                 {
