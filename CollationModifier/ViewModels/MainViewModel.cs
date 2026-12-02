@@ -19,6 +19,7 @@ namespace CollationModifier.ViewModels
         private readonly LoggerService _logger;
         private readonly bool _ownsLogger;
         private CancellationTokenSource? _cts;
+        private CancellationTokenSource? _selectionScopeCts;
 
         public MainViewModel() : this(null, null) { }
 
@@ -308,11 +309,63 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _selectedDatabase, value))
                 {
+                    CancelSelectionScopeInspection();
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                     OnPropertyChanged(nameof(HasSelectedDatabase));
                     OnPropertyChanged(nameof(MetadataEmptyStateText));
                     InvalidateRequerySuggested();
+
+                    if (value != null)
+                    {
+                        var scopeCts = new CancellationTokenSource();
+                        _selectionScopeCts = scopeCts;
+                        _ = RunSelectionScopeInspectionAsync(scopeCts);
+                    }
+                }
+            }
+        }
+
+        private async Task RunSelectionScopeInspectionAsync(CancellationTokenSource scopeCts)
+        {
+            try
+            {
+                await InspectSelectedDatabaseScopeAsync(scopeCts.Token);
+            }
+            finally
+            {
+                if (Interlocked.CompareExchange(ref _selectionScopeCts, null, scopeCts) == scopeCts)
+                {
+                    try
+                    {
+                        scopeCts.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        private void CancelSelectionScopeInspection()
+        {
+            var cts = Interlocked.Exchange(ref _selectionScopeCts, null);
+            if (cts != null)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    cts.Dispose();
+                }
+                catch
+                {
                 }
             }
         }
@@ -557,6 +610,8 @@ namespace CollationModifier.ViewModels
 
         public void Disconnect()
         {
+            CancelSelectionScopeInspection();
+
             if (IsConnected)
             {
                 IsConnected = false;
@@ -723,15 +778,58 @@ namespace CollationModifier.ViewModels
 
         public async Task InspectSelectedDatabaseScopeAsync(CancellationToken cancellationToken = default)
         {
-            if (SelectedDatabase == null) return;
+            var targetDatabase = SelectedDatabase;
+            if (targetDatabase == null || cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
 
-            var (userColumnCount, retainedCount) = await _databaseService.GetColumnCollationScopeAsync(
-                SelectedDatabase.Name,
-                TargetCollation,
-                cancellationToken);
+            if (_databaseService is DatabaseService concreteService && !concreteService.HasConnectionString)
+            {
+                return;
+            }
 
-            SelectedDatabase.UserCharacterColumnCount = userColumnCount;
-            SelectedDatabase.RetainedColumnCount = retainedCount;
+            string databaseName = targetDatabase.Name;
+            string targetCollation = TargetCollation;
+
+            try
+            {
+                var (userColumnCount, retainedCount) = await _databaseService.GetColumnCollationScopeAsync(
+                    databaseName,
+                    targetCollation,
+                    cancellationToken);
+
+                if (cancellationToken.IsCancellationRequested || !ReferenceEquals(SelectedDatabase, targetDatabase))
+                {
+                    return;
+                }
+
+                targetDatabase.UserCharacterColumnCount = userColumnCount;
+                targetDatabase.RetainedColumnCount = retainedCount;
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogInfo($"Column scope inspection cancelled for database: {databaseName}");
+            }
+            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInfo($"Column scope inspection cancelled for database: {databaseName}");
+            }
+            catch (Exception ex)
+            {
+                if (cancellationToken.IsCancellationRequested || !ReferenceEquals(SelectedDatabase, targetDatabase))
+                {
+                    return;
+                }
+
+                _logger.LogWarning($"Unable to inspect column scope for database '{databaseName}': {ex.Message}");
+                if (targetDatabase.UserCharacterColumnCount != 0)
+                {
+                    targetDatabase.UserCharacterColumnCount = 0;
+                }
+                targetDatabase.RetainedColumnCount = 0;
+                targetDatabase.UserCharacterColumns = "Unknown";
+            }
         }
 
         public Func<string, string, bool>? ConfirmCollationChangeHandler { get; set; }
@@ -868,7 +966,7 @@ namespace CollationModifier.ViewModels
 
         public async Task RunPreflightCheckAsync()
         {
-            if (SelectedDatabase == null) return;
+            if (SelectedDatabase == null || IsBusy) return;
 
             IsCancelling = false;
             IsInDestructivePhase = false;
@@ -878,9 +976,9 @@ namespace CollationModifier.ViewModels
 
             string dbName = SelectedDatabase.Name;
             _logger.LogInfo($"Running standalone pre-flight check for database: {dbName}");
-            StatusMessage = $"Running pre-flight checks for '{dbName}'...";
             ProgressPercent = 0;
             IsIndeterminateProgress = true;
+            SetStatus($"Running pre-flight checks for '{dbName}'...");
 
             try
             {
@@ -955,17 +1053,17 @@ namespace CollationModifier.ViewModels
             {
                 token.ThrowIfCancellationRequested();
 
-                // 1. Pre-flight (validates collation against server catalog, user permissions & column scope)
+                // 1. Pre-flight (validates collation against server catalog, user permissions & column scope before SINGLE_USER confirmation)
                 StatusMessage = "Running pre-flight checks...";
                 ClearPreflightReport();
                 var preflightReport = await _databaseService.PreflightCheckAsync(SelectedDatabase.Name, BackupDirectory, TargetCollation, token);
-                CurrentPreflightReport = preflightReport;
                 if (!preflightReport.HasValidationErrors)
                 {
                     SelectedDatabase.UserCharacterColumnCount = preflightReport.UserCharacterColumnCount;
                     SelectedDatabase.RetainedColumnCount = preflightReport.RetainedColumnCount;
                 }
 
+                CurrentPreflightReport = preflightReport;
                 if (preflightReport.HasBlockingConditions)
                 {
                     var summary = preflightReport.GetDiagnosticSummary();
@@ -981,7 +1079,7 @@ namespace CollationModifier.ViewModels
 
                 token.ThrowIfCancellationRequested();
 
-                // 2. Confirm SINGLE_USER transition & column scope only after pre-flight checks pass
+                // 2. Confirm SINGLE_USER transition & column scope once after pre-flight checks pass
                 string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns);
                 LastConfirmationMessage = confirmationMessage;
 
@@ -1131,6 +1229,10 @@ namespace CollationModifier.ViewModels
                 }
                 else
                 {
+                    if (!string.IsNullOrEmpty(backupFile))
+                    {
+                        _logger.LogInfo($"Skipping database restore because collation alteration had not started. Unused backup file retained at: {backupFile}");
+                    }
                     var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, null);
                     SetStatus(statusText, toolTipText, detailedError);
                 }
@@ -1176,6 +1278,8 @@ namespace CollationModifier.ViewModels
 
         public void Dispose()
         {
+            CancelSelectionScopeInspection();
+
             var cts = Interlocked.Exchange(ref _cts, null);
             if (cts != null)
             {
