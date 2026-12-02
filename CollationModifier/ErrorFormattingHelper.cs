@@ -202,10 +202,111 @@ namespace CollationModifier
             }
         }
 
+        private static readonly string[] CertificateErrorIndicators = new[]
+        {
+            "certificate chain",
+            "authority that is not trusted",
+            "remote certificate",
+            "RemoteCertificateChainErrors",
+            "RemoteCertificateNameMismatch",
+            "RemoteCertificateNotAvailable",
+            "UntrustedRoot",
+            "PartialChain",
+            "SEC_E_UNTRUSTED_ROOT",
+            "CERT_E_UNTRUSTEDROOT",
+            "CERT_E_CHAINING",
+            "CERT_E_CN_NO_MATCH",
+            "CERT_E_EXPIRED",
+            "certificate verify failed",
+            "self-signed certificate",
+            "self signed certificate",
+            "unable to get local issuer certificate",
+            "unable to verify the first certificate",
+            "untrusted certificate",
+            "certificate is not trusted",
+            "certificate validation",
+            "certificate has expired",
+            "target principal name is incorrect",
+            "Encryption(ssl/tls) handshake failed",
+            "SSL Provider"
+        };
+
+        private static readonly System.Text.RegularExpressions.Regex ConnectionStringTrustOptionRegex =
+            new System.Text.RegularExpressions.Regex(
+                @"\bTrust\s*Server\s*Certificate\s*=\s*(?:True|False|Yes|No)\b",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        public static bool IsCertificateTrustError(Exception? ex)
+        {
+            if (ex == null) return false;
+
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+            return IsCertificateTrustErrorRecursive(ex, visited);
+        }
+
+        private static bool IsCertificateTrustErrorRecursive(Exception? current, HashSet<Exception> visited)
+        {
+            if (current == null || !visited.Add(current))
+            {
+                return false;
+            }
+
+            string rawMessage = current.Message ?? string.Empty;
+            string scrubbedMessage = ConnectionStringTrustOptionRegex.Replace(rawMessage, string.Empty);
+
+            for (int i = 0; i < CertificateErrorIndicators.Length; i++)
+            {
+                if (scrubbedMessage.IndexOf(CertificateErrorIndicators[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            if (current is System.Security.Authentication.AuthenticationException &&
+                (scrubbedMessage.IndexOf("TLS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 scrubbedMessage.IndexOf("SSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 scrubbedMessage.IndexOf("certificate", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 scrubbedMessage.IndexOf("handshake", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return true;
+            }
+
+            if (current is AggregateException aggEx)
+            {
+                foreach (var inner in aggEx.Flatten().InnerExceptions)
+                {
+                    if (IsCertificateTrustErrorRecursive(inner, visited))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return IsCertificateTrustErrorRecursive(current.InnerException, visited);
+        }
+
         public static (string StatusText, string ToolTipText, string DetailedError) FormatConnectionError(Exception ex)
         {
             string summary = GetSafeErrorMessage(ex);
             string detailed = GetDetailedErrorText(ex);
+
+            if (IsCertificateTrustError(ex))
+            {
+                const string tlsStatus =
+                    "TLS certificate validation failed: untrusted certificate chain. Enable 'Trust Server Certificate' only for trusted servers.";
+                string tlsToolTip = GlobalExceptionHandler.SanitizeExceptionMessage($"{tlsStatus} Cause: {summary}");
+                string tlsDetailed = GlobalExceptionHandler.SanitizeExceptionMessage(
+                    "TLS Certificate Validation Failed\n\n" +
+                    "Cause:\n" +
+                    "Mandatory TLS encryption rejected the SQL Server certificate because the certificate chain was issued by an untrusted authority (such as a self-signed development certificate) or the server hostname did not match the certificate.\n\n" +
+                    "Recommended Recovery Steps:\n" +
+                    "1. For a trusted local or test SQL Server instance using a self-signed certificate, check 'Trust Server Certificate' in the Authentication panel and click 'Connect' again. Enable 'Trust Server Certificate' only for servers you trust.\n" +
+                    "2. For production SQL Server environments, install a certificate signed by a trusted Certificate Authority (CA) on the SQL Server host and connect using the matching server hostname so strict certificate validation remains active.\n\n" +
+                    $"=== Technical Details ===\n{detailed}").TrimEnd();
+
+                return (tlsStatus, tlsToolTip, tlsDetailed);
+            }
+
             return ("Connection error occurred.", $"Error: {summary}", detailed);
         }
 

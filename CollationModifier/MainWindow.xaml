@@ -61,11 +61,65 @@
                              Margin="0,0,0,16" IsEnabled="{Binding CanEditSqlCredentials}" />
 
                     <TextBlock x:Name="PasswordLabel" Text="Password" Margin="0,0,0,4" />
-                    <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,24"
+                    <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,16"
                                  AutomationProperties.LabeledBy="{Binding ElementName=PasswordLabel}"
                                  AutomationProperties.Name="Password"
                                  IsEnabled="{Binding CanEditSqlCredentials}"
                                  PasswordChanged="PasswordBox_PasswordChanged" />
+
+                    <Border BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="0,12,0,0" Margin="0,0,0,16">
+                        <StackPanel>
+                            <CheckBox x:Name="TrustServerCertificateCheckBox"
+                                      Content="Trust Server Certificate"
+                                      FontWeight="SemiBold"
+                                      IsChecked="{Binding TrustServerCertificate, Mode=TwoWay}"
+                                      IsEnabled="{Binding CanEditConnectionParameters}"
+                                      MinHeight="24"
+                                      AutomationProperties.Name="Trust Server Certificate"
+                                      AutomationProperties.HelpText="{Binding ElementName=TrustServerCertificateHelpText, Path=Text, FallbackValue='Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances.'}" />
+                            <TextBlock x:Name="TrustServerCertificateHelpText"
+                                       Text="Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances."
+                                       Foreground="{StaticResource CardSecondaryTextBrush}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Margin="26,4,0,0"
+                                       AutomationProperties.Name="Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances." />
+                            <Border x:Name="TrustServerCertificateCautionBanner"
+                                    Background="{StaticResource StatusWarningBackgroundBrush}"
+                                    BorderBrush="{StaticResource StatusWarningBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="4"
+                                    Padding="10,8"
+                                    Margin="0,10,0,0"
+                                    Visibility="{Binding TrustServerCertificate, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid Grid.Column="0" Width="16" Height="16" VerticalAlignment="Top" Margin="0,1,8,0">
+                                        <Path Data="M 8,1 L 15.5,14.5 L 0.5,14.5 Z"
+                                              Fill="{StaticResource StatusWarningBorderBrush}"
+                                              StrokeLineJoin="Round" />
+                                        <Path Data="M 8,5.5 L 8,9.5 M 8,11.8 L 8,12.2"
+                                              Stroke="#FFFFFF"
+                                              StrokeThickness="1.6"
+                                              StrokeStartLineCap="Round"
+                                              StrokeEndLineCap="Round" />
+                                    </Grid>
+                                    <TextBlock x:Name="TrustServerCertificateCautionText"
+                                               Grid.Column="1"
+                                               Text="Certificate chain verification will be skipped for this session."
+                                               Foreground="{StaticResource StatusWarningForegroundBrush}"
+                                               FontSize="12"
+                                               FontWeight="SemiBold"
+                                               TextWrapping="Wrap"
+                                               AutomationProperties.Name="Certificate chain verification will be skipped for this session."
+                                               AutomationProperties.LiveSetting="Polite" />
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    </Border>
 
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="btnConnect" Content="{Binding ConnectButtonText}" Command="{Binding ConnectCommand}" IsDefault="{Binding CanEditConnectionParameters}" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" />

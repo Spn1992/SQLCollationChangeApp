@@ -262,6 +262,19 @@ namespace CollationModifier.ViewModels
             ClearErrorDiagnosticsIfPresent();
         }
 
+        private bool _trustServerCertificate;
+        public bool TrustServerCertificate
+        {
+            get => _trustServerCertificate;
+            set
+            {
+                if (SetProperty(ref _trustServerCertificate, value))
+                {
+                    ClearErrorDiagnosticsIfPresent();
+                }
+            }
+        }
+
         private bool _isConnected;
         public bool IsConnected
         {
@@ -611,6 +624,7 @@ namespace CollationModifier.ViewModels
         public void Disconnect()
         {
             CancelSelectionScopeInspection();
+            TrustServerCertificate = false;
 
             if (IsConnected)
             {
@@ -644,7 +658,7 @@ namespace CollationModifier.ViewModels
 
             try
             {
-                _databaseService.SetConnectionString(ServerName, SelectedAuthenticationType, Username, Password);
+                _databaseService.SetConnectionString(ServerName, SelectedAuthenticationType, Username, Password, TrustServerCertificate);
                 var initData = await _databaseService.GetServerInitializationDataAsync(token);
 
                 if (_hasCustomBackupDirectory && !string.IsNullOrWhiteSpace(BackupDirectory))
@@ -686,7 +700,8 @@ namespace CollationModifier.ViewModels
             {
                 IsConnected = false;
                 _logger.LogError("Connection failed.", ex);
-                var (statusText, toolTipText, detailedError) = (ex.Message?.Contains("database", StringComparison.OrdinalIgnoreCase) == true || ex.Message?.Contains("catalog", StringComparison.OrdinalIgnoreCase) == true)
+                var (statusText, toolTipText, detailedError) = (!ErrorFormattingHelper.IsCertificateTrustError(ex) &&
+                    (ex.Message?.Contains("database", StringComparison.OrdinalIgnoreCase) == true || ex.Message?.Contains("catalog", StringComparison.OrdinalIgnoreCase) == true))
                     ? ErrorFormattingHelper.FormatLoadDatabasesError(ex)
                     : ErrorFormattingHelper.FormatConnectionError(ex);
                 SetStatus(statusText, toolTipText, detailedError);

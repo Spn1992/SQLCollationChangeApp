@@ -7359,6 +7359,333 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
+            RunSyncTest("MainViewModel_TrustServerCertificate_DefaultsFalse_NotifiesAndClearsCachedDiagnostics", () =>
+            {
+                var mockService = new MockDatabaseService();
+                using var vm = new MainViewModel(mockService);
+
+                Assert(vm.TrustServerCertificate == false, "TrustServerCertificate must default to false for strict certificate validation.");
+
+                var notified = new List<string>();
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName != null)
+                    {
+                        notified.Add(e.PropertyName);
+                    }
+                };
+
+                vm.SetStatus(
+                    "TLS certificate validation failed: untrusted certificate chain. Enable 'Trust Server Certificate' only for trusted servers.",
+                    "TLS error tooltip",
+                    "Detailed TLS diagnostics");
+                Assert(vm.HasDetailedError, "Expected HasDetailedError true before toggling TrustServerCertificate.");
+                Assert(vm.StatusToolTip != null, "Expected StatusToolTip populated before toggling TrustServerCertificate.");
+
+                vm.TrustServerCertificate = true;
+                Assert(vm.TrustServerCertificate == true, "Expected TrustServerCertificate to become true.");
+                Assert(notified.Contains(nameof(MainViewModel.TrustServerCertificate)),
+                    "Expected PropertyChanged notification for TrustServerCertificate.");
+                Assert(!vm.HasDetailedError && vm.DetailedError == null,
+                    "Toggling TrustServerCertificate must clear cached DetailedError.");
+                Assert(vm.StatusToolTip == null,
+                    "Toggling TrustServerCertificate must clear cached StatusToolTip.");
+
+                // Fresh MainViewModel instance must never persist TrustServerCertificate across sessions
+                using var nextSessionVm = new MainViewModel(mockService);
+                Assert(nextSessionVm.TrustServerCertificate == false,
+                    "New MainViewModel sessions must start with TrustServerCertificate == false.");
+            });
+
+            await RunAsyncTest("ConnectAsync_ForwardsTrustServerCertificate_AndDisconnectResetsTrustToFalse", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "LocalDevDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                using var vm = new MainViewModel(mockService)
+                {
+                    ServerName = "localhost"
+                };
+
+                // 1. Default strict connection passes trustServerCertificate == false
+                await vm.ConnectAsync();
+                Assert(vm.IsConnected, "Expected IsConnected true on default connect.");
+                Assert(mockService.LastTrustServerCertificate == false,
+                    $"Expected LastTrustServerCertificate == false by default, got {mockService.LastTrustServerCertificate}.");
+
+                vm.Disconnect();
+                Assert(!vm.IsConnected, "Expected IsConnected false after Disconnect.");
+                Assert(vm.TrustServerCertificate == false, "Expected TrustServerCertificate false after Disconnect.");
+
+                // 2. Opting into TrustServerCertificate passes trustServerCertificate == true
+                vm.TrustServerCertificate = true;
+                await vm.ConnectAsync();
+                Assert(vm.IsConnected, "Expected IsConnected true when connecting with TrustServerCertificate == true.");
+                Assert(!vm.CanEditConnectionParameters,
+                    "CanEditConnectionParameters must be false while connected so TrustServerCertificateCheckBox is disabled.");
+                Assert(mockService.LastTrustServerCertificate == true,
+                    $"Expected LastTrustServerCertificate == true when opted in, got {mockService.LastTrustServerCertificate}.");
+
+                // 3. Disconnecting via ConnectAsync() (Disconnect button) resets TrustServerCertificate to false
+                int trustChangedCount = 0;
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.TrustServerCertificate))
+                    {
+                        trustChangedCount++;
+                    }
+                };
+
+                await vm.ConnectAsync();
+                Assert(!vm.IsConnected, "Expected ConnectAsync while connected to disconnect.");
+                Assert(vm.TrustServerCertificate == false,
+                    "Disconnect must reset TrustServerCertificate back to false so subsequent connections validate certificates.");
+                Assert(trustChangedCount == 1,
+                    $"Expected PropertyChanged(TrustServerCertificate) on Disconnect reset, got {trustChangedCount}.");
+
+                // 4. Subsequent connection without re-checking uses strict validation (false)
+                await vm.ConnectAsync();
+                Assert(mockService.LastTrustServerCertificate == false,
+                    $"Expected subsequent ConnectAsync after Disconnect to pass trustServerCertificate == false, got {mockService.LastTrustServerCertificate}.");
+
+                // 5. Verify concrete DatabaseService preserves Mandatory encryption while applying trustServerCertificate
+                using var logger = new LoggerService();
+                var concreteService = new DatabaseService(logger);
+                var connField = typeof(DatabaseService).GetField(
+                    "_connectionString",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert(connField != null, "DatabaseService should maintain private _connectionString field.");
+
+                concreteService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: false);
+                var strictBuilder = new SqlConnectionStringBuilder((string)connField!.GetValue(concreteService)!);
+                Assert(strictBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    "DatabaseService must preserve Encrypt=Mandatory when trustServerCertificate is false.");
+                Assert(strictBuilder.TrustServerCertificate == false,
+                    "DatabaseService must set TrustServerCertificate=false by default.");
+
+                concreteService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: true);
+                var trustedBuilder = new SqlConnectionStringBuilder((string)connField.GetValue(concreteService)!);
+                Assert(trustedBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    "DatabaseService must preserve Encrypt=Mandatory even when trustServerCertificate is true.");
+                Assert(trustedBuilder.TrustServerCertificate == true,
+                    "DatabaseService must set TrustServerCertificate=true when explicitly enabled.");
+            });
+
+            await RunAsyncTest("FormatConnectionError_AndConnectAsync_IdentifySChannelAndOpenSslCertificateErrors_WithSanitizedRecoverySteps", async () =>
+            {
+                // 1. Windows SChannel untrusted root error
+                var schannelEx = TestableDatabaseService.CreateSimulatedSqlException(
+                    "A connection was successfully established with the server, but then an error occurred during the login process. " +
+                    "(provider: SSL Provider, error: 0 - The certificate chain was issued by an authority that is not trusted.)");
+
+                var (schannelStatus, schannelToolTip, schannelDetailed) = ErrorFormattingHelper.FormatConnectionError(schannelEx);
+                Assert(schannelStatus.Contains("TLS", StringComparison.OrdinalIgnoreCase) &&
+                       schannelStatus.Contains("untrusted certificate", StringComparison.OrdinalIgnoreCase) &&
+                       schannelStatus.Contains("Trust Server Certificate", StringComparison.Ordinal),
+                    $"SChannel status bar text must identify TLS untrusted certificate and Trust Server Certificate recovery, got: '{schannelStatus}'");
+                Assert(schannelToolTip.Contains("authority that is not trusted", StringComparison.OrdinalIgnoreCase),
+                    $"SChannel tooltip should include underlying cause, got: '{schannelToolTip}'");
+                Assert(schannelDetailed.Contains("Cause:", StringComparison.Ordinal) &&
+                       schannelDetailed.Contains("Recommended Recovery Steps:", StringComparison.Ordinal) &&
+                       schannelDetailed.Contains("Trust Server Certificate", StringComparison.Ordinal) &&
+                       schannelDetailed.Contains("Certificate Authority", StringComparison.Ordinal),
+                    $"SChannel detailed error must provide cause and recovery instructions, got:\n{schannelDetailed}");
+
+                // 2. Linux OpenSSL / SslStream certificate chain failure with embedded SQL credentials & Initial Catalog=master
+                string secretConn = new SqlConnectionStringBuilder
+                {
+                    DataSource = "localhost,1433",
+                    InitialCatalog = "master",
+                    UserID = "tls_admin",
+                    Password = "SelfSignedSecret!99"
+                }.ConnectionString;
+
+                var openSslInner = new System.Security.Authentication.AuthenticationException(
+                    "The remote certificate is invalid according to the validation procedure: RemoteCertificateChainErrors " +
+                    "(OpenSSL error:0A000086:SSL routines::certificate verify failed:self-signed certificate)");
+                var openSslOuter = new InvalidOperationException(
+                    $"Pre-login handshake failed against Initial Catalog=master ({secretConn}) " +
+                    "(provider: SSL Provider, error: 31 - Encryption(ssl/tls) handshake failed)",
+                    openSslInner);
+
+                var mockService = new MockDatabaseService
+                {
+                    GetServerInitializationDataExceptionToThrow = openSslOuter
+                };
+                using var vm = new MainViewModel(mockService)
+                {
+                    ServerName = "localhost,1433",
+                    SelectedAuthenticationType = "SQL Server Authentication",
+                    Username = "tls_admin",
+                    Password = "SelfSignedSecret!99"
+                };
+
+                await vm.ConnectAsync();
+
+                Assert(!vm.IsConnected, "ConnectAsync must remain disconnected when TLS validation fails.");
+                Assert(vm.HasDetailedError, "ConnectAsync must populate DetailedError on TLS failure.");
+                Assert(vm.StatusMessage.Contains("TLS certificate validation failed", StringComparison.Ordinal) &&
+                       vm.StatusMessage.Contains("Trust Server Certificate", StringComparison.Ordinal),
+                    $"ConnectAsync must route TLS errors mentioning Initial Catalog/Database to FormatConnectionError, got StatusMessage: '{vm.StatusMessage}'");
+
+                foreach (string surface in new[] { vm.StatusMessage, vm.EffectiveStatusToolTip ?? "", vm.DetailedError ?? "" })
+                {
+                    Assert(!surface.Contains("SelfSignedSecret!99", StringComparison.Ordinal) &&
+                           !surface.Contains("tls_admin", StringComparison.Ordinal),
+                        $"TLS error surface leaked credentials: {surface}");
+                }
+                Assert(vm.DetailedError!.Contains("Password=********", StringComparison.Ordinal) &&
+                       vm.DetailedError.Contains("User ID=********", StringComparison.Ordinal),
+                    "DetailedError must mask SQL credentials via GlobalExceptionHandler.SanitizeExceptionMessage.");
+                Assert(vm.DetailedError.Contains("RemoteCertificateChainErrors", StringComparison.Ordinal) &&
+                       vm.DetailedError.Contains("Trust Server Certificate", StringComparison.Ordinal),
+                    "DetailedError must include both OpenSSL/SslStream diagnostics and Trust Server Certificate recovery steps.");
+
+                // 3. Non-TLS login error echoing Trust Server Certificate=True in connection string must keep generic status
+                string trustedConnEcho = new SqlConnectionStringBuilder
+                {
+                    DataSource = "localhost",
+                    UserID = "sa",
+                    Password = "WrongPassword123!",
+                    TrustServerCertificate = true
+                }.ConnectionString;
+                var loginFailedEx = new InvalidOperationException($"Login failed for user 'sa'. ({trustedConnEcho})");
+                var (loginStatus, _, _) = ErrorFormattingHelper.FormatConnectionError(loginFailedEx);
+                Assert(loginStatus == "Connection error occurred.",
+                    $"Non-TLS login failure echoing Trust Server Certificate=True must still return 'Connection error occurred.', got '{loginStatus}'");
+            });
+
+            RunSyncTest("AppXaml_AndMainWindowXaml_TrustServerCertificateToggle_AccessibilityFocusAndContrast_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                string appContent = System.IO.File.ReadAllText(appXamlPath);
+                string mainContent = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var appDoc = System.Xml.Linq.XDocument.Parse(appContent);
+                var mainDoc = System.Xml.Linq.XDocument.Parse(mainContent);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. Verify App.xaml implicit CheckBox style, MinHeight >= 24, FocusVisualStyle, and disabled triggers
+                var checkBoxStyle = appDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "CheckBox" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                Assert(checkBoxStyle != null, "App.xaml must define an implicit <Style TargetType=\"CheckBox\">.");
+
+                var cbSetters = checkBoxStyle!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                double cbMinHeight = double.TryParse(
+                    cbSetters.FirstOrDefault(s => s.Attribute("Property")?.Value == "MinHeight")?.Attribute("Value")?.Value,
+                    out var parsedCbMinHeight) ? parsedCbMinHeight : 0;
+                Assert(cbMinHeight >= 24.0, $"App.xaml CheckBox MinHeight ({cbMinHeight}) must be >= 24 DIPs.");
+                Assert(cbSetters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{StaticResource InputRestingBorderBrush}"),
+                    "App.xaml CheckBox style must set resting BorderBrush to InputRestingBorderBrush (#64748B, >= 3:1 contrast).");
+                Assert(cbSetters.Any(s => s.Attribute("Property")?.Value == "FocusVisualStyle" && s.Attribute("Value")?.Value == "{StaticResource FocusVisualStyle}"),
+                    "App.xaml CheckBox style must set FocusVisualStyle to {StaticResource FocusVisualStyle} (#0284C7).");
+
+                var cbStyleTriggers = checkBoxStyle.Elements().FirstOrDefault(e => e.Name.LocalName == "Style.Triggers");
+                Assert(cbStyleTriggers != null, "App.xaml CheckBox style must define Style.Triggers.");
+                Assert(cbStyleTriggers!.Elements().Any(t =>
+                    t.Name.LocalName == "Trigger" &&
+                    t.Attribute("Property")?.Value == "IsKeyboardFocused" &&
+                    t.Attribute("Value")?.Value == "True" &&
+                    t.Elements().Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{StaticResource FocusBorderBrush}")),
+                    "App.xaml CheckBox style must set BorderBrush to FocusBorderBrush (#0284C7) on IsKeyboardFocused=True.");
+                Assert(cbStyleTriggers.Elements().Any(t =>
+                    t.Name.LocalName == "Trigger" &&
+                    t.Attribute("Property")?.Value == "IsEnabled" &&
+                    t.Attribute("Value")?.Value == "False"),
+                    "App.xaml CheckBox style must configure IsEnabled=False trigger.");
+
+                // 2. Verify warning caution banner brush contrast ratios in App.xaml (WCAG 2.2 SC 1.4.3 >= 4.5:1 & SC 1.4.11 >= 3.0:1)
+                Assert(appContent.Contains("x:Key=\"StatusWarningBackgroundBrush\" Color=\"#FFFBEB\"", StringComparison.Ordinal),
+                    "App.xaml must declare StatusWarningBackgroundBrush (#FFFBEB).");
+                Assert(appContent.Contains("x:Key=\"StatusWarningBorderBrush\" Color=\"#B45309\"", StringComparison.Ordinal),
+                    "App.xaml must declare StatusWarningBorderBrush (#B45309).");
+                Assert(appContent.Contains("x:Key=\"StatusWarningForegroundBrush\" Color=\"#92400E\"", StringComparison.Ordinal),
+                    "App.xaml must declare StatusWarningForegroundBrush (#92400E).");
+
+                static double RelativeLuminance(int r, int g, int b)
+                {
+                    static double Linear(int c)
+                    {
+                        double s = c / 255.0;
+                        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                    }
+                    return 0.2126 * Linear(r) + 0.7152 * Linear(g) + 0.0722 * Linear(b);
+                }
+
+                double lumWarnBg = RelativeLuminance(0xFF, 0xFB, 0xEB);
+                double lumWarnBorder = RelativeLuminance(0xB4, 0x53, 0x09);
+                double lumWarnFg = RelativeLuminance(0x92, 0x40, 0x0E);
+                double warnTextContrast = (lumWarnBg + 0.05) / (lumWarnFg + 0.05);
+                double warnBorderOnWhiteContrast = (1.0 + 0.05) / (lumWarnBorder + 0.05);
+                Assert(warnTextContrast >= 4.5,
+                    $"Caution banner text contrast {warnTextContrast:F2}:1 (#92400E on #FFFBEB) must be >= 4.5:1 per WCAG 2.2 SC 1.4.3.");
+                Assert(warnBorderOnWhiteContrast >= 3.0,
+                    $"Caution banner border contrast {warnBorderOnWhiteContrast:F2}:1 (#B45309 on #FFFFFF) must be >= 3.0:1 per WCAG 2.2 SC 1.4.11.");
+
+                // 3. Verify MainWindow.xaml Authentication panel renders TrustServerCertificateCheckBox above btnConnect
+                var checkBox = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "CheckBox" &&
+                    e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateCheckBox");
+                Assert(checkBox != null, "MainWindow.xaml must declare TrustServerCertificateCheckBox.");
+
+                Assert(checkBox!.Attribute("Content")?.Value == "Trust Server Certificate",
+                    "TrustServerCertificateCheckBox Content must be 'Trust Server Certificate'.");
+                Assert(checkBox.Attribute("AutomationProperties.Name")?.Value == "Trust Server Certificate",
+                    "TrustServerCertificateCheckBox AutomationProperties.Name must match visible label 'Trust Server Certificate' (WCAG 2.2 SC 2.5.3).");
+                Assert(checkBox.Attribute("IsChecked")?.Value.Contains("TrustServerCertificate", StringComparison.Ordinal) == true,
+                    "TrustServerCertificateCheckBox IsChecked must bind to TrustServerCertificate.");
+                Assert(checkBox.Attribute("IsEnabled")?.Value == "{Binding CanEditConnectionParameters}",
+                    "TrustServerCertificateCheckBox IsEnabled must bind to {Binding CanEditConnectionParameters}.");
+
+                double toggleMinHeight = double.TryParse(checkBox.Attribute("MinHeight")?.Value, out var parsedToggleMinHeight) ? parsedToggleMinHeight : 0;
+                Assert(toggleMinHeight >= 24.0,
+                    $"TrustServerCertificateCheckBox MinHeight ({toggleMinHeight}) must be >= 24 DIPs.");
+
+                string? helpTextAttr = checkBox.Attribute("AutomationProperties.HelpText")?.Value;
+                Assert(!string.IsNullOrWhiteSpace(helpTextAttr) &&
+                       helpTextAttr!.Contains("TrustServerCertificateHelpText", StringComparison.Ordinal),
+                    $"TrustServerCertificateCheckBox must expose persistent security helper text via AutomationProperties.HelpText, got '{helpTextAttr}'.");
+
+                // 4. Verify persistent helper text (WCAG 2.2 SC 3.3.2) and conditional caution banner
+                var helpTextBlock = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" &&
+                    e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateHelpText");
+                Assert(helpTextBlock != null, "MainWindow.xaml must declare persistent TrustServerCertificateHelpText TextBlock.");
+                Assert(helpTextBlock!.Attribute("Visibility") == null,
+                    "TrustServerCertificateHelpText must remain persistently visible without requiring hover or toggle.");
+                Assert(helpTextBlock.Attribute("Text")?.Value.Contains("Bypasses certificate chain validation", StringComparison.Ordinal) == true,
+                    "TrustServerCertificateHelpText must explain bypassing certificate chain validation for trusted local or test instances.");
+
+                var cautionBanner = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" &&
+                    e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateCautionBanner");
+                Assert(cautionBanner != null, "MainWindow.xaml must declare TrustServerCertificateCautionBanner.");
+                Assert(cautionBanner!.Attribute("Visibility")?.Value == "{Binding TrustServerCertificate, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "TrustServerCertificateCautionBanner Visibility must bind to TrustServerCertificate via BooleanToVisibilityConverter.");
+
+                var cautionText = cautionBanner.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" &&
+                    e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateCautionText");
+                Assert(cautionText != null, "TrustServerCertificateCautionBanner must contain TrustServerCertificateCautionText.");
+                Assert(cautionText!.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "TrustServerCertificateCautionText must set AutomationProperties.LiveSetting='Polite'.");
+
+                // 5. Verify document order inside Authentication panel: PasswordBoxInput -> TrustServerCertificateCheckBox -> CautionBanner -> btnConnect
+                int pwdIdx = mainContent.IndexOf("x:Name=\"PasswordBoxInput\"", StringComparison.Ordinal);
+                int cbIdx = mainContent.IndexOf("x:Name=\"TrustServerCertificateCheckBox\"", StringComparison.Ordinal);
+                int cautionIdx = mainContent.IndexOf("x:Name=\"TrustServerCertificateCautionBanner\"", StringComparison.Ordinal);
+                int connectIdx = mainContent.IndexOf("x:Name=\"btnConnect\"", StringComparison.Ordinal);
+                Assert(pwdIdx >= 0 && cbIdx > pwdIdx && cautionIdx > cbIdx && connectIdx > cautionIdx,
+                    $"Expected Authentication panel order PasswordBoxInput ({pwdIdx}) < TrustServerCertificateCheckBox ({cbIdx}) < CautionBanner ({cautionIdx}) < btnConnect ({connectIdx}).");
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
 
