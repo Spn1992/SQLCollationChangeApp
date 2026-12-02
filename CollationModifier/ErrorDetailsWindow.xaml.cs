@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Automation.Peers;
+using CollationModifier.Services;
 
 namespace CollationModifier
 {
@@ -13,21 +14,21 @@ namespace CollationModifier
 
         public ErrorDetailsWindow(string errorDetails) : this()
         {
-            txtErrorDetails.Text = errorDetails;
+            txtErrorDetails.Text = GlobalExceptionHandler.SanitizeExceptionMessage(errorDetails);
         }
 
         private void BtnCopy_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                Clipboard.SetText(txtErrorDetails.Text);
+                Clipboard.SetText(GlobalExceptionHandler.SanitizeExceptionMessage(txtErrorDetails.Text));
                 lblCopiedStatus.Visibility = Visibility.Visible;
                 var peer = UIElementAutomationPeer.FromElement(lblCopiedStatus) ?? UIElementAutomationPeer.CreatePeerForElement(lblCopiedStatus);
                 peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             }
             catch (Exception ex)
             {
-                string errorMessage = $"Could not copy to clipboard: {ex.Message}";
+                string errorMessage = $"Could not copy to clipboard: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}";
                 if (IsLoaded)
                 {
                     MessageBox.Show(this, errorMessage, "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
