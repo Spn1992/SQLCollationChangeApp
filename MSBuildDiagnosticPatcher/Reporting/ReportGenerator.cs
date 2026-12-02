@@ -25,7 +25,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
             var sb = new StringBuilder();
             sb.AppendLine("# MSBuild Log Diagnostic Report");
             sb.AppendLine();
-            sb.AppendLine($"- **Source Log**: `{AnsiCleaner.Clean(report.SourceLogPath)}`");
+            sb.AppendLine($"- **Source Log**: {FormatInlineCodeSpan(report.SourceLogPath)}");
             sb.AppendLine($"- **Generated At**: `{report.GeneratedAt:yyyy-MM-dd HH:mm:ss} UTC`");
             sb.AppendLine($"- **Parse Duration**: `{report.ParseDuration.TotalMilliseconds:F1} ms`");
             sb.AppendLine($"- **Roslyn Errors**: `{errorCount}`");
@@ -47,11 +47,10 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 sb.AppendLine("| :--- | :--- | :--- | :--- | :--- |");
                 foreach (var diag in report.Diagnostics)
                 {
-                    string code = AnsiCleaner.Clean(diag.Code);
                     string file = AnsiCleaner.Clean(Path.GetFileName(AnsiCleaner.Clean(diag.FilePath)));
                     string loc = diag.LineNumber > 0 ? $"{diag.LineNumber}:{diag.ColumnNumber}" : "-";
                     string cleanMsg = FormatMarkdownTableCell(diag.Message);
-                    sb.AppendLine($"| `{code}` | `{diag.Severity}` | `{file}` | `{loc}` | {cleanMsg} |");
+                    sb.AppendLine($"| {FormatInlineCodeSpan(diag.Code, escapePipes: true)} | {FormatInlineCodeSpan(diag.Severity.ToString(), escapePipes: true)} | {FormatInlineCodeSpan(file, escapePipes: true)} | {FormatInlineCodeSpan(loc, escapePipes: true)} | {cleanMsg} |");
                 }
             }
             sb.AppendLine();
@@ -69,13 +68,13 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 sb.AppendLine("| :--- | :--- | :--- |");
                 foreach (var tf in report.TestFailures)
                 {
-                    string cleanClass = FormatMarkdownTableCell(tf.TestClass);
-                    string cleanMethod = FormatMarkdownTableCell(tf.TestMethod);
+                    string classSpan = FormatInlineCodeSpan(tf.TestClass, escapePipes: true);
+                    string cleanMethod = AnsiCleaner.Clean(SanitizeFencedBlock(tf.TestMethod));
                     string method = string.IsNullOrWhiteSpace(cleanMethod)
                         ? "-"
-                        : $"`{cleanMethod}`";
+                        : FormatInlineCodeSpan(cleanMethod, escapePipes: true);
                     string cleanMsg = FormatMarkdownTableCell(tf.AssertionFailureMessage);
-                    sb.AppendLine($"| `{cleanClass}` | {method} | {cleanMsg} |");
+                    sb.AppendLine($"| {classSpan} | {method} | {cleanMsg} |");
                 }
 
                 sb.AppendLine();
@@ -83,20 +82,18 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 sb.AppendLine();
                 foreach (var tf in report.TestFailures)
                 {
-                    string detailClass = AnsiCleaner.Clean(tf.TestClass);
-                    string detailMethod = AnsiCleaner.Clean(tf.TestMethod);
-                    sb.AppendLine($"#### `{detailClass}`{(string.IsNullOrEmpty(detailMethod) ? "" : $".`{detailMethod}`")}");
-                    sb.AppendLine($"**Assertion / Error:**");
-                    sb.AppendLine("```");
-                    sb.AppendLine(SanitizeFencedBlock(tf.AssertionFailureMessage));
-                    sb.AppendLine("```");
+                    string detailMethod = AnsiCleaner.Clean(SanitizeFencedBlock(tf.TestMethod));
+                    string methodSuffix = string.IsNullOrWhiteSpace(detailMethod)
+                        ? string.Empty
+                        : $".{FormatInlineCodeSpan(detailMethod)}";
+                    sb.AppendLine($"#### {FormatInlineCodeSpan(tf.TestClass)}{methodSuffix}");
+                    sb.AppendLine("**Assertion / Error:**");
+                    AppendFencedCodeBlock(sb, SanitizeFencedBlock(tf.AssertionFailureMessage));
                     string sanitizedStack = SanitizeFencedBlock(tf.StackTrace);
                     if (!string.IsNullOrWhiteSpace(sanitizedStack))
                     {
                         sb.AppendLine("**Stack Trace:**");
-                        sb.AppendLine("```");
-                        sb.AppendLine(sanitizedStack);
-                        sb.AppendLine("```");
+                        AppendFencedCodeBlock(sb, sanitizedStack);
                     }
                     sb.AppendLine();
                 }
@@ -114,16 +111,14 @@ namespace MSBuildDiagnosticPatcher.Reporting
             {
                 foreach (var patch in report.CandidatePatches)
                 {
-                    sb.AppendLine($"### Patch: `{AnsiCleaner.Clean(patch.PatchFileName)}`");
-                    sb.AppendLine($"- **Target File**: `{AnsiCleaner.Clean(patch.TargetFilePath)}`");
-                    sb.AppendLine($"- **Interface**: `{AnsiCleaner.Clean(patch.InterfaceName)}`");
-                    sb.AppendLine($"- **Target Type**: `{AnsiCleaner.Clean(patch.TargetTypeName)}`");
-                    sb.AppendLine($"- **Diagnostic Code**: `{AnsiCleaner.Clean(patch.DiagnosticCode)}`");
-                    sb.AppendLine($"- **Description**: {AnsiCleaner.Clean(patch.Description)}");
+                    sb.AppendLine($"### Patch: {FormatInlineCodeSpan(patch.PatchFileName)}");
+                    sb.AppendLine($"- **Target File**: {FormatInlineCodeSpan(patch.TargetFilePath)}");
+                    sb.AppendLine($"- **Interface**: {FormatInlineCodeSpan(patch.InterfaceName)}");
+                    sb.AppendLine($"- **Target Type**: {FormatInlineCodeSpan(patch.TargetTypeName)}");
+                    sb.AppendLine($"- **Diagnostic Code**: {FormatInlineCodeSpan(patch.DiagnosticCode)}");
+                    sb.AppendLine($"- **Description**: {FormatMarkdownTableCell(patch.Description)}");
                     sb.AppendLine();
-                    sb.AppendLine("```diff");
-                    sb.AppendLine(patch.UnifiedDiff);
-                    sb.AppendLine("```");
+                    AppendFencedCodeBlock(sb, patch.UnifiedDiff, "diff");
                     sb.AppendLine();
                 }
             }
@@ -171,6 +166,104 @@ namespace MSBuildDiagnosticPatcher.Reporting
             return sb.ToString();
         }
 
+        private static int GetMaxBacktickRun(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return 0;
+            }
+
+            int maxRun = 0;
+            int currentRun = 0;
+            foreach (char c in value)
+            {
+                if (c == '`')
+                {
+                    currentRun++;
+                    if (currentRun > maxRun)
+                    {
+                        maxRun = currentRun;
+                    }
+                }
+                else
+                {
+                    currentRun = 0;
+                }
+            }
+
+            return maxRun;
+        }
+
+        private static string FormatInlineCodeSpan(string? value, bool escapePipes = false)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return "` `";
+            }
+
+            string sanitized = AnsiCleaner.Clean(LineBreakRegex.Replace(SanitizeFencedBlock(value), " "));
+            if (string.IsNullOrEmpty(sanitized))
+            {
+                return "` `";
+            }
+
+            if (escapePipes && sanitized.IndexOf('|') >= 0)
+            {
+                var pipeBuilder = new StringBuilder(sanitized.Length + 4);
+                int backslashRun = 0;
+                foreach (char c in sanitized)
+                {
+                    if (c == '\\')
+                    {
+                        backslashRun++;
+                        pipeBuilder.Append(c);
+                    }
+                    else if (c == '|')
+                    {
+                        if (backslashRun % 2 == 0)
+                        {
+                            pipeBuilder.Append('\\');
+                        }
+                        pipeBuilder.Append('|');
+                        backslashRun = 0;
+                    }
+                    else
+                    {
+                        backslashRun = 0;
+                        pipeBuilder.Append(c);
+                    }
+                }
+
+                sanitized = pipeBuilder.ToString();
+            }
+
+            string fence = new string('`', GetMaxBacktickRun(sanitized) + 1);
+            bool needsSpacePadding = sanitized[0] == '`'
+                || sanitized[sanitized.Length - 1] == '`'
+                || (sanitized[0] == ' ' && sanitized[sanitized.Length - 1] == ' ' && sanitized.Trim(' ').Length > 0);
+
+            return needsSpacePadding
+                ? $"{fence} {sanitized} {fence}"
+                : $"{fence}{sanitized}{fence}";
+        }
+
+        private static void AppendFencedCodeBlock(StringBuilder sb, string? content, string language = "")
+        {
+            string body = content ?? string.Empty;
+            string fence = new string('`', Math.Max(3, GetMaxBacktickRun(body) + 1));
+            sb.AppendLine(string.IsNullOrEmpty(language) ? fence : $"{fence}{language}");
+            if (body.Length > 0)
+            {
+                sb.Append(body);
+                if (!body.EndsWith('\n'))
+                {
+                    sb.AppendLine();
+                }
+            }
+
+            sb.AppendLine(fence);
+        }
+
         private static string FormatMarkdownTableCell(string? value)
         {
             if (string.IsNullOrEmpty(value))
@@ -179,8 +272,47 @@ namespace MSBuildDiagnosticPatcher.Reporting
             }
 
             string sanitized = SanitizeFencedBlock(value);
-            string singleLine = LineBreakRegex.Replace(sanitized, " ");
-            return AnsiCleaner.Clean(singleLine).Replace("|", "\\|");
+            string singleLine = AnsiCleaner.Clean(LineBreakRegex.Replace(sanitized, " "));
+            if (singleLine.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(singleLine.Length + 16);
+            foreach (char c in singleLine)
+            {
+                switch (c)
+                {
+                    case '&':
+                        sb.Append("&amp;");
+                        break;
+                    case '<':
+                        sb.Append("&lt;");
+                        break;
+                    case '>':
+                        sb.Append("&gt;");
+                        break;
+                    case '\\':
+                    case '`':
+                    case '*':
+                    case '_':
+                    case '[':
+                    case ']':
+                    case '(':
+                    case ')':
+                    case '!':
+                    case '~':
+                    case '|':
+                        sb.Append('\\');
+                        sb.Append(c);
+                        break;
+                    default:
+                        sb.Append(c);
+                        break;
+                }
+            }
+
+            return sb.ToString();
         }
 
         public void PrintConsoleSummary(DiagnosticReport report)
