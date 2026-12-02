@@ -310,21 +310,19 @@
                                                 </Style>
                                             </Border.Style>
                                             <TextBlock x:Name="PreflightStatusBadge"
+                                                       Text="{Binding CurrentPreflightReport.StatusBadgeText, FallbackValue='PASSED'}"
                                                        Foreground="#FFFFFF"
                                                        FontWeight="Bold"
                                                        FontSize="12"
                                                        AutomationProperties.LiveSetting="Polite">
                                                 <TextBlock.Style>
                                                     <Style TargetType="TextBlock">
-                                                        <Setter Property="Text" Value="PASSED" />
                                                         <Setter Property="AutomationProperties.Name" Value="Pre-flight status: PASSED" />
                                                         <Style.Triggers>
                                                             <DataTrigger Binding="{Binding CurrentPreflightReport.IsValid}" Value="True">
-                                                                <Setter Property="Text" Value="PASSED" />
                                                                 <Setter Property="AutomationProperties.Name" Value="Pre-flight status: PASSED" />
                                                             </DataTrigger>
                                                             <DataTrigger Binding="{Binding CurrentPreflightReport.HasBlockingConditions}" Value="True">
-                                                                <Setter Property="Text" Value="BLOCKED" />
                                                                 <Setter Property="AutomationProperties.Name" Value="Pre-flight status: BLOCKED" />
                                                             </DataTrigger>
                                                         </Style.Triggers>

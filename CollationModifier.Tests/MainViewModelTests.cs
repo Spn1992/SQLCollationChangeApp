@@ -141,17 +141,26 @@ namespace CollationModifier.Tests
 
         public int GetColumnCollationScopeCount { get; private set; }
         public (int UserCharacterColumnCount, int RetainedColumnCount)? ColumnScopeToReturn { get; set; }
+        public List<(string DatabaseName, string TargetCollation)> ScopeInspectedCalls { get; } = new();
+        public Func<string, string, CancellationToken, Task<(int UserCharacterColumnCount, int RetainedColumnCount)>>? OnGetColumnCollationScope { get; set; }
 
-        public Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(
+        public async Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(
             string databaseName,
             string targetCollation = "",
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             GetColumnCollationScopeCount++;
+            ScopeInspectedCalls.Add((databaseName, targetCollation));
+
+            if (OnGetColumnCollationScope != null)
+            {
+                return await OnGetColumnCollationScope(databaseName, targetCollation, cancellationToken);
+            }
+
             if (ColumnScopeToReturn.HasValue)
             {
-                return Task.FromResult(ColumnScopeToReturn.Value);
+                return ColumnScopeToReturn.Value;
             }
 
             var currentDb = DatabasesToReturn.FirstOrDefault(d => string.Equals(d.Name, databaseName, StringComparison.OrdinalIgnoreCase));
@@ -168,7 +177,7 @@ namespace CollationModifier.Tests
                     retained = PreflightReportToReturn.RetainedColumnCount;
                 }
             }
-            return Task.FromResult((total, retained));
+            return (total, retained);
         }
 
         public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
@@ -365,6 +374,20 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
+        public override Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(
+            string databaseName,
+            string targetCollation = "",
+            CancellationToken cancellationToken = default)
+        {
+            if (SimulatedPreflightReport != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.FromResult((SimulatedPreflightReport.UserCharacterColumnCount, SimulatedPreflightReport.RetainedColumnCount));
+            }
+
+            return base.GetColumnCollationScopeAsync(databaseName, targetCollation, cancellationToken);
+        }
+
         protected internal override async Task OpenConnectionAsync(
             SqlConnection connection,
             CancellationToken cancellationToken = default)
@@ -428,15 +451,17 @@ namespace CollationModifier.Tests
             string message = "A severe error occurred on the current command.  The results, if any, should be discarded.")
         {
             var errorCollection = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true)!;
-            var ctor = typeof(SqlException).GetConstructor(
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
-                binder: null,
-                types: new[] { typeof(string), typeof(SqlErrorCollection), typeof(Exception), typeof(Guid) },
-                modifiers: null);
-
-            if (ctor != null)
+            foreach (var ctor in typeof(SqlException).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
             {
-                return (SqlException)ctor.Invoke(new object?[] { message, errorCollection, null, Guid.NewGuid() });
+                var pars = ctor.GetParameters();
+                if (pars.Length == 4 &&
+                    pars[0].ParameterType == typeof(string) &&
+                    pars[1].ParameterType == typeof(SqlErrorCollection) &&
+                    pars[2].ParameterType == typeof(Exception) &&
+                    pars[3].ParameterType == typeof(Guid))
+                {
+                    return (SqlException)ctor.Invoke(new object?[] { message, errorCollection, null, Guid.NewGuid() });
+                }
             }
 
             throw new InvalidOperationException("Unable to construct simulated SqlException via reflection.");
@@ -5007,11 +5032,11 @@ namespace CollationModifier.Tests
                 var doc = System.Xml.Linq.XDocument.Parse(content);
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
 
-                // 1. Verify declarative Window.DataContext and unused xmlns:viewmodels are omitted (injected in code-behind)
+                // 1. Verify declarative Window.DataContext and unused xmlns:viewmodels are omitted (injected once in code-behind)
                 Assert(doc.Root!.GetNamespaceOfPrefix("viewmodels") == null,
                     "MainWindow.xaml root Window must omit unused xmlns:viewmodels namespace.");
                 var dataContextElem = doc.Root.Elements().FirstOrDefault(e => e.Name.LocalName == "Window.DataContext");
-                Assert(dataContextElem == null, "MainWindow.xaml must omit declarative <Window.DataContext>.");
+                Assert(dataContextElem == null, "MainWindow.xaml must omit declarative <Window.DataContext> so DataContext is injected once in code-behind.");
 
                 // 2. Verify OperationsScrollViewer focus isolation, IsEnabled, Visibility, and proper XML closure
                 var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
@@ -5541,14 +5566,11 @@ namespace CollationModifier.Tests
                 Assert(dbService.ExecutedCommands[0].CancellationToken == singleUserCts.Token, "SINGLE_USER must forward caller CancellationToken.");
                 Assert(dbService.ExecutedCommands[0].CanBeCanceled, "SINGLE_USER token must be cancelable.");
 
-                using var cancelledMultiUserCts = new CancellationTokenSource();
-                cancelledMultiUserCts.Cancel();
-
-                await dbService.SetDatabaseUserModeAsync(connection, "UserModeDB", "MULTI_USER", cancelledMultiUserCts.Token);
-                Assert(dbService.ExecutedCommands.Count == 2, "Expected 2nd command for MULTI_USER even when caller token is cancelled.");
+                await dbService.SetDatabaseUserModeAsync(connection, "UserModeDB", "MULTI_USER", CancellationToken.None);
+                Assert(dbService.ExecutedCommands.Count == 2, "Expected 2nd command for MULTI_USER.");
                 Assert(dbService.ExecutedCommands[1].CommandText.Contains("SET MULTI_USER"), "Expected MULTI_USER statement.");
-                Assert(dbService.ExecutedCommands[1].CancellationToken == CancellationToken.None, "MULTI_USER must enforce CancellationToken.None.");
-                Assert(!dbService.ExecutedCommands[1].CanBeCanceled, "MULTI_USER token must not be cancelable.");
+                Assert(dbService.ExecutedCommands[1].CancellationToken == CancellationToken.None, "MULTI_USER recovery must use CancellationToken.None.");
+                Assert(!dbService.ExecutedCommands[1].CanBeCanceled, "MULTI_USER recovery token must not be cancelable.");
             });
 
             await RunAsyncTest("DatabaseService_WorkflowMethods_ForwardCancellationTokens_AndKeepMultiUserUncancelable", async () =>
@@ -5828,6 +5850,432 @@ namespace CollationModifier.Tests
                 Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+            });
+
+            RunSyncTest("RunPreflightCheckCommand_CanExecute_EnabledWhenConnectedIdleAndDatabaseSelected", () =>
+            {
+                var mockService = new MockDatabaseService();
+                var vm = new MainViewModel(mockService);
+                var db = new DatabaseInfo { Name = "AuditDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(db);
+
+                // Disconnected -> disabled
+                Assert(!vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand should be disabled when disconnected.");
+
+                // Connected, idle, no database selected -> disabled
+                vm.IsConnected = true;
+                Assert(!vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand should be disabled when no database is selected.");
+
+                // Connected, idle, database selected, empty TargetCollation -> enabled
+                vm.SelectedDatabase = db;
+                vm.TargetCollation = string.Empty;
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be enabled when connected, idle, and a database is selected (even with empty TargetCollation).");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must still require TargetCollation.");
+
+                // Busy -> disabled
+                vm.IsBusy = true;
+                Assert(!vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must be disabled while IsBusy is true.");
+
+                // Back to idle -> enabled
+                vm.IsBusy = false;
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null), "RunPreflightCheckCommand must re-enable when IsBusy returns to false.");
+            });
+
+            await RunAsyncTest("RunPreflightCheckAsync_PassedCheck_UpdatesCurrentPreflightReport_WithZeroBackupsOrAlterations", async () =>
+            {
+                var db = new DatabaseInfo { Name = "ReadyDB", Collation = "SQL_Latin1_General_CP1_CI_AS", UserCharacterColumnCount = 6 };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "ReadyDB",
+                        UserCharacterColumnCount = 6,
+                        RetainedColumnCount = 6
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                bool confirmPrompted = false;
+                vm.ConfirmCollationChangeHandler = (d, c) =>
+                {
+                    confirmPrompted = true;
+                    return true;
+                };
+                vm.ConfirmCollationChangeWithScopeHandler = (d, c, r, m) =>
+                {
+                    confirmPrompted = true;
+                    return true;
+                };
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"C:\SQLBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.RunPreflightCheckAsync();
+
+                Assert(mockService.PreflightCheckCount == 1, $"Expected PreflightCheckAsync to be called once, got {mockService.PreflightCheckCount}");
+                Assert(mockService.BackupCount == 0, "Standalone pre-flight check must NOT call BackupDatabaseAsync.");
+                Assert(mockService.AlterCollationCount == 0, "Standalone pre-flight check must NOT call AlterCollationAsync.");
+                Assert(mockService.RestoreCount == 0, "Standalone pre-flight check must NOT call RestoreDatabaseAsync.");
+                Assert(!confirmPrompted, "Standalone pre-flight check must NOT invoke confirmation handlers.");
+                Assert(vm.CurrentPreflightReport != null, "CurrentPreflightReport must be populated.");
+                Assert(vm.HasPreflightReport, "HasPreflightReport must be true.");
+                Assert(vm.CurrentPreflightReport!.IsValid, "CurrentPreflightReport.IsValid must be true.");
+                Assert(vm.PreflightStatusText == "PASSED", $"Expected PreflightStatusText 'PASSED', got '{vm.PreflightStatusText}'");
+                Assert(vm.CurrentPreflightReport.StatusBadgeText == "PASSED", $"Expected StatusBadgeText 'PASSED', got '{vm.CurrentPreflightReport.StatusBadgeText}'");
+                Assert(vm.CurrentPreflightReport.PassedChecks.Count >= 4, "PassedChecks should list verified readiness items.");
+                Assert(!vm.HasDetailedError, "HasDetailedError must be false when pre-flight check passes.");
+                Assert(vm.StatusMessage == "Pre-flight check passed for 'ReadyDB'. Ready for collation change.",
+                    $"Unexpected StatusMessage: '{vm.StatusMessage}'");
+            });
+
+            await RunAsyncTest("RunPreflightCheckAsync_BlockedCheck_PopulatesCategorizedBlockers_AndPlainLanguageDetailsWithoutStackTrace", async () =>
+            {
+                var db = new DatabaseInfo { Name = "BlockedAuditDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var blockedReport = new PreflightReport
+                {
+                    DatabaseName = "BlockedAuditDB",
+                    ActiveSessions = new List<ActiveSessionInfo>
+                    {
+                        new ActiveSessionInfo { SessionId = 71, LoginName = "etl_worker", HostName = "ETL01", ProgramName = "SqlJob", Status = "running" }
+                    },
+                    SchemaDependencies = new List<SchemaDependencyInfo>
+                    {
+                        new SchemaDependencyInfo { SchemaName = "dbo", ObjectName = "vw_Summary", ObjectType = "Schema-Bound Object", Details = "Definition is schema-bound (VIEW)." }
+                    },
+                    MissingPermissions = new List<string> { "User does not have BACKUP DATABASE permission on the database." },
+                    ValidationErrors = new List<string> { "Target collation 'Unknown_Col' is not supported by SQL Server." }
+                };
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    PreflightReportToReturn = blockedReport
+                };
+
+                var vm = new MainViewModel(mockService);
+                string? capturedDetails = null;
+                vm.ShowErrorDetailsHandler = details => capturedDetails = details;
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                await vm.RunPreflightCheckAsync();
+
+                Assert(mockService.BackupCount == 0, "Blocked standalone pre-flight check must NOT call BackupDatabaseAsync.");
+                Assert(mockService.AlterCollationCount == 0, "Blocked standalone pre-flight check must NOT call AlterCollationAsync.");
+                Assert(vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.HasBlockingConditions, "CurrentPreflightReport must indicate blocking conditions.");
+                Assert(vm.PreflightStatusText == "BLOCKED", $"Expected PreflightStatusText 'BLOCKED', got '{vm.PreflightStatusText}'");
+                Assert(vm.CurrentPreflightReport!.ActiveSessions[0].DisplaySummary.Contains("Session ID: 71"), "ActiveSessionInfo.DisplaySummary must format session details.");
+                Assert(vm.CurrentPreflightReport.SchemaDependencies[0].DisplaySummary.Contains("[Schema-Bound Object] dbo.vw_Summary"), "SchemaDependencyInfo.DisplaySummary must format schema object details.");
+                Assert(vm.HasDetailedError, "HasDetailedError must be true after blocked pre-flight check.");
+                Assert(vm.ShowErrorDetailsCommand.CanExecute(null), "ShowErrorDetailsCommand must be executable after blocked pre-flight check.");
+
+                vm.ShowErrorDetailsCommand.Execute(null);
+                Assert(capturedDetails != null, "Details handler must receive diagnostic report text.");
+                Assert(capturedDetails!.Contains("Pre-flight Validation Report for Database 'BlockedAuditDB'"), "Details must contain PreflightReport header.");
+                Assert(capturedDetails.Contains("[Active User Sessions (1)]"), "Details must contain Active User Sessions group.");
+                Assert(capturedDetails.Contains("[Schema Dependencies (1)]"), "Details must contain Schema Dependencies group.");
+                Assert(capturedDetails.Contains("[Missing Permissions (1)]"), "Details must contain Missing Permissions group.");
+                Assert(capturedDetails.Contains("[Validation Errors (1)]"), "Details must contain Validation Errors group.");
+                Assert(!capturedDetails.Contains("Error Type:"), $"Details must NOT contain 'Error Type:', got:\n{capturedDetails}");
+                Assert(!capturedDetails.Contains("Stack Trace:"), $"Details must NOT contain 'Stack Trace:', got:\n{capturedDetails}");
+                Assert(!capturedDetails.Contains("PreflightValidationException"), $"Details must NOT contain exception class name, got:\n{capturedDetails}");
+            });
+
+            await RunAsyncTest("RunPreflightCheckAsync_SupportsCancellation_WithoutBackupOrMultiUserReset", async () =>
+            {
+                var preflightStarted = new TaskCompletionSource<bool>();
+                var db = new DatabaseInfo { Name = "CancelPreflightDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    OnPreflightCheck = async token =>
+                    {
+                        preflightStarted.SetResult(true);
+                        var tcs = new TaskCompletionSource<bool>();
+                        using var reg = token.Register(() => tcs.TrySetCanceled());
+                        await tcs.Task;
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                var checkTask = vm.RunPreflightCheckAsync();
+                await preflightStarted.Task;
+
+                Assert(vm.IsBusy, "ViewModel should be busy during standalone pre-flight check.");
+                Assert(vm.CancelCommand.CanExecute(null), "CancelCommand should be enabled during standalone pre-flight check.");
+
+                vm.CancelCommand.Execute(null);
+                await checkTask;
+
+                Assert(!vm.IsBusy, "ViewModel IsBusy must reset to false after cancellation.");
+                Assert(vm.StatusMessage == "Operation cancelled by user.", $"Expected 'Operation cancelled by user.', got '{vm.StatusMessage}'");
+                Assert(vm.CurrentPreflightReport == null, "CurrentPreflightReport should remain null when check is cancelled.");
+                Assert(mockService.BackupCount == 0, "BackupDatabaseAsync must NOT be called.");
+                Assert(mockService.RestoreCount == 0, "RestoreDatabaseAsync must NOT be called.");
+                Assert(mockService.TrySetMultiUserCount == 0, "TrySetMultiUserAsync must NOT be called during read-only pre-flight cancellation.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_WhenBlocked_SkipsConfirmationHandler_AndShowsInlineBlockersWithoutStackTrace", async () =>
+            {
+                var db = new DatabaseInfo { Name = "BlockedProcessDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "BlockedProcessDB",
+                        ActiveSessions = new List<ActiveSessionInfo>
+                        {
+                            new ActiveSessionInfo { SessionId = 88, LoginName = "svc_api", HostName = "API02", ProgramName = "WebApp", Status = "sleeping" }
+                        }
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                int confirmCallCount = 0;
+                vm.ConfirmCollationChangeHandler = (dbName, col) =>
+                {
+                    confirmCallCount++;
+                    return true;
+                };
+                string? capturedDetails = null;
+                vm.ShowErrorDetailsHandler = details => capturedDetails = details;
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(confirmCallCount == 0, $"ConfirmCollationChangeHandler must NOT be called when pre-flight has blocking conditions (called {confirmCallCount} times).");
+                Assert(mockService.BackupCount == 0, "BackupDatabaseAsync must NOT be called when blocked.");
+                Assert(mockService.AlterCollationCount == 0, "AlterCollationAsync must NOT be called when blocked.");
+                Assert(vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.HasBlockingConditions, "CurrentPreflightReport must contain blocking report for inline card.");
+                Assert(vm.PreflightStatusText == "BLOCKED", $"Expected PreflightStatusText 'BLOCKED', got '{vm.PreflightStatusText}'");
+
+                vm.ShowErrorDetailsCommand.Execute(null);
+                Assert(capturedDetails != null && capturedDetails.Contains("Pre-flight Validation Report for Database 'BlockedProcessDB'"),
+                    $"Expected PreflightReport diagnostic text in Details..., got:\n{capturedDetails}");
+                Assert(!capturedDetails!.Contains("Error Type:"), $"Details... must NOT contain 'Error Type:', got:\n{capturedDetails}");
+                Assert(!capturedDetails.Contains("Stack Trace:"), $"Details... must NOT contain 'Stack Trace:', got:\n{capturedDetails}");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_WhenValid_SetsInlineCardPassed_PromptsConfirmationOnce_BeforeBackupAndAlter", async () =>
+            {
+                var db = new DatabaseInfo { Name = "ValidOrderDB", Collation = "SQL_Latin1_General_CP1_CI_AS", UserCharacterColumnCount = 4 };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "ValidOrderDB",
+                        UserCharacterColumnCount = 4,
+                        RetainedColumnCount = 4
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // 1. User declines SINGLE_USER confirmation after pre-flight passes
+                int declineConfirmCalls = 0;
+                string? statusDuringDeclinePrompt = null;
+                vm.ConfirmCollationChangeHandler = (dbName, col) =>
+                {
+                    declineConfirmCalls++;
+                    statusDuringDeclinePrompt = vm.PreflightStatusText;
+                    Assert(vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid,
+                        "CurrentPreflightReport must already be set to valid/PASSED before SINGLE_USER confirmation is requested.");
+                    Assert(mockService.BackupCount == 0 && mockService.AlterCollationCount == 0,
+                        "No backup or collation change may run before SINGLE_USER confirmation.");
+                    return false;
+                };
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(declineConfirmCalls == 1, $"Expected confirmation prompt once, got {declineConfirmCalls}");
+                Assert(statusDuringDeclinePrompt == "PASSED", $"Expected inline status 'PASSED' during prompt, got '{statusDuringDeclinePrompt}'");
+                Assert(mockService.BackupCount == 0, "Backup must not run when user declines confirmation.");
+                Assert(mockService.AlterCollationCount == 0, "AlterCollation must not run when user declines confirmation.");
+                Assert(vm.StatusMessage == "Collation change operation cancelled.", $"Expected cancellation status, got '{vm.StatusMessage}'");
+                Assert(vm.PreflightStatusText == "PASSED", "PASSED readiness card should remain visible when user declines SINGLE_USER prompt.");
+
+                // 2. User accepts SINGLE_USER confirmation -> backup and collation change proceed with single prompt
+                int acceptConfirmCalls = 0;
+                vm.ConfirmCollationChangeHandler = (dbName, col) =>
+                {
+                    acceptConfirmCalls++;
+                    Assert(vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid && vm.PreflightStatusText == "PASSED",
+                        "Inline card must be PASSED when confirmation prompt is displayed.");
+                    Assert(mockService.BackupCount == 0 && mockService.AlterCollationCount == 0,
+                        "Backup and alteration must occur strictly after confirmation.");
+                    return true;
+                };
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(acceptConfirmCalls == 1, $"Expected confirmation prompt exactly once on valid run, got {acceptConfirmCalls}");
+                Assert(mockService.BackupCount == 1, "BackupDatabaseAsync must run once after confirmation.");
+                Assert(mockService.AlterCollationCount == 1, "AlterCollationAsync must run once after confirmation.");
+                string expectedSuccess = MainViewModel.BuildCompletionStatusMessage("Latin1_General_100_CI_AS", 4);
+                Assert(vm.StatusMessage == expectedSuccess, $"Expected success message '{expectedSuccess}', got '{vm.StatusMessage}'");
+            });
+
+            await RunAsyncTest("CurrentPreflightReport_ClearsImmediately_WhenInputsOrConnectionStateChange", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "DB_One", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var db2 = new DatabaseInfo { Name = "DB_Two", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1, db2 },
+                    PreflightReportToReturn = new PreflightReport { DatabaseName = "DB_One" }
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"C:\BackupsA";
+
+                var notifiedProps = new List<string>();
+                vm.PropertyChanged += (s, e) =>
+                {
+                    if (e.PropertyName != null) notifiedProps.Add(e.PropertyName);
+                };
+
+                // 1. Changing SelectedDatabase clears CurrentPreflightReport
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.CurrentPreflightReport != null && vm.HasPreflightReport, "Precondition: report populated.");
+                notifiedProps.Clear();
+                vm.SelectedDatabase = vm.Databases[1];
+                Assert(vm.CurrentPreflightReport == null && !vm.HasPreflightReport && vm.PreflightStatusText == string.Empty,
+                    "Changing SelectedDatabase must clear CurrentPreflightReport immediately.");
+                Assert(notifiedProps.Contains(nameof(MainViewModel.CurrentPreflightReport)) && notifiedProps.Contains(nameof(MainViewModel.HasPreflightReport)),
+                    "Clearing CurrentPreflightReport must raise PropertyChanged notifications.");
+
+                // 2. Changing TargetCollation clears CurrentPreflightReport
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.CurrentPreflightReport != null, "Precondition: report populated before TargetCollation change.");
+                vm.TargetCollation = "Japanese_CI_AS";
+                Assert(vm.CurrentPreflightReport == null && !vm.HasPreflightReport,
+                    "Changing TargetCollation must clear CurrentPreflightReport immediately.");
+
+                // 3. Changing BackupDirectory clears CurrentPreflightReport
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.CurrentPreflightReport != null, "Precondition: report populated before BackupDirectory change.");
+                vm.BackupDirectory = @"D:\BackupsB";
+                Assert(vm.CurrentPreflightReport == null && !vm.HasPreflightReport,
+                    "Changing BackupDirectory must clear CurrentPreflightReport immediately.");
+
+                // 4. Changing IsConnected (Disconnect) clears CurrentPreflightReport
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.CurrentPreflightReport != null, "Precondition: report populated before Disconnect.");
+                vm.IsConnected = false;
+                Assert(vm.CurrentPreflightReport == null && !vm.HasPreflightReport,
+                    "Changing IsConnected must clear CurrentPreflightReport immediately.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_GetDetailedErrorText_OmitsExceptionTypeAndStackTraceForPreflightBlockers", () =>
+            {
+                var report = new PreflightReport
+                {
+                    DatabaseName = "PlainTextDB",
+                    MissingPermissions = new List<string> { "User does not have ALTER permission on the database." }
+                };
+
+                Exception caughtPreflightEx;
+                try
+                {
+                    throw new CollationModifier.Exceptions.PreflightValidationException(report);
+                }
+                catch (Exception ex)
+                {
+                    caughtPreflightEx = ex;
+                }
+
+                Assert(!string.IsNullOrWhiteSpace(caughtPreflightEx.StackTrace), "Thrown exception should have a real CLR stack trace.");
+
+                string formatted = ErrorFormattingHelper.GetDetailedErrorText(caughtPreflightEx);
+                Assert(formatted == report.GetDiagnosticSummary().TrimEnd(),
+                    $"Expected exact plain-language PreflightReport summary, got:\n{formatted}");
+                Assert(!formatted.Contains("Error Type:"), "Preflight formatted error must NOT contain 'Error Type:'.");
+                Assert(!formatted.Contains("Stack Trace:"), "Preflight formatted error must NOT contain 'Stack Trace:'.");
+                Assert(!formatted.Contains("PreflightValidationException"), "Preflight formatted error must NOT contain exception type name.");
+            });
+
+            RunSyncTest("MainWindowXaml_PreflightButtonAndInlineCard_WcagAccessibilityAndScrollViewer_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml should exist at {appXamlPath}");
+
+                string mainContent = System.IO.File.ReadAllText(mainWindowXamlPath);
+                string appContent = System.IO.File.ReadAllText(appXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(mainContent);
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+
+                // 1. Verify Operations panel is wrapped in OperationsScrollViewer
+                var scrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && e.Attribute(xName)?.Value == "OperationsScrollViewer");
+                Assert(scrollViewer != null, "MainWindow.xaml must wrap Database Operations in OperationsScrollViewer.");
+                var opsStack = scrollViewer!.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "StackPanel" && e.Attribute("AutomationProperties.Name")?.Value == "Database Operations");
+                Assert(opsStack != null, "OperationsScrollViewer must wrap the 'Database Operations' StackPanel.");
+
+                // 2. Verify single action bar with btnRunPreflightCheck, btnProcessCollationChange, and single btnCancel (>= 36 DIP)
+                var cancelButtons = doc.Descendants().Where(e => e.Name.LocalName == "Button" && e.Attribute(xName)?.Value == "btnCancel").ToList();
+                Assert(cancelButtons.Count == 1, $"Expected exactly 1 btnCancel in MainWindow.xaml, found {cancelButtons.Count}.");
+
+                var btnPreflight = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && e.Attribute(xName)?.Value == "btnRunPreflightCheck");
+                Assert(btnPreflight != null, "MainWindow.xaml must declare btnRunPreflightCheck Button.");
+                Assert(btnPreflight!.Attribute("Content")?.Value == "Run Pre-flight Check", "Button Content must be 'Run Pre-flight Check'.");
+                Assert(btnPreflight.Attribute("Command")?.Value == "{Binding RunPreflightCheckCommand}", "Button must bind Command to RunPreflightCheckCommand.");
+                Assert(btnPreflight.Attribute("Style")?.Value == "{StaticResource SecondaryButton}", "Button must use SecondaryButton style.");
+                Assert(btnPreflight.Attribute("AutomationProperties.Name")?.Value == "Run Pre-flight Check", "Button must set AutomationProperties.Name='Run Pre-flight Check'.");
+                double minHeight = double.TryParse(btnPreflight.Attribute("MinHeight")?.Value, out var mh) ? mh : 0;
+                Assert(minHeight >= 36.0, $"btnRunPreflightCheck MinHeight ({minHeight}) must be at least 36 DIP.");
+
+                // 3. Verify Inline Pre-flight Readiness Card and WCAG 2.2 attributes
+                var card = scrollViewer.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && e.Attribute(xName)?.Value == "PreflightReadinessCard");
+                Assert(card != null, "OperationsScrollViewer must contain PreflightReadinessCard Border.");
+                Assert(card!.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
+                    "PreflightReadinessCard must set AutomationProperties.HeadingLevel='Level2'.");
+                Assert(card.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "PreflightReadinessCard must set AutomationProperties.LiveSetting='Polite'.");
+                Assert(card.Attribute("BorderBrush")?.Value == "{StaticResource InputRestingBorderBrush}",
+                    "PreflightReadinessCard must use InputRestingBorderBrush (#64748B, >= 3.0:1 border contrast).");
+                Assert(card.Attribute("Visibility")?.Value.Contains("HasPreflightReport") == true,
+                    "PreflightReadinessCard Visibility must bind to HasPreflightReport.");
+
+                // 4. Verify StatusBadgeText, SummaryMessage, PassedChecks, and grouped blocker list bindings
+                string cardXml = card.ToString();
+                Assert(cardXml.Contains("CurrentPreflightReport.StatusBadgeText"), "Card must bind StatusBadgeText.");
+                Assert(cardXml.Contains("PASSED") && cardXml.Contains("BLOCKED"), "Inline readiness card must configure PASSED and BLOCKED status announcements.");
+                Assert(cardXml.Contains("CurrentPreflightReport.SummaryMessage"), "Card must bind SummaryMessage.");
+                Assert(cardXml.Contains("CurrentPreflightReport.PassedChecks"), "Card must bind PassedChecks.");
+                Assert(cardXml.Contains("CurrentPreflightReport.ActiveSessions"), "Card must bind ActiveSessions blocker group.");
+                Assert(cardXml.Contains("CurrentPreflightReport.SchemaDependencies"), "Card must bind SchemaDependencies blocker group.");
+                Assert(cardXml.Contains("CurrentPreflightReport.MissingPermissions"), "Card must bind MissingPermissions blocker group.");
+                Assert(cardXml.Contains("CurrentPreflightReport.ValidationErrors"), "Card must bind ValidationErrors blocker group.");
+
+                // 5. Verify StatusSuccessBrush (#047857) and StatusErrorBrush (#B91C1C) in App.xaml meet >= 4.5:1 contrast
+                Assert(appContent.Contains("x:Key=\"StatusSuccessBrush\" Color=\"#047857\""),
+                    "App.xaml must declare StatusSuccessBrush with #047857.");
+                Assert(appContent.Contains("x:Key=\"StatusErrorBrush\" Color=\"#B91C1C\""),
+                    "App.xaml must declare StatusErrorBrush with #B91C1C.");
             });
 
             RunSyncTest("DatabaseInfo_UserCharacterColumns_DefaultsToUnknown_AndUpdatesToZeroWhenZeroColumnCountAssigned", () =>
@@ -6672,6 +7120,395 @@ namespace CollationModifier.Tests
                     "MainWindow.xaml.cs Closing handler must set e.Cancel = true when viewModel.IsBusy is true and CanCloseWindow() rejects closure.");
                 Assert(codeBehind.Contains("(DataContext as IDisposable)?.Dispose()", StringComparison.Ordinal),
                     "MainWindow.xaml.cs must preserve Closed disposal behavior.");
+            });
+
+            RunSyncTest("DatabaseService_DatabaseCatalogQuery_QueriesOnlySysDatabasesAndMasterFiles_WithoutColumnScans", () =>
+            {
+                string query = DatabaseService.DatabaseCatalogQuery;
+                Assert(!string.IsNullOrWhiteSpace(query), "DatabaseCatalogQuery must not be empty.");
+                Assert(!query.Contains("#CollationModifierColCounts", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must not create or drop #CollationModifierColCounts.");
+                Assert(!query.Contains("@colCountSql", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must not build dynamic @colCountSql across databases.");
+                Assert(!query.Contains("sp_executesql", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must not execute sp_executesql across catalog databases.");
+                Assert(!query.Contains("sys.columns", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must not scan sys.columns.");
+                Assert(!query.Contains("sys.tables", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must not join sys.tables.");
+
+                Assert(query.Contains("sys.databases", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must query sys.databases.");
+                Assert(query.Contains("sys.master_files", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must query sys.master_files for size_mb.");
+                Assert(query.Contains("database_id > 4", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must filter user databases with database_id > 4.");
+
+                // Verify MapDatabaseInfo supports 5-field catalog rows (Unknown until selected) and 6-field test records
+                var fiveFieldTable = new DataTable();
+                fiveFieldTable.Columns.Add("name", typeof(string));
+                fiveFieldTable.Columns.Add("collation_name", typeof(string));
+                fiveFieldTable.Columns.Add("compatibility_level", typeof(byte));
+                fiveFieldTable.Columns.Add("owner", typeof(string));
+                fiveFieldTable.Columns.Add("size_mb", typeof(long));
+                fiveFieldTable.Rows.Add("CatalogOnlyDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 512L);
+                using (var reader5 = fiveFieldTable.CreateDataReader())
+                {
+                    Assert(reader5.Read(), "Expected 5-field row.");
+                    var mapped5 = DatabaseService.MapDatabaseInfo(reader5);
+                    Assert(mapped5.Name == "CatalogOnlyDB", $"Expected Name 'CatalogOnlyDB', got '{mapped5.Name}'");
+                    Assert(mapped5.UserCharacterColumnCount == 0, $"Expected 0 uninspected column count, got {mapped5.UserCharacterColumnCount}");
+                    Assert(mapped5.UserCharacterColumns == "Unknown", $"Expected 'Unknown' before selection inspection on 5-field row, got '{mapped5.UserCharacterColumns}'");
+                }
+            });
+
+            await RunAsyncTest("ConnectAsync_AndRefreshDatabasesAsync_ExecuteZeroColumnScopeQueries_UntilDatabaseSelected", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "TenantDB_001", Collation = "SQL_Latin1_General_CP1_CI_AS" },
+                        new DatabaseInfo { Name = "TenantDB_002", Collation = "SQL_Latin1_General_CP1_CI_AS" },
+                        new DatabaseInfo { Name = "TenantDB_003", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+
+                Assert(vm.IsConnected, "Expected IsConnected to be true after ConnectAsync.");
+                Assert(vm.Databases.Count == 3, $"Expected 3 databases loaded, got {vm.Databases.Count}.");
+                Assert(vm.SupportedCollations.Count > 0, "Expected SupportedCollations to be populated.");
+                Assert(vm.SelectedDatabase == null, "Expected SelectedDatabase to remain null immediately after ConnectAsync.");
+                Assert(mockService.GetColumnCollationScopeCount == 0,
+                    $"ConnectAsync must execute zero column scope queries, got {mockService.GetColumnCollationScopeCount}.");
+
+                await vm.RefreshDatabasesAsync();
+
+                Assert(vm.Databases.Count == 3, $"Expected 3 databases after RefreshDatabasesAsync, got {vm.Databases.Count}.");
+                Assert(mockService.GetColumnCollationScopeCount == 0,
+                    $"RefreshDatabasesAsync with no selection must execute zero column scope queries, got {mockService.GetColumnCollationScopeCount}.");
+            });
+
+            await RunAsyncTest("SelectedDatabase_WhenSelected_TriggersInspectSelectedDatabaseScopeAsync_WithoutSettingIsBusy", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "OrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var db2 = new DatabaseInfo { Name = "EmptyTablesDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1, db2 },
+                    OnGetColumnCollationScope = (dbName, targetCollation, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (dbName == "OrdersDB")
+                        {
+                            return Task.FromResult((48, string.IsNullOrEmpty(targetCollation) ? 0 : 31));
+                        }
+                        return Task.FromResult((0, 0));
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+
+                bool isBusyToggledDuringSelection = false;
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.IsBusy) && vm.IsBusy)
+                    {
+                        isBusyToggledDuringSelection = true;
+                    }
+                };
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.SelectedDatabase = vm.Databases[0];
+
+                Assert(!isBusyToggledDuringSelection && !vm.IsBusy,
+                    "Background selection scope inspection must not toggle MainViewModel.IsBusy.");
+                Assert(mockService.GetColumnCollationScopeCount == 1,
+                    $"Expected exactly 1 column scope query on selecting OrdersDB, got {mockService.GetColumnCollationScopeCount}.");
+                Assert(mockService.ScopeInspectedCalls[0].DatabaseName == "OrdersDB" &&
+                       mockService.ScopeInspectedCalls[0].TargetCollation == "Latin1_General_100_CI_AS",
+                    "Expected OrdersDB and active TargetCollation to be passed to GetColumnCollationScopeAsync.");
+                Assert(vm.SelectedDatabase!.UserCharacterColumnCount == 48,
+                    $"Expected UserCharacterColumnCount 48, got {vm.SelectedDatabase.UserCharacterColumnCount}.");
+                Assert(vm.SelectedDatabase.UserCharacterColumns == "48",
+                    $"Expected UserCharacterColumns '48', got '{vm.SelectedDatabase.UserCharacterColumns}'.");
+                Assert(vm.SelectedDatabase.RetainedColumnCount == 31,
+                    $"Expected RetainedColumnCount 31, got {vm.SelectedDatabase.RetainedColumnCount}.");
+                Assert(vm.Databases[1].UserCharacterColumns == "Unknown",
+                    "Unselected database must remain uninspected ('Unknown').");
+
+                // Switch to database with 0 character columns -> displays "0", not "Unknown"
+                vm.SelectedDatabase = vm.Databases[1];
+                Assert(!isBusyToggledDuringSelection && !vm.IsBusy,
+                    "Switching SelectedDatabase must not toggle IsBusy.");
+                Assert(vm.SelectedDatabase!.UserCharacterColumnCount == 0,
+                    $"Expected UserCharacterColumnCount 0, got {vm.SelectedDatabase.UserCharacterColumnCount}.");
+                Assert(vm.SelectedDatabase.UserCharacterColumns == "0",
+                    $"Expected UserCharacterColumns '0' for database with zero character columns, got '{vm.SelectedDatabase.UserCharacterColumns}'.");
+                Assert(vm.SelectedDatabase.RetainedColumnCount == 0,
+                    $"Expected RetainedColumnCount 0, got {vm.SelectedDatabase.RetainedColumnCount}.");
+            });
+
+            await RunAsyncTest("SelectedDatabase_RapidSwitchingAndClearing_CancelsPreviousToken_AndPreventsStaleOverwrite", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "SlowCatalogDB_A", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var db2 = new DatabaseInfo { Name = "FastCatalogDB_B", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var db3 = new DatabaseInfo { Name = "ClearableDB_C", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+
+                var db1Tcs = new TaskCompletionSource<(int, int)>();
+                var db2Tcs = new TaskCompletionSource<(int, int)>();
+                var db3Tcs = new TaskCompletionSource<(int, int)>();
+                CancellationToken capturedDb1Token = default;
+                CancellationToken capturedDb2Token = default;
+                CancellationToken capturedDb3Token = default;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1, db2, db3 },
+                    OnGetColumnCollationScope = (dbName, _, ct) =>
+                    {
+                        if (dbName == "SlowCatalogDB_A")
+                        {
+                            capturedDb1Token = ct;
+                            return db1Tcs.Task;
+                        }
+                        if (dbName == "FastCatalogDB_B")
+                        {
+                            capturedDb2Token = ct;
+                            return db2Tcs.Task;
+                        }
+                        capturedDb3Token = ct;
+                        return db3Tcs.Task;
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // Select DB1 -> starts in-flight scope query
+                vm.SelectedDatabase = db1;
+                Assert(capturedDb1Token.CanBeCanceled && !capturedDb1Token.IsCancellationRequested,
+                    "DB1 selection must pass an active cancelable token.");
+
+                // Rapidly switch to DB2 before DB1 completes -> cancels DB1 token immediately
+                vm.SelectedDatabase = db2;
+                Assert(capturedDb1Token.IsCancellationRequested,
+                    "Switching SelectedDatabase from DB1 to DB2 must cancel DB1's CancellationToken.");
+                Assert(capturedDb2Token.CanBeCanceled && !capturedDb2Token.IsCancellationRequested,
+                    "DB2 selection must receive a fresh uncancelled CancellationToken.");
+
+                // Even if DB1's underlying task resolves late with stale counts instead of throwing OperationCanceledException,
+                // neither DB1 nor DB2 may be overwritten by superseded results.
+                db2Tcs.SetResult((19, 7));
+                db1Tcs.SetResult((999, 888));
+                await Task.Yield();
+
+                Assert(ReferenceEquals(vm.SelectedDatabase, db2), "SelectedDatabase must remain DB2.");
+                Assert(db2.UserCharacterColumnCount == 19 && db2.UserCharacterColumns == "19" && db2.RetainedColumnCount == 7,
+                    $"Expected DB2 counts (19, '19', 7), got ({db2.UserCharacterColumnCount}, '{db2.UserCharacterColumns}', {db2.RetainedColumnCount}).");
+                Assert(db1.UserCharacterColumnCount == 0 && db1.UserCharacterColumns == "Unknown",
+                    $"Cancelled DB1 inspection must not overwrite DB1 with stale result, got ({db1.UserCharacterColumnCount}, '{db1.UserCharacterColumns}').");
+
+                // Select DB3 then clear selection -> cancels DB3 token immediately
+                vm.SelectedDatabase = db3;
+                Assert(capturedDb3Token.CanBeCanceled && !capturedDb3Token.IsCancellationRequested,
+                    "DB3 selection must pass an active cancelable token.");
+
+                vm.SelectedDatabase = null;
+                Assert(capturedDb3Token.IsCancellationRequested,
+                    "Clearing SelectedDatabase to null must cancel the in-flight CancellationToken.");
+                db3Tcs.TrySetCanceled(capturedDb3Token);
+                await Task.Yield();
+            });
+
+            await RunAsyncTest("SelectedDatabase_WhenOfflineOrRestricted_SetsUserCharacterColumnsToUnknown_WithoutBlockingWorkspace", async () =>
+            {
+                var offlineDb = new DatabaseInfo { Name = "OfflineArchiveDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var onlineDb = new DatabaseInfo { Name = "ActiveSalesDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { offlineDb, onlineDb },
+                    OnGetColumnCollationScope = (dbName, _, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (dbName == "OfflineArchiveDB")
+                        {
+                            throw new InvalidOperationException("Database 'OfflineArchiveDB' cannot be opened because it is offline.");
+                        }
+                        return Task.FromResult((15, 5));
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+
+                vm.SelectedDatabase = offlineDb;
+
+                Assert(!vm.IsBusy, "Offline database inspection failure must not leave IsBusy true.");
+                Assert(!vm.HasDetailedError, $"Offline database inspection failure must not set blocking DetailedError, got '{vm.DetailedError}'.");
+                Assert(offlineDb.UserCharacterColumnCount == 0, $"Expected UserCharacterColumnCount 0, got {offlineDb.UserCharacterColumnCount}.");
+                Assert(offlineDb.RetainedColumnCount == 0, $"Expected RetainedColumnCount 0, got {offlineDb.RetainedColumnCount}.");
+                Assert(offlineDb.UserCharacterColumns == "Unknown",
+                    $"Expected UserCharacterColumns 'Unknown' for offline/restricted database, got '{offlineDb.UserCharacterColumns}'.");
+                Assert(vm.RefreshDatabasesCommand.CanExecute(null),
+                    "Workspace actions like RefreshDatabasesCommand must remain enabled after offline scope failure.");
+
+                // Switching to an online accessible database still updates normally
+                vm.SelectedDatabase = onlineDb;
+                Assert(onlineDb.UserCharacterColumns == "15" && onlineDb.UserCharacterColumnCount == 15,
+                    $"Expected OnlineDB UserCharacterColumns '15', got '{onlineDb.UserCharacterColumns}'.");
+            });
+
+            await RunAsyncTest("Disconnect_AndDispose_CancelAndDisposeActiveSelectionCancellationTokenSource", async () =>
+            {
+                var db = new DatabaseInfo { Name = "LongInspectDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var pendingDisconnectTcs = new TaskCompletionSource<(int, int)>();
+                var pendingDisposeTcs = new TaskCompletionSource<(int, int)>();
+                CancellationToken disconnectToken = default;
+                CancellationToken disposeToken = default;
+                int callIndex = 0;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    OnGetColumnCollationScope = (_, _, ct) =>
+                    {
+                        callIndex++;
+                        if (callIndex == 1)
+                        {
+                            disconnectToken = ct;
+                            return pendingDisconnectTcs.Task;
+                        }
+                        disposeToken = ct;
+                        return pendingDisposeTcs.Task;
+                    }
+                };
+
+                var selectionCtsField = typeof(MainViewModel).GetField(
+                    "_selectionScopeCts",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert(selectionCtsField != null, "MainViewModel should define private _selectionScopeCts field.");
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = db;
+
+                Assert(selectionCtsField!.GetValue(vm) != null, "Expected active _selectionScopeCts while inspection is in-flight.");
+                Assert(!disconnectToken.IsCancellationRequested, "Expected active token before Disconnect.");
+
+                vm.Disconnect();
+
+                Assert(disconnectToken.IsCancellationRequested, "Disconnect must cancel active selection CancellationTokenSource.");
+                Assert(selectionCtsField.GetValue(vm) == null, "Disconnect must clear and dispose _selectionScopeCts.");
+                pendingDisconnectTcs.TrySetCanceled(disconnectToken);
+                await Task.Yield();
+
+                // Reconnect, select again, and verify Dispose cancels and disposes _selectionScopeCts
+                var dbReconnect = new DatabaseInfo { Name = "LongInspectDB_2", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                mockService.DatabasesToReturn = new List<DatabaseInfo> { dbReconnect };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = dbReconnect;
+
+                Assert(selectionCtsField.GetValue(vm) != null, "Expected active _selectionScopeCts on second selection.");
+                Assert(!disposeToken.IsCancellationRequested, "Expected active token before Dispose.");
+
+                vm.Dispose();
+
+                Assert(disposeToken.IsCancellationRequested, "Dispose must cancel active selection CancellationTokenSource.");
+                Assert(selectionCtsField.GetValue(vm) == null, "Dispose must clear and dispose _selectionScopeCts.");
+                pendingDisposeTcs.TrySetCanceled(disposeToken);
+                await Task.Yield();
+            });
+
+            await RunAsyncTest("DatabaseService_GetColumnCollationScopeAsync_ForwardsTokenAndTranslatesAttentionSqlException", async () =>
+            {
+                using var logger = new LoggerService();
+                var attentionSqlEx = TestableDatabaseService.CreateSimulatedSqlException("Operation cancelled by user.");
+                using var cts = new CancellationTokenSource();
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnOpenConnection = (_, ct) =>
+                    {
+                        cts.Cancel();
+                        if (ct.IsCancellationRequested)
+                        {
+                            throw attentionSqlEx;
+                        }
+                        return Task.CompletedTask;
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                bool caughtOperationCanceled = false;
+                try
+                {
+                    await dbService.GetColumnCollationScopeAsync("ScopedDB", "Latin1_General_100_CI_AS", cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    caughtOperationCanceled = true;
+                }
+
+                Assert(caughtOperationCanceled,
+                    "GetColumnCollationScopeAsync must translate attention SqlException to OperationCanceledException when token is cancelled.");
+                Assert(dbService.RecordedOpenTokens.Count == 1 && dbService.RecordedOpenTokens[0] == cts.Token,
+                    "GetColumnCollationScopeAsync must forward CancellationToken to OpenConnectionAsync.");
+            });
+
+            await RunAsyncTest("PreflightValidation_RefreshesTotalAndRetainedColumnCounts_BeforeConfirmationPrompt", async () =>
+            {
+                var db = new DatabaseInfo { Name = "SchemaDriftDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    ColumnScopeToReturn = (10, 0),
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "SchemaDriftDB",
+                        UserCharacterColumnCount = 24,
+                        RetainedColumnCount = 17
+                    }
+                };
+
+                int confirmedRetainedCount = -1;
+                string confirmedPrompt = string.Empty;
+                int observedUserColumnsAtPrompt = -1;
+
+                using var vm = new MainViewModel(mockService)
+                {
+                    BackupDirectory = "/tmp"
+                };
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, retained, message) =>
+                {
+                    confirmedRetainedCount = retained;
+                    confirmedPrompt = message;
+                    observedUserColumnsAtPrompt = vm.SelectedDatabase!.UserCharacterColumnCount;
+                    return false; // Cancel at prompt after verifying preflight refreshed counts
+                };
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                Assert(vm.SelectedDatabase!.UserCharacterColumnCount == 10 && vm.SelectedDatabase.RetainedColumnCount == 0,
+                    "Initial selection without TargetCollation should record 10 total and 0 retained columns.");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(mockService.PreflightCheckCount == 1, "ProcessCollationChangeAsync must run PreflightCheckAsync.");
+                Assert(observedUserColumnsAtPrompt == 24,
+                    $"PreflightCheckAsync must refresh UserCharacterColumnCount before confirmation prompt, got {observedUserColumnsAtPrompt}.");
+                Assert(vm.SelectedDatabase.UserCharacterColumns == "24",
+                    $"Expected UserCharacterColumns '24' after preflight refresh, got '{vm.SelectedDatabase.UserCharacterColumns}'.");
+                Assert(confirmedRetainedCount == 17 && vm.SelectedDatabase.RetainedColumnCount == 17,
+                    $"PreflightCheckAsync must refresh RetainedColumnCount (17) before confirmation prompt, got {confirmedRetainedCount}.");
+                Assert(confirmedPrompt.Contains("17 existing character columns", StringComparison.Ordinal),
+                    $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

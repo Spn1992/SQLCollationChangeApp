@@ -84,6 +84,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes", Test_InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes);
             RunTest("InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads", Test_InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads);
             RunTest("InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile", Test_InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile);
+            RunTest("InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache", Test_InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache);
 
             // 4. PatchGenerator Tests
             RunTest("PatchGenerator_FindClassInsertionPoint_FindsClassClosingBrace", Test_PatchGenerator_FindClassInsertionPoint);
@@ -106,6 +107,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("PatchApplicator_ApplyPatch_GuardsAgainstDuplicateApplication", Test_PatchApplicator_GuardsDuplicate);
             RunTest("PatchApplicator_ApplyPatch_PreservesBomAndNativeLineEndings", Test_PatchApplicator_PreservesBomAndNativeLineEndings);
             RunTest("PatchApplicator_ApplyPatch_MultiMemberDuplicateGuardFiltersExistingMembers", Test_PatchApplicator_MultiMemberDuplicateGuardFiltersExistingMembers);
+            RunTest("PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun", Test_PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun);
+            RunTest("PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards", Test_PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards);
+            RunTest("PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets", Test_PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets);
 
             // 6. ReportGenerator Tests
             RunTest("ReportGenerator_GenerateMarkdownReport_ProducesFormattedMarkdown", Test_ReportGenerator_Markdown);
@@ -135,6 +139,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches", Test_Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches);
             RunTest("Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne", Test_Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne);
             RunTest("Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines", Test_Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines);
+            RunTest("Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild", Test_Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild);
+            RunTest("Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject", Test_Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject);
+            RunTest("Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream", Test_Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream);
 
             // 9. CI Workflow, Root Solution, Prebuilt Launcher & VSTest Target Configuration Tests
             RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
@@ -142,6 +149,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Solution_RootSln_ClassicFormatIncludesAllFourProjects", Test_Solution_RootSln_ClassicFormatIncludesAllFourProjects);
             RunTest("Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms", Test_Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms);
             RunTest("Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled", Test_Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled);
+            RunTest("Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles", Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
             Console.WriteLine("=================================================");
@@ -1595,6 +1603,91 @@ namespace Shifted.Namespace.Declaration
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache()
+        {
+            string outerTempDir = Path.Combine(Path.GetTempPath(), $"root_index_test_{Guid.NewGuid():N}");
+            // Place root itself inside a folder named 'bin' under /tmp to verify ShouldRecursePredicate checks only child entry.FileName
+            string rootDir = Path.Combine(outerTempDir, "bin");
+            Directory.CreateDirectory(rootDir);
+
+            try
+            {
+                string testsProjectDir = Path.Combine(rootDir, "App.Tests", "Unit");
+                string contractsDir = Path.Combine(rootDir, "App.Core", "Contracts");
+                Directory.CreateDirectory(testsProjectDir);
+                Directory.CreateDirectory(contractsDir);
+
+                string contextFile = Path.Combine(testsProjectDir, "MockServiceTests.cs");
+                File.WriteAllText(contextFile, "public class MockServiceTests { }");
+
+                // Populate decoy files inside excluded directories (.git, bin, obj, .vs, node_modules, packages, build-diagnostics)
+                string[] excludedDirs = { ".git", "bin", "obj", ".vs", "node_modules", "packages", "build-diagnostics" };
+                foreach (string excluded in excludedDirs)
+                {
+                    string decoyFolder = Path.Combine(rootDir, excluded, "nested");
+                    Directory.CreateDirectory(decoyFolder);
+                    File.WriteAllText(Path.Combine(decoyFolder, "ICrossProjectAlpha.cs"), "public interface ICrossProjectAlpha { string WrongDecoy(); }");
+                    File.WriteAllText(Path.Combine(decoyFolder, "IDecoyOnlyInterface.cs"), "public interface IDecoyOnlyInterface { void Decoy(); }");
+                }
+
+                // Real source interfaces in cross-project folder (misses dir, parent, and parent/Services local checks)
+                string realAlphaPath = Path.Combine(contractsDir, "ICrossProjectAlpha.cs");
+                string realBetaPath = Path.Combine(contractsDir, "ICrossProjectBeta.cs");
+                File.WriteAllText(realAlphaPath, "public interface ICrossProjectAlpha { int ComputeAlpha(string key); }");
+                File.WriteAllText(realBetaPath, "public interface ICrossProjectBeta { bool CheckBeta(); }");
+
+                var resolver = new InterfaceDefinitionResolver();
+
+                // 1. Cross-directory lookup skips .git, bin, obj, etc. decoys and resolves real source file
+                string? resolvedAlpha = resolver.FindInterfaceFile("ICrossProjectAlpha", contextFile, rootDir);
+                Assert(resolvedAlpha != null, "Expected ICrossProjectAlpha to resolve from cross-project Contracts folder.");
+                Assert(Path.GetFullPath(resolvedAlpha!) == Path.GetFullPath(realAlphaPath),
+                    $"Expected real source path '{realAlphaPath}', got '{resolvedAlpha}'");
+
+                var alphaMember = resolver.ResolveInterfaceMember("ICrossProjectAlpha", "ComputeAlpha", "string", contextFile, rootDir);
+                Assert(alphaMember != null && alphaMember.ReturnType == "int",
+                    $"Expected return type 'int' from real source interface (not decoy), got '{alphaMember?.ReturnType}'");
+
+                // Interface present only inside excluded decoy folders must return null
+                string? decoyOnly = resolver.FindInterfaceFile("IDecoyOnlyInterface", contextFile, rootDir);
+                Assert(decoyOnly == null, $"Expected null for interface existing only in excluded directories, got '{decoyOnly}'");
+
+                // 2. Mutate filesystem WITHOUT calling ClearCache to prove per-root index is reused in memory
+                File.Delete(realBetaPath);
+                string lateGammaPath = Path.Combine(contractsDir, "ICrossProjectGamma.cs");
+                File.WriteAllText(lateGammaPath, "public interface ICrossProjectGamma { void RunGamma(); }");
+
+                // ICrossProjectBeta was never queried before (not in _filePathCache), yet resolves from cached _rootFileIndexCache
+                string? cachedBeta = resolver.FindInterfaceFile("ICrossProjectBeta", contextFile, rootDir);
+                Assert(cachedBeta != null && Path.GetFullPath(cachedBeta) == Path.GetFullPath(realBetaPath),
+                    "Expected ICrossProjectBeta to resolve from cached root index without re-scanning disk.");
+
+                // ICrossProjectGamma was added after index build, so cached root index returns null without re-scanning disk
+                string? unindexedGamma = resolver.FindInterfaceFile("ICrossProjectGamma", contextFile, rootDir);
+                Assert(unindexedGamma == null,
+                    "Expected null for ICrossProjectGamma prior to ClearCache because root index is reused.");
+
+                // 3. ClearCache() invalidates _rootFileIndexCache and refreshes from disk on next lookup
+                resolver.ClearCache();
+
+                string? refreshedBeta = resolver.FindInterfaceFile("ICrossProjectBeta", contextFile, rootDir);
+                Assert(refreshedBeta == null, "Expected null for deleted ICrossProjectBeta after ClearCache.");
+
+                string? refreshedGamma = resolver.FindInterfaceFile("ICrossProjectGamma", contextFile, rootDir);
+                Assert(refreshedGamma != null && Path.GetFullPath(refreshedGamma) == Path.GetFullPath(lateGammaPath),
+                    "Expected ICrossProjectGamma to be discovered after ClearCache rebuilds root index.");
+
+                // 4. Missing root directory returns null cleanly without throwing
+                string missingRoot = Path.Combine(outerTempDir, "non_existent_root");
+                string? missingRootResult = resolver.FindInterfaceFile("ICrossProjectGamma", contextFile, missingRoot);
+                Assert(missingRootResult == null, "Expected null when projectRoot directory does not exist.");
+            }
+            finally
+            {
+                if (Directory.Exists(outerTempDir)) Directory.Delete(outerTempDir, true);
             }
         }
 
@@ -3805,7 +3898,7 @@ Time Elapsed 00:00:01.42
 
             // Requirement 1: Create build-diagnostics/ first and pipe single solution restore/build/test output to build-diagnostics/build-and-test.log in order
             string mkdirCmd = "mkdir -p build-diagnostics";
-            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln 2>&1 | tee build-diagnostics/build-and-test.log";
+            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
             string buildCmd = "dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
             string testCmd = "dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
 
@@ -3815,10 +3908,10 @@ Time Elapsed 00:00:01.42
             Assert(content.Contains(testCmd), "Workflow must append solution test output to build-diagnostics/build-and-test.log");
             Assert(!content.Contains("/tmp/build-and-test.log"), "Workflow must not reference /tmp/build-and-test.log");
 
-            int restoreCount = Regex.Matches(content, @"\bdotnet\s+restore\b").Count;
-            int buildCount = Regex.Matches(content, @"\bdotnet\s+build\b").Count;
-            int runCount = Regex.Matches(content, @"\bdotnet\s+run\b").Count;
-            int vstestCount = Regex.Matches(content, @"\bdotnet\s+test\b").Count;
+            int restoreCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+restore\b").Count;
+            int buildCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+build\b").Count;
+            int runCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+run\b").Count;
+            int vstestCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+test\b").Count;
 
             Assert(restoreCount == 1, $"Workflow must run exactly 1 'dotnet restore' command, found {restoreCount}");
             Assert(buildCount == 1, $"Workflow must run exactly 1 'dotnet build' command, found {buildCount}");
@@ -4171,6 +4264,156 @@ Time Elapsed 00:00:01.42
             Task<string> errTask = proc.StandardError.ReadToEndAsync();
             proc.WaitForExit();
             return (proc.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+        }
+
+        static void Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles()
+        {
+            string workflowPath = FindWorkflowPath();
+            string repoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(workflowPath)!, "..", ".."));
+            string workflow = File.ReadAllText(workflowPath);
+
+            // Post-merge trigger guardrails
+            Assert(workflow.Contains("push:") && workflow.Contains("- main") && workflow.Contains("- feature/collation-modifier-app-7995951850818249286"),
+                "Workflow must retain post-merge push triggers on main and feature branch");
+            Assert(workflow.Contains("workflow_dispatch:"), "Workflow must retain workflow_dispatch trigger");
+            Assert(!workflow.Contains("pull_request"), "Workflow must not add pre-merge pull_request triggers");
+
+            // NuGet V3 configuration in nuget.config
+            string nugetConfigPath = Path.Combine(repoRoot, "nuget.config");
+            Assert(File.Exists(nugetConfigPath), "Root nuget.config must exist");
+            string nugetConfig = File.ReadAllText(nugetConfigPath);
+            Assert(nugetConfig.Contains("<clear />"), "nuget.config must clear inherited package sources");
+            Assert(nugetConfig.Contains("https://api.nuget.org/v3/index.json"), "nuget.config must register NuGet V3 index endpoint");
+            Assert(nugetConfig.Contains("protocolVersion=\"3\""), "nuget.config must specify protocolVersion=\"3\"");
+            Assert(!nugetConfig.Contains("api/v2"), "nuget.config must not reference legacy NuGet V2 feed");
+
+            // Directory.Build.props audits and lockfile settings (RestoreLockedMode left unset for local restores)
+            string dirBuildPropsPath = Path.Combine(repoRoot, "Directory.Build.props");
+            Assert(File.Exists(dirBuildPropsPath), "Root Directory.Build.props must exist");
+            string dirBuildProps = File.ReadAllText(dirBuildPropsPath);
+            Assert(dirBuildProps.Contains("<NuGetAudit>true</NuGetAudit>"), "Directory.Build.props must set NuGetAudit=true");
+            Assert(dirBuildProps.Contains("<NuGetAuditMode>all</NuGetAuditMode>"), "Directory.Build.props must set NuGetAuditMode=all");
+            Assert(dirBuildProps.Contains("<NuGetAuditLevel>low</NuGetAuditLevel>"), "Directory.Build.props must set NuGetAuditLevel=low");
+            foreach (string code in new[] { "NU1901", "NU1902", "NU1903", "NU1904" })
+            {
+                Assert(dirBuildProps.Contains(code), $"Directory.Build.props WarningsAsErrors must include {code}");
+            }
+            Assert(dirBuildProps.Contains("<RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>"),
+                "Directory.Build.props must set RestorePackagesWithLockFile=true");
+            Assert(!dirBuildProps.Contains("RestoreLockedMode"),
+                "Directory.Build.props must leave RestoreLockedMode unset so developers can update lockfiles locally");
+
+            // CollationModifier.csproj must omit NuGetLockFilePath with $(TargetFramework)
+            string collationCsproj = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "CollationModifier.csproj"));
+            Assert(!collationCsproj.Contains("NuGetLockFilePath"),
+                "CollationModifier.csproj must omit NuGetLockFilePath so multi-target restores use unified packages.lock.json");
+
+            // Unified lockfiles exist for all four projects; orphaned per-framework lockfiles are deleted
+            string[] expectedLockFiles =
+            {
+                "MSBuildDiagnosticPatcher/packages.lock.json",
+                "CollationModifier/packages.lock.json",
+                "CollationModifier.Tests/packages.lock.json",
+                "MSBuildDiagnosticPatcher.Tests/packages.lock.json"
+            };
+            foreach (string relLockFile in expectedLockFiles)
+            {
+                string fullLockPath = Path.Combine(repoRoot, relLockFile.Replace('/', Path.DirectorySeparatorChar));
+                Assert(File.Exists(fullLockPath), $"Expected unified lockfile to exist: {fullLockPath}");
+                Assert(workflow.Contains($"\"{relLockFile}\""), $"Pre-restore workflow check must verify '{relLockFile}'");
+            }
+
+            string[] orphanedLockFiles =
+            {
+                Path.Combine(repoRoot, "CollationModifier", "packages.net48.lock.json"),
+                Path.Combine(repoRoot, "CollationModifier", "packages.net8.0.lock.json"),
+                Path.Combine(repoRoot, "CollationModifier", "packages..lock.json")
+            };
+            foreach (string orphan in orphanedLockFiles)
+            {
+                Assert(!File.Exists(orphan), $"Orphaned per-framework lockfile must not exist: {orphan}");
+            }
+
+            // Validate unified CollationModifier/packages.lock.json pins 2 Direct and 33 Transitive packages for net8.0 and net8.0-windows7.0
+            string collationLockJson = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "packages.lock.json"));
+            using (var lockDoc = System.Text.Json.JsonDocument.Parse(collationLockJson))
+            {
+                var depsElement = lockDoc.RootElement.GetProperty("dependencies");
+                foreach (string tfm in new[] { "net8.0", "net8.0-windows7.0" })
+                {
+                    Assert(depsElement.TryGetProperty(tfm, out var tfmPackages),
+                        $"CollationModifier/packages.lock.json must contain '{tfm}' target framework section");
+
+                    int directCount = 0;
+                    int transitiveCount = 0;
+                    foreach (var pkg in tfmPackages.EnumerateObject())
+                    {
+                        string pkgType = pkg.Value.GetProperty("type").GetString() ?? string.Empty;
+                        string hash = pkg.Value.GetProperty("contentHash").GetString() ?? string.Empty;
+                        Assert(!string.IsNullOrWhiteSpace(hash), $"Package '{pkg.Name}' under '{tfm}' must record a non-empty contentHash");
+
+                        if (pkgType == "Direct") directCount++;
+                        else if (pkgType == "Transitive") transitiveCount++;
+                    }
+
+                    Assert(directCount == 2, $"Expected 2 Direct packages under '{tfm}', found {directCount}");
+                    Assert(transitiveCount == 33, $"Expected 33 Transitive packages under '{tfm}', found {transitiveCount}");
+                    Assert(tfmPackages.GetProperty("Microsoft.Data.SqlClient").GetProperty("resolved").GetString() == "5.2.2",
+                        $"Expected Microsoft.Data.SqlClient 5.2.2 under '{tfm}'");
+                    Assert(tfmPackages.GetProperty("System.Threading.Channels").GetProperty("resolved").GetString() == "8.0.0",
+                        $"Expected System.Threading.Channels 8.0.0 under '{tfm}'");
+                }
+            }
+
+            // Verify single root solution restore command passes --locked-mode and logs to build-diagnostics/build-and-test.log
+            string slnRestore = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
+
+            Assert(workflow.Contains(slnRestore), "Workflow must run locked restore on SQLCollationChangeApp.sln");
+
+            int lockedRestoreCmdCount = 0;
+            foreach (string rawLine in workflow.Split('\n'))
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.StartsWith("run: dotnet restore", StringComparison.Ordinal) ||
+                    trimmed.StartsWith("dotnet restore", StringComparison.Ordinal))
+                {
+                    lockedRestoreCmdCount++;
+                    Assert(trimmed.Contains("--locked-mode", StringComparison.Ordinal),
+                        $"Every dotnet restore command in workflow must pass --locked-mode, found: '{trimmed}'");
+                    Assert(trimmed.Contains("build-diagnostics/build-and-test.log", StringComparison.Ordinal),
+                        $"Every dotnet restore command in workflow must redirect output to build-diagnostics/build-and-test.log, found: '{trimmed}'");
+                }
+            }
+            Assert(lockedRestoreCmdCount == 1, $"Workflow must execute a single root solution locked restore command, found {lockedRestoreCmdCount}");
+
+            // Verify pre-restore and post-restore checks surround the restore step and log NU1004 to build-diagnostics/build-and-test.log
+            int preCheckIdx = workflow.IndexOf("Verify NuGet lockfiles exist before restore", StringComparison.Ordinal);
+            int firstRestoreIdx = workflow.IndexOf(slnRestore, StringComparison.Ordinal);
+            int postCheckIdx = workflow.IndexOf("Verify lockfiles remain clean after restore", StringComparison.Ordinal);
+            int slnBuildIdx = workflow.IndexOf("dotnet build SQLCollationChangeApp.sln --no-restore", StringComparison.Ordinal);
+
+            Assert(preCheckIdx != -1 && preCheckIdx < firstRestoreIdx,
+                "Pre-restore lockfile existence check must run before the solution dotnet restore step");
+            Assert(postCheckIdx != -1 && firstRestoreIdx < postCheckIdx && postCheckIdx < slnBuildIdx,
+                "Post-restore git status check must run after solution dotnet restore and before solution build");
+            Assert(workflow.Contains("git status --porcelain"),
+                "Post-restore check must inspect git status --porcelain for dirty or untracked lockfiles");
+            Assert(workflow.Contains("error NU1004:"),
+                "Pre-restore and post-restore checks must emit MSBuild-formatted error NU1004 lines into build-diagnostics/build-and-test.log");
+
+            // Verify MSBuildLogParser parses NU1004 and NU1403 lockfile/hash diagnostics on Linux and Windows paths
+            var parser = new MSBuildLogParser();
+            var missingLockDiag = parser.ParseLine("CollationModifier/CollationModifier.csproj : error NU1004: Required NuGet lock file 'CollationModifier/packages.lock.json' is missing. Run 'dotnet restore' and commit 'CollationModifier/packages.lock.json'. [CollationModifier/CollationModifier.csproj]");
+            Assert(missingLockDiag != null && missingLockDiag.Code == "NU1004" && missingLockDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse pre-restore missing lockfile NU1004 error");
+
+            var dirtyLockDiag = parser.ParseLine("CollationModifier/packages.lock.json : error NU1004: NuGet restore left untracked or modified lock file 'CollationModifier/packages.lock.json' (?? CollationModifier/packages.lock.json). Commit updated packages.lock.json changes. [CollationModifier/packages.lock.json]");
+            Assert(dirtyLockDiag != null && dirtyLockDiag.Code == "NU1004" && dirtyLockDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse post-restore dirty lockfile NU1004 error");
+
+            var hashTamperDiag = parser.ParseLine(@"D:\a\SQLCollationChangeApp\SQLCollationChangeApp\CollationModifier\CollationModifier.csproj : error NU1403: Package content hash validation failed for System.Threading.Channels.8.0.0. The package is different than the last restore. [D:\a\SQLCollationChangeApp\SQLCollationChangeApp\SQLCollationChangeApp.sln]");
+            Assert(hashTamperDiag != null && hashTamperDiag.Code == "NU1403" && hashTamperDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse NU1403 content hash validation error on Windows and Linux");
         }
 
         private static string FindWorkflowPath()
@@ -4788,6 +5031,606 @@ namespace RollbackLib
             }
         }
 
+        static void Test_PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"enclosing_cache_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string projRoot = Path.Combine(tempDir, "SampleProject");
+                string servicesDir = Path.Combine(projRoot, "Services");
+                string nestedDir = Path.Combine(servicesDir, "Nested");
+                string modelsDir = Path.Combine(projRoot, "Models");
+                Directory.CreateDirectory(nestedDir);
+                Directory.CreateDirectory(modelsDir);
+
+                string csprojPath = Path.Combine(projRoot, "SampleProject.csproj");
+                File.WriteAllText(csprojPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>");
+
+                string fileNested1 = Path.Combine(nestedDir, "FirstService.cs");
+                string fileNested2 = Path.Combine(nestedDir, "SecondService.cs");
+                string fileServices = Path.Combine(servicesDir, "RootService.cs");
+                string fileModels = Path.Combine(modelsDir, "RecordModel.cs");
+                File.WriteAllText(fileNested1, "class FirstService {}");
+                File.WriteAllText(fileNested2, "class SecondService {}");
+                File.WriteAllText(fileServices, "class RootService {}");
+                File.WriteAllText(fileModels, "class RecordModel {}");
+
+                string orphanRoot = Path.Combine(tempDir, "OrphanFolder");
+                string orphanNested = Path.Combine(orphanRoot, "Child");
+                Directory.CreateDirectory(orphanNested);
+                string orphanFile1 = Path.Combine(orphanNested, "Orphan1.cs");
+                string orphanFile2 = Path.Combine(orphanRoot, "Orphan2.cs");
+                File.WriteAllText(orphanFile1, "class Orphan1 {}");
+                File.WriteAllText(orphanFile2, "class Orphan2 {}");
+
+                var applicator = new PatchApplicator();
+
+                // 1. First lookup walks Nested -> Services -> SampleProject (3 directory scans) and backfills all 3
+                string? resolved1 = applicator.ResolveEnclosingProject(fileNested1);
+                Assert(resolved1 != null && Path.GetFullPath(resolved1) == Path.GetFullPath(csprojPath),
+                    $"Expected '{csprojPath}', got '{resolved1}'");
+                Assert(applicator.DirectoryScanCount == 3,
+                    $"Expected 3 directory scans on initial deep walk, got {applicator.DirectoryScanCount}");
+
+                // 2. Sibling file in Nested hits cache immediately (0 new scans)
+                string? resolved2 = applicator.ResolveEnclosingProject(fileNested2);
+                Assert(resolved2 != null && Path.GetFullPath(resolved2) == Path.GetFullPath(csprojPath),
+                    "Expected sibling lookup to return cached csproj.");
+                Assert(applicator.DirectoryScanCount == 3,
+                    $"Expected 0 additional scans for sibling file, got total {applicator.DirectoryScanCount}");
+
+                // 3. Parent directory Services was backfilled during walk #1 (0 new scans)
+                string? resolved3 = applicator.ResolveEnclosingProject(fileServices);
+                Assert(resolved3 != null && Path.GetFullPath(resolved3) == Path.GetFullPath(csprojPath),
+                    "Expected backfilled parent directory lookup to return cached csproj.");
+                Assert(applicator.DirectoryScanCount == 3,
+                    $"Expected 0 additional scans for backfilled parent directory, got total {applicator.DirectoryScanCount}");
+
+                // 4. Models directory scans Models once (1 scan) and hits cached SampleProject without re-scanning SampleProject
+                string? resolved4 = applicator.ResolveEnclosingProject(fileModels);
+                Assert(resolved4 != null && Path.GetFullPath(resolved4) == Path.GetFullPath(csprojPath),
+                    "Expected sibling subdirectory lookup to resolve csproj via cached root.");
+                Assert(applicator.DirectoryScanCount == 4,
+                    $"Expected exactly 1 new scan for Models directory (total 4), got {applicator.DirectoryScanCount}");
+
+                // 5. Negative lookup caches null across OrphanFolder/Child -> OrphanFolder -> tempDir (3 scans), so Orphan2 hits cache with 0 new scans
+                string? orphanResolved1 = applicator.ResolveEnclosingProject(orphanFile1);
+                Assert(orphanResolved1 == null, $"Expected null for file without enclosing csproj, got '{orphanResolved1}'");
+                int scansAfterOrphan1 = applicator.DirectoryScanCount;
+                Assert(scansAfterOrphan1 == 7, $"Expected 3 scans for orphan walk (total 7), got {scansAfterOrphan1}");
+
+                string? orphanResolved2 = applicator.ResolveEnclosingProject(orphanFile2);
+                Assert(orphanResolved2 == null, "Expected cached null for parent orphan directory.");
+                Assert(applicator.DirectoryScanCount == scansAfterOrphan1,
+                    $"Expected 0 additional scans for cached negative lookup, got {applicator.DirectoryScanCount}");
+
+                // 6. Verify explicit dictionary overload also scans each directory at most once
+                var scannedDirs = new List<string>();
+                var explicitCache = new Dictionary<string, string?>(ProjectBuildGraph.PathComparer);
+                PatchApplicator.FindEnclosingProject(fileNested1, explicitCache, dir =>
+                {
+                    scannedDirs.Add(Path.GetFullPath(dir));
+                    return Directory.GetFiles(dir, "*.csproj");
+                });
+                PatchApplicator.FindEnclosingProject(fileModels, explicitCache, dir =>
+                {
+                    scannedDirs.Add(Path.GetFullPath(dir));
+                    return Directory.GetFiles(dir, "*.csproj");
+                });
+                Assert(scannedDirs.Count == 4 && scannedDirs.Distinct(ProjectBuildGraph.PathComparer).Count() == 4,
+                    $"Expected each visited directory to be scanned exactly once, got [{string.Join(", ", scannedDirs)}]");
+
+                applicator.ClearDirectoryCache();
+                Assert(applicator.DirectoryScanCount == 0, "Expected ClearDirectoryCache to reset scan count to 0.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards()
+        {
+            string repoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(FindWorkflowPath())!, "..", ".."));
+
+            // 1. Real repository pair: MSBuildDiagnosticPatcher + MSBuildDiagnosticPatcher.Tests
+            string patcherCsproj = ProjectBuildGraph.NormalizeProjectPath(
+                Path.Combine(repoRoot, "MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher.csproj"));
+            string patcherTestsCsproj = ProjectBuildGraph.NormalizeProjectPath(
+                Path.Combine(repoRoot, "MSBuildDiagnosticPatcher.Tests", "MSBuildDiagnosticPatcher.Tests.csproj"));
+
+            var patcherTestRefs = ProjectBuildGraph.GetDirectProjectReferences(patcherTestsCsproj);
+            Assert(patcherTestRefs.Contains(patcherCsproj, ProjectBuildGraph.PathComparer),
+                "Expected MSBuildDiagnosticPatcher.Tests.csproj to reference MSBuildDiagnosticPatcher.csproj.");
+
+            var patcherPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+            {
+                [patcherCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "MSBuildDiagnosticPatcher", "Patcher", "PatchApplicator.cs"),
+                        IsApplied = true
+                    }
+                },
+                [patcherTestsCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "MSBuildDiagnosticPatcher.Tests", "Program.cs"),
+                        IsApplied = true
+                    }
+                }
+            });
+
+            Assert(patcherPlan.RootProjects.Count == 1 &&
+                   ProjectBuildGraph.PathComparer.Equals(patcherPlan.RootProjects[0], patcherTestsCsproj),
+                $"Expected single root '{patcherTestsCsproj}', got [{string.Join(", ", patcherPlan.RootProjects)}]");
+            Assert(patcherPlan.PrunedProjects.Contains(patcherCsproj),
+                "Expected MSBuildDiagnosticPatcher.csproj to be pruned when MSBuildDiagnosticPatcher.Tests.csproj is verified.");
+
+            // 2. Real repository pair: CollationModifier (net8.0;net8.0-windows) + CollationModifier.Tests (net10.0)
+            string cmCsproj = ProjectBuildGraph.NormalizeProjectPath(
+                Path.Combine(repoRoot, "CollationModifier", "CollationModifier.csproj"));
+            string cmTestsCsproj = ProjectBuildGraph.NormalizeProjectPath(
+                Path.Combine(repoRoot, "CollationModifier.Tests", "CollationModifier.Tests.csproj"));
+
+            var cmTestRefs = ProjectBuildGraph.GetDirectProjectReferences(cmTestsCsproj);
+            Assert(cmTestRefs.Contains(cmCsproj, ProjectBuildGraph.PathComparer),
+                "Expected CollationModifier.Tests.csproj to reference CollationModifier.csproj.");
+
+            // 2a. Shared file without #if guards or platform item exclusions (Services/DatabaseService.cs) -> pruned to 1 root build
+            var cmSharedPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+            {
+                [cmCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "CollationModifier", "Services", "DatabaseService.cs"),
+                        IsApplied = true
+                    }
+                },
+                [cmTestsCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "CollationModifier.Tests", "MainViewModelTests.cs"),
+                        IsApplied = true
+                    }
+                }
+            });
+
+            Assert(cmSharedPlan.RootProjects.Count == 1 &&
+                   ProjectBuildGraph.PathComparer.Equals(cmSharedPlan.RootProjects[0], cmTestsCsproj),
+                $"Expected single root build on CollationModifier.Tests for shared DatabaseService.cs patch, got [{string.Join(", ", cmSharedPlan.RootProjects)}]");
+            Assert(cmSharedPlan.PrunedProjects.Contains(cmCsproj),
+                "Expected CollationModifier.csproj to be pruned when only shared platform-agnostic files change.");
+
+            // 2b. File with #if NETFRAMEWORK || WINDOWS guards (ViewModels/MainViewModel.cs) -> retained in verification
+            var cmIfGuardPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+            {
+                [cmCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "CollationModifier", "ViewModels", "MainViewModel.cs"),
+                        IsApplied = true
+                    }
+                },
+                [cmTestsCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "CollationModifier.Tests", "MainViewModelTests.cs"),
+                        IsApplied = true
+                    }
+                }
+            });
+
+            Assert(cmIfGuardPlan.RootProjects.Count == 2 &&
+                   ProjectBuildGraph.PathComparer.Equals(cmIfGuardPlan.RootProjects[0], cmCsproj) &&
+                   ProjectBuildGraph.PathComparer.Equals(cmIfGuardPlan.RootProjects[1], cmTestsCsproj),
+                "Expected CollationModifier.csproj to remain in RootProjects (upstream-first) when MainViewModel.cs (#if guard) is patched.");
+            Assert(cmIfGuardPlan.PrunedProjects.Count == 0, "Expected 0 pruned projects when #if guard is present.");
+
+            // 2c. File matched by conditional platform item rule <Compile Remove="MainWindow.xaml.cs" /> -> retained in verification
+            var cmWpfRulePlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+            {
+                [cmCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "CollationModifier", "MainWindow.xaml.cs"),
+                        IsApplied = true
+                    }
+                },
+                [cmTestsCsproj] = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = Path.Combine(repoRoot, "CollationModifier.Tests", "MainViewModelTests.cs"),
+                        IsApplied = true
+                    }
+                }
+            });
+
+            Assert(cmWpfRulePlan.RootProjects.Count == 2 &&
+                   ProjectBuildGraph.PathComparer.Equals(cmWpfRulePlan.RootProjects[0], cmCsproj),
+                "Expected CollationModifier.csproj to remain in RootProjects when MainWindow.xaml.cs (conditional Compile Remove) is patched.");
+
+            // 3. Synthetic fixtures: #if in comments/literals ignored, incompatible TFMs kept, and 3-project transitive pruning
+            string tempDir = Path.Combine(Path.GetTempPath(), $"graph_prune_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string coreDir = Path.Combine(tempDir, "Core");
+                string midDir = Path.Combine(tempDir, "Mid");
+                string appDir = Path.Combine(tempDir, "App");
+                string winOnlyDir = Path.Combine(tempDir, "WinOnly");
+                Directory.CreateDirectory(coreDir);
+                Directory.CreateDirectory(midDir);
+                Directory.CreateDirectory(appDir);
+                Directory.CreateDirectory(winOnlyDir);
+
+                string coreCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(coreDir, "Core.csproj"));
+                string midCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(midDir, "Mid.csproj"));
+                string appCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(appDir, "App.csproj"));
+                string winOnlyCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(winOnlyDir, "WinOnly.csproj"));
+
+                File.WriteAllText(coreCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>");
+                File.WriteAllText(midCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\Core\\Core.csproj\" /></ItemGroup></Project>");
+                File.WriteAllText(appCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\Mid\\Mid.csproj\" /><ProjectReference Include=\"..\\WinOnly\\WinOnly.csproj\" /></ItemGroup></Project>");
+                File.WriteAllText(winOnlyCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0-windows</TargetFramework></PropertyGroup></Project>");
+
+                // Comment/string literal containing '#if WINDOWS' must NOT prevent pruning
+                string coreFile = Path.Combine(coreDir, "CoreService.cs");
+                File.WriteAllText(coreFile, "// #if WINDOWS\npublic class CoreService { string s = \"#if WINDOWS\"; }\n");
+                string appFile = Path.Combine(appDir, "AppRunner.cs");
+                File.WriteAllText(appFile, "public class AppRunner {}\n");
+                string winFile = Path.Combine(winOnlyDir, "WinControl.cs");
+                File.WriteAllText(winFile, "public class WinControl {}\n");
+
+                var transitiveAndIncompatPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [coreCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = coreFile, IsApplied = true } },
+                    [winOnlyCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = winFile, IsApplied = true } },
+                    [appCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = appFile, IsApplied = true } }
+                });
+
+                Assert(transitiveAndIncompatPlan.PrunedProjects.Contains(coreCsproj),
+                    "Expected Core.csproj to be transitively pruned through unpatched Mid.csproj despite '#if' in comment/literal.");
+                Assert(!transitiveAndIncompatPlan.PrunedProjects.Contains(winOnlyCsproj) &&
+                       transitiveAndIncompatPlan.RootProjects.Contains(winOnlyCsproj, ProjectBuildGraph.PathComparer),
+                    "Expected incompatible net8.0-windows upstream WinOnly.csproj NOT to be pruned by net8.0 App.csproj.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"verify_norestore_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string libDir = Path.Combine(tempDir, "UpstreamLib");
+                string appDir = Path.Combine(tempDir, "DownstreamApp");
+                Directory.CreateDirectory(libDir);
+                Directory.CreateDirectory(appDir);
+
+                string libCsproj = Path.Combine(libDir, "UpstreamLib.csproj");
+                File.WriteAllText(libCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>");
+                File.WriteAllText(Path.Combine(libDir, "MathUtil.cs"), "namespace UpstreamLib; public static class MathUtil { public static int Double(int x) => x * 2; }");
+
+                string appCsproj = Path.Combine(appDir, "DownstreamApp.csproj");
+                File.WriteAllText(appCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\UpstreamLib\UpstreamLib.csproj"" />
+  </ItemGroup>
+</Project>");
+                File.WriteAllText(Path.Combine(appDir, "Consumer.cs"), "namespace DownstreamApp; public class Consumer { public int Calc() => UpstreamLib.MathUtil.Double(21); }");
+
+                var applicator = new PatchApplicator();
+
+                // 1. Fresh project graph without obj/project.assets.json -> omits --no-restore and restores packages cleanly
+                Assert(!ProjectBuildGraph.CanBuildWithoutRestore(appCsproj),
+                    "Expected CanBuildWithoutRestore == false when obj/project.assets.json does not exist.");
+
+                var initialArgs = PatchApplicator.BuildVerifyArguments(appCsproj, out bool initialNoRestore);
+                Assert(!initialNoRestore && !initialArgs.Contains("--no-restore") && initialArgs.Contains("-p:UseSharedCompilation=false"),
+                    $"Expected initial arguments without --no-restore and with -p:UseSharedCompilation=false, got [{string.Join(" ", initialArgs)}]");
+
+                bool freshBuildOk = applicator.VerifyProjectBuild(appCsproj, out string freshOutput);
+                Assert(freshBuildOk, $"Expected fresh VerifyProjectBuild without assets to restore and succeed:\n{freshOutput}");
+                Assert(applicator.ExecutedBuilds.Count == 1 && !applicator.ExecutedBuilds[0].UsedNoRestore,
+                    "Expected first VerifyProjectBuild to omit --no-restore.");
+
+                // 2. Both DownstreamApp and UpstreamLib now have obj/project.assets.json -> appends --no-restore
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(appCsproj),
+                    "Expected CanBuildWithoutRestore == true once obj/project.assets.json exists across graph.");
+
+                bool warmBuildOk = applicator.VerifyProjectBuild(appCsproj, out string warmOutput);
+                Assert(warmBuildOk, $"Expected warm VerifyProjectBuild with --no-restore to succeed:\n{warmOutput}");
+                Assert(applicator.ExecutedBuilds.Count == 2 &&
+                       applicator.ExecutedBuilds[1].UsedNoRestore &&
+                       applicator.ExecutedBuilds[1].Arguments.Contains("--no-restore") &&
+                       applicator.ExecutedBuilds[1].Arguments.Contains("-p:UseSharedCompilation=false"),
+                    "Expected second VerifyProjectBuild to pass both --no-restore and -p:UseSharedCompilation=false.");
+
+                // 3. Missing obj/project.assets.json in transitive UpstreamLib -> omits --no-restore and restores cleanly
+                string upstreamAssets = Path.Combine(libDir, "obj", "project.assets.json");
+                File.Delete(upstreamAssets);
+                Assert(!ProjectBuildGraph.CanBuildWithoutRestore(appCsproj),
+                    "Expected CanBuildWithoutRestore == false when transitive upstream project.assets.json is missing.");
+
+                bool missingUpstreamBuildOk = applicator.VerifyProjectBuild(appCsproj, out string missingUpstreamOutput);
+                Assert(missingUpstreamBuildOk,
+                    $"Expected VerifyProjectBuild to omit --no-restore and restore missing upstream assets cleanly:\n{missingUpstreamOutput}");
+                Assert(applicator.ExecutedBuilds.Count == 3 && !applicator.ExecutedBuilds[2].UsedNoRestore,
+                    "Expected third VerifyProjectBuild to omit --no-restore when upstream assets were missing.");
+                Assert(File.Exists(upstreamAssets), "Expected dotnet build restore to recreate upstream obj/project.assets.json.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"apply_prune_single_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string libDir = Path.Combine(tempDir, "CatalogLib");
+                string testDir = Path.Combine(tempDir, "CatalogLib.Tests");
+                Directory.CreateDirectory(libDir);
+                Directory.CreateDirectory(testDir);
+
+                string libCsproj = Path.Combine(libDir, "CatalogLib.csproj");
+                File.WriteAllText(libCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>");
+
+                string testCsproj = Path.Combine(testDir, "CatalogLib.Tests.csproj");
+                File.WriteAllText(testCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\CatalogLib\CatalogLib.csproj"" />
+  </ItemGroup>
+</Project>");
+
+                string ifaceFile = Path.Combine(libDir, "ICatalogService.cs");
+                File.WriteAllText(ifaceFile, @"using System.Threading;
+using System.Threading.Tasks;
+
+namespace CatalogLib;
+
+public interface ICatalogService
+{
+    Task<string[]> ListEntriesAsync(string filter, CancellationToken cancellationToken = default);
+}
+");
+
+                string libImplFile = Path.Combine(libDir, "CatalogService.cs");
+                File.WriteAllText(libImplFile, @"namespace CatalogLib;
+
+public class CatalogService : ICatalogService
+{
+}
+");
+
+                string testFakeFile = Path.Combine(testDir, "FakeCatalogService.cs");
+                File.WriteAllText(testFakeFile, @"using CatalogLib;
+
+namespace CatalogLib.Tests;
+
+public class FakeCatalogService : ICatalogService
+{
+}
+");
+
+                // Run initial build on both projects to populate obj/project.assets.json and capture genuine CS0535 errors
+                var setupApplicator = new PatchApplicator();
+                bool preLibOk = setupApplicator.VerifyProjectBuild(libCsproj, out string libLog);
+                bool preTestOk = setupApplicator.VerifyProjectBuild(testCsproj, out string testLog);
+                Assert(!preLibOk, "Expected initial CatalogLib build to fail with CS0535.");
+
+                // Ensure test fake CS0535 line is also present even when MSBuild stopped after upstream CatalogLib failed
+                string syntheticTestCs0535 =
+                    $"{testFakeFile}(5,14): error CS0535: 'FakeCatalogService' does not implement interface member 'ICatalogService.ListEntriesAsync(string, CancellationToken)' [{testCsproj}]";
+                string combinedLog = libLog + "\n" + testLog + "\n" + syntheticTestCs0535 + "\n";
+
+                string logFile = Path.Combine(tempDir, "combined.log");
+                File.WriteAllText(logFile, combinedLog);
+                string outputDir = Path.Combine(tempDir, "diagnostics-out");
+
+                var trackingApplicator = new PatchApplicator();
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    trackingApplicator);
+
+                Assert(exitCode == 0, $"Expected exit code 0 for valid cross-project patches, got {exitCode}");
+                Assert(trackingApplicator.ExecutedBuilds.Count == 1,
+                    $"Expected exactly 1 pruned root verification build, got {trackingApplicator.ExecutedBuilds.Count}: " +
+                    $"[{string.Join(", ", trackingApplicator.ExecutedBuilds.Select(b => b.ProjectFilePath))}]");
+                Assert(ProjectBuildGraph.PathComparer.Equals(
+                        ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[0].ProjectFilePath),
+                        ProjectBuildGraph.NormalizeProjectPath(testCsproj)),
+                    $"Expected root build to target '{testCsproj}', got '{trackingApplicator.ExecutedBuilds[0].ProjectFilePath}'");
+                Assert(trackingApplicator.ExecutedBuilds[0].UsedNoRestore,
+                    "Expected single root verification build to pass --no-restore when obj/project.assets.json exists.");
+
+                string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
+                Assert(Regex.Matches(jsonReport, "\"IsApplied\":\\s*true").Count == 2,
+                    $"Expected both patches to remain applied in diagnostic-report.json:\n{jsonReport}");
+                Assert(jsonReport.Contains("\"UnresolvedErrorCount\": 0"),
+                    "Expected UnresolvedErrorCount: 0 after cross-project patch verification.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"apply_downstream_fail_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string libDir = Path.Combine(tempDir, "ValidLib");
+                string testDir = Path.Combine(tempDir, "BrokenTests");
+                Directory.CreateDirectory(libDir);
+                Directory.CreateDirectory(testDir);
+
+                string libCsproj = Path.Combine(libDir, "ValidLib.csproj");
+                File.WriteAllText(libCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>");
+
+                string testCsproj = Path.Combine(testDir, "BrokenTests.csproj");
+                File.WriteAllText(testCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\ValidLib\ValidLib.csproj"" />
+  </ItemGroup>
+</Project>");
+
+                File.WriteAllText(Path.Combine(libDir, "IHealthCheck.cs"), @"namespace ValidLib;
+public interface IHealthCheck
+{
+    bool Ping(string endpoint);
+}
+");
+                string libSourceFile = Path.Combine(libDir, "HealthCheckService.cs");
+                File.WriteAllText(libSourceFile, @"namespace ValidLib;
+public class HealthCheckService : IHealthCheck
+{
+}
+");
+
+                // BrokenTests has an external BCL IDataRecord implementation missing GetInt32(int), so fallback generates 'void GetInt32(int param1)' which fails CS0738
+                string brokenTestFile = Path.Combine(testDir, "BrokenDataRecordFake.cs");
+                string originalBrokenTestSource = @"using System;
+using System.Data;
+
+namespace BrokenTests;
+
+public sealed class BrokenDataRecordFake : IDataRecord
+{
+    public int FieldCount => 0;
+    public object this[int i] => throw new NotImplementedException();
+    public object this[string name] => throw new NotImplementedException();
+    public bool GetBoolean(int i) => throw new NotImplementedException();
+    public byte GetByte(int i) => throw new NotImplementedException();
+    public long GetBytes(int i, long fieldOffset, byte[]? buffer, int bufferoffset, int length) => throw new NotImplementedException();
+    public char GetChar(int i) => throw new NotImplementedException();
+    public long GetChars(int i, long fieldoffset, char[]? buffer, int bufferoffset, int length) => throw new NotImplementedException();
+    public IDataReader GetData(int i) => throw new NotImplementedException();
+    public string GetDataTypeName(int i) => throw new NotImplementedException();
+    public DateTime GetDateTime(int i) => throw new NotImplementedException();
+    public decimal GetDecimal(int i) => throw new NotImplementedException();
+    public double GetDouble(int i) => throw new NotImplementedException();
+    public Type GetFieldType(int i) => throw new NotImplementedException();
+    public float GetFloat(int i) => throw new NotImplementedException();
+    public Guid GetGuid(int i) => throw new NotImplementedException();
+    public short GetInt16(int i) => throw new NotImplementedException();
+    public long GetInt64(int i) => throw new NotImplementedException();
+    public string GetName(int i) => throw new NotImplementedException();
+    public int GetOrdinal(string name) => throw new NotImplementedException();
+    public string GetString(int i) => throw new NotImplementedException();
+    public object GetValue(int i) => throw new NotImplementedException();
+    public int GetValues(object[] values) => throw new NotImplementedException();
+    public bool IsDBNull(int i) => throw new NotImplementedException();
+}
+";
+                File.WriteAllText(brokenTestFile, originalBrokenTestSource);
+
+                // Pre-restore so verification builds run cleanly with --no-restore
+                var setupApplicator = new PatchApplicator();
+                setupApplicator.VerifyProjectBuild(libCsproj, out _);
+                setupApplicator.VerifyProjectBuild(testCsproj, out _);
+
+                string logContent =
+                    $"{libSourceFile}(2,14): error CS0535: 'HealthCheckService' does not implement interface member 'IHealthCheck.Ping(string)' [{libCsproj}]\n" +
+                    $"{brokenTestFile}(6,21): error CS0535: 'BrokenDataRecordFake' does not implement interface member 'IDataRecord.GetInt32(int)' [{testCsproj}]\n";
+
+                string logFile = Path.Combine(tempDir, "msbuild.log");
+                File.WriteAllText(logFile, logContent);
+                string outputDir = Path.Combine(tempDir, "out");
+
+                var trackingApplicator = new PatchApplicator();
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    trackingApplicator);
+
+                Assert(exitCode == 1, $"Expected exit code 1 when downstream patch rolls back, got {exitCode}");
+
+                // Root build (BrokenTests) failed -> verified upstream ValidLib (succeeded) -> rolled back BrokenTests without re-running BrokenTests build
+                Assert(trackingApplicator.ExecutedBuilds.Count == 2,
+                    $"Expected 2 builds (root failure + upstream verification), got {trackingApplicator.ExecutedBuilds.Count}");
+                Assert(!trackingApplicator.ExecutedBuilds[0].Succeeded &&
+                       ProjectBuildGraph.PathComparer.Equals(
+                           ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[0].ProjectFilePath),
+                           ProjectBuildGraph.NormalizeProjectPath(testCsproj)),
+                    "Expected first build to be failed root BrokenTests.csproj.");
+                Assert(trackingApplicator.ExecutedBuilds[1].Succeeded &&
+                       ProjectBuildGraph.PathComparer.Equals(
+                           ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[1].ProjectFilePath),
+                           ProjectBuildGraph.NormalizeProjectPath(libCsproj)),
+                    "Expected second build to be passing upstream ValidLib.csproj.");
+
+                // Upstream ValidLib patch must stay applied and compile cleanly
+                string libAfter = File.ReadAllText(libSourceFile);
+                Assert(libAfter.Contains("Ping("), $"Expected ValidLib patch to remain applied:\n{libAfter}");
+                Assert(setupApplicator.VerifyProjectBuild(libCsproj, out _), "Expected ValidLib to compile cleanly after selective rollback.");
+
+                // Downstream BrokenTests file must be rolled back byte-for-byte
+                Assert(File.ReadAllText(brokenTestFile) == originalBrokenTestSource,
+                    "Expected BrokenTests source file to be restored byte-for-byte.");
+
+                string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
+                Assert(Regex.Matches(jsonReport, "\"IsApplied\":\\s*true").Count == 1, "Expected 1 applied patch (ValidLib) in report.");
+                Assert(Regex.Matches(jsonReport, "\"IsApplied\":\\s*false").Count == 1, "Expected 1 rolled-back patch (BrokenTests) in report.");
+                Assert(jsonReport.Contains("\"UnresolvedErrorCount\": 1"), $"Expected UnresolvedErrorCount: 1, got:\n{jsonReport}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
         static void Test_Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"msb3073_crash_{Guid.NewGuid():N}");
@@ -4814,6 +5657,127 @@ Build FAILED.
                 Assert(jsonReport.Contains("\"ErrorCount\": 1"), "Expected ErrorCount 1 in diagnostic-report.json");
                 Assert(jsonReport.Contains("\"UnresolvedErrorCount\": 1"), "Expected UnresolvedErrorCount 1 in diagnostic-report.json");
                 Assert(jsonReport.Contains("\"FailureCount\": 0"), "Expected FailureCount 0 when crash produced no [FAIL] lines");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"apply_upstream_fail_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string libDir = Path.Combine(tempDir, "UpstreamLib");
+                string testDir = Path.Combine(tempDir, "DownstreamTests");
+                Directory.CreateDirectory(libDir);
+                Directory.CreateDirectory(testDir);
+
+                string libCsproj = Path.Combine(libDir, "UpstreamLib.csproj");
+                File.WriteAllText(libCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>");
+
+                string testCsproj = Path.Combine(testDir, "DownstreamTests.csproj");
+                File.WriteAllText(testCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\UpstreamLib\UpstreamLib.csproj"" />
+  </ItemGroup>
+</Project>");
+
+                // UpstreamLib starts compilable on disk; applying an unresolvable CS0535 fallback with UnknownExternalPayload breaks UpstreamLib until rolled back
+                string libSourceFile = Path.Combine(libDir, "UpstreamEngine.cs");
+                string originalLibSource = @"namespace UpstreamLib;
+
+public class UpstreamEngine
+{
+    public int Version => 1;
+}
+";
+                File.WriteAllText(libSourceFile, originalLibSource);
+
+                // DownstreamTests has a real missing interface implementation that ONLY compiles once patched AND once UpstreamLib is rolled back to a compilable state
+                File.WriteAllText(Path.Combine(testDir, "ITestRunnerHook.cs"), @"namespace DownstreamTests;
+public interface ITestRunnerHook
+{
+    string DescribeEngine();
+}
+");
+                string testSourceFile = Path.Combine(testDir, "EngineHookTest.cs");
+                File.WriteAllText(testSourceFile, @"using UpstreamLib;
+
+namespace DownstreamTests;
+
+public class EngineHookTest : ITestRunnerHook
+{
+    public int ReadUpstreamVersion() => new UpstreamEngine().Version;
+}
+");
+
+                // Populate restore assets first
+                var setupApplicator = new PatchApplicator();
+                Assert(setupApplicator.VerifyProjectBuild(libCsproj, out _), "Expected clean pre-patch UpstreamLib build.");
+                Assert(!setupApplicator.VerifyProjectBuild(testCsproj, out _), "Expected unpatched DownstreamTests to fail CS0535 before apply.");
+
+                string logContent =
+                    $"{libSourceFile}(3,14): error CS0535: 'UpstreamEngine' does not implement interface member 'IGhostContract.Transform(UnknownExternalPayload)' [{libCsproj}]\n" +
+                    $"{testSourceFile}(5,14): error CS0535: 'EngineHookTest' does not implement interface member 'ITestRunnerHook.DescribeEngine()' [{testCsproj}]\n";
+
+                string logFile = Path.Combine(tempDir, "msbuild.log");
+                File.WriteAllText(logFile, logContent);
+                string outputDir = Path.Combine(tempDir, "out");
+
+                var trackingApplicator = new PatchApplicator();
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    trackingApplicator);
+
+                Assert(exitCode == 1, $"Expected exit code 1 when upstream library patch rolls back, got {exitCode}");
+
+                // Expected sequence:
+                // 1. Root DownstreamTests.csproj fails (because UpstreamLib has UnknownExternalPayload)
+                // 2. Subgraph verifies UpstreamLib.csproj FIRST -> fails -> rolls back UpstreamLib immediately
+                // 3. Subgraph re-verifies DownstreamTests.csproj AFTER UpstreamLib rollback -> SUCCEEDS!
+                Assert(trackingApplicator.ExecutedBuilds.Count == 3,
+                    $"Expected 3 builds (failed root, failed upstream, succeeded downstream after upstream rollback), got {trackingApplicator.ExecutedBuilds.Count}");
+                Assert(!trackingApplicator.ExecutedBuilds[0].Succeeded &&
+                       ProjectBuildGraph.PathComparer.Equals(
+                           ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[0].ProjectFilePath),
+                           ProjectBuildGraph.NormalizeProjectPath(testCsproj)),
+                    "Expected build #1 to be failed initial root DownstreamTests.csproj.");
+                Assert(!trackingApplicator.ExecutedBuilds[1].Succeeded &&
+                       ProjectBuildGraph.PathComparer.Equals(
+                           ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[1].ProjectFilePath),
+                           ProjectBuildGraph.NormalizeProjectPath(libCsproj)),
+                    "Expected build #2 to be failed upstream UpstreamLib.csproj.");
+                Assert(trackingApplicator.ExecutedBuilds[2].Succeeded &&
+                       ProjectBuildGraph.PathComparer.Equals(
+                           ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[2].ProjectFilePath),
+                           ProjectBuildGraph.NormalizeProjectPath(testCsproj)),
+                    "Expected build #3 to re-verify DownstreamTests.csproj and succeed after UpstreamLib rollback.");
+
+                // UpstreamLib must be restored byte-for-byte; DownstreamTests patch must remain applied and compilable
+                Assert(File.ReadAllText(libSourceFile) == originalLibSource,
+                    "Expected UpstreamLib source file to be rolled back byte-for-byte before verifying downstream.");
+                string testAfter = File.ReadAllText(testSourceFile);
+                Assert(testAfter.Contains("DescribeEngine()"), $"Expected DownstreamTests valid patch to remain applied:\n{testAfter}");
+                Assert(setupApplicator.VerifyProjectBuild(testCsproj, out _), "Expected DownstreamTests to compile cleanly.");
+
+                string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
+                Assert(Regex.Matches(jsonReport, "\"IsApplied\":\\s*true").Count == 1, "Expected DownstreamTests patch IsApplied: true.");
+                Assert(Regex.Matches(jsonReport, "\"IsApplied\":\\s*false").Count == 1, "Expected UpstreamLib patch IsApplied: false.");
+                Assert(jsonReport.Contains("\"UnresolvedErrorCount\": 1"), $"Expected UnresolvedErrorCount: 1, got:\n{jsonReport}");
             }
             finally
             {

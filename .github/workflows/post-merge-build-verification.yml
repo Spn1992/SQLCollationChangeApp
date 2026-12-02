@@ -35,8 +35,56 @@ jobs:
       - name: Create diagnostics directory
         run: mkdir -p build-diagnostics
 
+      - name: Verify NuGet lockfiles exist before restore
+        run: |
+          set -eo pipefail
+          {
+            missing=0
+            for lockfile in \
+              "MSBuildDiagnosticPatcher/packages.lock.json" \
+              "CollationModifier/packages.lock.json" \
+              "CollationModifier.Tests/packages.lock.json" \
+              "MSBuildDiagnosticPatcher.Tests/packages.lock.json"; do
+              project_dir="${lockfile%/packages.lock.json}"
+              csproj="${project_dir}/${project_dir}.csproj"
+              if [ ! -f "$lockfile" ]; then
+                echo "${csproj} : error NU1004: Required NuGet lock file '${lockfile}' is missing. Run 'dotnet restore' and commit '${lockfile}'. [${csproj}]"
+                missing=1
+              fi
+            done
+            if [ "$missing" -ne 0 ]; then
+              exit 1
+            fi
+          } 2>&1 | tee build-diagnostics/build-and-test.log
+
       - name: Restore solution dependencies
-        run: dotnet restore SQLCollationChangeApp.sln 2>&1 | tee build-diagnostics/build-and-test.log
+        run: dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log
+
+      - name: Verify lockfiles remain clean after restore
+        run: |
+          set -eo pipefail
+          {
+            status_output="$(git status --porcelain)"
+            dirty=0
+            if [ -n "$status_output" ]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [ -z "$line" ] && continue
+                case "$line" in
+                  *lock.json*)
+                    lock_path="${line:3}"
+                    lock_path="${lock_path#\"}"
+                    lock_path="${lock_path%\"}"
+                    echo "${lock_path} : error NU1004: NuGet restore left untracked or modified lock file '${lock_path}' (${line}). Commit updated packages.lock.json changes. [${lock_path}]"
+                    dirty=1
+                    ;;
+                esac
+              done <<< "$status_output"
+            fi
+            if [ "$dirty" -ne 0 ]; then
+              exit 1
+            fi
+          } 2>&1 | tee -a build-diagnostics/build-and-test.log
 
       - name: Build solution
         run: dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log
