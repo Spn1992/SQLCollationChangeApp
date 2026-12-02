@@ -837,12 +837,15 @@ namespace MSBuildDiagnosticPatcher.Tests
             string unclosedAnsi100Kb = "\u001b[" + new string('1', 100 * 1024);
             string paddedTestLog = "[FAIL] Suite.Test" + pad100Kb + "\nFailed Suite.Other" + pad100Kb + "[not-a-duration";
             string paddedCs0535 = "'MyClass' " + pad100Kb + "does not implement interface member 'IService.Run()'";
+            string nestedGlobPattern = string.Concat(Enumerable.Repeat("**/a*", 20)) + "/Target.cs";
+            string deepRelativePath = string.Concat(Enumerable.Repeat("a1/a2/", 25)) + "Other.cs";
 
             var sw = Stopwatch.StartNew();
             string stub = generator.GenerateMemberStub(missingMember, paddedClassSource, "DatabaseService");
             string cleanedAnsi = AnsiCleaner.Clean(unclosedAnsi100Kb);
             var testFailures = new TestExecutionLogParser().ParseText(paddedTestLog);
             var parsedCs0535 = InterfaceDefinitionResolver.ParseCs0535Message(paddedCs0535);
+            bool globMatched = ProjectBuildGraph.MatchesMsBuildPattern(deepRelativePath, nestedGlobPattern);
             sw.Stop();
 
             Assert(sw.Elapsed.TotalSeconds < 1.0,
@@ -854,6 +857,7 @@ namespace MSBuildDiagnosticPatcher.Tests
                 "Expected TestExecutionLogParser to parse 100 KB padded failure line cleanly.");
             Assert(parsedCs0535 != null && parsedCs0535.Value.ClassName == "MyClass" && parsedCs0535.Value.MemberName == "Run",
                 "Expected ParseCs0535Message to parse 100 KB space-padded message cleanly.");
+            Assert(!globMatched, "Expected nested glob mismatch to evaluate in linear time.");
         }
 
         static void Test_MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings()

@@ -10,7 +10,12 @@ namespace MSBuildDiagnosticPatcher.Reporting
 {
     public class ReportGenerator
     {
-        private static readonly Regex LineBreakRegex = new Regex(@"\r\n|\r|\n", RegexOptions.Compiled);
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
+        private static readonly Regex LineBreakRegex = new Regex(
+            @"\r\n|\r|\n",
+            RegexOptions.Compiled | RegexOptions.NonBacktracking,
+            RegexTimeout);
 
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
@@ -162,7 +167,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 return "` `";
             }
 
-            string sanitized = LineBreakRegex.Replace(value, " ");
+            string sanitized = ReplaceLineBreaks(value);
             if (escapePipes && sanitized.IndexOf('|') >= 0)
             {
                 var pipeBuilder = new StringBuilder(sanitized.Length + 4);
@@ -220,6 +225,18 @@ namespace MSBuildDiagnosticPatcher.Reporting
             sb.AppendLine(fence);
         }
 
+        private static string ReplaceLineBreaks(string value)
+        {
+            try
+            {
+                return LineBreakRegex.Replace(value, " ");
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return value.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
+            }
+        }
+
         private static string FormatMarkdownTableCell(string? value)
         {
             if (string.IsNullOrEmpty(value))
@@ -227,7 +244,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 return string.Empty;
             }
 
-            string singleLine = LineBreakRegex.Replace(value, " ").Trim();
+            string singleLine = ReplaceLineBreaks(value).Trim();
             if (singleLine.Length == 0)
             {
                 return string.Empty;

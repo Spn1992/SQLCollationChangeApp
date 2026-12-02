@@ -32,9 +32,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
     public static class ProjectBuildGraph
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
         private static readonly Regex PreprocessorIfDirectiveRegex = new Regex(
             @"^[ \t]*#[ \t]*(?:if|elif)\b",
-            RegexOptions.Multiline | RegexOptions.Compiled);
+            RegexOptions.Multiline | RegexOptions.Compiled | RegexOptions.NonBacktracking,
+            RegexTimeout);
 
         public static StringComparer PathComparer =>
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -421,7 +424,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string masked = CSharpLexer.MaskCommentsAndLiterals(source);
-            return PreprocessorIfDirectiveRegex.IsMatch(masked);
+            try
+            {
+                return PreprocessorIfDirectiveRegex.IsMatch(masked);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
         }
 
         private static bool MatchesAnyConditionalItemRule(ProjectMetadata meta, string fullTargetFilePath)
@@ -521,7 +531,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
             regexBuilder.Append('$');
 
-            return Regex.IsMatch(normalizedRelativeFilePath, regexBuilder.ToString(), RegexOptions.IgnoreCase);
+            try
+            {
+                return Regex.IsMatch(
+                    normalizedRelativeFilePath,
+                    regexBuilder.ToString(),
+                    RegexOptions.IgnoreCase | RegexOptions.NonBacktracking,
+                    RegexTimeout);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
         }
 
         private static string NormalizeGlobPath(string path)
@@ -666,14 +687,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             // Simple equality check support: '$(TargetFramework)' == 'net8.0'
-            var eqMatch = Regex.Match(
-                condition,
-                @"^\s*'\$\(TargetFramework\)'\s*==\s*'(?<tfm>[^']+)'\s*$",
-                RegexOptions.IgnoreCase);
-            if (eqMatch.Success)
+            try
             {
-                string requiredTfm = eqMatch.Groups["tfm"].Value.Trim();
-                return activeTfms.All(t => string.Equals(t, requiredTfm, StringComparison.OrdinalIgnoreCase));
+                var eqMatch = Regex.Match(
+                    condition,
+                    @"^\s*'\$\(TargetFramework\)'\s*==\s*'(?<tfm>[^']+)'\s*$",
+                    RegexOptions.IgnoreCase | RegexOptions.NonBacktracking,
+                    RegexTimeout);
+                if (eqMatch.Success)
+                {
+                    string requiredTfm = eqMatch.Groups["tfm"].Value.Trim();
+                    return activeTfms.All(t => string.Equals(t, requiredTfm, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
             }
 
             // Conservative fallback for complex TargetFramework conditions on ProjectReference
@@ -932,7 +961,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     Version? platformVer = null;
                     if (!string.IsNullOrEmpty(platPart))
                     {
-                        var platMatch = Regex.Match(platPart, @"^(?<name>[a-z]+)(?<ver>\d+(?:\.\d+)+)?$");
+                        Match platMatch;
+                        try
+                        {
+                            platMatch = Regex.Match(
+                                platPart,
+                                @"^(?<name>[a-z]+)(?<ver>\d+(?:\.\d+)+)?$",
+                                RegexOptions.NonBacktracking,
+                                RegexTimeout);
+                        }
+                        catch (RegexMatchTimeoutException)
+                        {
+                            return false;
+                        }
+
                         if (!platMatch.Success)
                         {
                             return false;
