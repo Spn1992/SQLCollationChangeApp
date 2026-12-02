@@ -1,14 +1,23 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using CollationModifier.Exceptions;
+using CollationModifier.Models;
 using CollationModifier.Services;
+using Microsoft.Data.SqlClient;
 
 namespace CollationModifier.Tests
 {
     public static class GlobalExceptionHandlerTests
     {
-        public static Task<int> RunAllTestsAsync() => RunAllTestsAsync(null);
+        public static async Task<int> RunAllTestsAsync()
+        {
+            int failed = await RunAllTestsAsync(null);
+            failed += await RunCredentialRedactionTestsAsync();
+            return failed;
+        }
 
         internal static async Task<int> RunAllTestsAsync(Action<string>? beforeTest)
         {
@@ -42,10 +51,6 @@ namespace CollationModifier.Tests
             RunSyncTest(
                 nameof(Test_AppXamlCs_ConfigurationAndRegistrationVerification),
                 Test_AppXamlCs_ConfigurationAndRegistrationVerification);
-
-            RunSyncTest(
-                nameof(Test_QuotedCredentialsWithSemicolons_AreSanitized),
-                Test_QuotedCredentialsWithSemicolons_AreSanitized);
 
             return failed;
 
@@ -330,17 +335,7 @@ namespace CollationModifier.Tests
 
         private static void Test_AppXamlCs_ConfigurationAndRegistrationVerification()
         {
-            string appXamlCsPath = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", "App.xaml.cs"));
-            if (!File.Exists(appXamlCsPath))
-            {
-                appXamlCsPath = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "CollationModifier", "App.xaml.cs"));
-            }
-            if (!File.Exists(appXamlCsPath))
-            {
-                appXamlCsPath = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "CollationModifier", "App.xaml.cs"));
-            }
-
-            Assert(File.Exists(appXamlCsPath), $"App.xaml.cs file should exist at path {appXamlCsPath}");
+            string appXamlCsPath = MainViewModelTestsRunner.ResolveCollationModifierFilePath("App.xaml.cs");
 
             string code = File.ReadAllText(appXamlCsPath);
 
@@ -384,6 +379,370 @@ namespace CollationModifier.Tests
             string sanitizedTruncated = GlobalExceptionHandler.SanitizeExceptionMessage(truncatedQuoted);
             Assert(!sanitizedTruncated.Contains("unclosed") && !sanitizedTruncated.Contains("secret_tail"), $"Truncated quoted password leaked: {sanitizedTruncated}");
             Assert(sanitizedTruncated.Contains("Password=********"), $"Expected masked truncated password, got: {sanitizedTruncated}");
+        }
+
+        private static async Task<int> RunCredentialRedactionTestsAsync()
+        {
+            int failed = 0;
+
+            RunSyncTest(
+                nameof(Test_QuotedCredentialsWithSemicolons_AreSanitized),
+                Test_QuotedCredentialsWithSemicolons_AreSanitized);
+
+            RunSyncTest(
+                nameof(Test_SanitizeExceptionMessage_MasksQuotedDelimiterAndEscapedCredentials),
+                Test_SanitizeExceptionMessage_MasksQuotedDelimiterAndEscapedCredentials);
+
+            await RunAsyncTest(
+                nameof(Test_LoggerService_LogError_RedactsExceptionChainsAndRestrictsFileShare),
+                Test_LoggerService_LogError_RedactsExceptionChainsAndRestrictsFileShare);
+
+            RunSyncTest(
+                nameof(Test_ErrorFormattingHelper_FormatConnectionError_RedactsCredentialsAcrossChains),
+                Test_ErrorFormattingHelper_FormatConnectionError_RedactsCredentialsAcrossChains);
+
+            return failed;
+
+            async Task RunAsyncTest(string methodName, Func<Task> testAction)
+            {
+                try
+                {
+                    await testAction();
+                    Console.WriteLine($"PASS: {methodName}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  [FAIL] {nameof(GlobalExceptionHandlerTests)}.{methodName} - {ex}");
+                    failed++;
+                }
+            }
+
+            void RunSyncTest(string methodName, Action testAction)
+            {
+                try
+                {
+                    testAction();
+                    Console.WriteLine($"PASS: {methodName}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  [FAIL] {nameof(GlobalExceptionHandlerTests)}.{methodName} - {ex}");
+                    failed++;
+                }
+            }
+        }
+
+        private static void Test_SanitizeExceptionMessage_MasksQuotedDelimiterAndEscapedCredentials()
+        {
+            // 1. Verify compiled, culture-invariant regex configuration and 250ms timeout
+            Assert((GlobalExceptionHandler.CredentialRedactionRegex.Options & RegexOptions.Compiled) != 0,
+                "CredentialRedactionRegex must use RegexOptions.Compiled");
+            Assert((GlobalExceptionHandler.CredentialRedactionRegex.Options & RegexOptions.CultureInvariant) != 0,
+                "CredentialRedactionRegex must use RegexOptions.CultureInvariant");
+            Assert(GlobalExceptionHandler.CredentialRedactionRegex.MatchTimeout == TimeSpan.FromMilliseconds(250),
+                "CredentialRedactionRegex must enforce a 250ms match timeout");
+
+            // 2. Test SqlConnectionStringBuilder secrets starting with semicolons, containing semicolons, and containing escaped quotes
+            var passwordCases = new (string Username, string Password)[]
+            {
+                (";leading_semi_user", ";LeadingSemiP@ssw0rd!"),
+                ("sa;admin=true", "Mid;Semi=Secret;Pooling=False"),
+                ("quote\"user", "Double\"Quote;Secret!"),
+                ("single'user", "Single'Quote;Secret!"),
+                ("both\"and'user;1", ";Both\"Double\"And'Single'Quotes;Secret=99!"),
+                ("\"leadingDoubleUser", "\"LeadingDoubleQuoteSecret;123"),
+                ("'leadingSingleUser", "'LeadingSingleQuoteSecret;456")
+            };
+
+            foreach (var (user, pass) in passwordCases)
+            {
+                var builder = new SqlConnectionStringBuilder
+                {
+                    DataSource = "sql-prod.corp.internal,1433",
+                    InitialCatalog = "CustomerOrdersDb",
+                    UserID = user,
+                    Password = pass,
+                    TrustServerCertificate = true
+                };
+
+                string rawError = $"SQL Error 18456 during ConnectAsync on CustomerOrdersDb (Session ID: 54, Guid=11111111-2222-3333-4444-555555555555): {builder.ConnectionString}";
+                string sanitized = GlobalExceptionHandler.SanitizeExceptionMessage(rawError);
+
+                Assert(!sanitized.Contains(pass, StringComparison.Ordinal),
+                    $"Sanitized message leaked password '{pass}' -> '{sanitized}'");
+                Assert(!sanitized.Contains(user, StringComparison.Ordinal),
+                    $"Sanitized message leaked username '{user}' -> '{sanitized}'");
+                Assert(sanitized.Contains("User ID=********", StringComparison.Ordinal),
+                    $"Expected masked User ID in '{sanitized}'");
+                Assert(sanitized.Contains("Password=********", StringComparison.Ordinal),
+                    $"Expected masked Password in '{sanitized}'");
+                Assert(sanitized.Contains("SQL Error 18456", StringComparison.Ordinal),
+                    "SQL error number must remain intact");
+                Assert(sanitized.Contains("CustomerOrdersDb", StringComparison.Ordinal),
+                    "Database name must remain intact");
+                Assert(sanitized.Contains("ConnectAsync", StringComparison.Ordinal),
+                    "Operation name must remain intact");
+                Assert(sanitized.Contains("Session ID: 54", StringComparison.Ordinal),
+                    "Session ID metadata must remain intact");
+                Assert(sanitized.Contains("Guid=11111111-2222-3333-4444-555555555555", StringComparison.Ordinal),
+                    "Guid key-value must not be falsely matched as UID");
+            }
+
+            // 3. Single-quoted escaped quotes (''), UID/Pwd aliases, and key-value Password:/Pwd: starting with semicolons or quotes
+            string singleQuotedConn = "Error 4060: Server=db01;UID='sa''admin;1';Pwd=';p@ss''word;2';Application Name=CollationModifier";
+            string sanitizedSingle = GlobalExceptionHandler.SanitizeExceptionMessage(singleQuotedConn);
+            Assert(!sanitizedSingle.Contains("sa''admin", StringComparison.Ordinal) && !sanitizedSingle.Contains("p@ss", StringComparison.Ordinal),
+                $"Single-quoted UID/Pwd must be fully redacted: '{sanitizedSingle}'");
+            Assert(sanitizedSingle.Contains("UID=********", StringComparison.Ordinal) && sanitizedSingle.Contains("Pwd=********", StringComparison.Ordinal),
+                $"UID and Pwd placeholders expected: '{sanitizedSingle}'");
+            Assert(sanitizedSingle.Contains("Error 4060", StringComparison.Ordinal), "SQL Error 4060 must remain intact");
+
+            string keyValueVariants = "Auth rejected -> Password: ;SemiStartSecret123, Pwd: \";Quoted,Semi\"\"Secret456\", Password: ';Single''Quote,Secret789', User: operator";
+            string sanitizedKv = GlobalExceptionHandler.SanitizeExceptionMessage(keyValueVariants);
+            Assert(!sanitizedKv.Contains("SemiStartSecret123", StringComparison.Ordinal), "Unquoted semicolon-prefixed Password: secret leaked");
+            Assert(!sanitizedKv.Contains("Secret456", StringComparison.Ordinal), "Double-quoted Password:/Pwd: secret leaked");
+            Assert(!sanitizedKv.Contains("Secret789", StringComparison.Ordinal), "Single-quoted Password: secret leaked");
+            Assert(sanitizedKv.Contains("User: operator", StringComparison.Ordinal), "Non-secret trailing field must remain intact");
+        }
+
+        private static async Task Test_LoggerService_LogError_RedactsExceptionChainsAndRestrictsFileShare()
+        {
+            string logPath = Path.Combine(Path.GetTempPath(), $"test_logger_redaction_{Guid.NewGuid():N}.txt");
+            const string msgSecret = ";MsgSecret;With=Delims";
+            const string outerSecret = "Outer\"Quoted;Secret1!";
+            const string innerSecret = ";Inner'Single\"Double;Secret2!";
+            const string aggSecret1 = "Agg;SecretOne\"Escaped!";
+            const string aggSecret2 = "'Agg;SecretTwo''Escaped!";
+
+            string BuildConn(string user, string pwd) => new SqlConnectionStringBuilder
+            {
+                DataSource = "sql.internal",
+                InitialCatalog = "SalesAnalyticsDb",
+                UserID = user,
+                Password = pwd
+            }.ConnectionString;
+
+            try
+            {
+                using (var logger = new LoggerService(logPath))
+                {
+                    logger.LogInfo($"Connecting to SalesAnalyticsDb with {BuildConn("info_user;1", msgSecret)}");
+                    logger.LogWarning($"Retry warning Password: \";WarnSecret,999\" on AlterCollationAsync");
+
+                    Exception chainedEx;
+                    try
+                    {
+                        var deepInner = new InvalidOperationException($"Msg 18456: Inner failure {BuildConn("inner_sa", innerSecret)}");
+                        throw new ApplicationException($"Msg 4060: Outer failure {BuildConn("outer_sa", outerSecret)}", deepInner);
+                    }
+                    catch (Exception caught)
+                    {
+                        chainedEx = caught;
+                    }
+
+                    logger.LogError($"AlterCollationAsync failed for SalesAnalyticsDb ({BuildConn("caller_sa", msgSecret)})", chainedEx);
+
+                    var aggEx = new AggregateException(
+                        "Multiple SQL operations failed",
+                        new InvalidOperationException($"Primary failure: {BuildConn("agg_user1", aggSecret1)}"),
+                        new AggregateException(new Exception($"Nested failure: UID='agg_user2;x';Pwd='{aggSecret2}'")));
+
+                    logger.LogError("Batch recovery failed on SalesAnalyticsDb", aggEx);
+
+                    // Also verify HandleDispatcherException redacts both dialog and log across inner/aggregate exceptions
+                    string capturedDialog = string.Empty;
+                    GlobalExceptionHandler.HandleDispatcherException(
+                        chainedEx,
+                        logger,
+                        (dialogMsg, _) =>
+                        {
+                            capturedDialog = dialogMsg;
+                            return true;
+                        });
+
+                    Assert(!capturedDialog.Contains(outerSecret, StringComparison.Ordinal) &&
+                           !capturedDialog.Contains(innerSecret, StringComparison.Ordinal) &&
+                           !capturedDialog.Contains("outer_sa", StringComparison.Ordinal) &&
+                           !capturedDialog.Contains("inner_sa", StringComparison.Ordinal),
+                        $"HandleDispatcherException dialog leaked credentials: {capturedDialog}");
+                    Assert(capturedDialog.Contains("Password=********", StringComparison.Ordinal),
+                        "HandleDispatcherException dialog must show masked password");
+
+                    // Wait for background writer to open log file and verify FileShare.Read allows reading
+                    bool readableWhileOpen = false;
+                    for (int i = 0; i < 40; i++)
+                    {
+                        await Task.Delay(25);
+                        if (File.Exists(logPath))
+                        {
+                            using var readStream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                            using var reader = new StreamReader(readStream);
+                            string partial = await reader.ReadToEndAsync();
+                            if (partial.Contains("SalesAnalyticsDb", StringComparison.Ordinal))
+                            {
+                                readableWhileOpen = true;
+                                if (OperatingSystem.IsWindows())
+                                {
+                                    bool writeBlocked = false;
+                                    try
+                                    {
+                                        using var writeStream = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                                    }
+                                    catch (IOException)
+                                    {
+                                        writeBlocked = true;
+                                    }
+                                    Assert(writeBlocked, "External write access must be blocked while LoggerService holds FileShare.Read lock on Windows");
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    Assert(readableWhileOpen, "Log file should be readable with FileAccess.Read while LoggerService is active");
+                    logger.Flush();
+                }
+
+                string logContent = File.ReadAllText(logPath);
+                foreach (string secret in new[] { msgSecret, outerSecret, innerSecret, aggSecret1, "Agg;SecretTwo", "WarnSecret,999", "info_user;1", "inner_sa", "outer_sa", "caller_sa", "agg_user1", "agg_user2;x" })
+                {
+                    Assert(!logContent.Contains(secret, StringComparison.Ordinal),
+                        $"Log file leaked secret '{secret}'. Content:\n{logContent}");
+                }
+
+                Assert(logContent.Contains("Password=********", StringComparison.Ordinal), "Log file must contain masked Password=********");
+                Assert(logContent.Contains("User ID=********", StringComparison.Ordinal), "Log file must contain masked User ID=********");
+                Assert(logContent.Contains("Pwd=********", StringComparison.Ordinal), "Log file must contain masked Pwd=********");
+                Assert(logContent.Contains("UID=********", StringComparison.Ordinal), "Log file must contain masked UID=********");
+                Assert(logContent.Contains("Password: ********", StringComparison.Ordinal), "Log file must contain masked Password: ********");
+                Assert(logContent.Contains("Msg 18456", StringComparison.Ordinal) && logContent.Contains("Msg 4060", StringComparison.Ordinal),
+                    "SQL error numbers must remain intact in log file");
+                Assert(logContent.Contains("SalesAnalyticsDb", StringComparison.Ordinal) && logContent.Contains("AlterCollationAsync", StringComparison.Ordinal),
+                    "Database and operation names must remain intact in log file");
+                Assert(logContent.Contains("StackTrace:", StringComparison.Ordinal), "Stack traces must remain intact in log file");
+
+                // Verify LoggerService.cs CreateStreamWriter configures FileShare.Read
+                string loggerCsPath = ResolveCollationModifierSourcePath(Path.Combine("Services", "LoggerService.cs"));
+                string loggerSource = File.ReadAllText(loggerCsPath);
+                Assert(loggerSource.Contains("FileShare.Read,", StringComparison.Ordinal) &&
+                       !loggerSource.Contains("FileShare.ReadWrite", StringComparison.Ordinal),
+                    "LoggerService.CreateStreamWriter must use FileShare.Read instead of FileShare.ReadWrite");
+            }
+            finally
+            {
+                if (File.Exists(logPath)) File.Delete(logPath);
+            }
+        }
+
+        private static void Test_ErrorFormattingHelper_FormatConnectionError_RedactsCredentialsAcrossChains()
+        {
+            const string outerPass = ";OuterConn;Pass\"123!";
+            const string innerPass = "Inner'Conn;Pass\"456!";
+            const string aggPass = ";AggConn;Pass=789!";
+
+            string outerConn = new SqlConnectionStringBuilder
+            {
+                DataSource = "sql01.corp.local",
+                InitialCatalog = "InventoryDb",
+                UserID = "inv_admin;1",
+                Password = outerPass
+            }.ConnectionString;
+
+            string innerConn = new SqlConnectionStringBuilder
+            {
+                DataSource = "sql01.corp.local",
+                InitialCatalog = "InventoryDb",
+                UserID = "inv_inner",
+                Password = innerPass
+            }.ConnectionString;
+
+            Exception connectionEx;
+            try
+            {
+                throw new InvalidOperationException(
+                    $"SQL Error 18456 connecting to InventoryDb via ConnectAsync: {outerConn}",
+                    new Exception($"Underlying provider failure: {innerConn}"));
+            }
+            catch (Exception caught)
+            {
+                connectionEx = caught;
+            }
+
+            var (statusText, toolTipText, detailedError) = CollationModifier.ErrorFormattingHelper.FormatConnectionError(connectionEx);
+
+            Assert(statusText.StartsWith("Connection error: ", StringComparison.Ordinal), $"Unexpected status text: {statusText}");
+            foreach (string surface in new[] { statusText, toolTipText, detailedError })
+            {
+                Assert(!surface.Contains(outerPass, StringComparison.Ordinal), $"Surface leaked outer password: {surface}");
+                Assert(!surface.Contains(innerPass, StringComparison.Ordinal), $"Surface leaked inner password: {surface}");
+                Assert(!surface.Contains("inv_admin;1", StringComparison.Ordinal), $"Surface leaked outer User ID: {surface}");
+                Assert(!surface.Contains("inv_inner", StringComparison.Ordinal), $"Surface leaked inner User ID: {surface}");
+                Assert(surface.Contains("Password=********", StringComparison.Ordinal), $"Expected masked Password in: {surface}");
+                Assert(surface.Contains("User ID=********", StringComparison.Ordinal), $"Expected masked User ID in: {surface}");
+                Assert(surface.Contains("SQL Error 18456", StringComparison.Ordinal), "SQL error number must be preserved");
+                Assert(surface.Contains("InventoryDb", StringComparison.Ordinal), "Database name must be preserved");
+                Assert(surface.Contains("ConnectAsync", StringComparison.Ordinal), "Operation name must be preserved");
+            }
+            Assert(detailedError.Contains("Stack Trace:", StringComparison.Ordinal), "Detailed error must preserve stack trace");
+
+            // AggregateException formatting in GetSafeErrorMessage, GetDetailedErrorText, and FormatProcessError
+            string aggConn = new SqlConnectionStringBuilder
+            {
+                DataSource = "sql01.corp.local",
+                UserID = "agg_sa",
+                Password = aggPass
+            }.ConnectionString;
+            var aggEx = new AggregateException(
+                "Restore and emergency MULTI_USER reset failed",
+                new Exception($"Restore error on InventoryDb: {aggConn}"),
+                new Exception("Password: ;InlineColonSecret99, SINGLE_USER lock active"));
+
+            var (procStatus, procToolTip, procDetailed) = CollationModifier.ErrorFormattingHelper.FormatProcessError(
+                connectionEx,
+                @"C:\SQLBackups\InventoryDb.bak",
+                aggEx);
+
+            foreach (string procSurface in new[] { procStatus, procToolTip, procDetailed })
+            {
+                Assert(!procSurface.Contains(outerPass, StringComparison.Ordinal) &&
+                       !procSurface.Contains(innerPass, StringComparison.Ordinal) &&
+                       !procSurface.Contains(aggPass, StringComparison.Ordinal) &&
+                       !procSurface.Contains("InlineColonSecret99", StringComparison.Ordinal) &&
+                       !procSurface.Contains("agg_sa", StringComparison.Ordinal),
+                    $"FormatProcessError leaked credentials: {procSurface}");
+                Assert(procSurface.Contains("SINGLE_USER", StringComparison.Ordinal),
+                    "SINGLE_USER lock warning must remain intact");
+            }
+
+            // PreflightValidationException formatting
+            var report = new PreflightReport { DatabaseName = "InventoryDb", TargetCollation = "Latin1_General_100_CI_AS_SC_UTF8" };
+            report.ValidationErrors.Add($"Database connection or pre-flight query error: {outerConn}");
+            string preflightDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(new PreflightValidationException(report));
+            Assert(!preflightDetailed.Contains(outerPass, StringComparison.Ordinal) && !preflightDetailed.Contains("inv_admin;1", StringComparison.Ordinal),
+                $"PreflightValidationException detailed text leaked credentials: {preflightDetailed}");
+            Assert(preflightDetailed.Contains("Password=********", StringComparison.Ordinal),
+                "PreflightValidationException detailed text must mask Password");
+
+            // Verify ErrorDetailsWindow.xaml.cs sanitizes constructor input and BtnCopy_Click clipboard text
+            string errorWindowCsPath = ResolveCollationModifierSourcePath("ErrorDetailsWindow.xaml.cs");
+            string errorWindowSource = File.ReadAllText(errorWindowCsPath);
+            Assert(errorWindowSource.Contains("GlobalExceptionHandler.SanitizeExceptionMessage", StringComparison.Ordinal),
+                "ErrorDetailsWindow.xaml.cs must sanitize error details text before display and clipboard copy");
+        }
+
+        private static string ResolveCollationModifierSourcePath(string relativePath)
+        {
+            string candidate = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "CollationModifier", relativePath));
+            if (!File.Exists(candidate))
+            {
+                candidate = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "CollationModifier", relativePath));
+            }
+            if (!File.Exists(candidate))
+            {
+                candidate = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "CollationModifier", relativePath));
+            }
+            Assert(File.Exists(candidate), $"Expected source file at {candidate}");
+            return candidate;
         }
 
         private static void Assert(bool condition, string message)

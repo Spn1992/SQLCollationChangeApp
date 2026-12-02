@@ -2,6 +2,7 @@ using CollationModifier.Exceptions;
 using CollationModifier.Services;
 using Microsoft.Data.SqlClient;
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Net.Sockets;
 using System.Text;
@@ -16,18 +17,51 @@ namespace CollationModifier
         {
             if (ex == null) return "An unknown error occurred.";
 
-            string message = ex.Message;
+            string message = GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message);
             if (string.IsNullOrWhiteSpace(message))
             {
                 message = ex.GetType().Name;
             }
 
-            if (ex.InnerException != null && !string.IsNullOrWhiteSpace(ex.InnerException.Message))
-            {
-                message += $" ({ex.InnerException.Message})";
-            }
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance) { ex };
+            AppendSafeInnerMessages(ref message, ex, visited);
 
             return GlobalExceptionHandler.SanitizeExceptionMessage(message);
+        }
+
+        private static void AppendSafeInnerMessages(ref string message, Exception current, HashSet<Exception> visited)
+        {
+            if (current is AggregateException aggEx)
+            {
+                foreach (var inner in aggEx.Flatten().InnerExceptions)
+                {
+                    if (inner == null || !visited.Add(inner))
+                    {
+                        continue;
+                    }
+
+                    string safeInner = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
+                    if (!string.IsNullOrWhiteSpace(safeInner) &&
+                        !message.Contains(safeInner, StringComparison.Ordinal))
+                    {
+                        message += $" ({safeInner})";
+                    }
+
+                    AppendSafeInnerMessages(ref message, inner, visited);
+                }
+            }
+            else if (current.InnerException != null && visited.Add(current.InnerException))
+            {
+                var inner = current.InnerException;
+                string safeInner = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
+                if (!string.IsNullOrWhiteSpace(safeInner) &&
+                    !message.Contains(safeInner, StringComparison.Ordinal))
+                {
+                    message += $" ({safeInner})";
+                }
+
+                AppendSafeInnerMessages(ref message, inner, visited);
+            }
         }
 
         public static string GetDetailedErrorText(Exception? ex)
@@ -38,18 +72,20 @@ namespace CollationModifier
             {
                 if (preflightEx.Report != null)
                 {
-                    return GlobalExceptionHandler.SanitizeExceptionMessage(preflightEx.Report.GetDiagnosticSummary().TrimEnd());
+                    return GlobalExceptionHandler.SanitizeExceptionMessage(preflightEx.Report.GetDiagnosticSummary()).TrimEnd();
                 }
 
-                string fallbackPreflight = !string.IsNullOrWhiteSpace(preflightEx.Message)
-                    ? preflightEx.Message.TrimEnd()
+                string safePreflightMessage = GlobalExceptionHandler.SanitizeExceptionMessage(preflightEx.Message);
+                return !string.IsNullOrWhiteSpace(safePreflightMessage)
+                    ? safePreflightMessage.TrimEnd()
                     : "Pre-flight validation failed.";
-                return GlobalExceptionHandler.SanitizeExceptionMessage(fallbackPreflight);
             }
 
             var sb = new StringBuilder();
             sb.AppendLine($"Error Type: {ex.GetType().FullName}");
-            sb.AppendLine($"Message: {ex.Message}");
+            sb.AppendLine($"Message: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}");
+
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance) { ex };
 
             if (ex is AggregateException aggEx)
             {
@@ -61,11 +97,18 @@ namespace CollationModifier
                     int index = 1;
                     foreach (var inner in innerExceptions)
                     {
-                        sb.AppendLine($"  [{index++}] {inner.GetType().FullName}: {inner.Message}");
+                        if (inner == null || !visited.Add(inner))
+                        {
+                            continue;
+                        }
+
+                        sb.AppendLine($"  [{index++}] {inner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
                         if (!string.IsNullOrWhiteSpace(inner.StackTrace))
                         {
-                            sb.AppendLine($"      Stack Trace:\n{inner.StackTrace}");
+                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
                         }
+
+                        AppendNestedDetailedInnerExceptions(sb, inner, visited, ref index);
                     }
                 }
             }
@@ -73,18 +116,14 @@ namespace CollationModifier
             {
                 sb.AppendLine();
                 sb.AppendLine("Inner Exception:");
-                sb.AppendLine($"  {ex.InnerException.GetType().FullName}: {ex.InnerException.Message}");
-                if (!string.IsNullOrWhiteSpace(ex.InnerException.StackTrace))
-                {
-                    sb.AppendLine($"  Stack Trace:\n{ex.InnerException.StackTrace}");
-                }
+                AppendChainedDetailedInnerExceptions(sb, ex.InnerException, visited);
             }
 
             if (!string.IsNullOrWhiteSpace(ex.StackTrace))
             {
                 sb.AppendLine();
                 sb.AppendLine("Stack Trace:");
-                sb.AppendLine(ex.StackTrace);
+                sb.AppendLine(GlobalExceptionHandler.SanitizeExceptionMessage(ex.StackTrace));
             }
 
             return GlobalExceptionHandler.SanitizeExceptionMessage(sb.ToString().TrimEnd());
@@ -157,6 +196,84 @@ namespace CollationModifier
             };
         }
 
+        private static void AppendNestedDetailedInnerExceptions(
+            StringBuilder sb,
+            Exception parent,
+            HashSet<Exception> visited,
+            ref int index)
+        {
+            var inner = parent.InnerException;
+            while (inner != null && visited.Add(inner))
+            {
+                if (inner is AggregateException nestedAgg)
+                {
+                    foreach (var flatInner in nestedAgg.Flatten().InnerExceptions)
+                    {
+                        if (flatInner == null || !visited.Add(flatInner))
+                        {
+                            continue;
+                        }
+
+                        sb.AppendLine($"  [{index++}] {flatInner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.Message)}");
+                        if (!string.IsNullOrWhiteSpace(flatInner.StackTrace))
+                        {
+                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.StackTrace)}");
+                        }
+
+                        AppendNestedDetailedInnerExceptions(sb, flatInner, visited, ref index);
+                    }
+                    break;
+                }
+
+                sb.AppendLine($"  [{index++}] {inner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
+                if (!string.IsNullOrWhiteSpace(inner.StackTrace))
+                {
+                    sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
+                }
+
+                inner = inner.InnerException;
+            }
+        }
+
+        private static void AppendChainedDetailedInnerExceptions(
+            StringBuilder sb,
+            Exception? firstInner,
+            HashSet<Exception> visited)
+        {
+            var current = firstInner;
+            while (current != null && visited.Add(current))
+            {
+                sb.AppendLine($"  {current.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(current.Message)}");
+                if (!string.IsNullOrWhiteSpace(current.StackTrace))
+                {
+                    sb.AppendLine($"  Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(current.StackTrace)}");
+                }
+
+                if (current is AggregateException nestedAgg)
+                {
+                    int index = 1;
+                    foreach (var flatInner in nestedAgg.Flatten().InnerExceptions)
+                    {
+                        if (flatInner == null || !visited.Add(flatInner))
+                        {
+                            continue;
+                        }
+
+                        sb.AppendLine($"  [{index++}] {flatInner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.Message)}");
+                        if (!string.IsNullOrWhiteSpace(flatInner.StackTrace))
+                        {
+                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.StackTrace)}");
+                        }
+
+                        AppendNestedDetailedInnerExceptions(sb, flatInner, visited, ref index);
+                    }
+                    break;
+                }
+
+                current = current.InnerException;
+            }
+        }
+
         public static (string StatusText, string ToolTipText, string DetailedError) FormatConnectionError(Exception ex)
         {
             string summary = GetSafeErrorMessage(ex);
@@ -189,7 +306,7 @@ namespace CollationModifier
                    msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null, bool restoreAttempted = false)
+        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null)
         {
             string primarySummary = GetSafeErrorMessage(ex);
             string detailedPrimary = GetDetailedErrorText(ex);
@@ -198,47 +315,33 @@ namespace CollationModifier
 
             if (sanitizedBackupFile != null)
             {
-                if (restoreAttempted)
+                if (restoreEx != null)
                 {
-                    if (restoreEx != null)
+                    string restoreSummary = GetSafeErrorMessage(restoreEx);
+                    string detailedRestore = GetDetailedErrorText(restoreEx);
+                    string body = $"Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}.";
+                    string status = isSingleUserLocked ? $"{SingleUserLockWarning} {body}" : body;
+                    string detailed = isSingleUserLocked
+                        ? $"{SingleUserLockWarning}\n\nProcess failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({sanitizedBackupFile}) ===\n{detailedRestore}"
+                        : $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({sanitizedBackupFile}) ===\n{detailedRestore}";
+                    status = GlobalExceptionHandler.SanitizeExceptionMessage(status);
+                    detailed = GlobalExceptionHandler.SanitizeExceptionMessage(detailed.Trim());
+                    return (status, status, detailed);
+                }
+                else
+                {
+                    if (isSingleUserLocked)
                     {
-                        string restoreSummary = GetSafeErrorMessage(restoreEx);
-                        string detailedRestore = GetDetailedErrorText(restoreEx);
-                        string body = $"Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}.";
-                        string status = isSingleUserLocked ? $"{SingleUserLockWarning} {body}" : body;
-                        string detailed = isSingleUserLocked
-                            ? $"{SingleUserLockWarning}\n\nProcess failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({sanitizedBackupFile}) ===\n{detailedRestore}"
-                            : $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({sanitizedBackupFile}) ===\n{detailedRestore}";
-                        status = GlobalExceptionHandler.SanitizeExceptionMessage(status);
-                        detailed = GlobalExceptionHandler.SanitizeExceptionMessage(detailed.Trim());
+                        string status = GlobalExceptionHandler.SanitizeExceptionMessage($"{SingleUserLockWarning} Process failed: {primarySummary}.");
+                        string detailed = GlobalExceptionHandler.SanitizeExceptionMessage($"{SingleUserLockWarning}\n\nProcess failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}");
                         return (status, status, detailed);
                     }
                     else
                     {
-                        if (isSingleUserLocked)
-                        {
-                            string status = GlobalExceptionHandler.SanitizeExceptionMessage($"{SingleUserLockWarning} Process failed: {primarySummary}.");
-                            string detailed = GlobalExceptionHandler.SanitizeExceptionMessage($"{SingleUserLockWarning}\n\nProcess failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}");
-                            return (status, status, detailed);
-                        }
-                        else
-                        {
-                            string status = GlobalExceptionHandler.SanitizeExceptionMessage($"Process failed: {primarySummary}. Database restored to MULTI_USER mode successfully.");
-                            string detailed = GlobalExceptionHandler.SanitizeExceptionMessage($"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {sanitizedBackupFile}");
-                            return (status, status, detailed);
-                        }
+                        string status = GlobalExceptionHandler.SanitizeExceptionMessage($"Process failed: {primarySummary}. Database restored to MULTI_USER mode successfully.");
+                        string detailed = GlobalExceptionHandler.SanitizeExceptionMessage($"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {sanitizedBackupFile}");
+                        return (status, status, detailed);
                     }
-                }
-                else
-                {
-                    string body = $"Process failed: {primarySummary}. Attempting to restore from backup...";
-                    string status = isSingleUserLocked ? $"{SingleUserLockWarning} {body}" : body;
-                    string detailed = isSingleUserLocked
-                        ? $"{SingleUserLockWarning}\n\nProcess failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nAttempting to restore from backup: {sanitizedBackupFile}..."
-                        : $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nAttempting to restore from backup: {sanitizedBackupFile}...";
-                    status = GlobalExceptionHandler.SanitizeExceptionMessage(status);
-                    detailed = GlobalExceptionHandler.SanitizeExceptionMessage(detailed);
-                    return (status, status, detailed);
                 }
             }
             else

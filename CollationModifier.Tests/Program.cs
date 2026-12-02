@@ -16,83 +16,31 @@ namespace CollationModifier.Tests
             Console.WriteLine("=== Running CollationModifier Unit Tests ===");
             int failed = 0;
 
-            try
-            {
-                failed += await GlobalExceptionHandlerTests.RunAllTestsAsync();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: {nameof(GlobalExceptionHandlerTests)}.{nameof(GlobalExceptionHandlerTests.RunAllTestsAsync)} - {ex}");
-                failed++;
-            }
-
-            try
-            {
-                int mainVmFailed = await MainViewModelTestsRunner.RunAllTestsAsync();
-                if (mainVmFailed == 0)
-                {
-                    Console.WriteLine("PASS: MainViewModelTestsRunner");
-                }
-                failed += mainVmFailed;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: {nameof(MainViewModelTestsRunner)}.{nameof(MainViewModelTestsRunner.RunAllTestsAsync)} - {ex}");
-                failed++;
-            }
+            await RunAsyncTest("GlobalExceptionHandlerTests", GlobalExceptionHandlerTests.RunAllTestsAsync, emitPassLine: false);
+            await RunAsyncTest("MainViewModelTestsRunner", MainViewModelTestsRunner.RunAllTestsAsync);
 
             Console.WriteLine("\n=== Running LoggerService Async Queue Unit Tests ===");
-            failed += await RunProgramAsyncTest(nameof(TestHighFrequencyConcurrentLoggingWithoutDataLoss), TestHighFrequencyConcurrentLoggingWithoutDataLoss);
-            failed += await RunProgramAsyncTest(nameof(TestFlushOnDispose), TestFlushOnDispose);
-            failed += await RunProgramAsyncTest(nameof(TestFileAccessExceptionHandling), TestFileAccessExceptionHandling);
-            failed += await RunProgramAsyncTest(nameof(TestEmptyChannelDisposalWithoutError), TestEmptyChannelDisposalWithoutError);
-            failed += await RunProgramAsyncTest(nameof(TestDrainAndFlushQueueAsyncDuringStandardOperation), TestDrainAndFlushQueueAsyncDuringStandardOperation);
-            failed += await RunProgramAsyncTest(nameof(TestDrainAndFlushQueueAsyncShutdownDraining), TestDrainAndFlushQueueAsyncShutdownDraining);
-            failed += RunProgramSyncTest(nameof(TestLogFilePathProperty), TestLogFilePathProperty);
-
-            try
-            {
-                await TestConstructorDoesNotCreateDirectoryUntilFirstLogEntry();
-                Console.WriteLine("PASS: TestConstructorDoesNotCreateDirectoryUntilFirstLogEntry");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: TestConstructorDoesNotCreateDirectoryUntilFirstLogEntry - {ex}");
-                failed++;
-            }
-
-            try
-            {
-                await TestStalledWorkerFlushThenDisposeWaitsOnce();
-                Console.WriteLine("PASS: TestStalledWorkerFlushThenDisposeWaitsOnce");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: TestStalledWorkerFlushThenDisposeWaitsOnce - {ex}");
-                failed++;
-            }
-
-            try
-            {
-                TestFlushShortCircuitsWhenWorkerAlreadyComplete();
-                Console.WriteLine("PASS: TestFlushShortCircuitsWhenWorkerAlreadyComplete");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: TestFlushShortCircuitsWhenWorkerAlreadyComplete - {ex}");
-                failed++;
-            }
+            await RunAsyncTest(nameof(TestHighFrequencyConcurrentLoggingWithoutDataLoss), TestHighFrequencyConcurrentLoggingWithoutDataLoss);
+            await RunAsyncTest(nameof(TestFlushOnDispose), TestFlushOnDispose);
+            await RunAsyncTest(nameof(TestFileAccessExceptionHandling), TestFileAccessExceptionHandling);
+            await RunAsyncTest(nameof(TestEmptyChannelDisposalWithoutError), TestEmptyChannelDisposalWithoutError);
+            await RunAsyncTest(nameof(TestDrainAndFlushQueueAsyncDuringStandardOperation), TestDrainAndFlushQueueAsyncDuringStandardOperation);
+            await RunAsyncTest(nameof(TestDrainAndFlushQueueAsyncShutdownDraining), TestDrainAndFlushQueueAsyncShutdownDraining);
+            RunSyncTest(nameof(TestLogFilePathProperty), TestLogFilePathProperty);
+            await RunAsyncTest(nameof(TestConstructorDoesNotCreateDirectoryUntilFirstLogEntry), TestConstructorDoesNotCreateDirectoryUntilFirstLogEntry);
+            await RunAsyncTest(nameof(TestStalledWorkerFlushThenDisposeWaitsOnce), TestStalledWorkerFlushThenDisposeWaitsOnce);
+            RunSyncTest(nameof(TestFlushShortCircuitsWhenWorkerAlreadyComplete), TestFlushShortCircuitsWhenWorkerAlreadyComplete);
 
             Console.WriteLine("\n=== Running DatabaseService MapDatabaseInfo Unit Tests ===");
-            failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_FieldExtraction), TestMapDatabaseInfo_FieldExtraction);
-            failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_NullFieldFallbacks), TestMapDatabaseInfo_NullFieldFallbacks);
-            failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_NullArgumentValidation), TestMapDatabaseInfo_NullArgumentValidation);
-            failed += RunProgramSyncTest(nameof(TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks), TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks);
+            RunSyncTest(nameof(TestMapDatabaseInfo_FieldExtraction), TestMapDatabaseInfo_FieldExtraction);
+            RunSyncTest(nameof(TestMapDatabaseInfo_NullFieldFallbacks), TestMapDatabaseInfo_NullFieldFallbacks);
+            RunSyncTest(nameof(TestMapDatabaseInfo_NullArgumentValidation), TestMapDatabaseInfo_NullArgumentValidation);
+            RunSyncTest(nameof(TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks), TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks);
 
             Console.WriteLine("\n=== Running Test Runner Isolation & SynchronizationContext Hardening Tests ===");
-            failed += await RunProgramAsyncTest(nameof(TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests), TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests);
-            failed += await RunProgramAsyncTest(nameof(TestSynchronousSynchronizationContext_CatchesPostedAndAsyncVoidExceptions), TestSynchronousSynchronizationContext_CatchesPostedAndAsyncVoidExceptions);
-            failed += await RunProgramAsyncTest(nameof(TestMainViewModelTestsRunner_FormatsSingleFailureWithClassMethodAndStackTrace), TestMainViewModelTestsRunner_FormatsSingleFailureWithClassMethodAndStackTrace);
+            await RunAsyncTest(nameof(TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests), TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests);
+            await RunAsyncTest(nameof(TestSynchronousSynchronizationContext_CatchesPostedAndAsyncVoidExceptions), TestSynchronousSynchronizationContext_CatchesPostedAndAsyncVoidExceptions);
+            await RunAsyncTest(nameof(TestMainViewModelTestsRunner_FormatsSingleFailureWithClassMethodAndStackTrace), TestMainViewModelTestsRunner_FormatsSingleFailureWithClassMethodAndStackTrace);
 
             if (failed == 0)
             {
@@ -104,35 +52,48 @@ namespace CollationModifier.Tests
                 Console.WriteLine($"\nTEST SUITE FAILED with {failed} failures.");
                 return 1;
             }
-        }
 
-        private static async Task<int> RunProgramAsyncTest(string methodName, Func<Task> testAction)
-        {
-            try
+            async Task RunAsyncTest(string testName, Func<Task> testAction, bool emitPassLine = true)
             {
-                await testAction();
-                Console.WriteLine($"PASS: {methodName}");
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"FAIL: {nameof(Program)}.{methodName} - {ex}");
-                return 1;
-            }
-        }
+                try
+                {
+                    Task task = testAction();
+                    await task;
+                    if (task is Task<int> suiteTask)
+                    {
+                        int suiteFailed = await suiteTask;
+                        failed += suiteFailed;
+                        if (emitPassLine && suiteFailed == 0)
+                        {
+                            Console.WriteLine($"PASS: {testName}");
+                        }
+                        return;
+                    }
 
-        private static int RunProgramSyncTest(string methodName, Action testAction)
-        {
-            try
-            {
-                testAction();
-                Console.WriteLine($"PASS: {methodName}");
-                return 0;
+                    if (emitPassLine)
+                    {
+                        Console.WriteLine($"PASS: {testName}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"FAIL: {testName} - {ex}");
+                    failed++;
+                }
             }
-            catch (Exception ex)
+
+            void RunSyncTest(string testName, Action testAction)
             {
-                Console.WriteLine($"FAIL: {nameof(Program)}.{methodName} - {ex}");
-                return 1;
+                try
+                {
+                    testAction();
+                    Console.WriteLine($"PASS: {testName}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"FAIL: {testName} - {ex}");
+                    failed++;
+                }
             }
         }
 
@@ -483,7 +444,7 @@ namespace CollationModifier.Tests
             var dbInfo = DatabaseService.MapDatabaseInfo(record);
 
             Assert(dbInfo != null, "MapDatabaseInfo returned null.");
-            Assert(dbInfo.Name == "TestDatabase", $"Expected Name 'TestDatabase', got '{dbInfo.Name}'.");
+            Assert(dbInfo!.Name == "TestDatabase", $"Expected Name 'TestDatabase', got '{dbInfo.Name}'.");
             Assert(dbInfo.Collation == "Latin1_General_CI_AS", $"Expected Collation 'Latin1_General_CI_AS', got '{dbInfo.Collation}'.");
             Assert(dbInfo.CompatibilityLevel == "150", $"Expected CompatibilityLevel '150', got '{dbInfo.CompatibilityLevel}'.");
             Assert(dbInfo.Owner == "dbo", $"Expected Owner 'dbo', got '{dbInfo.Owner}'.");
@@ -496,7 +457,7 @@ namespace CollationModifier.Tests
             var dbInfo = DatabaseService.MapDatabaseInfo(record);
 
             Assert(dbInfo != null, "MapDatabaseInfo returned null.");
-            Assert(dbInfo.Name == "TestDatabaseNulls", $"Expected Name 'TestDatabaseNulls', got '{dbInfo.Name}'.");
+            Assert(dbInfo!.Name == "TestDatabaseNulls", $"Expected Name 'TestDatabaseNulls', got '{dbInfo.Name}'.");
             Assert(dbInfo.Collation == "Unknown", $"Expected Collation 'Unknown', got '{dbInfo.Collation}'.");
             Assert(dbInfo.CompatibilityLevel == "140", $"Expected CompatibilityLevel '140', got '{dbInfo.CompatibilityLevel}'.");
             Assert(dbInfo.Owner == "Unknown", $"Expected Owner 'Unknown', got '{dbInfo.Owner}'.");
@@ -567,7 +528,7 @@ namespace CollationModifier.Tests
 
             int passCount = log.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries)
                 .Count(l => l.TrimStart().StartsWith("PASS: ", StringComparison.Ordinal));
-            Assert(passCount >= 6, $"Expected remaining tests to execute and pass, got {passCount} PASS lines.");
+            Assert(passCount == 6, $"Expected remaining 6 tests to execute and pass, got {passCount} PASS lines.");
         }
 
         static async Task TestSynchronousSynchronizationContext_CatchesPostedAndAsyncVoidExceptions()

@@ -14,7 +14,7 @@ namespace CollationModifier
 
         public ErrorDetailsWindow(string errorDetails) : this()
         {
-            txtErrorDetails.Text = errorDetails;
+            txtErrorDetails.Text = GlobalExceptionHandler.SanitizeExceptionMessage(errorDetails);
         }
 
         private void BtnCopy_Click(object sender, RoutedEventArgs e)
@@ -22,7 +22,7 @@ namespace CollationModifier
             lblCopiedStatus.Visibility = Visibility.Collapsed;
             try
             {
-                Clipboard.SetText(txtErrorDetails.Text);
+                Clipboard.SetText(GlobalExceptionHandler.SanitizeExceptionMessage(txtErrorDetails.Text));
                 lblCopiedStatus.Visibility = Visibility.Visible;
                 var peer = UIElementAutomationPeer.FromElement(lblCopiedStatus) ?? UIElementAutomationPeer.CreatePeerForElement(lblCopiedStatus);
                 peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
