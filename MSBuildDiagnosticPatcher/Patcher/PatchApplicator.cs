@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using MSBuildDiagnosticPatcher.Models;
 
@@ -34,15 +35,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(candidate.TargetFilePath);
             string newline = PatchGenerator.DetectNewline(source);
 
-            string checkRegion = source;
-            if (!string.IsNullOrWhiteSpace(candidate.TargetTypeName) &&
-                CSharpLexer.TryFindTypeScope(source, candidate.TargetTypeName, out var scope) &&
-                scope.CloseBraceIndex > scope.OpenBraceIndex)
-            {
-                checkRegion = source.Substring(scope.OpenBraceIndex, scope.CloseBraceIndex - scope.OpenBraceIndex + 1);
-            }
-
-            var existingMembers = ExtractExistingClassMembers(source, candidate.TargetTypeName);
+            var (existingMembers, checkRegion) = ExtractExistingClassMembers(source, candidate.TargetTypeName);
             var candidateEntries = ResolveCandidateMembers(candidate);
 
             var missingEntries = new List<PatchMemberEntry>();
@@ -53,7 +46,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     missingEntries.Add(entry);
                 }
             }
-
             if (missingEntries.Count == 0)
             {
                 Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {candidate.TargetFilePath}");
@@ -101,7 +93,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static bool IsMemberAlreadyPresent(
             PatchMemberEntry entry,
-            string rawCheckRegion,
+            string checkRegion,
             ExistingClassMembers existing)
         {
             if (!string.IsNullOrWhiteSpace(entry.MemberName))
@@ -127,7 +119,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string collapsedRegion = PatchGenerator.CollapseWhitespace(rawCheckRegion);
+            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegion);
 
             if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
             {
@@ -158,30 +150,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
             public HashSet<string> Properties { get; } = new HashSet<string>(StringComparer.Ordinal);
         }
 
-        private static ExistingClassMembers ExtractExistingClassMembers(string source, string targetClassName)
+        private static (ExistingClassMembers Members, string CheckRegion) ExtractExistingClassMembers(string source, string targetClassName)
         {
             var result = new ExistingClassMembers();
             if (string.IsNullOrWhiteSpace(source))
             {
-                return result;
+                return (result, source ?? string.Empty);
             }
 
-            var scanned = CSharpLexer.Scan(source);
-            string masked = scanned.CommentsAndLiteralsMasked;
-
-            int bodyStart = -1;
-            int bodyEnd = -1;
-            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
-                scope.CloseBraceIndex > scope.OpenBraceIndex)
-            {
-                bodyStart = scope.OpenBraceIndex + 1;
-                bodyEnd = scope.CloseBraceIndex;
-            }
-
+            string masked = CSharpLexer.MaskCommentsAndLiterals(source);
+            var (bodyStart, bodyEnd) = FindTargetClassBodyBounds(masked, targetClassName);
             if (bodyStart < 0 || bodyEnd <= bodyStart)
             {
-                return result;
+                return (result, source);
             }
+
+            string checkRegion = source.Substring(bodyStart - 1, Math.Min(source.Length - (bodyStart - 1), bodyEnd - bodyStart + 2));
 
             int headerStart = bodyStart;
             int parenDepth = 0;
@@ -241,7 +225,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            return result;
+            return (result, checkRegion);
         }
 
         private static void RecordParsedHeader(string maskedHeader, ExistingClassMembers result)
@@ -268,6 +252,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return $"{memberName}({string.Join(",", normalizedParamTypes)})";
         }
 
+        private static (int BodyStart, int BodyEnd) FindTargetClassBodyBounds(string masked, string targetClassName)
+        {
+            if (!string.IsNullOrWhiteSpace(targetClassName) &&
+                CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
+                scope.CloseBraceIndex > scope.OpenBraceIndex)
+            {
+                return (scope.OpenBraceIndex + 1, scope.CloseBraceIndex);
+            }
+
+            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, null, out var firstScope) &&
+                firstScope.CloseBraceIndex > firstScope.OpenBraceIndex)
+            {
+                return (firstScope.OpenBraceIndex + 1, firstScope.CloseBraceIndex);
+            }
+
+            return (-1, -1);
+        }
         public static string? FindEnclosingProject(string filePath)
         {
             if (string.IsNullOrWhiteSpace(filePath))
