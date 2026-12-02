@@ -19,6 +19,8 @@ namespace CollationModifier.Tests
     {
         public List<DatabaseInfo> DatabasesToReturn { get; set; } = new();
         public List<string>? CollationsToReturn { get; set; } = null;
+        public Dictionary<string, string>? CollationDescriptionsToReturn { get; set; } = null;
+        public List<CollationInfo>? CollationCatalogToReturn { get; set; } = null;
         public string? CurrentCollationToReturn { get; set; } = null;
         public PreflightReport PreflightReportToReturn { get; set; } = new PreflightReport();
         public bool ThrowOnGetDatabases { get; set; } = false;
@@ -94,12 +96,46 @@ namespace CollationModifier.Tests
             var collations = await GetSupportedCollationsAsync(cancellationToken);
             var backupDir = DefaultBackupDirectoryToReturn;
 
-            return new ServerInitializationData
+            var initData = new ServerInitializationData
             {
                 DefaultBackupDirectory = backupDir,
                 Databases = new List<DatabaseInfo>(dbs),
                 SupportedCollations = new List<string>(collations)
             };
+
+            if (CollationDescriptionsToReturn != null)
+            {
+                foreach (var kvp in CollationDescriptionsToReturn)
+                {
+                    initData.CollationDescriptions[kvp.Key] = kvp.Value;
+                }
+            }
+
+            if (CollationCatalogToReturn != null)
+            {
+                initData.CollationCatalog = new List<CollationInfo>(CollationCatalogToReturn);
+                foreach (var item in CollationCatalogToReturn)
+                {
+                    if (!string.IsNullOrWhiteSpace(item.Name) && !initData.CollationDescriptions.ContainsKey(item.Name))
+                    {
+                        initData.CollationDescriptions[item.Name] = item.Description;
+                    }
+                }
+            }
+            else if (CollationDescriptionsToReturn != null)
+            {
+                foreach (var name in collations)
+                {
+                    CollationDescriptionsToReturn.TryGetValue(name, out string? desc);
+                    initData.CollationCatalog.Add(new CollationInfo
+                    {
+                        Name = name,
+                        Description = desc ?? string.Empty
+                    });
+                }
+            }
+
+            return initData;
         }
 
         public async Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default)
@@ -340,6 +376,8 @@ namespace CollationModifier.Tests
         public bool ThrowOnGetSupportedCollations { get; set; } = false;
 
         public bool SimulateConnectionOpen { get; set; } = false;
+        public ServerInitializationData? InitializationDataToReturn { get; set; }
+        public bool SkipInternalCacheInInit { get; set; } = false;
         public Func<SqlConnection, CancellationToken, Task>? OnOpenConnection { get; set; }
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
         public PreflightReport? SimulatedPreflightReport { get; set; }
@@ -347,6 +385,21 @@ namespace CollationModifier.Tests
         public List<RecordedSqlCommand> ExecutedCommands { get; } = new List<RecordedSqlCommand>();
 
         public TestableDatabaseService(LoggerService logger) : base(logger) { }
+
+        public override Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
+        {
+            if (InitializationDataToReturn != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!SkipInternalCacheInInit)
+                {
+                    CacheSupportedCollations(InitializationDataToReturn.SupportedCollations);
+                }
+                return Task.FromResult(InitializationDataToReturn);
+            }
+
+            return base.GetServerInitializationDataAsync(cancellationToken);
+        }
 
         public override Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
@@ -7357,6 +7410,414 @@ namespace CollationModifier.Tests
                     $"PreflightCheckAsync must refresh RetainedColumnCount (17) before confirmation prompt, got {confirmedRetainedCount}.");
                 Assert(confirmedPrompt.Contains("17 existing character columns", StringComparison.Ordinal),
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
+            });
+
+            RunSyncTest("DatabaseService_SupportedCollationsQuery_SelectsNameAndDescription", () =>
+            {
+                string query = DatabaseService.SupportedCollationsQuery;
+                Assert(query.Contains("sys.fn_helpcollations()", StringComparison.OrdinalIgnoreCase),
+                    "SupportedCollationsQuery must query sys.fn_helpcollations().");
+                Assert(query.Contains("name", StringComparison.OrdinalIgnoreCase) &&
+                       query.Contains("description", StringComparison.OrdinalIgnoreCase),
+                    $"SupportedCollationsQuery must select both name and description columns, got: {query}");
+                Assert(query.Contains("ORDER BY name", StringComparison.OrdinalIgnoreCase),
+                    $"SupportedCollationsQuery must preserve deterministic ORDER BY name, got: {query}");
+            });
+
+            await RunAsyncTest("ConnectAsync_LoadsCollationDescriptions_AndCachesSupportedCollations_AvoidingDuplicatePreflightQuery", async () =>
+            {
+                foreach (bool skipInternalInitCache in new[] { false, true })
+                {
+                    using var logger = new LoggerService(Path.Combine(Path.GetTempPath(), $"CollationCacheTest_{Guid.NewGuid():N}.log"));
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        SkipInternalCacheInInit = skipInternalInitCache,
+                        InitializationDataToReturn = new ServerInitializationData
+                        {
+                            DefaultBackupDirectory = "/var/opt/mssql/backup",
+                            Databases = new List<DatabaseInfo>
+                            {
+                                new DatabaseInfo { Name = "ProdAnalyticsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                            },
+                            SupportedCollations = new List<string>
+                            {
+                                "SQL_Latin1_General_CP1_CI_AS",
+                                "Latin1_General_100_CI_AS_SC_UTF8"
+                            },
+                            CollationCatalog = new List<CollationInfo>
+                            {
+                                new CollationInfo
+                                {
+                                    Name = "SQL_Latin1_General_CP1_CI_AS",
+                                    Description = "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252 for non-Unicode Data"
+                                },
+                                new CollationInfo
+                                {
+                                    Name = "Latin1_General_100_CI_AS_SC_UTF8",
+                                    Description = "Latin1-General, version 100, case-insensitive, accent-sensitive, supplementary characters, UTF-8"
+                                }
+                            }
+                        }
+                    };
+
+                    dbService.OnOpenConnection = (_, _) => throw new InvalidOperationException("Reached SQL connection open after in-memory collation cache validation.");
+
+                    using var vm = new MainViewModel(dbService);
+                    await vm.ConnectAsync();
+
+                    Assert(vm.IsConnected, "Expected MainViewModel to be connected.");
+                    Assert(dbService.HasCachedSupportedCollations,
+                        $"Expected DatabaseService._cachedSupportedCollations to be populated during ConnectAsync (skipInternalInitCache={skipInternalInitCache}).");
+                    Assert(vm.FilteredCollations.Count == 2, $"Expected 2 FilteredCollations, got {vm.FilteredCollations.Count}.");
+                    Assert(vm.FilteredCollations[1].Name == "Latin1_General_100_CI_AS_SC_UTF8" &&
+                           vm.FilteredCollations[1].Description.Contains("UTF-8", StringComparison.Ordinal),
+                        "Expected FilteredCollations to retain plain-language descriptions loaded during ConnectAsync.");
+
+                    // 1. Unsupported collation should fail from cache without calling GetSupportedCollationsAsync
+                    var unsupportedReport = await dbService.PreflightCheckAsync("ProdAnalyticsDB", "/var/opt/mssql/backup", "Unknown_Collation_XYZ");
+                    Assert(dbService.GetSupportedCollationsCallCount == 0,
+                        $"Expected 0 duplicate GetSupportedCollationsAsync calls on unsupported preflight check, got {dbService.GetSupportedCollationsCallCount}.");
+                    Assert(unsupportedReport.ValidationErrors.Any(e => e.Contains("not supported by SQL Server", StringComparison.OrdinalIgnoreCase)),
+                        "Expected cached supported-collations check to flag unsupported collation.");
+
+                    // 2. Supported collation should pass cached collation lookup without calling GetSupportedCollationsAsync
+                    var supportedReport = await dbService.PreflightCheckAsync("ProdAnalyticsDB", "/var/opt/mssql/backup", "Latin1_General_100_CI_AS_SC_UTF8");
+                    Assert(dbService.GetSupportedCollationsCallCount == 0,
+                        $"Expected 0 duplicate GetSupportedCollationsAsync calls on supported preflight check, got {dbService.GetSupportedCollationsCallCount}.");
+                    Assert(!supportedReport.ValidationErrors.Any(e => e.Contains("not supported by SQL Server", StringComparison.OrdinalIgnoreCase)),
+                        "Supported collation must pass cached validation without unsupported-collation error.");
+
+                    // 3. Switching server invalidates cached collations
+                    dbService.SetConnectionString("other-sql-host", "Windows Authentication", string.Empty, string.Empty);
+                    Assert(!dbService.HasCachedSupportedCollations, "Changing connection string must clear cached supported collations.");
+                }
+            });
+
+            await RunAsyncTest("TargetCollation_SubstringAndDescriptionSearch_Filters3885EntriesUnder50Ms_WithoutBinaryAutocompletion", async () =>
+            {
+                const int targetCatalogSize = 3885;
+                var catalog = new List<CollationInfo>(targetCatalogSize)
+                {
+                    new CollationInfo
+                    {
+                        Name = "French_100_CI_AS_SC_UTF8",
+                        Description = "French-100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Japanese_XJIS_140_CI_AS_UTF8",
+                        Description = "Japanese-XJIS-140, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_100_BIN2",
+                        Description = "Latin1-General, version 100, binary code point comparison sort"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_100_CI_AS",
+                        Description = "Latin1-General, version 100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_100_CI_AS_SC_UTF8",
+                        Description = "Latin1-General, version 100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_BIN",
+                        Description = "Latin1-General, binary sort"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Modern_Spanish_100_CI_AS_SC_UTF8",
+                        Description = "Modern-Spanish-100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "SQL_Latin1_General_CP1_CI_AS",
+                        Description = "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252"
+                    }
+                };
+
+                string[] locales = { "Albanian", "Arabic", "Chinese_PRC", "Czech", "Danish_Norwegian", "Finnish_Swedish", "German_PhoneBook", "Greek", "Hebrew", "Hungarian", "Icelandic", "Korean_Wansung", "Polish", "Turkish", "Ukrainian", "Vietnamese" };
+                int index = 0;
+                while (catalog.Count < targetCatalogSize)
+                {
+                    string locale = locales[index % locales.Length];
+                    bool caseSensitive = (index % 2) == 0;
+                    bool accentSensitive = (index % 3) == 0;
+                    string csToken = caseSensitive ? "CS" : "CI";
+                    string asToken = accentSensitive ? "AS" : "AI";
+                    string name = $"{locale}_100_{csToken}_{asToken}_V{index:D4}";
+                    string desc = $"{locale}, version 100, {(caseSensitive ? "case-sensitive" : "case-insensitive")}, {(accentSensitive ? "accent-sensitive" : "accent-insensitive")}, kanatype-insensitive, width-insensitive";
+                    catalog.Add(new CollationInfo { Name = name, Description = desc });
+                    index++;
+                }
+
+                catalog.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal));
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "ProdAnalyticsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = catalog.Select(c => c.Name).ToList(),
+                    CollationCatalogToReturn = catalog
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                Assert(vm.TotalCollationCount == targetCatalogSize, $"Expected TotalCollationCount {targetCatalogSize}, got {vm.TotalCollationCount}.");
+                Assert(vm.FilteredCollationCount == targetCatalogSize, $"Expected initial FilteredCollationCount {targetCatalogSize}, got {vm.FilteredCollationCount}.");
+                Assert(vm.CollationMatchCountText == "Showing 3,885 of 3,885 collations",
+                    $"Unexpected initial CollationMatchCountText: '{vm.CollationMatchCountText}'.");
+
+                // Warm up JIT for filtering path before timing assertions
+                vm.TargetCollation = "Warmup_Token";
+                vm.TargetCollation = string.Empty;
+
+                var sw = new System.Diagnostics.Stopwatch();
+
+                // 1. Substring search by encoding suffix ("UTF8")
+                sw.Restart();
+                vm.TargetCollation = "UTF8";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Filtering 3,885 collations for 'UTF8' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount == 4, $"Expected 4 UTF8 matches, got {vm.FilteredCollationCount}.");
+                Assert(vm.CollationMatchCountText == "Showing 4 of 3,885 collations",
+                    $"Expected 'Showing 4 of 3,885 collations', got '{vm.CollationMatchCountText}'.");
+
+                // 2. Substring search by sensitivity token ("100_CI_AS_SC_UTF8")
+                sw.Restart();
+                vm.TargetCollation = "100_CI_AS_SC_UTF8";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Filtering 3,885 collations for '100_CI_AS_SC_UTF8' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount == 3, $"Expected 3 matches for '100_CI_AS_SC_UTF8', got {vm.FilteredCollationCount}.");
+                Assert(vm.CollationMatchCountText == "Showing 3 of 3,885 collations",
+                    $"Expected 'Showing 3 of 3,885 collations', got '{vm.CollationMatchCountText}'.");
+
+                // 3. Plain-language description search ("accent-sensitive" and "case-insensitive")
+                sw.Restart();
+                vm.TargetCollation = "accent-sensitive";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Filtering 3,885 collations by description 'accent-sensitive' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount > 100, $"Expected > 100 accent-sensitive matches from descriptions, got {vm.FilteredCollationCount}.");
+
+                // 4. Multi-token space-separated case-insensitive search across name + description
+                sw.Restart();
+                vm.TargetCollation = "french supplementary utf-8";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Multi-token filtering across 3,885 collations took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount == 1 && vm.FilteredCollations[0].Name == "French_100_CI_AS_SC_UTF8",
+                    "Expected multi-token search 'french supplementary utf-8' to match French_100_CI_AS_SC_UTF8.");
+
+                // 5. Partial prefix typing ("Latin1_General_") must NOT jump to Latin1_General_BIN
+                sw.Restart();
+                vm.TargetCollation = "Latin1_General_";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Prefix filtering for 'Latin1_General_' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.TargetCollation == "Latin1_General_",
+                    $"TargetCollation must remain 'Latin1_General_' without prefix autocompletion to _BIN, got '{vm.TargetCollation}'.");
+                Assert(vm.FilteredCollations.Any(c => c.Name == "Latin1_General_100_CI_AS_SC_UTF8") &&
+                       vm.FilteredCollations.Any(c => c.Name == "Latin1_General_BIN"),
+                    "FilteredCollations should retain all matching Latin1_General_* collations.");
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "Incomplete collation prefix 'Latin1_General_' must not allow execution.");
+            });
+
+            await RunAsyncTest("TargetCollation_InlineValidationAndCanExecute_BlocksInvalidIdenticalIncompleteUnrecognized_AndSupportsOfflineMode", async () =>
+            {
+                var prodDb = new DatabaseInfo { Name = "ProdAnalyticsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { prodDb },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "Latin1_General_100_CI_AS",
+                        "Latin1_General_100_CI_AS_SC_UTF8",
+                        "Latin1_General_BIN"
+                    },
+                    CollationDescriptionsToReturn = new Dictionary<string, string>
+                    {
+                        ["SQL_Latin1_General_CP1_CI_AS"] = "Latin1-General, case-insensitive, accent-sensitive, SQL Server Sort Order 52",
+                        ["Latin1_General_100_CI_AS"] = "Latin1-General, version 100, case-insensitive, accent-sensitive",
+                        ["Latin1_General_100_CI_AS_SC_UTF8"] = "Latin1-General, version 100, case-insensitive, accent-sensitive, supplementary characters, UTF-8",
+                        ["Latin1_General_BIN"] = "Latin1-General, binary sort"
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                // 1. Blank input: disabled, no error banner, no valid banner
+                vm.TargetCollation = string.Empty;
+                Assert(!vm.ProcessCommand.CanExecute(null), "Empty TargetCollation must disable ProcessCommand.");
+                Assert(!vm.HasTargetCollationValidationError, "Empty TargetCollation must not display inline validation error.");
+                Assert(!vm.ShowTargetCollationValidConfirmation, "Empty TargetCollation must not display valid confirmation.");
+
+                // 2. Identical to SelectedDatabase.Collation (case-insensitive & trimmed)
+                vm.TargetCollation = "  sql_latin1_general_cp1_ci_as  ";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Identical TargetCollation must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError, "Identical TargetCollation must display inline validation error.");
+                Assert(vm.TargetCollationValidationMessage.Contains("matches the current database collation", StringComparison.OrdinalIgnoreCase) &&
+                       vm.TargetCollationValidationMessage.Contains("SQL_Latin1_General_CP1_CI_AS", StringComparison.Ordinal),
+                    $"Unexpected identical validation message: '{vm.TargetCollationValidationMessage}'.");
+
+                // 3. Malformed syntax (spaces/hyphens/SQL punctuation)
+                vm.TargetCollation = "case-insensitive";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Description keyword 'case-insensitive' is not a valid collation identifier and must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError, "Description keyword search string must show inline validation guidance until an item is selected.");
+                Assert(vm.FilteredCollationCount == 3, $"Expected 3 matching collations for 'case-insensitive', got {vm.FilteredCollationCount}.");
+                Assert(vm.TargetCollationValidationMessage.Contains("Select one of the 3 matching collations", StringComparison.Ordinal),
+                    $"Expected matching-dropdown guidance for search phrase, got: '{vm.TargetCollationValidationMessage}'.");
+
+                vm.TargetCollation = "Invalid;DROP TABLE";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Malformed SQL-like input must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage.Contains("letters, numbers, and underscores", StringComparison.OrdinalIgnoreCase),
+                    $"Expected malformed character validation message, got: '{vm.TargetCollationValidationMessage}'.");
+
+                // 4. Incomplete collation prefix with matches in catalog
+                vm.TargetCollation = "Latin1_General_";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Incomplete collation prefix must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage.Contains("incomplete or not an exact collation name", StringComparison.OrdinalIgnoreCase),
+                    $"Expected incomplete collation message, got: '{vm.TargetCollationValidationMessage}'.");
+
+                // 5. Syntactically valid identifier missing from loaded SupportedCollations catalog
+                vm.TargetCollation = "NonExistent_Collation_100_CI_AS";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Unrecognized collation missing from server catalog must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage.Contains("not recognized in the server's supported collation catalog", StringComparison.OrdinalIgnoreCase),
+                    $"Expected unrecognized catalog message, got: '{vm.TargetCollationValidationMessage}'.");
+
+                // 6. Valid distinct collation from catalog
+                vm.TargetCollation = "Latin1_General_100_CI_AS_SC_UTF8";
+                Assert(vm.ProcessCommand.CanExecute(null), "Valid distinct supported collation must enable ProcessCommand.");
+                Assert(!vm.HasTargetCollationValidationError, "Valid collation must clear inline error message.");
+                Assert(vm.IsTargetCollationValid && vm.ShowTargetCollationValidConfirmation,
+                    "Valid distinct collation while connected must show confirmation banner.");
+                Assert(vm.TargetCollationValidMessage == "Valid target collation selected (differs from SQL_Latin1_General_CP1_CI_AS).",
+                    $"Unexpected TargetCollationValidMessage: '{vm.TargetCollationValidMessage}'.");
+
+                // 7. Mutating SelectedDatabase.Collation in-place re-evaluates validation & CanExecute
+                prodDb.Collation = "Latin1_General_100_CI_AS_SC_UTF8";
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "Mutating SelectedDatabase.Collation to match TargetCollation must disable ProcessCommand immediately.");
+                Assert(vm.HasTargetCollationValidationError,
+                    "Mutating SelectedDatabase.Collation to match TargetCollation must surface inline validation message.");
+
+                // 8. Offline / empty SupportedCollations fallback: manual entry validated by DatabaseService.IsValidCollationName
+                var offlineService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OfflineCatalogDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = new List<string>()
+                };
+
+                using var offlineVm = new MainViewModel(offlineService);
+                await offlineVm.ConnectAsync();
+                offlineVm.SelectedDatabase = offlineVm.Databases[0];
+
+                Assert(!offlineVm.HasSupportedCollations && offlineVm.CollationMatchCountText == string.Empty,
+                    "When SupportedCollations is empty, match counter should be hidden/empty.");
+
+                offlineVm.TargetCollation = "Custom_Manual_Collation_100_CI_AS";
+                Assert(offlineVm.ProcessCommand.CanExecute(null),
+                    "When SupportedCollations is empty, manual valid collation identifier must be permitted.");
+                Assert(!offlineVm.HasTargetCollationValidationError,
+                    "Manual valid collation identifier should not report validation error when catalog is empty.");
+
+                offlineVm.TargetCollation = "Invalid Manual Collation!";
+                Assert(!offlineVm.ProcessCommand.CanExecute(null),
+                    "Invalid collation syntax must still block execution even when SupportedCollations is empty.");
+                Assert(offlineVm.HasTargetCollationValidationError,
+                    "Invalid collation syntax must show inline error when SupportedCollations is empty.");
+            });
+
+            RunSyncTest("MainWindowXaml_TargetCollationSubstringSearchDescriptionsMatchCounterAndPoliteValidation_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string mainWindowCodeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+
+                var doc = System.Xml.Linq.XDocument.Parse(File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var targetConfigLabel = doc.Descendants()
+                    .First(e => e.Name.LocalName == "Label" && e.Attribute("Content")?.Value == "Target Configuration");
+                var siblings = targetConfigLabel.Parent!.Elements().ToList();
+                var targetConfigContainer = siblings[siblings.IndexOf(targetConfigLabel) + 1];
+                var targetCollationPanel = targetConfigContainer.Elements().First(e => e.Name.LocalName == "StackPanel");
+
+                // Verify ComboBox configuration inside first inner StackPanel
+                var combo = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ComboBox" && e.Attribute(xNs + "Name")?.Value == "TargetCollationInput");
+                Assert(combo != null, "TargetCollationInput ComboBox must reside inside the first inner StackPanel of Target Configuration.");
+                Assert(combo!.Attribute("ItemsSource")?.Value == "{Binding FilteredCollations}",
+                    "TargetCollationInput must bind ItemsSource to FilteredCollations.");
+                Assert(combo.Attribute("IsTextSearchEnabled")?.Value == "False",
+                    "TargetCollationInput must set IsTextSearchEnabled=\"False\" to prevent WPF prefix autocompletion to _BIN.");
+                Assert(combo.Attribute("StaysOpenOnEdit")?.Value == "True",
+                    "TargetCollationInput must set StaysOpenOnEdit=\"True\".");
+                Assert(combo.Attribute("TextSearch.TextPath")?.Value == "Name",
+                    "TargetCollationInput must set TextSearch.TextPath=\"Name\".");
+                Assert(combo.Attribute("VirtualizingPanel.IsVirtualizing")?.Value == "True" &&
+                       combo.Attribute("VirtualizingPanel.VirtualizationMode")?.Value == "Recycling",
+                    "TargetCollationInput must preserve VirtualizingStackPanel recycling virtualization.");
+
+                // Verify ItemTemplate renders both Name and Description
+                var itemTemplate = combo.Elements().FirstOrDefault(e => e.Name.LocalName == "ComboBox.ItemTemplate");
+                Assert(itemTemplate != null, "TargetCollationInput must define a ComboBox.ItemTemplate.");
+                var templateTextBlocks = itemTemplate!.Descendants().Where(e => e.Name.LocalName == "TextBlock").ToList();
+                Assert(templateTextBlocks.Any(tb => tb.Attribute("Text")?.Value == "{Binding Name}") &&
+                       templateTextBlocks.Any(tb => tb.Attribute("Text")?.Value == "{Binding Description}"),
+                    "TargetCollationInput ItemTemplate must render both {Binding Name} and {Binding Description}.");
+
+                // Verify visible match counter inside first inner StackPanel
+                var matchCounter = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "CollationMatchCountText");
+                Assert(matchCounter != null, "CollationMatchCountText must reside inside the first inner StackPanel.");
+                Assert(matchCounter!.Attribute("Text")?.Value == "{Binding CollationMatchCountText}",
+                    "CollationMatchCountText must bind to CollationMatchCountText.");
+                Assert(matchCounter.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "CollationMatchCountText must announce politely to screen readers.");
+
+                // Verify polite inline validation error and confirmation banners inside first inner StackPanel
+                var validationText = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "lblTargetCollationValidation");
+                Assert(validationText != null, "lblTargetCollationValidation must reside inside the first inner StackPanel.");
+                Assert(validationText!.Attribute("Text")?.Value == "{Binding TargetCollationValidationMessage}",
+                    "lblTargetCollationValidation must bind to TargetCollationValidationMessage.");
+                Assert(validationText.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "lblTargetCollationValidation must set AutomationProperties.LiveSetting=\"Polite\".");
+
+                var validText = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "lblTargetCollationValid");
+                Assert(validText != null && validText.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "lblTargetCollationValid must reside inside the first inner StackPanel with Polite LiveSetting.");
+
+                // Verify MainWindow.xaml.cs preserves PART_EditableTextBox AutomationProperties forwarding and cleanup
+                string codeBehind = File.ReadAllText(mainWindowCodeBehindPath);
+                Assert(codeBehind.Contains("PART_EditableTextBox", StringComparison.Ordinal) &&
+                       codeBehind.Contains("AutomationProperties.SetName(textBox", StringComparison.Ordinal) &&
+                       codeBehind.Contains("AutomationProperties.SetLabeledBy(textBox", StringComparison.Ordinal) &&
+                       codeBehind.Contains("AutomationProperties.SetHelpText(textBox", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must preserve PART_EditableTextBox AutomationProperties forwarding.");
+                Assert(codeBehind.Contains("_editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must unsubscribe EditableCollationTextBox_TextChanged to prevent leaks.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

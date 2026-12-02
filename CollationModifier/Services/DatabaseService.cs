@@ -30,6 +30,7 @@ namespace CollationModifier.Services
                         ) mf ON d.database_id = mf.database_id
                         WHERE d.database_id > 4";
 
+        internal const string SupportedCollationsQuery = "SELECT name, ISNULL(description, N'') AS description FROM sys.fn_helpcollations() ORDER BY name;";
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
         private const string DefaultBackupDirectoryQuery = @"
                         DECLARE @path NVARCHAR(4000) = NULL;
@@ -81,6 +82,30 @@ namespace CollationModifier.Services
         internal bool HasConnectionString => !string.IsNullOrWhiteSpace(_connectionString);
         private readonly object _collationCacheLock = new object();
         private HashSet<string>? _cachedSupportedCollations;
+
+        internal bool HasCachedSupportedCollations
+        {
+            get
+            {
+                lock (_collationCacheLock)
+                {
+                    return _cachedSupportedCollations != null && _cachedSupportedCollations.Count > 0;
+                }
+            }
+        }
+
+        internal void CacheSupportedCollations(IEnumerable<string>? collations)
+        {
+            if (collations == null)
+            {
+                return;
+            }
+
+            lock (_collationCacheLock)
+            {
+                _cachedSupportedCollations = new HashSet<string>(collations, StringComparer.OrdinalIgnoreCase);
+            }
+        }
 
         public DatabaseService(LoggerService logger)
         {
@@ -194,6 +219,27 @@ namespace CollationModifier.Services
             return dbInfo;
         }
 
+        public static CollationInfo MapCollationInfo(IDataRecord record)
+        {
+            if (record == null)
+            {
+                throw new ArgumentNullException(nameof(record));
+            }
+
+            string name = record.FieldCount > 0 && !record.IsDBNull(0)
+                ? record.GetString(0)
+                : string.Empty;
+            string description = record.FieldCount > 1 && !record.IsDBNull(1)
+                ? record.GetString(1)
+                : string.Empty;
+
+            return new CollationInfo
+            {
+                Name = name,
+                Description = description
+            };
+        }
+
         public virtual async Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
             var collations = new List<string>();
@@ -202,25 +248,22 @@ namespace CollationModifier.Services
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
-                    var query = "SELECT name FROM sys.fn_helpcollations() ORDER BY name;";
 
-                    using (var command = new SqlCommand(query, connection))
+                    using (var command = new SqlCommand(SupportedCollationsQuery, connection))
                     using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                     {
                         while (await reader.ReadAsync(cancellationToken))
                         {
-                            if (!reader.IsDBNull(0))
+                            var collationInfo = MapCollationInfo(reader);
+                            if (!string.IsNullOrEmpty(collationInfo.Name))
                             {
-                                collations.Add(reader.GetString(0));
+                                collations.Add(collationInfo.Name);
                             }
                         }
                     }
                 }
 
-                lock (_collationCacheLock)
-                {
-                    _cachedSupportedCollations = new HashSet<string>(collations, StringComparer.OrdinalIgnoreCase);
-                }
+                CacheSupportedCollations(collations);
             }
             catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -259,7 +302,7 @@ namespace CollationModifier.Services
                         {DatabaseCatalogQuery};
 
                         -- 3. Supported Collations
-                        SELECT name FROM sys.fn_helpcollations() ORDER BY name;";
+                        {SupportedCollationsQuery}";
 
                     using (var command = new SqlCommand(batchedQuery, connection))
                     using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -293,11 +336,15 @@ namespace CollationModifier.Services
                         {
                             while (await reader.ReadAsync(cancellationToken))
                             {
-                                if (!reader.IsDBNull(0))
+                                var collationInfo = MapCollationInfo(reader);
+                                if (!string.IsNullOrEmpty(collationInfo.Name))
                                 {
-                                    initData.SupportedCollations.Add(reader.GetString(0));
+                                    initData.SupportedCollations.Add(collationInfo.Name);
+                                    initData.CollationCatalog.Add(collationInfo);
+                                    initData.CollationDescriptions[collationInfo.Name] = collationInfo.Description;
                                 }
                             }
+                            CacheSupportedCollations(initData.SupportedCollations);
                             _logger.LogInfo($"Retrieved {initData.SupportedCollations.Count} supported collations.");
                         }
                     }
