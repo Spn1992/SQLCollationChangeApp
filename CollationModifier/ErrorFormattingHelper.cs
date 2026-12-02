@@ -30,33 +30,30 @@ namespace CollationModifier
             {
                 foreach (var inner in aggEx.Flatten().InnerExceptions)
                 {
-                    if (inner == null || !visited.Add(inner))
-                    {
-                        continue;
-                    }
-
-                    string safeInner = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
-                    if (!string.IsNullOrWhiteSpace(safeInner) &&
-                        !message.Contains(safeInner, StringComparison.Ordinal))
-                    {
-                        message += $" ({safeInner})";
-                    }
-
-                    AppendSafeInnerMessages(ref message, inner, visited);
+                    AppendSafeInnerException(ref message, inner, visited);
                 }
             }
-            else if (current.InnerException != null && visited.Add(current.InnerException))
+            else
             {
-                var inner = current.InnerException;
-                string safeInner = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
-                if (!string.IsNullOrWhiteSpace(safeInner) &&
-                    !message.Contains(safeInner, StringComparison.Ordinal))
-                {
-                    message += $" ({safeInner})";
-                }
-
-                AppendSafeInnerMessages(ref message, inner, visited);
+                AppendSafeInnerException(ref message, current.InnerException, visited);
             }
+        }
+
+        private static void AppendSafeInnerException(ref string message, Exception? inner, HashSet<Exception> visited)
+        {
+            if (inner == null || !visited.Add(inner))
+            {
+                return;
+            }
+
+            string safeInner = GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message);
+            if (!string.IsNullOrWhiteSpace(safeInner) &&
+                !message.Contains(safeInner, StringComparison.Ordinal))
+            {
+                message += $" ({safeInner})";
+            }
+
+            AppendSafeInnerMessages(ref message, inner, visited);
         }
 
         public static string GetDetailedErrorText(Exception? ex)
@@ -84,27 +81,12 @@ namespace CollationModifier
 
             if (ex is AggregateException aggEx)
             {
-                var innerExceptions = aggEx.Flatten().InnerExceptions;
-                if (innerExceptions.Count > 0)
+                if (aggEx.Flatten().InnerExceptions.Count > 0)
                 {
                     sb.AppendLine();
                     sb.AppendLine("Inner Exceptions:");
                     int index = 1;
-                    foreach (var inner in innerExceptions)
-                    {
-                        if (inner == null || !visited.Add(inner))
-                        {
-                            continue;
-                        }
-
-                        sb.AppendLine($"  [{index++}] {inner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
-                        if (!string.IsNullOrWhiteSpace(inner.StackTrace))
-                        {
-                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
-                        }
-
-                        AppendNestedDetailedInnerExceptions(sb, inner, visited, ref index);
-                    }
+                    AppendFlattenedDetailedInnerExceptions(sb, aggEx, visited, ref index);
                 }
             }
             else if (ex.InnerException != null)
@@ -124,6 +106,37 @@ namespace CollationModifier
             return sb.ToString().TrimEnd();
         }
 
+        private static void AppendDetailedExceptionEntry(
+            StringBuilder sb,
+            Exception exception,
+            string entryPrefix,
+            string stackTracePrefix)
+        {
+            sb.AppendLine($"{entryPrefix}{exception.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(exception.Message)}");
+            if (!string.IsNullOrWhiteSpace(exception.StackTrace))
+            {
+                sb.AppendLine($"{stackTracePrefix}Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(exception.StackTrace)}");
+            }
+        }
+
+        private static void AppendFlattenedDetailedInnerExceptions(
+            StringBuilder sb,
+            AggregateException aggEx,
+            HashSet<Exception> visited,
+            ref int index)
+        {
+            foreach (var inner in aggEx.Flatten().InnerExceptions)
+            {
+                if (inner == null || !visited.Add(inner))
+                {
+                    continue;
+                }
+
+                AppendDetailedExceptionEntry(sb, inner, $"  [{index++}] ", "      ");
+                AppendNestedDetailedInnerExceptions(sb, inner, visited, ref index);
+            }
+        }
+
         private static void AppendNestedDetailedInnerExceptions(
             StringBuilder sb,
             Exception parent,
@@ -135,30 +148,11 @@ namespace CollationModifier
             {
                 if (inner is AggregateException nestedAgg)
                 {
-                    foreach (var flatInner in nestedAgg.Flatten().InnerExceptions)
-                    {
-                        if (flatInner == null || !visited.Add(flatInner))
-                        {
-                            continue;
-                        }
-
-                        sb.AppendLine($"  [{index++}] {flatInner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.Message)}");
-                        if (!string.IsNullOrWhiteSpace(flatInner.StackTrace))
-                        {
-                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.StackTrace)}");
-                        }
-
-                        AppendNestedDetailedInnerExceptions(sb, flatInner, visited, ref index);
-                    }
+                    AppendFlattenedDetailedInnerExceptions(sb, nestedAgg, visited, ref index);
                     break;
                 }
 
-                sb.AppendLine($"  [{index++}] {inner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(inner.Message)}");
-                if (!string.IsNullOrWhiteSpace(inner.StackTrace))
-                {
-                    sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(inner.StackTrace)}");
-                }
-
+                AppendDetailedExceptionEntry(sb, inner, $"  [{index++}] ", "      ");
                 inner = inner.InnerException;
             }
         }
@@ -171,30 +165,12 @@ namespace CollationModifier
             var current = firstInner;
             while (current != null && visited.Add(current))
             {
-                sb.AppendLine($"  {current.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(current.Message)}");
-                if (!string.IsNullOrWhiteSpace(current.StackTrace))
-                {
-                    sb.AppendLine($"  Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(current.StackTrace)}");
-                }
+                AppendDetailedExceptionEntry(sb, current, "  ", "  ");
 
                 if (current is AggregateException nestedAgg)
                 {
                     int index = 1;
-                    foreach (var flatInner in nestedAgg.Flatten().InnerExceptions)
-                    {
-                        if (flatInner == null || !visited.Add(flatInner))
-                        {
-                            continue;
-                        }
-
-                        sb.AppendLine($"  [{index++}] {flatInner.GetType().FullName}: {GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.Message)}");
-                        if (!string.IsNullOrWhiteSpace(flatInner.StackTrace))
-                        {
-                            sb.AppendLine($"      Stack Trace:\n{GlobalExceptionHandler.SanitizeExceptionMessage(flatInner.StackTrace)}");
-                        }
-
-                        AppendNestedDetailedInnerExceptions(sb, flatInner, visited, ref index);
-                    }
+                    AppendFlattenedDetailedInnerExceptions(sb, nestedAgg, visited, ref index);
                     break;
                 }
 
