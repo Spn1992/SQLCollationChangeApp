@@ -1005,16 +1005,6 @@ namespace CollationModifier.Services
             return connection.OpenAsync(cancellationToken);
         }
 
-        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
-        {
-            if (NonQueryCommandExecutor != null)
-            {
-                return NonQueryCommandExecutor(command, cancellationToken);
-            }
-
-            return command.ExecuteNonQueryAsync(cancellationToken);
-        }
-
         protected internal virtual async Task<int> ExecuteNonQueryAsync(
             SqlConnection connection,
             string commandText,
@@ -1036,7 +1026,7 @@ namespace CollationModifier.Services
                         return await NonQueryCommandExecutor(command, cancellationToken);
                     }
 
-                    return await ExecuteCommandNonQueryAsync(command, cancellationToken);
+                    return await command.ExecuteNonQueryAsync(cancellationToken);
                 }
                 catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
                 {
