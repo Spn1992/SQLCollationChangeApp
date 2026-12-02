@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Data;
 using Microsoft.Data.SqlClient;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,36 +13,13 @@ namespace CollationModifier.Services
 {
     public class DatabaseService : IDatabaseService
     {
-        private const string DatabaseCatalogQuery = @"
-                        IF OBJECT_ID('tempdb..#CollationModifierColCounts') IS NOT NULL
-                            DROP TABLE #CollationModifierColCounts;
-
-                        CREATE TABLE #CollationModifierColCounts (
-                            database_id INT PRIMARY KEY,
-                            user_character_column_count INT NOT NULL
-                        );
-
-                        DECLARE @colCountSql NVARCHAR(MAX) = N'';
-                        SELECT @colCountSql = @colCountSql +
-                            N'BEGIN TRY INSERT INTO #CollationModifierColCounts (database_id, user_character_column_count) ' +
-                            N'SELECT ' + CAST(d.database_id AS NVARCHAR(20)) + N', COUNT(*) ' +
-                            N'FROM [' + REPLACE(d.name, N']', N']]') + N'].sys.columns c ' +
-                            N'JOIN [' + REPLACE(d.name, N']', N']]') + N'].sys.tables t ON c.object_id = t.object_id ' +
-                            N'WHERE t.is_ms_shipped = 0 AND c.is_computed = 0 AND c.collation_name IS NOT NULL; ' +
-                            N'END TRY BEGIN CATCH END CATCH; '
-                        FROM sys.databases d
-                        WHERE d.database_id > 4 AND d.state = 0 AND HAS_DBACCESS(d.name) = 1;
-
-                        IF @colCountSql <> N''
-                            EXEC sp_executesql @colCountSql;
-
+        internal const string DatabaseCatalogQuery = @"
                         SELECT
                             d.name,
                             d.collation_name,
                             d.compatibility_level,
                             SUSER_SNAME(d.owner_sid) as owner,
-                            mf.size_mb,
-                            cc.user_character_column_count
+                            mf.size_mb
                         FROM sys.databases d
                         LEFT JOIN (
                             SELECT
@@ -50,10 +28,7 @@ namespace CollationModifier.Services
                             FROM sys.master_files
                             GROUP BY database_id
                         ) mf ON d.database_id = mf.database_id
-                        LEFT JOIN #CollationModifierColCounts cc ON d.database_id = cc.database_id
-                        WHERE d.database_id > 4;
-
-                        DROP TABLE #CollationModifierColCounts";
+                        WHERE d.database_id > 4";
 
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
         private const string DefaultBackupDirectoryQuery = @"
@@ -103,6 +78,7 @@ namespace CollationModifier.Services
                         SELECT ISNULL(@path, '') AS DefaultBackupPath;";
         private readonly LoggerService _logger;
         private string _connectionString = string.Empty;
+        internal bool HasConnectionString => !string.IsNullOrWhiteSpace(_connectionString);
         private readonly object _collationCacheLock = new object();
         private HashSet<string>? _cachedSupportedCollations;
 
@@ -191,7 +167,7 @@ namespace CollationModifier.Services
             }
 
             int userCharacterColumnCount = 0;
-            string userCharacterColumns = "0";
+            string userCharacterColumns = "Unknown";
             if (record.FieldCount > 5)
             {
                 if (record.IsDBNull(5))
@@ -482,7 +458,7 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await connection.OpenAsync(cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken);
 
                     var query = $@"
                         USE [{safeDbName}];
@@ -510,8 +486,14 @@ namespace CollationModifier.Services
                     }
                 }
             }
+            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInfo($"Column collation scope inspection cancelled for {databaseName}.");
+                throw new OperationCanceledException($"Column collation scope inspection cancelled for {databaseName}.", ex, cancellationToken);
+            }
             catch (OperationCanceledException)
             {
+                _logger.LogInfo($"Column collation scope inspection cancelled for {databaseName}.");
                 throw;
             }
             catch (Exception ex)
@@ -905,20 +887,12 @@ namespace CollationModifier.Services
             }
             catch (Exception ex)
             {
-                _logger.LogError($"Restore failed for database: {databaseName} from {backupFile}", ex);
-                // Attempt emergency MULTI_USER reset if batch execution failed
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following restore error on {databaseName}", resetEx);
-                    throw new AggregateException(
-                        $"Failed to restore database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                        ex, resetEx);
-                }
-                throw;
+                await ExecuteEmergencyMultiUserResetAsync(
+                    databaseName,
+                    ex,
+                    $"Restore failed for database: {databaseName} from {backupFile}",
+                    "restore",
+                    "restore database");
             }
         }
 
@@ -971,20 +945,13 @@ namespace CollationModifier.Services
             }
             catch (Exception ex)
             {
-                _logger.LogError($"Failed to alter collation for database: {databaseName}", ex);
-                // Attempt to put it back to multi-user if it failed mid-way
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following collation error on {databaseName}", resetEx);
-                    throw new AggregateException(
-                        $"Failed to alter collation for database '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                        ex, resetEx);
-                }
-                throw;
+                await ExecuteEmergencyMultiUserResetAsync(
+                    databaseName,
+                    ex,
+                    $"Failed to alter collation for database: {databaseName}",
+                    "collation",
+                    "alter collation for database",
+                    $"Collation alteration cancelled for database: {databaseName}");
             }
         }
 
@@ -1003,6 +970,38 @@ namespace CollationModifier.Services
                  _logger.LogError($"Failed emergency MULTI_USER reset for database: {databaseName}", ex);
                  throw;
             }
+        }
+
+        private async Task ExecuteEmergencyMultiUserResetAsync(
+            string databaseName,
+            Exception ex,
+            string primaryMessage,
+            string operationContext,
+            string actionDescription,
+            string? cancellationMessage = null)
+        {
+            if (ex is OperationCanceledException && cancellationMessage != null)
+            {
+                _logger.LogInfo(cancellationMessage);
+            }
+            else
+            {
+                _logger.LogError(primaryMessage, ex);
+            }
+
+            try
+            {
+                await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+            }
+            catch (Exception resetEx)
+            {
+                _logger.LogError($"Emergency MULTI_USER reset failed following {operationContext} error on {databaseName}", resetEx);
+                throw new AggregateException(
+                    $"Failed to {actionDescription} '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                    ex, resetEx);
+            }
+
+            ExceptionDispatchInfo.Capture(ex).Throw();
         }
 
         internal static string BuildRestoreDatabaseBatchSql(string databaseName)
@@ -1036,16 +1035,6 @@ namespace CollationModifier.Services
             return connection.OpenAsync(cancellationToken);
         }
 
-        protected internal virtual Task<int> ExecuteCommandNonQueryAsync(SqlCommand command, CancellationToken cancellationToken)
-        {
-            if (NonQueryCommandExecutor != null)
-            {
-                return NonQueryCommandExecutor(command, cancellationToken);
-            }
-
-            return command.ExecuteNonQueryAsync(cancellationToken);
-        }
-
         protected internal virtual async Task<int> ExecuteNonQueryAsync(
             SqlConnection connection,
             string commandText,
@@ -1067,7 +1056,7 @@ namespace CollationModifier.Services
                         return await NonQueryCommandExecutor(command, cancellationToken);
                     }
 
-                    return await ExecuteCommandNonQueryAsync(command, cancellationToken);
+                    return await command.ExecuteNonQueryAsync(cancellationToken);
                 }
                 catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
                 {

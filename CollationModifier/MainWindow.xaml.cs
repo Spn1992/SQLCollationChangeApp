@@ -21,8 +21,10 @@ namespace CollationModifier
         public MainWindow(LoggerService? logger)
         {
             InitializeComponent();
+            (DataContext as IDisposable)?.Dispose();
             DataContextChanged += MainWindow_DataContextChanged;
             DataContext = new MainViewModel(logger: logger);
+            Closing += MainWindow_Closing;
             Closed += MainWindow_Closed;
         }
 
@@ -83,6 +85,14 @@ namespace CollationModifier
             finally
             {
                 _isSyncingPassword = false;
+            }
+        }
+
+        private void MainWindow_Closing(object? sender, CancelEventArgs e)
+        {
+            if (DataContext is MainViewModel viewModel && viewModel.IsBusy && !viewModel.CanCloseWindow())
+            {
+                e.Cancel = true;
             }
         }
 

@@ -35,17 +35,65 @@ jobs:
       - name: Create diagnostics directory
         run: mkdir -p build-diagnostics
 
+      - name: Verify NuGet lockfiles exist before restore
+        run: |
+          set -eo pipefail
+          {
+            missing=0
+            for lockfile in \
+              "MSBuildDiagnosticPatcher/packages.lock.json" \
+              "CollationModifier/packages.lock.json" \
+              "CollationModifier.Tests/packages.lock.json" \
+              "MSBuildDiagnosticPatcher.Tests/packages.lock.json"; do
+              project_dir="${lockfile%/packages.lock.json}"
+              csproj="${project_dir}/${project_dir}.csproj"
+              if [ ! -f "$lockfile" ]; then
+                echo "${csproj} : error NU1004: Required NuGet lock file '${lockfile}' is missing. Run 'dotnet restore' and commit '${lockfile}'. [${csproj}]"
+                missing=1
+              fi
+            done
+            if [ "$missing" -ne 0 ]; then
+              exit 1
+            fi
+          } 2>&1 | tee build-diagnostics/build-and-test.log
+
       - name: Restore solution dependencies
-        run: dotnet restore SQLCollationChangeApp.sln 2>&1 | tee build-diagnostics/build-and-test.log
+        run: dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log
+
+      - name: Restore MSBuildDiagnosticPatcher dependencies
+        run: dotnet restore MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log
+
+      - name: Restore MSBuildDiagnosticPatcher.Tests dependencies
+        run: dotnet restore MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log
+
+      - name: Verify lockfiles remain clean after restore
+        run: |
+          set -eo pipefail
+          {
+            status_output="$(git status --porcelain)"
+            dirty=0
+            if [ -n "$status_output" ]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [ -z "$line" ] && continue
+                case "$line" in
+                  *lock.json*)
+                    lock_path="${line:3}"
+                    lock_path="${lock_path#\"}"
+                    lock_path="${lock_path%\"}"
+                    echo "${lock_path} : error NU1004: NuGet restore left untracked or modified lock file '${lock_path}' (${line}). Commit updated packages.lock.json changes. [${lock_path}]"
+                    dirty=1
+                    ;;
+                esac
+              done <<< "$status_output"
+            fi
+            if [ "$dirty" -ne 0 ]; then
+              exit 1
+            fi
+          } 2>&1 | tee -a build-diagnostics/build-and-test.log
 
       - name: Build solution
         run: dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log
-
-      - name: Restore MSBuildDiagnosticPatcher dependencies
-        run: dotnet restore MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj 2>&1 | tee -a build-diagnostics/build-and-test.log
-
-      - name: Restore MSBuildDiagnosticPatcher.Tests dependencies
-        run: dotnet restore MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj 2>&1 | tee -a build-diagnostics/build-and-test.log
 
       - name: Build MSBuildDiagnosticPatcher
         run: dotnet build MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log
@@ -80,20 +128,20 @@ jobs:
               echo ""
               echo "Diagnostic report \`build-diagnostics/diagnostic-report.md\` was not generated."
               echo ""
-              if [ -f "/tmp/build-and-test.log" ]; then
-                echo "## Error Lines from \`/tmp/build-and-test.log\`"
+              if [ -f "build-diagnostics/build-and-test.log" ]; then
+                echo "## Error Lines from \`build-diagnostics/build-and-test.log\`"
                 echo ""
                 echo '```text'
-                if grep -iqE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' /tmp/build-and-test.log; then
-                  grep -iE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' /tmp/build-and-test.log | head -c 524288
+                if grep -iqE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' build-diagnostics/build-and-test.log; then
+                  grep -iE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' build-diagnostics/build-and-test.log | head -c 524288
                   echo ""
                 else
-                  tail -n 100 /tmp/build-and-test.log | head -c 524288
+                  tail -n 100 build-diagnostics/build-and-test.log | head -c 524288
                   echo ""
                 fi
                 echo '```'
               else
-                echo "Log file \`/tmp/build-and-test.log\` was not found."
+                echo "Log file \`build-diagnostics/build-and-test.log\` was not found."
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi
