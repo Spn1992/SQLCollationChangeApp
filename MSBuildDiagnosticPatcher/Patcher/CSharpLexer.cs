@@ -75,7 +75,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             Raw
         }
 
-        public static ScannedSource Scan(string source)
+        public static ScannedSource Scan(string source, bool maskPreprocessorDirectives = true)
         {
             if (string.IsNullOrEmpty(source))
             {
@@ -96,6 +96,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 closingBraceRunRequired: 0,
                 InterpolationKind.None,
                 rawQuoteCount: 0,
+                maskPreprocessorDirectives,
                 out _);
 
             return new ScannedSource(source, new string(stripped), new string(masked), literalMask);
@@ -106,9 +107,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return Scan(source).CommentStripped;
         }
 
-        public static string MaskCommentsAndLiterals(string source)
+        public static string MaskCommentsAndLiterals(string source, bool maskPreprocessorDirectives = true)
         {
-            return Scan(source).CommentsAndLiteralsMasked;
+            return Scan(source, maskPreprocessorDirectives).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -121,6 +122,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             int closingBraceRunRequired,
             InterpolationKind interpolationKind,
             int rawQuoteCount,
+            bool maskPreprocessorDirectives,
             out int nextIndex)
         {
             int i = start;
@@ -278,7 +280,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 // 0. Preprocessor directive #... when '#' is the first non-whitespace token on the line
-                if (c == '#' && IsFirstNonWhitespaceOnLine(stripped, i))
+                if (maskPreprocessorDirectives && c == '#' && IsFirstNonWhitespaceOnLine(stripped, i))
                 {
                     while (i < end && src[i] != '\r' && src[i] != '\n')
                     {
@@ -386,6 +388,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                 closingBraceRunRequired: 1,
                                 InterpolationKind.Verbatim,
                                 rawQuoteCount: 0,
+                                maskPreprocessorDirectives,
                                 out i);
                             continue;
                         }
@@ -465,6 +468,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                         closingBraceRunRequired: dollarCount,
                                         InterpolationKind.Raw,
                                         rawQuoteCount: quoteCount,
+                                        maskPreprocessorDirectives,
                                         out i);
                                     continue;
                                 }
@@ -508,6 +512,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                     closingBraceRunRequired: 1,
                                     InterpolationKind.Regular,
                                     rawQuoteCount: 0,
+                                    maskPreprocessorDirectives,
                                     out i);
                                 continue;
                             }

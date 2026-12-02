@@ -3,13 +3,64 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using MSBuildDiagnosticPatcher.Models;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
+    public sealed class BuildVerificationInvocation
+    {
+        public string ProjectFilePath { get; }
+        public IReadOnlyList<string> Arguments { get; }
+        public bool UsedNoRestore { get; }
+        public bool Succeeded { get; }
+
+        public BuildVerificationInvocation(
+            string projectFilePath,
+            IReadOnlyList<string> arguments,
+            bool usedNoRestore,
+            bool succeeded)
+        {
+            ProjectFilePath = projectFilePath;
+            Arguments = arguments;
+            UsedNoRestore = usedNoRestore;
+            Succeeded = succeeded;
+        }
+    }
+
     public class PatchApplicator
     {
+        private readonly Dictionary<string, string?> _enclosingProjectDirectoryCache =
+            new Dictionary<string, string?>(ProjectBuildGraph.PathComparer);
+
+        private readonly List<BuildVerificationInvocation> _executedBuilds =
+            new List<BuildVerificationInvocation>();
+
+        public int DirectoryScanCount { get; private set; }
+
+        public IReadOnlyList<BuildVerificationInvocation> ExecutedBuilds => _executedBuilds;
+
+        internal Func<IReadOnlyList<string>, (int ExitCode, string Output)>? BuildProcessOverride { get; set; }
+
+        public void ClearDirectoryCache()
+        {
+            _enclosingProjectDirectoryCache.Clear();
+            DirectoryScanCount = 0;
+        }
+
+        public string? ResolveEnclosingProject(string filePath)
+        {
+            return FindEnclosingProject(
+                filePath,
+                _enclosingProjectDirectoryCache,
+                dir =>
+                {
+                    DirectoryScanCount++;
+                    return Directory.GetFiles(dir, "*.csproj");
+                });
+        }
+
         public bool ApplyPatch(PatchCandidate candidate, bool requireConfirmation = true)
         {
             if (candidate == null) throw new ArgumentNullException(nameof(candidate));
@@ -34,22 +85,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(candidate.TargetFilePath);
             string newline = PatchGenerator.DetectNewline(source);
 
-            var scanned = CSharpLexer.Scan(source);
-            string masked = scanned.CommentsAndLiteralsMasked;
-
-            string checkRegion = source;
-            int bodyStart = -1;
-            int bodyEnd = -1;
-
-            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, candidate.TargetTypeName, out var scope) &&
-                scope.CloseBraceIndex > scope.OpenBraceIndex)
-            {
-                bodyStart = scope.OpenBraceIndex + 1;
-                bodyEnd = scope.CloseBraceIndex;
-                checkRegion = source.Substring(scope.OpenBraceIndex, scope.CloseBraceIndex - scope.OpenBraceIndex + 1);
-            }
-
-            var existingMembers = ExtractExistingClassMembers(masked, bodyStart, bodyEnd);
+            var (existingMembers, checkRegion) = ExtractExistingClassMembers(source, candidate.TargetTypeName);
             var candidateEntries = ResolveCandidateMembers(candidate);
 
             var missingEntries = new List<PatchMemberEntry>();
@@ -60,7 +96,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     missingEntries.Add(entry);
                 }
             }
-
             if (missingEntries.Count == 0)
             {
                 Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {candidate.TargetFilePath}");
@@ -108,7 +143,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static bool IsMemberAlreadyPresent(
             PatchMemberEntry entry,
-            string checkRegionSource,
+            string checkRegion,
             ExistingClassMembers existing)
         {
             if (!string.IsNullOrWhiteSpace(entry.MemberName))
@@ -134,7 +169,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegionSource);
+            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegion);
 
             if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
             {
@@ -165,13 +200,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
             public HashSet<string> Properties { get; } = new HashSet<string>(StringComparer.Ordinal);
         }
 
-        private static ExistingClassMembers ExtractExistingClassMembers(string masked, int bodyStart, int bodyEnd)
+        private static (ExistingClassMembers Members, string CheckRegion) ExtractExistingClassMembers(string source, string targetClassName)
         {
             var result = new ExistingClassMembers();
-            if (string.IsNullOrWhiteSpace(masked) || bodyStart < 0 || bodyEnd <= bodyStart)
+            if (string.IsNullOrWhiteSpace(source))
             {
-                return result;
+                return (result, source ?? string.Empty);
             }
+
+            string masked = CSharpLexer.MaskCommentsAndLiterals(source);
+            var (bodyStart, bodyEnd) = FindTargetClassBodyBounds(masked, targetClassName);
+            if (bodyStart < 0 || bodyEnd <= bodyStart)
+            {
+                return (result, source);
+            }
+
+            string checkRegion = source.Substring(bodyStart - 1, Math.Min(source.Length - (bodyStart - 1), bodyEnd - bodyStart + 2));
 
             int headerStart = bodyStart;
             int parenDepth = 0;
@@ -231,7 +275,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            return result;
+            return (result, checkRegion);
         }
 
         private static void RecordParsedHeader(string maskedHeader, ExistingClassMembers result)
@@ -269,7 +313,33 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return fileName.EndsWith("_wpftmp.csproj", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static (int BodyStart, int BodyEnd) FindTargetClassBodyBounds(string masked, string targetClassName)
+        {
+            if (!string.IsNullOrWhiteSpace(targetClassName) &&
+                CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
+                scope.CloseBraceIndex > scope.OpenBraceIndex)
+            {
+                return (scope.OpenBraceIndex + 1, scope.CloseBraceIndex);
+            }
+
+            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, null, out var firstScope) &&
+                firstScope.CloseBraceIndex > firstScope.OpenBraceIndex)
+            {
+                return (firstScope.OpenBraceIndex + 1, firstScope.CloseBraceIndex);
+            }
+
+            return (-1, -1);
+        }
+
         public static string? FindEnclosingProject(string filePath)
+        {
+            return FindEnclosingProject(filePath, directoryCache: null, directoryCsprojScanner: null);
+        }
+
+        public static string? FindEnclosingProject(
+            string filePath,
+            IDictionary<string, string?>? directoryCache,
+            Func<string, string[]>? directoryCsprojScanner = null)
         {
             if (string.IsNullOrWhiteSpace(filePath))
             {
@@ -279,40 +349,109 @@ namespace MSBuildDiagnosticPatcher.Patcher
             try
             {
                 string fullFilePath = Path.GetFullPath(filePath);
-                string tempRoot = Path.GetFullPath(Path.GetTempPath())
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string tempRoot = NormalizeCacheDirectoryKey(Path.GetFullPath(Path.GetTempPath()));
+
+                var visitedDirs = directoryCache != null ? new List<string>() : null;
+                string? foundProject = null;
 
                 string? dir = Path.GetDirectoryName(fullFilePath);
                 while (!string.IsNullOrEmpty(dir))
                 {
-                    string normalizedDir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    string normalizedDir = NormalizeCacheDirectoryKey(dir);
                     if (string.IsNullOrEmpty(normalizedDir) ||
                         normalizedDir.Equals(tempRoot, StringComparison.OrdinalIgnoreCase))
                     {
                         break;
                     }
 
+                    if (directoryCache != null && directoryCache.TryGetValue(normalizedDir, out string? cachedProject))
+                    {
+                        foundProject = cachedProject;
+                        break;
+                    }
+
+                    visitedDirs?.Add(normalizedDir);
+
                     if (Directory.Exists(dir))
                     {
-                        var csprojFiles = Directory.GetFiles(dir, "*.csproj")
+                        var rawCsprojFiles = directoryCsprojScanner != null
+                            ? directoryCsprojScanner(dir)
+                            : Directory.GetFiles(dir, "*.csproj");
+
+                        var csprojFiles = rawCsprojFiles
                             .Where(p => !IsWpfTempProject(p))
                             .ToArray();
                         if (csprojFiles.Length > 0)
                         {
                             Array.Sort(csprojFiles, StringComparer.OrdinalIgnoreCase);
-                            return csprojFiles[0];
+                            foundProject = csprojFiles[0];
+                            break;
                         }
                     }
 
                     dir = Directory.GetParent(dir)?.FullName;
                 }
+
+                if (directoryCache != null && visitedDirs != null)
+                {
+                    foreach (string visited in visitedDirs)
+                    {
+                        directoryCache[visited] = foundProject;
+                    }
+                }
+
+                return foundProject;
             }
             catch
             {
                 // Ignore path/permission errors and return null
+                return null;
+            }
+        }
+
+        private static string NormalizeCacheDirectoryKey(string dirPath)
+        {
+            string trimmed = dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(trimmed) && dirPath.Length > 0)
+            {
+                // Preserve root "/" on Unix filesystems when trimming "/" yields empty string
+                string root = Path.GetPathRoot(dirPath) ?? string.Empty;
+                return root;
+            }
+            return trimmed;
+        }
+
+        public static IReadOnlyList<string> BuildVerifyArguments(string projectFilePath, out bool useNoRestore)
+        {
+            return BuildVerifyArguments(projectFilePath, targetFramework: null, out useNoRestore);
+        }
+
+        public static IReadOnlyList<string> BuildVerifyArguments(
+            string projectFilePath,
+            string? targetFramework,
+            out bool useNoRestore)
+        {
+            useNoRestore = ProjectBuildGraph.CanBuildWithoutRestore(projectFilePath, targetFramework);
+            var args = new List<string>(6)
+            {
+                "build",
+                projectFilePath
+            };
+
+            if (!string.IsNullOrWhiteSpace(targetFramework))
+            {
+                args.Add("-f");
+                args.Add(targetFramework.Trim());
             }
 
-            return null;
+            args.Add("-p:UseSharedCompilation=false");
+
+            if (useNoRestore)
+            {
+                args.Add("--no-restore");
+            }
+
+            return args;
         }
 
         public bool VerifyProjectBuild(string projectFilePath, out string buildOutput)
@@ -330,6 +469,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             try
             {
+                IReadOnlyList<string> buildArgs = BuildVerifyArguments(projectFilePath, targetFramework, out bool useNoRestore);
+
+                if (BuildProcessOverride != null)
+                {
+                    var (exitCode, overriddenOutput) = BuildProcessOverride(buildArgs);
+                    buildOutput = overriddenOutput ?? string.Empty;
+                    bool ok = exitCode == 0;
+                    _executedBuilds.Add(new BuildVerificationInvocation(projectFilePath, buildArgs, useNoRestore, ok));
+                    return ok;
+                }
+
                 var psi = new ProcessStartInfo
                 {
                     FileName = "dotnet",
@@ -338,16 +488,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
-                psi.ArgumentList.Add("build");
-                psi.ArgumentList.Add(projectFilePath);
-                if (!string.IsNullOrWhiteSpace(targetFramework))
+
+                foreach (string arg in buildArgs)
                 {
-                    psi.ArgumentList.Add("-f");
-                    psi.ArgumentList.Add(targetFramework.Trim());
+                    psi.ArgumentList.Add(arg);
                 }
-                psi.ArgumentList.Add("-p:UseSharedCompilation=false");
+
                 psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
                 psi.Environment["DOTNET_NOLOGO"] = "1";
+                psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
                 using var process = Process.Start(psi);
                 if (process == null)
@@ -361,7 +510,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 Task.WaitAll(stdoutTask, stderrTask);
 
                 buildOutput = (stdoutTask.Result + "\n" + stderrTask.Result).Trim();
-                return process.ExitCode == 0;
+                bool succeeded = process.ExitCode == 0;
+                _executedBuilds.Add(new BuildVerificationInvocation(projectFilePath, buildArgs, useNoRestore, succeeded));
+                return succeeded;
             }
             catch (Exception ex)
             {
