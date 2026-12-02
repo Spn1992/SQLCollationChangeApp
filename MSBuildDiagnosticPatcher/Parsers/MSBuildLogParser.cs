@@ -61,7 +61,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return null;
             }
 
-            // Clean ANSI escape sequences
             string cleanLine = AnsiCleaner.Clean(rawLine);
             return ParseCleanedLine(rawLine, cleanLine);
         }
@@ -124,11 +123,13 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
+            // Optional trailing letter [a-zA-Z]?
             if (char.IsLetter(line[p]))
             {
                 p--;
             }
 
+            // 4 or 5 digits \d{4,5}
             int digits = 0;
             while (p >= 0 && char.IsDigit(line[p]))
             {
@@ -141,6 +142,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
+            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, and SYSLIB code prefixes case-insensitively
             ReadOnlySpan<char> prefixSpan = line.AsSpan(0, p + 1);
             int codeStart;
             if (prefixSpan.EndsWith("CS", StringComparison.OrdinalIgnoreCase) ||
@@ -167,17 +169,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             int ws = codeStart - 1;
-            if (ws <= 0 || !char.IsWhiteSpace(line[ws]))
-            {
-                return false;
-            }
-
-            while (ws > 0 && char.IsWhiteSpace(line[ws]))
-            {
-                ws--;
-            }
-
-            return ws >= 0 && char.IsLetter(line[ws]);
+            return ws > 0 && char.IsWhiteSpace(line[ws]);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)

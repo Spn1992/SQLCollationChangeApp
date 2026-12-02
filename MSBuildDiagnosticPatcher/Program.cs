@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using MSBuildDiagnosticPatcher.Models;
 using MSBuildDiagnosticPatcher.Parsers;
@@ -14,6 +15,11 @@ namespace MSBuildDiagnosticPatcher
     {
         public static int Main(string[] args)
         {
+            return RunWithApplicator(args, customApplicator: null);
+        }
+
+        internal static int RunWithApplicator(string[] args, PatchApplicator? customApplicator)
+        {
             if (args.Length == 0)
             {
                 PrintHelp();
@@ -25,6 +31,7 @@ namespace MSBuildDiagnosticPatcher
             string? projectRoot = null;
             bool applyPatches = false;
             bool autoConfirm = false;
+            bool reportOnly = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -55,6 +62,10 @@ namespace MSBuildDiagnosticPatcher
                 else if (arg == "-y" || arg == "--yes")
                 {
                     autoConfirm = true;
+                }
+                else if (arg == "--report-only")
+                {
+                    reportOnly = true;
                 }
                 else if (!arg.StartsWith("-") && string.IsNullOrEmpty(logFilePath))
                 {
@@ -111,75 +122,172 @@ namespace MSBuildDiagnosticPatcher
             reporter.WriteReportFiles(report, outputDir);
             Console.WriteLine($"[INFO] Diagnostic reports and patches written to: {Path.GetFullPath(outputDir)}");
 
-            if (applyPatches && patchCandidates.Count > 0)
+            if (!reportOnly && applyPatches && patchCandidates.Count > 0)
             {
                 Console.WriteLine("\n[INFO] Applying candidate remediation patches...");
-                var applicator = new PatchApplicator();
-                var pathComparer = OperatingSystem.IsWindows()
-                    ? StringComparer.OrdinalIgnoreCase
-                    : StringComparer.Ordinal;
-                var originalFileContents = new Dictionary<string, (string Content, Encoding Encoding)>(pathComparer);
-
-                applicator.ApplyPatches(patchCandidates, requireConfirmation: !autoConfirm, originalFileContents);
-
-                var appliedByProject = new Dictionary<string, List<PatchCandidate>>(pathComparer);
-                foreach (var patch in patchCandidates)
-                {
-                    if (!patch.IsApplied)
-                    {
-                        continue;
-                    }
-
-                    string? enclosingCsproj = PatchApplicator.FindEnclosingProject(patch.TargetFilePath);
-                    if (string.IsNullOrEmpty(enclosingCsproj))
-                    {
-                        continue;
-                    }
-
-                    if (!appliedByProject.TryGetValue(enclosingCsproj, out var projectPatches))
-                    {
-                        projectPatches = new List<PatchCandidate>();
-                        appliedByProject[enclosingCsproj] = projectPatches;
-                    }
-                    projectPatches.Add(patch);
-                }
-
-                foreach (var kvp in appliedByProject)
-                {
-                    string csprojPath = kvp.Key;
-                    var projectPatches = kvp.Value;
-
-                    Console.WriteLine($"[INFO] Verifying compilation for '{csprojPath}'...");
-                    if (applicator.VerifyProjectBuild(csprojPath, out string buildOutput))
-                    {
-                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{csprojPath}'.");
-                        continue;
-                    }
-
-                    Console.WriteLine($"[ERROR] Build verification failed for '{csprojPath}'. Rolling back applied patches...");
-                    var restoredFiles = new HashSet<string>(pathComparer);
-                    foreach (var patch in projectPatches)
-                    {
-                        patch.IsApplied = false;
-                        if (!string.IsNullOrWhiteSpace(patch.TargetFilePath))
-                        {
-                            string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
-                            if (restoredFiles.Add(fullTargetPath) &&
-                                originalFileContents.TryGetValue(fullTargetPath, out var originalSnapshot))
-                            {
-                                File.WriteAllText(fullTargetPath, originalSnapshot.Content, originalSnapshot.Encoding);
-                                Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
-                            }
-                        }
-                    }
-                }
+                var applicator = customApplicator ?? new PatchApplicator();
+                ApplyAndVerifyCandidates(patchCandidates, applicator, autoConfirm);
 
                 reporter.WriteReportFiles(report, outputDir);
                 Console.WriteLine("[INFO] Updated diagnostic reports and candidate statuses on disk after patch application.");
             }
 
+            if (reportOnly)
+            {
+                return 0;
+            }
+
             // Return non-zero if errors or failures were found
             return (report.UnresolvedErrorCount > 0 || report.FailureCount > 0) ? 1 : 0;
+        }
+
+        internal static void ApplyAndVerifyCandidates(
+            IReadOnlyList<PatchCandidate> patchCandidates,
+            PatchApplicator applicator,
+            bool autoConfirm)
+        {
+            var pathComparer = ProjectBuildGraph.PathComparer;
+            var originalFileContents = new Dictionary<string, (string Content, Encoding Encoding)>(pathComparer);
+
+            applicator.ApplyPatches(patchCandidates, requireConfirmation: !autoConfirm, originalFileContents);
+
+            var appliedByProject = new Dictionary<string, List<PatchCandidate>>(pathComparer);
+            foreach (var patch in patchCandidates)
+            {
+                if (!patch.IsApplied)
+                {
+                    continue;
+                }
+
+                string? enclosingCsproj = applicator.ResolveEnclosingProject(patch.TargetFilePath);
+                if (string.IsNullOrEmpty(enclosingCsproj))
+                {
+                    continue;
+                }
+
+                string normalizedCsproj = ProjectBuildGraph.NormalizeProjectPath(enclosingCsproj);
+                if (!appliedByProject.TryGetValue(normalizedCsproj, out var projectPatches))
+                {
+                    projectPatches = new List<PatchCandidate>();
+                    appliedByProject[normalizedCsproj] = projectPatches;
+                }
+                projectPatches.Add(patch);
+            }
+
+            if (appliedByProject.Count == 0)
+            {
+                return;
+            }
+
+            ProjectVerificationPlan plan = ProjectBuildGraph.BuildVerificationPlan(appliedByProject);
+            var evaluatedProjects = new HashSet<string>(pathComparer);
+            var rolledBackProjects = new HashSet<string>(pathComparer);
+
+            foreach (string rootCsproj in plan.RootProjects)
+            {
+                if (evaluatedProjects.Contains(rootCsproj))
+                {
+                    continue;
+                }
+
+                IReadOnlyList<string> subgraph = plan.SubgraphByRoot.TryGetValue(rootCsproj, out var sub)
+                    ? sub
+                    : new[] { rootCsproj };
+
+                Console.WriteLine($"[INFO] Verifying compilation for '{rootCsproj}'...");
+                if (applicator.VerifyProjectBuild(rootCsproj, out _))
+                {
+                    Console.WriteLine($"[SUCCESS] Build verification succeeded for '{rootCsproj}'.");
+                    foreach (string coveredProject in subgraph)
+                    {
+                        evaluatedProjects.Add(coveredProject);
+                    }
+                    continue;
+                }
+
+                // Determine whether any upstream patched projects in this root's subgraph have not yet been verified
+                bool hasUnevaluatedUpstream = subgraph.Any(p =>
+                    !pathComparer.Equals(p, rootCsproj) && !evaluatedProjects.Contains(p));
+
+                if (!hasUnevaluatedUpstream)
+                {
+                    Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
+                    RollbackProjectPatches(rootCsproj, appliedByProject, originalFileContents);
+                    evaluatedProjects.Add(rootCsproj);
+                    rolledBackProjects.Add(rootCsproj);
+                    continue;
+                }
+
+                Console.WriteLine($"[WARN] Root build verification failed for '{rootCsproj}'. Verifying subgraph projects in dependency order...");
+                var rolledBackDuringSubgraph = new HashSet<string>(pathComparer);
+
+                foreach (string subProject in subgraph)
+                {
+                    if (evaluatedProjects.Contains(subProject))
+                    {
+                        continue;
+                    }
+
+                    if (pathComparer.Equals(subProject, rootCsproj))
+                    {
+                        // Re-verify the root project only if at least one transitive upstream dependency rolled back since the failed root build
+                        bool anyTransitiveUpstreamRolledBack =
+                            plan.TransitiveReferencesByProject.TryGetValue(rootCsproj, out var transRefs) &&
+                            rolledBackDuringSubgraph.Any(rb => transRefs.Contains(rb));
+
+                        if (!anyTransitiveUpstreamRolledBack)
+                        {
+                            Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
+                            RollbackProjectPatches(rootCsproj, appliedByProject, originalFileContents);
+                            evaluatedProjects.Add(rootCsproj);
+                            rolledBackProjects.Add(rootCsproj);
+                            continue;
+                        }
+                    }
+
+                    Console.WriteLine($"[INFO] Verifying compilation for '{subProject}'...");
+                    if (applicator.VerifyProjectBuild(subProject, out _))
+                    {
+                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{subProject}'.");
+                        evaluatedProjects.Add(subProject);
+                    }
+                    else
+                    {
+                        Console.WriteLine($"[ERROR] Build verification failed for '{subProject}'. Rolling back applied patches...");
+                        RollbackProjectPatches(subProject, appliedByProject, originalFileContents);
+                        evaluatedProjects.Add(subProject);
+                        rolledBackProjects.Add(subProject);
+                        rolledBackDuringSubgraph.Add(subProject);
+                    }
+                }
+            }
+        }
+
+        private static void RollbackProjectPatches(
+            string csprojPath,
+            IReadOnlyDictionary<string, List<PatchCandidate>> appliedByProject,
+            IReadOnlyDictionary<string, (string Content, Encoding Encoding)> originalFileContents)
+        {
+            if (!appliedByProject.TryGetValue(csprojPath, out var projectPatches))
+            {
+                return;
+            }
+
+            var restoredFiles = new HashSet<string>(ProjectBuildGraph.PathComparer);
+            foreach (var patch in projectPatches)
+            {
+                patch.IsApplied = false;
+                if (!string.IsNullOrWhiteSpace(patch.TargetFilePath))
+                {
+                    string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
+                    if (restoredFiles.Add(fullTargetPath) &&
+                        originalFileContents.TryGetValue(fullTargetPath, out var originalSnapshot))
+                    {
+                        File.WriteAllText(fullTargetPath, originalSnapshot.Content, originalSnapshot.Encoding);
+                        Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
+                    }
+                }
+            }
         }
 
         private static void PrintHelp()
@@ -197,6 +305,7 @@ Options:
   -p, --project-root <directory> Project root directory for resolving interface files (default: current directory)
   -a, --apply                    Apply candidate patches to source files
   -y, --yes                      Automatically confirm patch application without prompting
+  --report-only                  Write diagnostic reports and candidate patches and exit with code 0
   -h, --help                     Show command line help
 ");
         }
