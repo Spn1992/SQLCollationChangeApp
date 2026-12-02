@@ -80,20 +80,20 @@ jobs:
               echo ""
               echo "Diagnostic report \`build-diagnostics/diagnostic-report.md\` was not generated."
               echo ""
-              if [ -f "/tmp/build-and-test.log" ]; then
-                echo "## Error Lines from \`/tmp/build-and-test.log\`"
+              if [ -f "build-diagnostics/build-and-test.log" ]; then
+                echo "## Error Lines from \`build-diagnostics/build-and-test.log\`"
                 echo ""
                 echo '```text'
-                if grep -iqE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' /tmp/build-and-test.log; then
-                  grep -iE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' /tmp/build-and-test.log | head -c 524288
+                if grep -iqE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' build-diagnostics/build-and-test.log; then
+                  grep -iE '(:[[:space:]]*(fatal[[:space:]]+)?error([[:space:]]|:)|\[FAIL\]|^FAIL:|^Failed[[:space:]]+)' build-diagnostics/build-and-test.log | head -c 524288
                   echo ""
                 else
-                  tail -n 100 /tmp/build-and-test.log | head -c 524288
+                  tail -n 100 build-diagnostics/build-and-test.log | head -c 524288
                   echo ""
                 fi
                 echo '```'
               else
-                echo "Log file \`/tmp/build-and-test.log\` was not found."
+                echo "Log file \`build-diagnostics/build-and-test.log\` was not found."
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi

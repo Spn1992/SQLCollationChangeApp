@@ -14,10 +14,6 @@
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
     </Window.Resources>
 
-    <Window.DataContext>
-        <viewmodels:MainViewModel />
-    </Window.DataContext>
-
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -217,7 +213,7 @@
                                 </Grid>
                             </Border>
 
-                            <!-- Action Area -->
+                            <!-- Target Configuration -->
                             <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
                             <StackPanel Margin="0,0,0,24">
                                 <StackPanel Margin="0,0,0,16">
