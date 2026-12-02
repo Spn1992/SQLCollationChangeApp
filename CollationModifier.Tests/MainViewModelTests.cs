@@ -5983,7 +5983,7 @@ namespace CollationModifier.Tests
                 // 2. DefaultConfirmCollationChange routes through BuildConfirmationMessage, sets LastConfirmationMessage, binds owner with fallback, defaults to No, and fails closed
                 int confirmIdx = vmCode.IndexOf("internal bool DefaultConfirmCollationChange(string databaseName, string targetCollation, int retainedColumnCount)", StringComparison.Ordinal);
                 Assert(confirmIdx >= 0, "MainViewModel.cs must declare DefaultConfirmCollationChange(string, string, int).");
-                int nextMemberIdx = vmCode.IndexOf("private bool CanRunPreflightCheck()", confirmIdx, StringComparison.Ordinal);
+                int nextMemberIdx = vmCode.IndexOf("public bool CanCloseWindow()", confirmIdx, StringComparison.Ordinal);
                 string confirmBody = nextMemberIdx > confirmIdx ? vmCode.Substring(confirmIdx, nextMemberIdx - confirmIdx) : vmCode.Substring(confirmIdx);
 
                 Assert(confirmBody.Contains("BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount)"),

@@ -884,37 +884,6 @@ namespace CollationModifier.ViewModels
             return $"Database default collation updated to '{targetCollation}'. {normalizedCount} existing user {columnLabel} kept prior collations.";
         }
 
-        public bool CanCloseWindow()
-        {
-            if (!IsBusy)
-            {
-                return true;
-            }
-
-            if (IsInDestructivePhase)
-            {
-                string message = BuildCloseWhileBusyMessage(SelectedDatabase?.Name);
-                LastCloseConfirmationMessage = message;
-
-                bool confirmed = ConfirmCloseWhileBusyHandler != null
-                    ? ConfirmCloseWhileBusyHandler()
-                    : DefaultConfirmCloseWhileBusy(message);
-
-                if (!confirmed)
-                {
-                    _logger.LogWarning("Window close blocked while destructive database operation or rollback is in progress.");
-                    return false;
-                }
-
-                _logger.LogWarning("User confirmed forcing window close during destructive database operation.");
-                Cancel();
-                return true;
-            }
-
-            Cancel();
-            return true;
-        }
-
         internal Func<string, string, bool>? ConfirmationDialogPresenter { get; set; }
 
         private bool DefaultConfirmCollationChange(string databaseName, string targetCollation)
@@ -976,6 +945,37 @@ namespace CollationModifier.ViewModels
                 _logger.LogError(errorLogMessage, ex);
                 return false;
             }
+        }
+
+        public bool CanCloseWindow()
+        {
+            if (!IsBusy)
+            {
+                return true;
+            }
+
+            if (IsInDestructivePhase)
+            {
+                string message = BuildCloseWhileBusyMessage(SelectedDatabase?.Name);
+                LastCloseConfirmationMessage = message;
+
+                bool confirmed = ConfirmCloseWhileBusyHandler != null
+                    ? ConfirmCloseWhileBusyHandler()
+                    : DefaultConfirmCloseWhileBusy(message);
+
+                if (!confirmed)
+                {
+                    _logger.LogWarning("Window close blocked while destructive database operation or rollback is in progress.");
+                    return false;
+                }
+
+                _logger.LogWarning("User confirmed forcing window close during destructive database operation.");
+                Cancel();
+                return true;
+            }
+
+            Cancel();
+            return true;
         }
 
         private bool CanRunPreflightCheck()
@@ -1071,6 +1071,7 @@ namespace CollationModifier.ViewModels
             if (SelectedDatabase == null) return;
 
             IsCancelling = false;
+            IsInDestructivePhase = false;
             IsBusy = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
