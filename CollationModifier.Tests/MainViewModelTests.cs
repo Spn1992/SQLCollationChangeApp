@@ -37,6 +37,10 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
         public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
@@ -166,11 +170,6 @@ namespace CollationModifier.Tests
             }
             return Task.FromResult((total, retained));
         }
-
-        public int PreflightCheckCount { get; private set; }
-        public string? LastPreflightDatabase { get; private set; }
-        public string? LastPreflightBackupDirectory { get; private set; }
-        public string? LastPreflightTargetCollation { get; private set; }
 
         public async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
         {
@@ -5009,14 +5008,12 @@ namespace CollationModifier.Tests
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
                 System.Xml.Linq.XNamespace vmNs = "clr-namespace:CollationModifier.ViewModels";
 
-                // 1. Verify xmlns:viewmodels declaration and Window.DataContext element resolution
+                // 1. Verify xmlns:viewmodels declaration and omission of declarative Window.DataContext (injected in code-behind)
                 Assert(doc.Root!.GetNamespaceOfPrefix("viewmodels") == vmNs,
                     "MainWindow.xaml root Window must declare xmlns:viewmodels=\"clr-namespace:CollationModifier.ViewModels\".");
                 var dataContextElem = doc.Root.Elements().FirstOrDefault(e => e.Name.LocalName == "Window.DataContext");
-                Assert(dataContextElem != null, "MainWindow.xaml must declare <Window.DataContext>.");
-                var mainVmElem = dataContextElem!.Elements().FirstOrDefault();
-                Assert(mainVmElem != null && mainVmElem.Name == vmNs + "MainViewModel",
-                    "Window.DataContext must instantiate <viewmodels:MainViewModel /> in clr-namespace:CollationModifier.ViewModels.");
+                Assert(dataContextElem == null,
+                    "MainWindow.xaml must omit declarative <Window.DataContext> so DataContext is injected once in code-behind.");
 
                 // 2. Verify OperationsScrollViewer focus isolation, IsEnabled, Visibility, and proper XML closure
                 var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
@@ -5618,7 +5615,6 @@ namespace CollationModifier.Tests
                 {
                     DatabasesToReturn = new List<DatabaseInfo> { initialDb }
                 };
-
                 var vm = new MainViewModel(mockService);
                 await vm.ConnectAsync();
                 vm.SelectedDatabase = vm.Databases[0];
@@ -5751,6 +5747,533 @@ namespace CollationModifier.Tests
                 Assert(csCode.Contains("_isSyncingPassword"), "MainWindow.xaml.cs must guard PasswordBoxInput synchronization with _isSyncingPassword");
                 Assert(csCode.Contains("PasswordBoxInput.Password ="), "MainWindow.xaml.cs must synchronize PasswordBoxInput.Password from MainViewModel.Password");
                 Assert(csCode.Contains("nameof(MainViewModel.Password)"), "MainWindow.xaml.cs must listen for MainViewModel.Password PropertyChanged notifications");
+            });
+
+            RunSyncTest("CanCloseWindow_WhenIdle_AllowsImmediateCloseWithoutPromptOrCancellation", () =>
+            {
+                var mockService = new MockDatabaseService();
+                using var logger = new LoggerService();
+                var vm = new MainViewModel(mockService, logger);
+                bool promptInvoked = false;
+                vm.ConfirmCloseWhileBusyHandler = () =>
+                {
+                    promptInvoked = true;
+                    return false;
+                };
+
+                Assert(!vm.IsBusy, "Idle MainViewModel should have IsBusy == false.");
+                Assert(!vm.IsInDestructivePhase, "Idle MainViewModel should have IsInDestructivePhase == false.");
+
+                bool canClose = vm.CanCloseWindow();
+
+                Assert(canClose, "CanCloseWindow() must return true when MainViewModel is idle.");
+                Assert(!promptInvoked, "ConfirmCloseWhileBusyHandler must not be invoked when MainViewModel is idle.");
+                Assert(!vm.IsCancelling, "IsCancelling must remain false when closing an idle window.");
+                Assert(vm.StatusMessage == "Ready", $"Expected idle StatusMessage 'Ready', got '{vm.StatusMessage}'.");
+
+                // Closed disposal behavior remains intact after idle close
+                vm.Dispose();
+            });
+
+            await RunAsyncTest("CanCloseWindow_DuringAlterCollation_BlocksByDefaultAndWhenDeclined_ThenResetsAfterCompletion", async () =>
+            {
+                using var logger = new LoggerService();
+                var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseAlter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "CloseGuardAlterDB" },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            alterStarted.TrySetResult(true);
+                            await releaseAlter.Task;
+                            ct.ThrowIfCancellationRequested();
+                        }
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var destructivePhaseTransitions = new List<bool>();
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.IsInDestructivePhase))
+                    {
+                        destructivePhaseTransitions.Add(vm.IsInDestructivePhase);
+                    }
+                };
+
+                var dbInfo = new DatabaseInfo { Name = "CloseGuardAlterDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterStarted.Task;
+
+                Assert(vm.IsBusy, "IsBusy must be true during AlterCollationAsync.");
+                Assert(vm.IsInDestructivePhase, "IsInDestructivePhase must be true during AlterCollationAsync.");
+
+                // 1. Default ConfirmCloseWhileBusyHandler (null -> defaults to No / false) blocks closure
+                bool defaultCanClose = vm.CanCloseWindow();
+                Assert(!defaultCanClose, "CanCloseWindow() must block closure by default during AlterCollationAsync.");
+                Assert(!vm.IsCancelling, "Declining close during AlterCollationAsync must NOT cancel the active operation.");
+                Assert(vm.LastCloseConfirmationMessage != null &&
+                       vm.LastCloseConfirmationMessage.Contains("CloseGuardAlterDB") &&
+                       vm.LastCloseConfirmationMessage.Contains("SINGLE_USER"),
+                    $"Close confirmation message must warn about SINGLE_USER mode and database name, got '{vm.LastCloseConfirmationMessage}'.");
+
+                // 2. Custom ConfirmCloseWhileBusyHandler returning false also blocks closure without cancelling
+                int promptCount = 0;
+                vm.ConfirmCloseWhileBusyHandler = () =>
+                {
+                    promptCount++;
+                    return false;
+                };
+                bool declinedCanClose = vm.CanCloseWindow();
+                Assert(!declinedCanClose, "CanCloseWindow() must return false when ConfirmCloseWhileBusyHandler returns false.");
+                Assert(promptCount == 1, $"Expected ConfirmCloseWhileBusyHandler to be called once, got {promptCount}.");
+                Assert(!vm.IsCancelling, "Operation must remain active after user declines force close.");
+
+                // 3. Complete AlterCollationAsync -> IsInDestructivePhase resets in finally and window closes freely
+                releaseAlter.TrySetResult(true);
+                await processTask;
+
+                Assert(!vm.IsInDestructivePhase, "IsInDestructivePhase must reset to false after AlterCollationAsync finishes.");
+                Assert(!vm.IsBusy, "IsBusy must reset to false after ProcessCollationChangeAsync finishes.");
+                Assert(destructivePhaseTransitions.SequenceEqual(new[] { true, false }),
+                    $"Expected IsInDestructivePhase transitions [true, false], got [{string.Join(", ", destructivePhaseTransitions)}].");
+                Assert(dbInfo.Collation == "Latin1_General_100_CI_AS", "Collation should update after uncancelled completion.");
+                Assert(vm.CanCloseWindow(), "CanCloseWindow() must return true once operation completes.");
+                Assert(promptCount == 1, "ConfirmCloseWhileBusyHandler must not be invoked again when idle.");
+            });
+
+            await RunAsyncTest("CanCloseWindow_DuringAlterCollation_WhenConfirmed_CancelsOperationAndAllowsClosure", async () =>
+            {
+                using var logger = new LoggerService();
+                var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                CancellationToken capturedAlterToken = default;
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "ForceCloseAlterDB" },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            capturedAlterToken = ct;
+                            alterStarted.TrySetResult(true);
+                            await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        }
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                int confirmCalls = 0;
+                bool sawIsCancellingTrue = false;
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true,
+                    ConfirmCloseWhileBusyHandler = () =>
+                    {
+                        confirmCalls++;
+                        return true;
+                    }
+                };
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.IsCancelling) && vm.IsCancelling)
+                    {
+                        sawIsCancellingTrue = true;
+                    }
+                };
+
+                var dbInfo = new DatabaseInfo { Name = "ForceCloseAlterDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterStarted.Task;
+
+                Assert(vm.IsInDestructivePhase, "IsInDestructivePhase must be true while AlterCollationAsync is active.");
+
+                bool canClose = vm.CanCloseWindow();
+                Assert(canClose, "CanCloseWindow() must return true when user explicitly confirms force close.");
+                Assert(confirmCalls == 1, $"Expected ConfirmCloseWhileBusyHandler to be called once, got {confirmCalls}.");
+                Assert(sawIsCancellingTrue && capturedAlterToken.IsCancellationRequested,
+                    "Confirming force close during AlterCollationAsync must trigger Cancel() and cancel the active token.");
+
+                await processTask;
+
+                Assert(!vm.IsInDestructivePhase, "IsInDestructivePhase must reset to false in finally after cancellation recovery.");
+                Assert(!vm.IsCancelling, "IsCancelling must reset to false in finally.");
+                Assert(!vm.IsBusy, "IsBusy must reset to false in finally.");
+            });
+
+            await RunAsyncTest("CanCloseWindow_DuringCancellationRollback_BlocksClosureDuringRestoreAndTrySetMultiUser_EvenWhenIsCancellingIsTrue", async () =>
+            {
+                using var logger = new LoggerService();
+                var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var restoreStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseRestore = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var emergencyMultiUserStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseEmergencyMultiUser = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int multiUserCallIndex = 0;
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "RollbackCloseGuardDB" },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            alterStarted.TrySetResult(true);
+                            await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        }
+                        else if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            restoreStarted.TrySetResult(true);
+                            await releaseRestore.Task;
+                        }
+                        else if (cmd.CommandText.Contains("SET MULTI_USER"))
+                        {
+                            int currentCall = Interlocked.Increment(ref multiUserCallIndex);
+                            // Call 1: emergency MULTI_USER inside AlterCollationAsync catch
+                            // Call 2: MULTI_USER at end of RestoreDatabaseAsync
+                            // Call 3: TrySetMultiUserAsync in MainViewModel catch (OperationCanceledException)
+                            if (currentCall == 3)
+                            {
+                                emergencyMultiUserStarted.TrySetResult(true);
+                                await releaseEmergencyMultiUser.Task;
+                            }
+                        }
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                int closePromptCount = 0;
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true,
+                    ConfirmCloseWhileBusyHandler = () =>
+                    {
+                        closePromptCount++;
+                        return false;
+                    }
+                };
+
+                var dbInfo = new DatabaseInfo { Name = "RollbackCloseGuardDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterStarted.Task;
+
+                // User clicks in-app Cancel button -> IsCancelling becomes true and rollback starts with CancellationToken.None
+                Assert(vm.CancelCommand.CanExecute(null), "In-app CancelCommand must be executable while AlterCollationAsync is active.");
+                vm.CancelCommand.Execute(null);
+
+                await restoreStarted.Task;
+
+                Assert(vm.IsBusy, "IsBusy must remain true during cancellation RestoreDatabaseAsync.");
+                Assert(vm.IsCancelling, "IsCancelling must be true during cancellation RestoreDatabaseAsync.");
+                Assert(vm.IsInDestructivePhase, "IsInDestructivePhase must be true during cancellation RestoreDatabaseAsync.");
+
+                bool canCloseDuringRestore = vm.CanCloseWindow();
+                Assert(!canCloseDuringRestore, "CanCloseWindow() must block closure while RestoreDatabaseAsync is running even when IsCancelling is true.");
+                Assert(closePromptCount == 1, $"Expected close confirmation prompt during RestoreDatabaseAsync, got {closePromptCount}.");
+
+                // Also verify default null handler blocks while IsCancelling is true during RestoreDatabaseAsync
+                vm.ConfirmCloseWhileBusyHandler = null;
+                Assert(!vm.CanCloseWindow(), "Default close guard must block during RestoreDatabaseAsync when IsCancelling is true.");
+
+                // Restore custom handler and advance to MainViewModel's TrySetMultiUserAsync
+                vm.ConfirmCloseWhileBusyHandler = () =>
+                {
+                    closePromptCount++;
+                    return false;
+                };
+                releaseRestore.TrySetResult(true);
+                await emergencyMultiUserStarted.Task;
+
+                Assert(vm.IsBusy, "IsBusy must remain true during TrySetMultiUserAsync.");
+                Assert(vm.IsCancelling, "IsCancelling must remain true during TrySetMultiUserAsync.");
+                Assert(vm.IsInDestructivePhase, "IsInDestructivePhase must be true during TrySetMultiUserAsync.");
+
+                bool canCloseDuringMultiUser = vm.CanCloseWindow();
+                Assert(!canCloseDuringMultiUser, "CanCloseWindow() must block closure while TrySetMultiUserAsync is running even when IsCancelling is true.");
+                Assert(closePromptCount == 2, $"Expected close confirmation prompt during TrySetMultiUserAsync, got {closePromptCount}.");
+
+                releaseEmergencyMultiUser.TrySetResult(true);
+                await processTask;
+
+                Assert(!vm.IsInDestructivePhase, "IsInDestructivePhase must reset to false after TrySetMultiUserAsync finishes.");
+                Assert(!vm.IsCancelling, "IsCancelling must reset to false after cancellation recovery finishes.");
+                Assert(!vm.IsBusy, "IsBusy must reset to false after cancellation recovery finishes.");
+                Assert(vm.StatusMessage == "Operation cancelled by user.",
+                    $"Expected StatusMessage 'Operation cancelled by user.', got '{vm.StatusMessage}'.");
+                Assert(vm.CanCloseWindow(), "Window must close freely after rollback recovery finishes.");
+            });
+
+            await RunAsyncTest("CanCloseWindow_DuringFailureRollbackRestore_BlocksClosureAndResetsFlagEvenWhenRestoreFails", async () =>
+            {
+                using var logger = new LoggerService();
+                var restoreStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseRestoreWithFailure = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "ErrorRollbackGuardDB" },
+                    OnExecuteCommand = async (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            throw new InvalidOperationException("Simulated collation failure triggering RestoreDatabaseRollbackAsync.");
+                        }
+                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            restoreStarted.TrySetResult(true);
+                            await releaseRestoreWithFailure.Task;
+                            throw new InvalidOperationException("Simulated restore disk failure.");
+                        }
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+
+                var dbInfo = new DatabaseInfo { Name = "ErrorRollbackGuardDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await restoreStarted.Task;
+
+                Assert(vm.IsBusy && !vm.IsCancelling, "ViewModel should be busy (not cancelling) during error rollback restore.");
+                Assert(vm.IsInDestructivePhase, "IsInDestructivePhase must be true inside RestoreDatabaseRollbackAsync.");
+                Assert(!vm.CanCloseWindow(), "CanCloseWindow() must block closure during RestoreDatabaseRollbackAsync.");
+
+                releaseRestoreWithFailure.TrySetResult(true);
+                await processTask;
+
+                Assert(!vm.IsInDestructivePhase, "IsInDestructivePhase must reset to false in finally even when RestoreDatabaseRollbackAsync throws.");
+                Assert(!vm.IsBusy, "IsBusy must reset to false after error rollback completes.");
+                Assert(vm.HasDetailedError, "Expected detailed error when both AlterCollationAsync and RestoreDatabaseRollbackAsync fail.");
+                Assert(vm.CanCloseWindow(), "Window must close freely after error rollback finishes.");
+            });
+
+            await RunAsyncTest("CanCloseWindow_DuringPreAlterationWorkflows_RoutesThroughCancelWithoutDestructiveModal", async () =>
+            {
+                using var logger = new LoggerService();
+
+                // 1. ConnectAsync
+                var connectStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var connectMock = new MockDatabaseService
+                {
+                    OnGetServerInitializationData = async token =>
+                    {
+                        connectStarted.TrySetResult(token);
+                        await Task.Delay(TimeSpan.FromSeconds(30), token);
+                    }
+                };
+                bool sawConnectCancelling = false;
+                var connectVm = new MainViewModel(connectMock, logger)
+                {
+                    ServerName = "localhost",
+                    ConfirmCloseWhileBusyHandler = () => throw new InvalidOperationException("Destructive modal must NOT run during ConnectAsync.")
+                };
+                connectVm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.IsCancelling) && connectVm.IsCancelling)
+                    {
+                        sawConnectCancelling = true;
+                    }
+                };
+                var connectTask = connectVm.ConnectAsync();
+                var connectToken = await connectStarted.Task;
+
+                Assert(connectVm.IsBusy && !connectVm.IsInDestructivePhase, "ConnectAsync must be busy and non-destructive.");
+                Assert(connectVm.CanCloseWindow(), "CanCloseWindow() must allow closing during ConnectAsync.");
+                Assert(sawConnectCancelling && connectToken.IsCancellationRequested, "CanCloseWindow() must route ConnectAsync through Cancel().");
+                await connectTask;
+                Assert(!connectVm.IsBusy && !connectVm.IsCancelling, "ConnectAsync must reset IsBusy and IsCancelling after close cancellation.");
+
+                // 2. RefreshDatabasesAsync
+                var refreshStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var refreshMock = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "PreAlterDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                bool sawRefreshCancelling = false;
+                var refreshVm = new MainViewModel(refreshMock, logger)
+                {
+                    ServerName = "localhost",
+                    ConfirmCloseWhileBusyHandler = () => throw new InvalidOperationException("Destructive modal must NOT run during RefreshDatabasesAsync.")
+                };
+                refreshVm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.IsCancelling) && refreshVm.IsCancelling)
+                    {
+                        sawRefreshCancelling = true;
+                    }
+                };
+                await refreshVm.ConnectAsync();
+                refreshMock.OnGetDatabases = async token =>
+                {
+                    refreshStarted.TrySetResult(token);
+                    await Task.Delay(TimeSpan.FromSeconds(30), token);
+                };
+                var refreshTask = refreshVm.RefreshDatabasesAsync();
+                var refreshToken = await refreshStarted.Task;
+
+                Assert(refreshVm.IsBusy && !refreshVm.IsInDestructivePhase, "RefreshDatabasesAsync must be busy and non-destructive.");
+                Assert(refreshVm.CanCloseWindow(), "CanCloseWindow() must allow closing during RefreshDatabasesAsync.");
+                Assert(sawRefreshCancelling && refreshToken.IsCancellationRequested, "CanCloseWindow() must route RefreshDatabasesAsync through Cancel().");
+                await refreshTask;
+                Assert(!refreshVm.IsBusy && !refreshVm.IsCancelling, "RefreshDatabasesAsync must reset IsBusy and IsCancelling.");
+
+                // 3. Standalone RunPreflightCheckAsync
+                var preflightStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var preflightMock = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "StandalonePreflightDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                bool sawPreflightCancelling = false;
+                var preflightVm = new MainViewModel(preflightMock, logger)
+                {
+                    ServerName = "localhost",
+                    ConfirmCloseWhileBusyHandler = () => throw new InvalidOperationException("Destructive modal must NOT run during RunPreflightCheckAsync.")
+                };
+                preflightVm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.IsCancelling) && preflightVm.IsCancelling)
+                    {
+                        sawPreflightCancelling = true;
+                    }
+                };
+                await preflightVm.ConnectAsync();
+                preflightVm.SelectedDatabase = preflightVm.Databases[0];
+                preflightVm.TargetCollation = "Latin1_General_100_CI_AS";
+                preflightMock.OnPreflightCheck = async token =>
+                {
+                    preflightStarted.TrySetResult(token);
+                    await Task.Delay(TimeSpan.FromSeconds(30), token);
+                };
+                var standalonePreflightTask = preflightVm.RunPreflightCheckAsync();
+                var preflightToken = await preflightStarted.Task;
+
+                Assert(preflightVm.IsBusy && !preflightVm.IsInDestructivePhase, "RunPreflightCheckAsync must be busy and non-destructive.");
+                Assert(preflightVm.CanCloseWindow(), "CanCloseWindow() must allow closing during RunPreflightCheckAsync.");
+                Assert(sawPreflightCancelling && preflightToken.IsCancellationRequested, "CanCloseWindow() must route RunPreflightCheckAsync through Cancel().");
+                await standalonePreflightTask;
+                Assert(!preflightVm.IsBusy && !preflightVm.IsCancelling, "RunPreflightCheckAsync must reset IsBusy and IsCancelling.");
+
+                // 4. ProcessCollationChangeAsync pre-flight & automated backup before AlterCollationAsync
+                var backupStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var backupDbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "PreAlterBackupDB" },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        if (cmd.CommandText.Contains("BACKUP DATABASE"))
+                        {
+                            backupStarted.TrySetResult(ct);
+                            await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        }
+                        return 0;
+                    }
+                };
+                backupDbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                bool sawBackupCancelling = false;
+                var backupVm = new MainViewModel(backupDbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true,
+                    ConfirmCloseWhileBusyHandler = () => throw new InvalidOperationException("Destructive modal must NOT run during pre-alteration backup.")
+                };
+                backupVm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.IsCancelling) && backupVm.IsCancelling)
+                    {
+                        sawBackupCancelling = true;
+                    }
+                };
+                var backupDbInfo = new DatabaseInfo { Name = "PreAlterBackupDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                backupVm.Databases.Add(backupDbInfo);
+                backupVm.SelectedDatabase = backupDbInfo;
+                backupVm.TargetCollation = "Latin1_General_100_CI_AS";
+                backupVm.BackupDirectory = "/tmp";
+
+                var backupProcessTask = backupVm.ProcessCollationChangeAsync();
+                var backupToken = await backupStarted.Task;
+
+                Assert(backupVm.IsBusy && !backupVm.IsInDestructivePhase, "Pre-alteration backup must be busy and non-destructive.");
+                Assert(backupVm.CanCloseWindow(), "CanCloseWindow() must allow closing during pre-alteration backup without prompting.");
+                Assert(sawBackupCancelling && backupToken.IsCancellationRequested, "CanCloseWindow() must route pre-alteration backup through Cancel().");
+                await backupProcessTask;
+
+                Assert(!backupVm.IsBusy && !backupVm.IsCancelling && !backupVm.IsInDestructivePhase,
+                    "ProcessCollationChangeAsync must reset all state flags after pre-alteration close cancellation.");
+                Assert(!backupDbService.ExecutedCommands.Any(c => c.CommandText.Contains("RESTORE DATABASE")),
+                    "Pre-alteration backup cancellation via window close must not run RESTORE DATABASE.");
+            });
+
+            RunSyncTest("MainWindow_CloseGuardWiring_AttachesClosingInCodeBehindBeforeClosed_WithoutXamlAttribute", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml must exist at {mainWindowXamlPath}");
+
+                string mainWindowCodeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                Assert(System.IO.File.Exists(mainWindowCodeBehindPath), $"MainWindow.xaml.cs must exist at {mainWindowCodeBehindPath}");
+
+                var xamlDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                Assert(xamlDoc.Root != null && xamlDoc.Root.Name.LocalName == "Window", "MainWindow.xaml root element must be <Window>.");
+                Assert(xamlDoc.Root!.Attribute("Closing") == null, "MainWindow.xaml <Window> must NOT declare a Closing attribute.");
+
+                string codeBehind = System.IO.File.ReadAllText(mainWindowCodeBehindPath);
+                int closingIndex = codeBehind.IndexOf("Closing +=", StringComparison.Ordinal);
+                int closedIndex = codeBehind.IndexOf("Closed +=", StringComparison.Ordinal);
+
+                Assert(closingIndex >= 0, "MainWindow.xaml.cs must subscribe to Closing += in code-behind.");
+                Assert(closedIndex >= 0, "MainWindow.xaml.cs must preserve Closed += subscription for ViewModel disposal.");
+                Assert(closingIndex < closedIndex, "MainWindow.xaml.cs must attach Closing handler before Closed handler.");
+                Assert(codeBehind.Contains("viewModel.IsBusy", StringComparison.Ordinal) &&
+                       codeBehind.Contains("viewModel.CanCloseWindow()", StringComparison.Ordinal) &&
+                       codeBehind.Contains("e.Cancel = true;", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs Closing handler must set e.Cancel = true when viewModel.IsBusy is true and CanCloseWindow() rejects closure.");
+                Assert(codeBehind.Contains("(DataContext as IDisposable)?.Dispose()", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must preserve Closed disposal behavior.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
