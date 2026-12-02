@@ -142,6 +142,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
+            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, and SYSLIB code prefixes case-insensitively
             ReadOnlySpan<char> prefixSpan = line.AsSpan(0, p + 1);
             int codeStart;
             if (prefixSpan.EndsWith("CS", StringComparison.OrdinalIgnoreCase) ||
