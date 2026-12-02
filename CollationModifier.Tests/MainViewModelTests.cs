@@ -25,6 +25,7 @@ namespace CollationModifier.Tests
         public int GetDatabasesCount { get; private set; }
         public int GetCollationsCount { get; private set; }
         public int AlterCollationCount { get; private set; }
+        public int AlterCollationWithRollbackCount { get; private set; }
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
         public int TrySetMultiUserCount { get; private set; }
@@ -32,6 +33,8 @@ namespace CollationModifier.Tests
         public bool IsMultiUser { get; set; } = true;
         public string? LastAlteredDatabase { get; private set; }
         public string? LastTargetCollation { get; private set; }
+        public bool ShouldFailOpenBeforeSingleUser { get; set; } = false;
+        public Exception? OpenBeforeSingleUserExceptionToThrow { get; set; }
         public bool ShouldAlterCollationThrow { get; set; } = false;
         public bool ShouldTrySetMultiUserFail { get; set; } = false;
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
@@ -127,15 +130,17 @@ namespace CollationModifier.Tests
         public Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
         {
             TrySetMultiUserCount++;
-            IsMultiUser = true;
             if (TrySetMultiUserExceptionToThrow != null)
             {
+                IsMultiUser = false;
                 throw TrySetMultiUserExceptionToThrow;
             }
             if (ShouldTrySetMultiUserFail)
             {
+                IsMultiUser = false;
                 throw new InvalidOperationException("Connection reset failed during emergency MULTI_USER command.");
             }
+            IsMultiUser = true;
             return Task.CompletedTask;
         }
 
@@ -295,6 +300,205 @@ namespace CollationModifier.Tests
                 throw AlterCollationExceptionToThrow;
             }
         }
+
+        public async Task<CollationAlterationResult> AlterCollationWithRollbackAsync(
+            string databaseName,
+            string newCollation,
+            string? backupFile,
+            IProgress<int>? restoreProgress = null,
+            CancellationToken cancellationToken = default)
+        {
+            AlterCollationWithRollbackCount++;
+            DatabaseService.ValidateCollationFormat(newCollation);
+
+            bool singleUserStarted = false;
+            try
+            {
+                if (ShouldFailOpenBeforeSingleUser || OpenBeforeSingleUserExceptionToThrow != null)
+                {
+                    throw OpenBeforeSingleUserExceptionToThrow ?? new InvalidOperationException("Failed to open SQL connection before SINGLE_USER.");
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                singleUserStarted = true;
+                IsMultiUser = false;
+
+                if (OnAlterCollation != null)
+                {
+                    await OnAlterCollation(cancellationToken);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                AlterCollationCount++;
+                LastAlteredDatabase = databaseName;
+                LastTargetCollation = newCollation;
+
+                if (ShouldAlterCollationThrow)
+                {
+                    throw AlterCollationExceptionToThrow ?? new InvalidOperationException("Table constraint violation during collation alter.");
+                }
+
+                if (AlterCollationExceptionToThrow != null)
+                {
+                    throw AlterCollationExceptionToThrow;
+                }
+
+                IsMultiUser = true;
+                return new CollationAlterationResult
+                {
+                    Succeeded = true,
+                    WasCancelled = false,
+                    SingleUserStarted = true,
+                    RollbackAttempted = false,
+                    RollbackSucceeded = false,
+                    MultiUserRestored = true,
+                    PrimaryException = null,
+                    RollbackException = null
+                };
+            }
+            catch (Exception ex)
+            {
+                bool wasCancelled = ex is OperationCanceledException ||
+                                    (ex is SqlException && cancellationToken.IsCancellationRequested);
+                Exception primaryEx = (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
+                    ? new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", sqlEx, cancellationToken)
+                    : ex;
+
+                if (!singleUserStarted)
+                {
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = false,
+                        RollbackAttempted = false,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = true,
+                        PrimaryException = primaryEx,
+                        RollbackException = null
+                    };
+                }
+
+                if (!string.IsNullOrWhiteSpace(backupFile))
+                {
+                    LastRestoreCancellationToken = CancellationToken.None;
+                    RestoreCount++;
+                    RestoreProgressSimulator?.Invoke(restoreProgress);
+
+                    if (RestoreExceptionToThrow != null)
+                    {
+                        try
+                        {
+                            await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                            return new CollationAlterationResult
+                            {
+                                Succeeded = false,
+                                WasCancelled = wasCancelled,
+                                SingleUserStarted = true,
+                                RollbackAttempted = true,
+                                RollbackSucceeded = false,
+                                MultiUserRestored = true,
+                                PrimaryException = primaryEx,
+                                RollbackException = RestoreExceptionToThrow
+                            };
+                        }
+                        catch (Exception resetEx)
+                        {
+                            IsMultiUser = false;
+                            var aggEx = new AggregateException(
+                                $"Failed to restore database '{databaseName}' ({RestoreExceptionToThrow.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                                RestoreExceptionToThrow,
+                                resetEx);
+                            return new CollationAlterationResult
+                            {
+                                Succeeded = false,
+                                WasCancelled = wasCancelled,
+                                SingleUserStarted = true,
+                                RollbackAttempted = true,
+                                RollbackSucceeded = false,
+                                MultiUserRestored = false,
+                                PrimaryException = primaryEx,
+                                RollbackException = aggEx
+                            };
+                        }
+                    }
+
+                    try
+                    {
+                        await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = true,
+                            MultiUserRestored = true,
+                            PrimaryException = primaryEx,
+                            RollbackException = null
+                        };
+                    }
+                    catch (Exception multiUserEx)
+                    {
+                        IsMultiUser = false;
+                        var wrappedMultiUserEx = ErrorFormattingHelper.IsSingleUserLockState(multiUserEx)
+                            ? multiUserEx
+                            : new InvalidOperationException(
+                                $"Emergency MULTI_USER reset failed after restoring database '{databaseName}': {multiUserEx.Message}",
+                                multiUserEx);
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = false,
+                            MultiUserRestored = false,
+                            PrimaryException = primaryEx,
+                            RollbackException = wrappedMultiUserEx
+                        };
+                    }
+                }
+
+                try
+                {
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = true,
+                        RollbackAttempted = false,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = true,
+                        PrimaryException = primaryEx,
+                        RollbackException = null
+                    };
+                }
+                catch (Exception resetEx)
+                {
+                    IsMultiUser = false;
+                    var wrappedResetEx = ErrorFormattingHelper.IsSingleUserLockState(resetEx)
+                        ? resetEx
+                        : new InvalidOperationException(
+                            $"Emergency MULTI_USER reset failed for database '{databaseName}': {resetEx.Message}",
+                            resetEx);
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = true,
+                        RollbackAttempted = false,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = false,
+                        PrimaryException = primaryEx,
+                        RollbackException = wrappedResetEx
+                    };
+                }
+            }
+        }
     }
 
     public class FailingMockDatabaseService : MockDatabaseService
@@ -313,12 +517,14 @@ namespace CollationModifier.Tests
         public bool CanBeCanceled { get; }
         public bool WasCancellationRequestedAtEntry { get; }
         public SqlParameter[] Parameters { get; }
+        public SqlConnection? Connection { get; }
 
         public RecordedSqlCommand(
             string commandText,
             int timeoutSeconds,
             CancellationToken cancellationToken,
-            SqlParameter[] parameters)
+            SqlParameter[] parameters,
+            SqlConnection? connection = null)
         {
             CommandText = commandText;
             TimeoutSeconds = timeoutSeconds;
@@ -326,11 +532,15 @@ namespace CollationModifier.Tests
             CanBeCanceled = cancellationToken.CanBeCanceled;
             WasCancellationRequestedAtEntry = cancellationToken.IsCancellationRequested;
             Parameters = parameters;
+            Connection = connection;
         }
     }
 
     public class TestableDatabaseService : DatabaseService
     {
+        private readonly object _openConnectionsLock = new object();
+        private readonly HashSet<SqlConnection> _simulatedOpenConnections = new HashSet<SqlConnection>(ReferenceEqualityComparer.Instance);
+
         public int GetSupportedCollationsCallCount { get; private set; }
         public List<string> CollationsToReturn { get; set; } = new List<string>
         {
@@ -344,9 +554,48 @@ namespace CollationModifier.Tests
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
         public PreflightReport? SimulatedPreflightReport { get; set; }
         public List<CancellationToken> RecordedOpenTokens { get; } = new List<CancellationToken>();
+        public List<SqlConnection> OpenedConnections { get; } = new List<SqlConnection>();
+        public List<string> OpenedConnectionStrings { get; } = new List<string>();
         public List<RecordedSqlCommand> ExecutedCommands { get; } = new List<RecordedSqlCommand>();
 
         public TestableDatabaseService(LoggerService logger) : base(logger) { }
+
+        public void MarkConnectionOpen(SqlConnection connection)
+        {
+            if (connection == null) return;
+            lock (_openConnectionsLock)
+            {
+                if (_simulatedOpenConnections.Add(connection))
+                {
+                    connection.Disposed += (_, _) => SimulateConnectionClosed(connection);
+                }
+            }
+        }
+
+        public void SimulateConnectionClosed(SqlConnection? connection)
+        {
+            if (connection == null) return;
+            lock (_openConnectionsLock)
+            {
+                _simulatedOpenConnections.Remove(connection);
+            }
+        }
+
+        protected internal override bool IsConnectionOpen(SqlConnection connection)
+        {
+            if (connection != null)
+            {
+                lock (_openConnectionsLock)
+                {
+                    if (_simulatedOpenConnections.Contains(connection))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return base.IsConnectionOpen(connection);
+        }
 
         public override Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
@@ -393,16 +642,20 @@ namespace CollationModifier.Tests
             CancellationToken cancellationToken = default)
         {
             RecordedOpenTokens.Add(cancellationToken);
+            OpenedConnections.Add(connection);
+            OpenedConnectionStrings.Add(connection.ConnectionString);
 
             if (OnOpenConnection != null)
             {
                 await OnOpenConnection(connection, cancellationToken);
+                MarkConnectionOpen(connection);
                 return;
             }
 
             if (SimulateConnectionOpen || OnExecuteCommand != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                MarkConnectionOpen(connection);
                 return;
             }
 
@@ -420,7 +673,8 @@ namespace CollationModifier.Tests
                 commandText,
                 timeoutSeconds,
                 cancellationToken,
-                parameters ?? Array.Empty<SqlParameter>()));
+                parameters ?? Array.Empty<SqlParameter>(),
+                connection));
 
             if (OnExecuteCommand != null)
             {
@@ -465,6 +719,51 @@ namespace CollationModifier.Tests
             }
 
             throw new InvalidOperationException("Unable to construct simulated SqlException via reflection.");
+        }
+
+        public static void RaiseSimulatedInfoMessage(SqlConnection connection, string message)
+        {
+            var sqlEx = CreateSimulatedSqlException(message);
+            SqlInfoMessageEventArgs? eventArgs = null;
+            foreach (var ctor in typeof(SqlInfoMessageEventArgs).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+            {
+                var pars = ctor.GetParameters();
+                if (pars.Length == 1 && pars[0].ParameterType == typeof(SqlException))
+                {
+                    eventArgs = (SqlInfoMessageEventArgs)ctor.Invoke(new object?[] { sqlEx });
+                    break;
+                }
+            }
+
+            if (eventArgs == null)
+            {
+                throw new InvalidOperationException("Unable to construct simulated SqlInfoMessageEventArgs via reflection.");
+            }
+
+            var onInfoMessage = typeof(SqlConnection).GetMethod(
+                "OnInfoMessage",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                null,
+                new[] { typeof(SqlInfoMessageEventArgs) },
+                null);
+
+            if (onInfoMessage != null)
+            {
+                onInfoMessage.Invoke(connection, new object?[] { eventArgs });
+                return;
+            }
+
+            foreach (var field in typeof(SqlConnection).GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+            {
+                if (typeof(SqlInfoMessageEventHandler).IsAssignableFrom(field.FieldType))
+                {
+                    var handler = field.GetValue(connection) as SqlInfoMessageEventHandler;
+                    handler?.Invoke(connection, eventArgs);
+                    return;
+                }
+            }
+
+            throw new InvalidOperationException("Unable to locate SqlConnection InfoMessage dispatcher via reflection.");
         }
     }
 
@@ -586,9 +885,43 @@ namespace CollationModifier.Tests
             public string? LastResetDatabaseName { get; private set; }
             public CancellationToken LastResetCancellationToken { get; private set; }
             public Exception? ResetExceptionToThrow { get; set; }
+            public bool SimulateOpenSuccess { get; set; } = true;
 
             public EmergencyRecoveryTestDatabaseService(LoggerService logger) : base(logger)
             {
+            }
+
+            protected internal override Task OpenConnectionAsync(
+                SqlConnection connection,
+                CancellationToken cancellationToken = default)
+            {
+                if (SimulateOpenSuccess)
+                {
+                    return Task.CompletedTask;
+                }
+
+                return base.OpenConnectionAsync(connection, cancellationToken);
+            }
+
+            protected internal override async Task<int> ExecuteNonQueryAsync(
+                SqlConnection connection,
+                string commandText,
+                int timeoutSeconds = 3600,
+                CancellationToken cancellationToken = default,
+                params SqlParameter[] parameters)
+            {
+                if (SimulateOpenSuccess)
+                {
+                    if (string.Equals(commandText, "USE [master];", StringComparison.Ordinal))
+                    {
+                        return 0;
+                    }
+
+                    await base.OpenConnectionAsync(connection, cancellationToken);
+                    return 0;
+                }
+
+                return await base.ExecuteNonQueryAsync(connection, commandText, timeoutSeconds, cancellationToken, parameters);
             }
 
             public override Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
@@ -1592,7 +1925,7 @@ namespace CollationModifier.Tests
 
                 await vm.ProcessCollationChangeAsync();
 
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been called during emergency recovery!");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected at most 1 MULTI_USER attempt during emergency recovery, got {mockService.TrySetMultiUserCount}!");
                 Assert(vm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."), $"Status message should include explicit SINGLE_USER lock warning, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Table constraint violation"), $"Status message should include primary error details, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Connection reset failed"), $"Status message should include secondary reset failure details, got: '{vm.StatusMessage}'");
@@ -1620,7 +1953,7 @@ namespace CollationModifier.Tests
 
                 await vm.ProcessCollationChangeAsync();
 
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been called during recovery!");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected at most 1 MULTI_USER attempt during recovery, got {mockService.TrySetMultiUserCount}!");
                 Assert(!mockService.LastRestoreCancellationToken.IsCancellationRequested, "RestoreDatabaseAsync must receive an uncancelled token during error recovery!");
                 Assert(mockService.IsMultiUser, "Database should be restored to MULTI_USER mode!");
                 Assert(vm.StatusMessage.Contains("Database restored to MULTI_USER mode successfully"), $"Status message should confirm MULTI_USER restoration, got: '{vm.StatusMessage}'");
@@ -1806,7 +2139,7 @@ namespace CollationModifier.Tests
                 await vm.ProcessCollationChangeAsync();
 
                 Assert(mockService.BackupCount == 1, "BackupDatabaseAsync should have completed before post-backup cancellation check.");
-                Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should still be invoked when backup completed before cancellation.");
+                Assert(mockService.RestoreCount == 0, "RestoreDatabaseAsync should NOT be invoked when cancelled before alteration/SINGLE_USER starts.");
                 Assert(mockService.AlterCollationCount == 0, "AlterCollationAsync should NOT have started.");
                 Assert(mockService.TrySetMultiUserCount == 0, "TrySetMultiUserAsync should NOT be invoked when cancelled before AlterCollationAsync starts.");
                 Assert(mockService.IsMultiUser, "Database must remain in MULTI_USER mode after restore.");
@@ -1840,7 +2173,7 @@ namespace CollationModifier.Tests
 
                 Assert(mockService.BackupCount == 1, "Backup should have completed prior to cancellation.");
                 Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should have been called.");
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been called.");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected 1 MULTI_USER attempt during cancellation restore failure, got {mockService.TrySetMultiUserCount}.");
                 Assert(vm.StatusMessage.Contains("CRITICAL: Auto-restore also failed"), $"Expected auto-restore failure message in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Restore disk I/O error occurred"), $"Expected restore error details in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusToolTip != null && vm.StatusToolTip.Contains("CRITICAL: Auto-restore also failed"), "StatusToolTip should contain restore error diagnostics.");
@@ -1874,7 +2207,7 @@ namespace CollationModifier.Tests
 
                 Assert(mockService.BackupCount == 1, "Backup should have completed prior to cancellation.");
                 Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should have succeeded.");
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been attempted.");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected 1 MULTI_USER attempt during cancellation reset failure, got {mockService.TrySetMultiUserCount}.");
                 Assert(vm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."), $"Expected SINGLE_USER lock warning in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Connection reset failed"), $"Expected reset failure details in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.HasDetailedError, "HasDetailedError should be true when single-user reset fails during cancellation.");
@@ -1907,7 +2240,7 @@ namespace CollationModifier.Tests
 
                 Assert(mockService.BackupCount == 1, "Backup should have completed prior to cancellation.");
                 Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should have been attempted.");
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been attempted.");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected 1 MULTI_USER attempt when both restore and reset fail, got {mockService.TrySetMultiUserCount}.");
                 Assert(vm.StatusMessage.Contains("CRITICAL: Auto-restore also failed"), $"Expected auto-restore failure message in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."), $"Expected lock warning in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.HasDetailedError, "HasDetailedError should be true when both restore and reset fail.");
@@ -1965,8 +2298,25 @@ namespace CollationModifier.Tests
             await RunAsyncTest("DatabaseService_AlterCollationAsync_RaisesAggregateException_WhenResetAlsoFails", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
-                dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            dbService!.SimulateConnectionClosed(cmd.Connection);
+                            throw new InvalidOperationException("Primary collation error after SINGLE_USER.");
+                        }
+                        if (cmd.CommandText.Contains("SET MULTI_USER"))
+                        {
+                            throw new InvalidOperationException("Emergency MULTI_USER reset error.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
 
                 AggregateException? caughtAggEx = null;
                 try
@@ -1986,8 +2336,25 @@ namespace CollationModifier.Tests
             await RunAsyncTest("DatabaseService_RestoreDatabaseAsync_RaisesAggregateException_WhenResetAlsoFails", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
-                dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            dbService!.SimulateConnectionClosed(cmd.Connection);
+                            throw new InvalidOperationException("Primary restore error after SINGLE_USER.");
+                        }
+                        if (cmd.CommandText.Contains("SET MULTI_USER"))
+                        {
+                            throw new InvalidOperationException("Emergency MULTI_USER reset error.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
 
                 AggregateException? caughtAggEx = null;
                 try
@@ -5792,7 +6159,8 @@ namespace CollationModifier.Tests
                 var attentionSqlEx = TestableDatabaseService.CreateSimulatedSqlException(
                     "A severe error occurred on the current command.  The results, if any, should be discarded.");
 
-                var dbService = new TestableDatabaseService(logger)
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
                 {
                     SimulateConnectionOpen = true,
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "AttentionCancelDB" },
@@ -5807,7 +6175,8 @@ namespace CollationModifier.Tests
                             }
                             catch (OperationCanceledException)
                             {
-                                // Simulate SQL Server raising an attention SqlException after cancellation token triggers
+                                // Simulate SqlClient closing the cancelled session and raising an attention SqlException
+                                dbService!.SimulateConnectionClosed(cmd.Connection);
                                 throw attentionSqlEx;
                             }
                         }
@@ -5845,9 +6214,13 @@ namespace CollationModifier.Tests
                     "Rollback RESTORE DATABASE command must execute with CancellationToken.None.");
 
                 var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
-                Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
+                Assert(multiUserCommands.Count == 1, $"Expected exactly 1 MULTI_USER command during single-owner recovery, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+                Assert(dbService.RecordedOpenTokens.Count == 3,
+                    $"Expected 3 connection opens (1 backup + 1 primary alter + 1 recovery connection after session closed), got {dbService.RecordedOpenTokens.Count}.");
+                Assert(dbService.RecordedOpenTokens[2] == CancellationToken.None,
+                    "Single recovery connection open must use CancellationToken.None.");
             });
 
             RunSyncTest("RunPreflightCheckCommand_CanExecute_EnabledWhenConnectedIdleAndDatabaseSelected", () =>
@@ -6646,10 +7019,7 @@ namespace CollationModifier.Tests
                         else if (cmd.CommandText.Contains("SET MULTI_USER"))
                         {
                             int currentCall = Interlocked.Increment(ref multiUserCallIndex);
-                            // Call 1: emergency MULTI_USER inside AlterCollationAsync catch
-                            // Call 2: MULTI_USER at end of RestoreDatabaseAsync
-                            // Call 3: TrySetMultiUserAsync in MainViewModel catch (OperationCanceledException)
-                            if (currentCall == 3)
+                            if (currentCall == 1)
                             {
                                 emergencyMultiUserStarted.TrySetResult(true);
                                 await releaseEmergencyMultiUser.Task;
@@ -6718,6 +7088,7 @@ namespace CollationModifier.Tests
                 releaseEmergencyMultiUser.TrySetResult(true);
                 await processTask;
 
+                Assert(multiUserCallIndex == 1, $"Expected exactly 1 SET MULTI_USER command during consolidated rollback, got {multiUserCallIndex}.");
                 Assert(!vm.IsInDestructivePhase, "IsInDestructivePhase must reset to false after TrySetMultiUserAsync finishes.");
                 Assert(!vm.IsCancelling, "IsCancelling must reset to false after cancellation recovery finishes.");
                 Assert(!vm.IsBusy, "IsBusy must reset to false after cancellation recovery finishes.");
@@ -7357,6 +7728,451 @@ namespace CollationModifier.Tests
                     $"PreflightCheckAsync must refresh RetainedColumnCount (17) before confirmation prompt, got {confirmedRetainedCount}.");
                 Assert(confirmedPrompt.Contains("17 existing character columns", StringComparison.Ordinal),
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_CancelDuringCollateOnOpenSession_ReusesConnectionWithZeroNewConnectionsAndReportsRestoreProgress", async () =>
+            {
+                using var logger = new LoggerService();
+                var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "OpenSessionCancelDB" },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            alterStarted.TrySetResult(true);
+                            await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        }
+                        else if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            TestableDatabaseService.RaiseSimulatedInfoMessage(cmd.Connection!, "65 percent processed.");
+                        }
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var dbInfo = new DatabaseInfo { Name = "OpenSessionCancelDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                int observedRestorePercent = -1;
+                string? observedRestoreStatus = null;
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.ProgressPercent) && vm.ProgressPercent == 65)
+                    {
+                        observedRestorePercent = vm.ProgressPercent;
+                    }
+                    if (args.PropertyName == nameof(MainViewModel.StatusMessage) && vm.StatusMessage == "Restoring database... 65%")
+                    {
+                        observedRestoreStatus = vm.StatusMessage;
+                    }
+                };
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterStarted.Task;
+
+                vm.Cancel();
+                await processTask;
+
+                Assert(!vm.IsBusy, "IsBusy must be false after cancellation rollback completes.");
+                Assert(!vm.HasDetailedError, $"Expected no detailed error after clean rollback, got: '{vm.DetailedError}'");
+                Assert(vm.StatusMessage == "Operation cancelled by user.", $"Expected 'Operation cancelled by user.', got '{vm.StatusMessage}'.");
+                Assert(observedRestorePercent == 65, $"Expected restore progress 65% from reused SqlConnection InfoMessage, got {observedRestorePercent}.");
+                Assert(observedRestoreStatus == "Restoring database... 65%", $"Expected status 'Restoring database... 65%', got '{observedRestoreStatus}'.");
+
+                // 1 connection for BackupDatabaseAsync + 1 connection for AlterCollationWithRollbackAsync = 2 total (0 recovery connections!)
+                Assert(dbService.RecordedOpenTokens.Count == 2,
+                    $"Expected 0 recovery connections (2 total opens: backup + primary alter), got {dbService.RecordedOpenTokens.Count}.");
+
+                var restoreCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("RESTORE DATABASE")).ToList();
+                var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
+                var alterCommand = dbService.ExecutedCommands.Single(c => c.CommandText.Contains("COLLATE"));
+                var useMasterCommand = dbService.ExecutedCommands.Single(c => c.CommandText == "USE [master];");
+
+                Assert(restoreCommands.Count == 1, $"Expected 1 RESTORE DATABASE command, got {restoreCommands.Count}.");
+                Assert(multiUserCommands.Count == 1, $"Expected 1 SET MULTI_USER command, got {multiUserCommands.Count}.");
+                Assert(restoreCommands[0].CancellationToken == CancellationToken.None, "Rollback RESTORE DATABASE must use CancellationToken.None.");
+                Assert(multiUserCommands[0].CancellationToken == CancellationToken.None, "Rollback SET MULTI_USER must use CancellationToken.None.");
+                Assert(ReferenceEquals(alterCommand.Connection, useMasterCommand.Connection) &&
+                       ReferenceEquals(alterCommand.Connection, restoreCommands[0].Connection) &&
+                       ReferenceEquals(alterCommand.Connection, multiUserCommands[0].Connection),
+                    "Open-session cancellation rollback must execute USE [master], RESTORE DATABASE, and SET MULTI_USER on the same SqlConnection.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_SqlErrorDuringCollateOnOpenSession_RestoresAndSetsMultiUserOnExistingSessionWithZeroNewConnections", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "OpenSessionErrorDB" },
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            throw TestableDatabaseService.CreateSimulatedSqlException(
+                                "The object 'CK_Orders_Code' is dependent on database collation. Password=SuperSecretPassword123;");
+                        }
+                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            TestableDatabaseService.RaiseSimulatedInfoMessage(cmd.Connection!, "100 percent processed.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "SQL Server Authentication", "sa", "SuperSecretPassword123", trustServerCertificate: true);
+
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var dbInfo = new DatabaseInfo { Name = "OpenSessionErrorDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(!vm.IsBusy, "IsBusy must reset to false after error rollback.");
+                Assert(dbService.RecordedOpenTokens.Count == 2,
+                    $"Expected 0 recovery connections on open-session SQL error (2 total: backup + alter), got {dbService.RecordedOpenTokens.Count}.");
+
+                var restoreCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("RESTORE DATABASE")).ToList();
+                var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
+                var alterCommand = dbService.ExecutedCommands.Single(c => c.CommandText.Contains("COLLATE"));
+
+                Assert(restoreCommands.Count == 1, $"Expected 1 RESTORE DATABASE command, got {restoreCommands.Count}.");
+                Assert(multiUserCommands.Count == 1, $"Expected 1 SET MULTI_USER command (skipping pre-restore MULTI_USER), got {multiUserCommands.Count}.");
+                Assert(ReferenceEquals(alterCommand.Connection, restoreCommands[0].Connection) &&
+                       ReferenceEquals(alterCommand.Connection, multiUserCommands[0].Connection),
+                    "SQL error rollback must reuse the open primary SqlConnection.");
+
+                Assert(vm.StatusMessage.Contains("Database restored to MULTI_USER mode successfully"),
+                    $"Expected MULTI_USER restore confirmation in StatusMessage, got: '{vm.StatusMessage}'");
+                Assert(!vm.StatusMessage.Contains("SuperSecretPassword123", StringComparison.Ordinal),
+                    "StatusMessage must redact credentials via ErrorFormattingHelper.");
+                Assert(vm.DetailedError != null && !vm.DetailedError.Contains("SuperSecretPassword123", StringComparison.Ordinal),
+                    "DetailedError must redact credentials via ErrorFormattingHelper.");
+            });
+
+            await RunAsyncTest("AlterCollationWithRollbackAsync_RestoreFailsOnOpenSession_RunsEmergencyMultiUserOnSameOpenConnection", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            throw new InvalidOperationException("Schema dependency blocked COLLATE.");
+                        }
+                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            throw new InvalidOperationException("Backup file corrupted during RESTORE DATABASE.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var result = await dbService.AlterCollationWithRollbackAsync(
+                    "OpenRestoreFailDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/OpenRestoreFailDB.bak");
+
+                Assert(!result.Succeeded, "Result.Succeeded must be false.");
+                Assert(result.SingleUserStarted, "Result.SingleUserStarted must be true.");
+                Assert(result.RollbackAttempted, "Result.RollbackAttempted must be true.");
+                Assert(!result.RollbackSucceeded, "Result.RollbackSucceeded must be false when RESTORE DATABASE throws.");
+                Assert(result.MultiUserRestored, "Result.MultiUserRestored must be true when emergency SET MULTI_USER succeeds on open connection.");
+                Assert(result.RollbackException != null && result.RollbackException.Message.Contains("Backup file corrupted"),
+                    "Result.RollbackException must preserve the restore failure.");
+                Assert(dbService.RecordedOpenTokens.Count == 1,
+                    $"Expected 0 new connections when RESTORE DATABASE fails on an open session, got {dbService.RecordedOpenTokens.Count - 1} extra.");
+
+                var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
+                var alterCommand = dbService.ExecutedCommands.Single(c => c.CommandText.Contains("COLLATE"));
+                Assert(multiUserCommands.Count == 1, $"Expected 1 emergency SET MULTI_USER command, got {multiUserCommands.Count}.");
+                Assert(ReferenceEquals(alterCommand.Connection, multiUserCommands[0].Connection),
+                    "Emergency SET MULTI_USER after restore failure must execute on the same open SqlConnection.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_NetworkLossDuringCancelAndFailure_AttemptsAtMostOneRecoveryOpenAndShowsLockWarning", async () =>
+            {
+                // 1. Network loss during cancellation
+                using (var logger = new LoggerService())
+                {
+                    var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    int primaryOpens = 0;
+                    int recoveryOpens = 0;
+
+                    TestableDatabaseService? cancelDbService = null;
+                    cancelDbService = new TestableDatabaseService(logger)
+                    {
+                        SimulatedPreflightReport = new PreflightReport { DatabaseName = "NetDropCancelDB" },
+                        OnOpenConnection = (_, ct) =>
+                        {
+                            if (ct.CanBeCanceled)
+                            {
+                                primaryOpens++;
+                                return Task.CompletedTask;
+                            }
+
+                            recoveryOpens++;
+                            throw TestableDatabaseService.CreateSimulatedSqlException(
+                                "A network-related or instance-specific error occurred while establishing a connection to SQL Server.");
+                        },
+                        OnExecuteCommand = async (cmd, ct) =>
+                        {
+                            if (cmd.CommandText.Contains("COLLATE"))
+                            {
+                                alterStarted.TrySetResult(true);
+                                try
+                                {
+                                    await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    cancelDbService!.SimulateConnectionClosed(cmd.Connection);
+                                    throw;
+                                }
+                            }
+                            return 0;
+                        }
+                    };
+                    cancelDbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    var cancelVm = new MainViewModel(cancelDbService, logger)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        BackupDirectory = "/tmp"
+                    };
+                    var dbInfo = new DatabaseInfo { Name = "NetDropCancelDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    cancelVm.Databases.Add(dbInfo);
+                    cancelVm.SelectedDatabase = dbInfo;
+                    cancelVm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    var processTask = cancelVm.ProcessCollationChangeAsync();
+                    await alterStarted.Task;
+                    cancelVm.Cancel();
+                    await processTask;
+
+                    Assert(primaryOpens == 2, $"Expected 2 primary opens (backup + alter), got {primaryOpens}.");
+                    Assert(recoveryOpens == 1, $"Expected at most 1 recovery OpenConnectionAsync on network loss during cancel, got {recoveryOpens}.");
+                    Assert(!cancelVm.IsBusy, "MainViewModel.IsBusy must be false after single failed recovery connection attempt.");
+                    Assert(cancelVm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."),
+                        $"Expected SINGLE_USER lock warning on network loss during cancel, got: '{cancelVm.StatusMessage}'");
+                }
+
+                // 2. Network loss during alteration failure
+                using (var logger = new LoggerService())
+                {
+                    int recoveryOpens = 0;
+                    TestableDatabaseService? errorDbService = null;
+                    errorDbService = new TestableDatabaseService(logger)
+                    {
+                        SimulatedPreflightReport = new PreflightReport { DatabaseName = "NetDropErrorDB" },
+                        OnOpenConnection = (_, ct) =>
+                        {
+                            if (!ct.CanBeCanceled)
+                            {
+                                recoveryOpens++;
+                                throw TestableDatabaseService.CreateSimulatedSqlException(
+                                    "TCP Provider: An existing connection was forcibly closed by the remote host.");
+                            }
+                            return Task.CompletedTask;
+                        },
+                        OnExecuteCommand = (cmd, _) =>
+                        {
+                            if (cmd.CommandText.Contains("COLLATE"))
+                            {
+                                errorDbService!.SimulateConnectionClosed(cmd.Connection);
+                                throw TestableDatabaseService.CreateSimulatedSqlException(
+                                    "Transport-level error has occurred when receiving results from the server.");
+                            }
+                            return Task.FromResult(0);
+                        }
+                    };
+                    errorDbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    var errorVm = new MainViewModel(errorDbService, logger)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        BackupDirectory = "/tmp"
+                    };
+                    var dbInfo = new DatabaseInfo { Name = "NetDropErrorDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    errorVm.Databases.Add(dbInfo);
+                    errorVm.SelectedDatabase = dbInfo;
+                    errorVm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    await errorVm.ProcessCollationChangeAsync();
+
+                    Assert(recoveryOpens == 1, $"Expected at most 1 recovery OpenConnectionAsync on network loss during error, got {recoveryOpens}.");
+                    Assert(!errorVm.IsBusy, "MainViewModel.IsBusy must be false after single failed recovery connection attempt.");
+                    Assert(errorVm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."),
+                        $"Expected SINGLE_USER lock warning on network loss during error, got: '{errorVm.StatusMessage}'");
+                }
+            });
+
+            await RunAsyncTest("DatabaseService_OpenConnectionFailureBeforeSingleUser_SkipsRestoreAndSkipsMultiUserReset", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "OpenFailBeforeSingleUserDB" },
+                    OnOpenConnection = (_, _) =>
+                    {
+                        throw TestableDatabaseService.CreateSimulatedSqlException("Login failed or server unreachable before SINGLE_USER.");
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                // 1. AlterCollationWithRollbackAsync
+                var result = await dbService.AlterCollationWithRollbackAsync(
+                    "OpenFailBeforeSingleUserDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/OpenFailBeforeSingleUserDB.bak");
+
+                Assert(!result.Succeeded, "AlterCollationWithRollbackAsync must report Succeeded == false when OpenConnectionAsync fails.");
+                Assert(!result.SingleUserStarted, "SingleUserStarted must be false when OpenConnectionAsync fails.");
+                Assert(!result.RollbackAttempted, "RollbackAttempted must be false when OpenConnectionAsync fails.");
+                Assert(result.MultiUserRestored, "MultiUserRestored must remain true because database never left MULTI_USER.");
+                Assert(dbService.RecordedOpenTokens.Count == 1, $"Expected 1 OpenConnectionAsync attempt (no recovery open), got {dbService.RecordedOpenTokens.Count}.");
+                Assert(dbService.ExecutedCommands.Count == 0, $"Expected 0 SQL commands when OpenConnectionAsync fails, got {dbService.ExecutedCommands.Count}.");
+
+                // 2. Standalone AlterCollationAsync
+                dbService.RecordedOpenTokens.Clear();
+                dbService.ExecutedCommands.Clear();
+                Exception? standaloneAlterEx = null;
+                try
+                {
+                    await dbService.AlterCollationAsync("OpenFailBeforeSingleUserDB", "Latin1_General_100_CI_AS");
+                }
+                catch (Exception ex)
+                {
+                    standaloneAlterEx = ex;
+                }
+
+                Assert(standaloneAlterEx is SqlException, $"Standalone AlterCollationAsync must rethrow primary open exception without AggregateException, got {standaloneAlterEx?.GetType().Name}.");
+                Assert(dbService.RecordedOpenTokens.Count == 1, "Standalone AlterCollationAsync must skip TrySetMultiUserAsync when OpenConnectionAsync fails.");
+                Assert(dbService.ExecutedCommands.Count == 0, "Standalone AlterCollationAsync must execute 0 commands when OpenConnectionAsync fails.");
+
+                // 3. Standalone RestoreDatabaseAsync
+                dbService.RecordedOpenTokens.Clear();
+                dbService.ExecutedCommands.Clear();
+                Exception? standaloneRestoreEx = null;
+                try
+                {
+                    await dbService.RestoreDatabaseAsync("OpenFailBeforeSingleUserDB", "/tmp/OpenFailBeforeSingleUserDB.bak");
+                }
+                catch (Exception ex)
+                {
+                    standaloneRestoreEx = ex;
+                }
+
+                Assert(standaloneRestoreEx is SqlException, $"Standalone RestoreDatabaseAsync must rethrow primary open exception without AggregateException, got {standaloneRestoreEx?.GetType().Name}.");
+                Assert(dbService.RecordedOpenTokens.Count == 1, "Standalone RestoreDatabaseAsync must skip TrySetMultiUserAsync when OpenConnectionAsync fails.");
+                Assert(dbService.ExecutedCommands.Count == 0, "Standalone RestoreDatabaseAsync must execute 0 commands when OpenConnectionAsync fails.");
+
+                // 4. Standalone AlterCollationAsync & RestoreDatabaseAsync reuse open connection for emergency MULTI_USER when SINGLE_USER did start
+                var openReuseService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE") || cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            throw new InvalidOperationException("Simulated command failure on open connection.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                openReuseService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                try { await openReuseService.AlterCollationAsync("ReuseOpenDB", "Latin1_General_100_CI_AS"); } catch (InvalidOperationException) { }
+                Assert(openReuseService.RecordedOpenTokens.Count == 1, $"Standalone AlterCollationAsync must reuse open connection for emergency MULTI_USER, got {openReuseService.RecordedOpenTokens.Count} opens.");
+                Assert(openReuseService.ExecutedCommands.Count(c => c.CommandText.Contains("SET MULTI_USER")) == 1, "Expected 1 emergency SET MULTI_USER on reused connection.");
+
+                openReuseService.RecordedOpenTokens.Clear();
+                openReuseService.ExecutedCommands.Clear();
+                try { await openReuseService.RestoreDatabaseAsync("ReuseOpenDB", "/tmp/ReuseOpenDB.bak"); } catch (InvalidOperationException) { }
+                Assert(openReuseService.RecordedOpenTokens.Count == 1, $"Standalone RestoreDatabaseAsync must reuse open connection for emergency MULTI_USER, got {openReuseService.RecordedOpenTokens.Count} opens.");
+                Assert(openReuseService.ExecutedCommands.Count(c => c.CommandText.Contains("SET MULTI_USER")) == 1, "Expected 1 emergency SET MULTI_USER on reused connection.");
+            });
+
+            await RunAsyncTest("AlterCollationWithRollbackAsync_PreservesMandatoryEncryptAndTrustServerCertificateOnPrimaryAndRecoveryConnections", async () =>
+            {
+                using var logger = new LoggerService();
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            dbService!.SimulateConnectionClosed(cmd.Connection);
+                            throw new InvalidOperationException("Simulated session drop during COLLATE.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("sql-prod.internal", "SQL Server Authentication", "adminUser", "P@ssw0rd!", trustServerCertificate: true);
+
+                var result = await dbService.AlterCollationWithRollbackAsync(
+                    "TlsVerifyDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/TlsVerifyDB.bak");
+
+                Assert(result.RollbackSucceeded && result.MultiUserRestored, "Expected recovery connection rollback to succeed.");
+                Assert(dbService.OpenedConnectionStrings.Count == 2, $"Expected primary + 1 recovery SqlConnection, got {dbService.OpenedConnectionStrings.Count}.");
+                Assert(!ReferenceEquals(dbService.OpenedConnections[0], dbService.OpenedConnections[1]),
+                    "Recovery connection must be a distinct SqlConnection instance when primary session closed.");
+                foreach (var connStr in dbService.OpenedConnectionStrings)
+                {
+                    var builder = new SqlConnectionStringBuilder(connStr);
+                    Assert(builder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                        $"Expected Encrypt=Mandatory on connection, got {builder.Encrypt}.");
+                    Assert(builder.TrustServerCertificate == true,
+                        $"Expected TrustServerCertificate=true on connection, got {builder.TrustServerCertificate}.");
+                    Assert(builder.InitialCatalog == "master",
+                        $"Expected InitialCatalog='master' on connection, got '{builder.InitialCatalog}'.");
+                }
+
+                dbService.OpenedConnections.Clear();
+                dbService.OpenedConnectionStrings.Clear();
+                dbService.SetConnectionString("sql-prod.internal", "Windows Authentication", "", "", trustServerCertificate: false);
+
+                var defaultCertResult = await dbService.AlterCollationWithRollbackAsync(
+                    "TlsVerifyDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/TlsVerifyDB.bak");
+
+                Assert(defaultCertResult.RollbackSucceeded && defaultCertResult.MultiUserRestored, "Expected recovery connection rollback to succeed with TrustServerCertificate=false.");
+                Assert(dbService.OpenedConnectionStrings.Count == 2, $"Expected primary + 1 recovery SqlConnection, got {dbService.OpenedConnectionStrings.Count}.");
+                foreach (var connStr in dbService.OpenedConnectionStrings)
+                {
+                    var builder = new SqlConnectionStringBuilder(connStr);
+                    Assert(builder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                        $"Expected Encrypt=Mandatory on connection, got {builder.Encrypt}.");
+                    Assert(builder.TrustServerCertificate == false,
+                        $"Expected TrustServerCertificate=false on connection, got {builder.TrustServerCertificate}.");
+                    Assert(builder.InitialCatalog == "master",
+                        $"Expected InitialCatalog='master' on connection, got '{builder.InitialCatalog}'.");
+                }
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
