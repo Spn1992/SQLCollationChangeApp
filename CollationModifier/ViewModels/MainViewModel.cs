@@ -91,6 +91,13 @@ namespace CollationModifier.ViewModels
             }
         }
 
+        private bool _isInDestructivePhase;
+        public bool IsInDestructivePhase
+        {
+            get => _isInDestructivePhase;
+            private set => SetProperty(ref _isInDestructivePhase, value);
+        }
+
         private string _statusMessage = "Ready";
         public string StatusMessage
         {
@@ -572,6 +579,7 @@ namespace CollationModifier.ViewModels
             }
 
             IsCancelling = false;
+            IsInDestructivePhase = false;
             IsBusy = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -632,6 +640,7 @@ namespace CollationModifier.ViewModels
             {
                 _cts?.Dispose();
                 _cts = null;
+                IsInDestructivePhase = false;
                 IsCancelling = false;
                 IsBusy = false;
             }
@@ -646,6 +655,7 @@ namespace CollationModifier.ViewModels
             }
 
             IsCancelling = false;
+            IsInDestructivePhase = false;
             IsBusy = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -669,6 +679,7 @@ namespace CollationModifier.ViewModels
             {
                 _cts?.Dispose();
                 _cts = null;
+                IsInDestructivePhase = false;
                 IsCancelling = false;
                 IsBusy = false;
             }
@@ -725,7 +736,9 @@ namespace CollationModifier.ViewModels
 
         public Func<string, string, bool>? ConfirmCollationChangeHandler { get; set; }
         public Func<string, string, int, string, bool>? ConfirmCollationChangeWithScopeHandler { get; set; }
+        public Func<bool>? ConfirmCloseWhileBusyHandler { get; set; }
         public string? LastConfirmationMessage { get; private set; }
+        public string? LastCloseConfirmationMessage { get; private set; }
 
         public static string BuildConfirmationMessage(string databaseName, string targetCollation, int retainedColumnCount)
         {
@@ -737,6 +750,17 @@ namespace CollationModifier.ViewModels
                    $"Scope: This operation changes only the database default collation and leaves existing user columns unchanged. " +
                    $"{normalizedCount} existing character {columnLabel} in user tables {verb} from '{targetCollation}' and will retain prior collations.\n\n" +
                    $"WARNING: This process will close all active database connections and force the database into SINGLE_USER mode.";
+        }
+
+        public static string BuildCloseWhileBusyMessage(string? databaseName)
+        {
+            string targetLabel = !string.IsNullOrWhiteSpace(databaseName)
+                ? $" on database '{databaseName}'"
+                : string.Empty;
+
+            return $"A critical database collation or rollback operation{targetLabel} is currently in progress (SINGLE_USER mode).\n\n" +
+                   $"Closing the application now may interrupt recovery and leave the database in SINGLE_USER mode.\n\n" +
+                   $"Are you sure you want to force close the application?";
         }
 
         public static string BuildCompletionStatusMessage(string targetCollation, int retainedColumnCount)
@@ -753,9 +777,24 @@ namespace CollationModifier.ViewModels
         {
             string message = BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount);
             LastConfirmationMessage = message;
-#if NETFRAMEWORK || WINDOWS
-            string title = "Confirm Database Default Collation Change";
+            return ShowYesNoWarningMessageBox(
+                message,
+                "Confirm Collation Change",
+                fallbackResult: true);
+        }
 
+        internal bool DefaultConfirmCloseWhileBusy(string message)
+        {
+            LastCloseConfirmationMessage = message;
+            return ShowYesNoWarningMessageBox(
+                message,
+                "Database Operation in Progress",
+                fallbackResult: false);
+        }
+
+        private static bool ShowYesNoWarningMessageBox(string message, string title, bool fallbackResult)
+        {
+#if NETFRAMEWORK || WINDOWS
             try
             {
                 var result = System.Windows.MessageBox.Show(
@@ -768,11 +807,42 @@ namespace CollationModifier.ViewModels
             }
             catch
             {
-                return true;
+                return fallbackResult;
             }
 #else
-            return true;
+            return fallbackResult;
 #endif
+        }
+
+        public bool CanCloseWindow()
+        {
+            if (!IsBusy)
+            {
+                return true;
+            }
+
+            if (IsInDestructivePhase)
+            {
+                string message = BuildCloseWhileBusyMessage(SelectedDatabase?.Name);
+                LastCloseConfirmationMessage = message;
+
+                bool confirmed = ConfirmCloseWhileBusyHandler != null
+                    ? ConfirmCloseWhileBusyHandler()
+                    : DefaultConfirmCloseWhileBusy(message);
+
+                if (!confirmed)
+                {
+                    _logger.LogWarning("Window close blocked while destructive database operation or rollback is in progress.");
+                    return false;
+                }
+
+                _logger.LogWarning("User confirmed forcing window close during destructive database operation.");
+                Cancel();
+                return true;
+            }
+
+            Cancel();
+            return true;
         }
 
         private bool CanRunPreflightCheck()
@@ -801,6 +871,7 @@ namespace CollationModifier.ViewModels
             if (SelectedDatabase == null) return;
 
             IsCancelling = false;
+            IsInDestructivePhase = false;
             IsBusy = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -856,6 +927,7 @@ namespace CollationModifier.ViewModels
                 _cts = null;
                 ProgressPercent = 0;
                 IsIndeterminateProgress = true;
+                IsInDestructivePhase = false;
                 IsCancelling = false;
                 IsBusy = false;
             }
@@ -866,6 +938,7 @@ namespace CollationModifier.ViewModels
             if (SelectedDatabase == null) return;
 
             IsCancelling = false;
+            IsInDestructivePhase = false;
             IsBusy = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -946,12 +1019,20 @@ namespace CollationModifier.ViewModels
 
                 token.ThrowIfCancellationRequested();
 
-                // 4. Execution Phase
+                // 4. Execution Phase (SINGLE_USER & ALTER DATABASE COLLATE)
                 alterPhaseStarted = true;
                 StatusMessage = "Altering database collation... This may take a while.";
                 ProgressPercent = 0;
                 IsIndeterminateProgress = true;
-                await _databaseService.AlterCollationAsync(SelectedDatabase.Name, TargetCollation, token);
+                IsInDestructivePhase = true;
+                try
+                {
+                    await _databaseService.AlterCollationAsync(SelectedDatabase.Name, TargetCollation, token);
+                }
+                finally
+                {
+                    IsInDestructivePhase = false;
+                }
 
                 string completionStatus = BuildCompletionStatusMessage(TargetCollation, retainedColumns);
                 SetStatus(completionStatus);
@@ -969,8 +1050,9 @@ namespace CollationModifier.ViewModels
                 Exception? restoreEx = null;
                 Exception? resetEx = null;
 
-                if (backupFile != null && SelectedDatabase != null)
+                if (!string.IsNullOrEmpty(backupFile) && SelectedDatabase != null)
                 {
+                    IsInDestructivePhase = true;
                     try
                     {
                         var restoreProgress = new Progress<int>(percent =>
@@ -979,17 +1061,22 @@ namespace CollationModifier.ViewModels
                             IsIndeterminateProgress = false;
                             StatusMessage = $"Restoring database... {percent}%";
                         });
-                        await _databaseService.RestoreDatabaseAsync(SelectedDatabase.Name, backupFile, restoreProgress, CancellationToken.None);
+                        await _databaseService.RestoreDatabaseAsync(SelectedDatabase.Name, backupFile!, restoreProgress, CancellationToken.None);
                     }
                     catch (Exception rex)
                     {
                         restoreEx = rex;
                         _logger.LogError("Rollback/Restore failed after cancellation.", restoreEx);
                     }
+                    finally
+                    {
+                        IsInDestructivePhase = false;
+                    }
                 }
 
                 if (alterPhaseStarted && SelectedDatabase != null)
                 {
+                    IsInDestructivePhase = true;
                     try
                     {
                         await _databaseService.TrySetMultiUserAsync(SelectedDatabase.Name, CancellationToken.None);
@@ -998,6 +1085,10 @@ namespace CollationModifier.ViewModels
                     {
                         resetEx = rex;
                         _logger.LogError($"Emergency MULTI_USER reset failed during cancellation on {SelectedDatabase.Name}", resetEx);
+                    }
+                    finally
+                    {
+                        IsInDestructivePhase = false;
                     }
                 }
 
@@ -1023,11 +1114,11 @@ namespace CollationModifier.ViewModels
             {
                 _logger.LogError("Process collation change failed.", ex);
 
-                if (backupFile != null)
+                if (alterPhaseStarted && !string.IsNullOrEmpty(backupFile))
                 {
                     try
                     {
-                        await RestoreDatabaseRollbackAsync(backupFile);
+                        await RestoreDatabaseRollbackAsync(backupFile!);
                         var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, backupFile, restoreEx: null);
                         SetStatus(statusText, toolTipText, detailedError);
                     }
@@ -1050,6 +1141,7 @@ namespace CollationModifier.ViewModels
                 _cts = null;
                 ProgressPercent = 0;
                 IsIndeterminateProgress = true;
+                IsInDestructivePhase = false;
                 IsCancelling = false;
                 IsBusy = false;
             }
@@ -1069,7 +1161,15 @@ namespace CollationModifier.ViewModels
                 StatusMessage = $"Restoring database... {percent}%";
             });
 
-            await _databaseService.RestoreDatabaseAsync(SelectedDatabase.Name, backupFile, restoreProgress, CancellationToken.None);
+            IsInDestructivePhase = true;
+            try
+            {
+                await _databaseService.RestoreDatabaseAsync(SelectedDatabase.Name, backupFile, restoreProgress, CancellationToken.None);
+            }
+            finally
+            {
+                IsInDestructivePhase = false;
+            }
         }
 
         #endregion
