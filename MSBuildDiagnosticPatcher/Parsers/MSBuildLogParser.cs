@@ -61,7 +61,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return null;
             }
 
-            // Clean ANSI escape sequences
             string cleanLine = AnsiCleaner.Clean(rawLine);
             return ParseCleanedLine(rawLine, cleanLine);
         }
@@ -96,13 +95,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
         private static bool HasMSBuildDiagnosticCode(string line)
         {
-            int firstColon = line.IndexOf(':');
-            if (firstColon < 0)
-            {
-                return false;
-            }
-
-            int searchFrom = firstColon;
+            int searchFrom = 0;
             while (searchFrom < line.Length)
             {
                 int codeColon = line.IndexOf(':', searchFrom);
@@ -136,7 +129,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 p--;
             }
 
-            // 3 to 5 digits \d{3,5}
+            // 4 or 5 digits \d{4,5}
             int digits = 0;
             while (p >= 0 && char.IsDigit(line[p]))
             {
@@ -144,12 +137,12 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 p--;
             }
 
-            if (digits < 3 || digits > 5 || p < 0)
+            if (digits < 4 || digits > 5 || p < 1)
             {
                 return false;
             }
 
-            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, SYSLIB code prefixes case-insensitively
+            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, and SYSLIB code prefixes case-insensitively
             ReadOnlySpan<char> prefixSpan = line.AsSpan(0, p + 1);
             int codeStart;
             if (prefixSpan.EndsWith("CS", StringComparison.OrdinalIgnoreCase) ||
@@ -176,17 +169,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             int ws = codeStart - 1;
-            if (ws <= 0 || !char.IsWhiteSpace(line[ws]))
-            {
-                return false;
-            }
-
-            while (ws > 0 && char.IsWhiteSpace(line[ws]))
-            {
-                ws--;
-            }
-
-            return ws >= 0 && char.IsLetter(line[ws]);
+            return ws > 0 && char.IsWhiteSpace(line[ws]);
         }
 
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)

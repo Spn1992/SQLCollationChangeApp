@@ -96,7 +96,7 @@ namespace CollationModifier.Models
 
             if (HasSchemaDependencies)
             {
-                sb.AppendLine($"\n[Collation-Dependent Schema Blockers for ALTER DATABASE COLLATE ({SchemaDependencies.Count})]");
+                sb.AppendLine($"\n[Schema Dependencies ({SchemaDependencies.Count})]");
                 sb.AppendLine("  - Blocker Note: Listed objects depend on the database default collation and block ALTER DATABASE COLLATE.");
                 foreach (var dep in SchemaDependencies)
                 {
