@@ -61,7 +61,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return null;
             }
 
-            // Clean ANSI escape sequences
             string cleanLine = AnsiCleaner.Clean(rawLine);
             return ParseCleanedLine(rawLine, cleanLine);
         }
@@ -171,7 +170,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
         }
 
         private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)
         {
             string severityStr = match.Groups["severity"].Value.Trim();

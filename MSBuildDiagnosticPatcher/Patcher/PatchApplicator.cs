@@ -156,11 +156,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var result = new ExistingClassMembers();
             if (string.IsNullOrWhiteSpace(source))
             {
-                return (result, source);
+                return (result, source ?? string.Empty);
             }
 
-            var scanned = CSharpLexer.Scan(source);
-            string masked = scanned.CommentsAndLiteralsMasked;
+            string masked = CSharpLexer.MaskCommentsAndLiterals(source);
             var (bodyStart, bodyEnd) = FindTargetClassBodyBounds(masked, targetClassName);
             if (bodyStart < 0 || bodyEnd <= bodyStart)
             {
@@ -256,48 +255,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static (int BodyStart, int BodyEnd) FindTargetClassBodyBounds(string masked, string targetClassName)
         {
-            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName ?? string.Empty, out var scope) &&
+            if (!string.IsNullOrWhiteSpace(targetClassName) &&
+                CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
                 scope.CloseBraceIndex > scope.OpenBraceIndex)
             {
                 return (scope.OpenBraceIndex + 1, scope.CloseBraceIndex);
             }
 
-            Match classMatch = Match.Empty;
-            if (!string.IsNullOrWhiteSpace(targetClassName))
+            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, null, out var firstScope) &&
+                firstScope.CloseBraceIndex > firstScope.OpenBraceIndex)
             {
-                classMatch = Regex.Match(masked, $@"\b(?:class|struct|record)\s+{Regex.Escape(targetClassName)}\b");
-                if (!classMatch.Success && targetClassName.Contains('.'))
-                {
-                    string simpleName = targetClassName.Substring(targetClassName.LastIndexOf('.') + 1);
-                    if (!string.IsNullOrWhiteSpace(simpleName))
-                    {
-                        classMatch = Regex.Match(masked, $@"\b(?:class|struct|record)\s+{Regex.Escape(simpleName)}\b");
-                    }
-                }
+                return (firstScope.OpenBraceIndex + 1, firstScope.CloseBraceIndex);
             }
 
-            if (!classMatch.Success)
-            {
-                classMatch = Regex.Match(masked, @"\b(?:class|struct|record)\s+\w+\b");
-                if (!classMatch.Success)
-                {
-                    return (-1, -1);
-                }
-            }
-
-            int openBrace = masked.IndexOf('{', classMatch.Index + classMatch.Length);
-            if (openBrace < 0)
-            {
-                return (-1, -1);
-            }
-
-            int closeBrace = PatchGenerator.FindMatchingClosingBrace(masked, openBrace);
-            if (closeBrace < 0)
-            {
-                return (openBrace + 1, masked.Length);
-            }
-
-            return (openBrace + 1, closeBrace);
+            return (-1, -1);
         }
 
         public static string? FindEnclosingProject(string filePath)

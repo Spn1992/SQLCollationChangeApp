@@ -7,29 +7,29 @@ namespace CollationModifier.Services
 {
     public static class GlobalExceptionHandler
     {
+        internal static readonly TimeSpan RedactionRegexTimeout = TimeSpan.FromMilliseconds(250);
+
+        internal static readonly Regex CredentialRedactionRegex = new Regex(
+            @"\b(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^;'""\r\n]+|[^;'""\r\n]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^,\r\n'""]+|[^,\r\n'""]*))",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            RedactionRegexTimeout);
+
         public static string SanitizeExceptionMessage(string? message)
         {
             if (string.IsNullOrEmpty(message)) return string.Empty;
 
-            // Mask password/pwd parameter in connection strings
-            var sanitized = Regex.Replace(
-                message,
-                @"(?i)(password|pwd)\s*=\s*['""]?([^;'""]+)['""]?",
-                "$1=********");
-
-            // Mask password in key-value format (e.g. Password: ...)
-            sanitized = Regex.Replace(
-                sanitized,
-                @"(?i)(password|pwd)\s*:\s*['""]?([^,\r\n'""]+)['""]?",
-                "$1: ********");
-
-            // Mask User ID / UID in connection strings
-            sanitized = Regex.Replace(
-                sanitized,
-                @"(?i)(user\s*id|uid)\s*=\s*['""]?([^;'""]+)['""]?",
-                "$1=********");
-
-            return sanitized;
+            try
+            {
+                return CredentialRedactionRegex.Replace(
+                    message,
+                    static match => match.Groups["eqKey"].Success
+                        ? $"{match.Groups["eqKey"].Value}=********"
+                        : $"{match.Groups["colonKey"].Value}: ********");
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return "[Redacted error message: credential sanitization timed out]";
+            }
         }
 
         public static bool IsFatalException(Exception? ex)
@@ -76,7 +76,7 @@ namespace CollationModifier.Services
 
             logger.LogError("Unhandled UI thread exception caught by DispatcherUnhandledException pipeline.", ex);
 
-            string safeMessage = SanitizeExceptionMessage(ex.Message);
+            string safeMessage = ErrorFormattingHelper.GetSafeErrorMessage(ex);
             string dialogMessage =
                 $"An unexpected application error occurred:\n\n{safeMessage}\n\n" +
                 "Would you like to attempt to continue working?\n" +
@@ -108,7 +108,8 @@ namespace CollationModifier.Services
             bool isTerminating,
             LoggerService logger)
         {
-            var ex = exceptionObject as Exception ?? new Exception($"Unhandled AppDomain error: {exceptionObject}");
+            var ex = exceptionObject as Exception
+                ?? new Exception($"Unhandled AppDomain error: {SanitizeExceptionMessage(exceptionObject?.ToString())}");
             logger.LogError($"Unhandled AppDomain exception encountered. IsTerminating={isTerminating}", ex);
             FlushLogger(logger, TimeSpan.FromSeconds(5));
         }
@@ -137,7 +138,7 @@ namespace CollationModifier.Services
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Failed to flush logger: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"Failed to flush logger: {SanitizeExceptionMessage(ex.Message)}");
             }
         }
     }
