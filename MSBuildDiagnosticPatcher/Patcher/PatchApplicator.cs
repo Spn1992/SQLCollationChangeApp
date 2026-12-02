@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using MSBuildDiagnosticPatcher.Models;
 
@@ -34,7 +35,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(candidate.TargetFilePath);
             string newline = PatchGenerator.DetectNewline(source);
 
-            var existingMembers = ExtractExistingClassMembers(source, candidate.TargetTypeName, out string checkRegion);
+            var (existingMembers, checkRegion) = ExtractExistingClassMembers(source, candidate.TargetTypeName);
             var candidateEntries = ResolveCandidateMembers(candidate);
 
             var missingEntries = new List<PatchMemberEntry>();
@@ -46,7 +47,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            // Guard: If all candidate members are already present, skip modifying file
             if (missingEntries.Count == 0)
             {
                 Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {candidate.TargetFilePath}");
@@ -94,7 +94,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static bool IsMemberAlreadyPresent(
             PatchMemberEntry entry,
-            string scopedSource,
+            string checkRegion,
             ExistingClassMembers existing)
         {
             if (!string.IsNullOrWhiteSpace(entry.MemberName))
@@ -120,8 +120,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            // Fallback checks for manually constructed PatchCandidate instances with custom snippets/signatures
-            string collapsedSource = PatchGenerator.CollapseWhitespace(scopedSource);
+            string collapsedSource = PatchGenerator.CollapseWhitespace(checkRegion);
 
             if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
             {
@@ -152,30 +151,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
             public HashSet<string> Properties { get; } = new HashSet<string>(StringComparer.Ordinal);
         }
 
-        private static ExistingClassMembers ExtractExistingClassMembers(
-            string source,
-            string targetClassName,
-            out string checkRegion)
+        private static (ExistingClassMembers Members, string CheckRegion) ExtractExistingClassMembers(string source, string targetClassName)
         {
-            checkRegion = source;
             var result = new ExistingClassMembers();
             if (string.IsNullOrWhiteSpace(source))
             {
-                return result;
+                return (result, source ?? string.Empty);
             }
 
-            var scanned = CSharpLexer.Scan(source);
-            string masked = scanned.CommentsAndLiteralsMasked;
-
+            string masked = CSharpLexer.MaskCommentsAndLiterals(source);
             var (bodyStart, bodyEnd) = FindTargetClassBodyBounds(masked, targetClassName);
-            if (bodyStart < 0 || bodyEnd < bodyStart)
+            if (bodyStart < 0 || bodyEnd <= bodyStart)
             {
-                return result;
+                return (result, source);
             }
 
-            int regionStart = Math.Max(0, bodyStart - 1);
-            int regionEnd = Math.Min(source.Length, bodyEnd + 1);
-            checkRegion = source.Substring(regionStart, regionEnd - regionStart);
+            string checkRegion = source.Substring(bodyStart - 1, Math.Min(source.Length - (bodyStart - 1), bodyEnd - bodyStart + 2));
 
             int headerStart = bodyStart;
             int parenDepth = 0;
@@ -193,11 +184,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
                 else if (parenDepth == 0 && c == '=' && i + 1 < bodyEnd && masked[i + 1] == '>')
                 {
-                    // Expression-bodied member header ends before '=>'
                     string header = masked.Substring(headerStart, i - headerStart);
                     RecordParsedHeader(header, result);
 
-                    // Advance past expression body up to ';' at member level
                     i += 2;
                     int exprBraceDepth = 0;
                     int exprParenDepth = 0;
@@ -218,18 +207,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
                 else if (parenDepth == 0 && c == ';')
                 {
-                    // Field, event, or abstract/partial/extern method declaration
                     string header = masked.Substring(headerStart, i - headerStart);
                     RecordParsedHeader(header, result);
                     headerStart = i + 1;
                 }
                 else if (parenDepth == 0 && c == '{')
                 {
-                    // Block-bodied member or nested type declaration
                     string header = masked.Substring(headerStart, i - headerStart);
                     RecordParsedHeader(header, result);
 
-                    int closeBrace = CSharpLexer.FindMatchingBrace(masked, i);
+                    int closeBrace = PatchGenerator.FindMatchingClosingBrace(masked, i);
                     if (closeBrace < 0 || closeBrace >= bodyEnd)
                     {
                         break;
@@ -239,7 +226,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            return result;
+            return (result, checkRegion);
         }
 
         private static void RecordParsedHeader(string maskedHeader, ExistingClassMembers result)
@@ -268,10 +255,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static (int BodyStart, int BodyEnd) FindTargetClassBodyBounds(string masked, string targetClassName)
         {
-            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
+            if (!string.IsNullOrWhiteSpace(targetClassName) &&
+                CSharpLexer.TryFindTypeScopeFromMasked(masked, targetClassName, out var scope) &&
                 scope.CloseBraceIndex > scope.OpenBraceIndex)
             {
                 return (scope.OpenBraceIndex + 1, scope.CloseBraceIndex);
+            }
+
+            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, null, out var firstScope) &&
+                firstScope.CloseBraceIndex > firstScope.OpenBraceIndex)
+            {
+                return (firstScope.OpenBraceIndex + 1, firstScope.CloseBraceIndex);
             }
 
             return (-1, -1);

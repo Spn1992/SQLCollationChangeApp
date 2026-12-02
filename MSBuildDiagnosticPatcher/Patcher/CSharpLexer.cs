@@ -637,6 +637,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             try
             {
                 source.AsSpan().CopyTo(rentedMasked);
+                if (rentedMasked[0] == '\uFEFF')
+                {
+                    rentedMasked[0] = ' ';
+                }
                 ScanMaskedOnlyRange(source, rentedMasked, 0, source.Length, closingBraceRunRequired: 0, out _);
                 ReadOnlySpan<char> maskedSpan = rentedMasked.AsSpan(0, source.Length);
                 lastMaskedCloseBrace = maskedSpan.LastIndexOf('}');
@@ -659,6 +663,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             try
             {
                 source.AsSpan().CopyTo(rentedMasked);
+                if (rentedMasked[0] == '\uFEFF')
+                {
+                    rentedMasked[0] = ' ';
+                }
                 ScanMaskedOnlyRange(source, rentedMasked, 0, source.Length, closingBraceRunRequired: 0, out _);
                 return rentedMasked.AsSpan(0, source.Length).LastIndexOf('}');
             }
