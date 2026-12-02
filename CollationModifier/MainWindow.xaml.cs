@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using CollationModifier.Services;
 using CollationModifier.ViewModels;
@@ -12,6 +13,7 @@ namespace CollationModifier
     {
         private bool _isSyncingPassword;
         private INotifyPropertyChanged? _subscribedViewModel;
+        private INotifyDataErrorInfo? _subscribedErrorInfo;
 
         public MainWindow()
             : this((Application.Current as App)?.Logger)
@@ -36,10 +38,18 @@ namespace CollationModifier
                 _subscribedViewModel = null;
             }
 
+            if (_subscribedErrorInfo != null)
+            {
+                _subscribedErrorInfo.ErrorsChanged -= ViewModel_ErrorsChanged;
+                _subscribedErrorInfo = null;
+            }
+
             if (e.NewValue is MainViewModel viewModel)
             {
                 _subscribedViewModel = viewModel;
                 _subscribedViewModel.PropertyChanged += ViewModel_PropertyChanged;
+                _subscribedErrorInfo = viewModel;
+                _subscribedErrorInfo.ErrorsChanged += ViewModel_ErrorsChanged;
                 SyncPasswordBoxFromViewModel(viewModel);
             }
         }
@@ -52,7 +62,36 @@ namespace CollationModifier
                 _subscribedViewModel = null;
             }
 
+            if (_subscribedErrorInfo != null)
+            {
+                _subscribedErrorInfo.ErrorsChanged -= ViewModel_ErrorsChanged;
+                _subscribedErrorInfo = null;
+            }
+
             (DataContext as IDisposable)?.Dispose();
+        }
+
+        private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
+        {
+            if (sender is not MainViewModel viewModel || !AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            {
+                return;
+            }
+
+            TextBlock? errorElement = e.PropertyName switch
+            {
+                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
+                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
+                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
+                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
+                _ => null
+            };
+
+            if (errorElement != null)
+            {
+                var peer = UIElementAutomationPeer.FromElement(errorElement) ?? UIElementAutomationPeer.CreatePeerForElement(errorElement);
+                peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
         }
 
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -132,6 +171,7 @@ namespace CollationModifier
                     AutomationProperties.SetName(textBox, AutomationProperties.GetName(TargetCollationInput));
                     AutomationProperties.SetLabeledBy(textBox, AutomationProperties.GetLabeledBy(TargetCollationInput));
                     AutomationProperties.SetHelpText(textBox, AutomationProperties.GetHelpText(TargetCollationInput));
+                    AutomationProperties.SetIsRequiredForForm(textBox, AutomationProperties.GetIsRequiredForForm(TargetCollationInput));
                 }
             }
         }
