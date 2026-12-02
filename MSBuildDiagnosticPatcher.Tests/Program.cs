@@ -71,6 +71,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline_PreservesAllFrames", Test_TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline);
             RunTest("TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces", Test_TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces);
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
+            RunTest("TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds", Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds);
+            RunTest("TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases", Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases);
 
             // 3. InterfaceDefinitionResolver Tests
             RunTest("InterfaceDefinitionResolver_ParseCs0535Message_ExtractsComponents", Test_InterfaceDefinitionResolver_ParseCs0535Message);
@@ -1277,6 +1279,211 @@ TEST SUITE FAILED with 2 failures.
             Console.WriteLine($"    TestExecutionLogParser parsed {lines.Count} lines in {sw.ElapsedMilliseconds} ms (Extracted {failures.Count} failures).");
             Assert(sw.Elapsed.TotalSeconds < 10.0, $"Expected parse duration under 10 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
             Assert(failures.Count == 40, $"Expected 40 failures, got {failures.Count}.");
+        }
+
+        static void Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds()
+        {
+            var parser = new TestExecutionLogParser();
+            var sb = new StringBuilder(90000);
+            sb.AppendLine("[FAIL] ExampleTests.SampleCase - marker");
+            for (int i = 0; i < 80000; i++)
+            {
+                sb.AppendLine();
+            }
+            sb.AppendLine("   at ExampleTests.SampleCase()");
+
+            string log = sb.ToString();
+            var sw = Stopwatch.StartNew();
+            var failures = parser.ParseText(log);
+            sw.Stop();
+
+            Console.WriteLine($"    TestExecutionLogParser parsed 80000-blank-line failure log in {sw.ElapsedMilliseconds} ms.");
+            Assert(sw.Elapsed.TotalSeconds < 2.0, $"Expected 80000 blank-line parse duration under 2 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
+            Assert(failures.Count == 1, $"Expected 1 failure, got {failures.Count}.");
+            Assert(failures[0].TestClass == "ExampleTests", $"Expected TestClass 'ExampleTests', got '{failures[0].TestClass}'.");
+            Assert(failures[0].TestMethod == "SampleCase", $"Expected TestMethod 'SampleCase', got '{failures[0].TestMethod}'.");
+            Assert(failures[0].AssertionFailureMessage == "marker", $"Expected AssertionFailureMessage 'marker', got '{failures[0].AssertionFailureMessage}'.");
+            Assert(string.IsNullOrEmpty(failures[0].StackTrace), $"Expected StackTrace beyond MaxFailureLookaheadLines cap ({TestExecutionLogParser.MaxFailureLookaheadLines}) to be omitted cleanly, got '{failures[0].StackTrace}'.");
+        }
+
+        static void Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases()
+        {
+            var parser = new TestExecutionLogParser();
+
+            // 1. Multiple failures with blank-line runs within MaxFailureLookaheadLines must scale linearly AND preserve stack frames
+            int blankRunWithinCap = TestExecutionLogParser.MaxFailureLookaheadLines - 10;
+            var withinCapBuilder = new StringBuilder();
+            const int failureBlockCount = 20;
+            for (int f = 0; f < failureBlockCount; f++)
+            {
+                withinCapBuilder.AppendLine($"[FAIL] ExampleTests.WithinCap_{f} - marker {f}");
+                for (int b = 0; b < blankRunWithinCap; b++)
+                {
+                    withinCapBuilder.AppendLine();
+                }
+                withinCapBuilder.AppendLine($"   at ExampleTests.WithinCap_{f}() in /src/ExampleTests.cs:line {f + 10}");
+            }
+
+            string withinCapLog = withinCapBuilder.ToString();
+            var sw = Stopwatch.StartNew();
+            var withinCapFailures = parser.ParseText(withinCapLog);
+            sw.Stop();
+
+            Console.WriteLine($"    TestExecutionLogParser parsed {failureBlockCount} within-cap blank-line blocks ({failureBlockCount * blankRunWithinCap} blanks) in {sw.ElapsedMilliseconds} ms.");
+            Assert(sw.Elapsed.TotalSeconds < 2.0, $"Expected within-cap multi-block blank-line parse under 2 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
+            Assert(withinCapFailures.Count == failureBlockCount, $"Expected {failureBlockCount} failures, got {withinCapFailures.Count}.");
+            for (int f = 0; f < failureBlockCount; f++)
+            {
+                Assert(withinCapFailures[f].TestMethod == $"WithinCap_{f}", $"Expected WithinCap_{f}, got '{withinCapFailures[f].TestMethod}'.");
+                Assert(withinCapFailures[f].StackTrace.Contains($"at ExampleTests.WithinCap_{f}()"), $"Expected stack frame preserved after {blankRunWithinCap} blank lines for failure {f}.");
+            }
+
+            // 2. Preserve multi-line assertions, inner exception chains (--->), async stack boundaries (--- End of ...), and trailing blanks before [PASS] or EOF
+            string edgeCasesLog = @"
+  [FAIL] ExampleTests.ComplexChain - Outer failure summary
+Expected: ""alpha""
+Actual:   ""beta""
+
+
+ ---> System.InvalidOperationException: Inner failure message
+Inner continuation detail
+
+
+   at ExampleTests.InnerHelperAsync() in /src/ExampleTests.cs:line 42
+
+--- End of stack trace from previous location ---
+
+   --- End of inner exception stack trace ---
+
+   at ExampleTests.ComplexChain() in /src/ExampleTests.cs:line 99
+
+
+  [PASS] ExampleTests.PassingNeighbor
+  [FAIL] ExampleTests.TrailingEofCase - Trailing blanks before EOF
+   at ExampleTests.TrailingEofCase() in /src/ExampleTests.cs:line 120
+
+
+
+";
+            var edgeFailures = parser.ParseText(edgeCasesLog);
+            Assert(edgeFailures.Count == 2, $"Expected 2 failures in edge-case log, got {edgeFailures.Count}.");
+            Assert(edgeFailures[0].AssertionFailureMessage.Contains("Outer failure summary") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("Expected: \"alpha\"") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("Actual:   \"beta\"") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("---> System.InvalidOperationException: Inner failure message") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("Inner continuation detail"),
+                   $"Expected full multi-line and inner exception message, got:\n{edgeFailures[0].AssertionFailureMessage}");
+            Assert(edgeFailures[0].StackTrace.Contains("at ExampleTests.InnerHelperAsync()") &&
+                   edgeFailures[0].StackTrace.Contains("--- End of stack trace from previous location ---") &&
+                   edgeFailures[0].StackTrace.Contains("--- End of inner exception stack trace ---") &&
+                   edgeFailures[0].StackTrace.Contains("at ExampleTests.ComplexChain()"),
+                   $"Expected full stack trace across blank lines and async/inner boundaries, got:\n{edgeFailures[0].StackTrace}");
+            Assert(edgeFailures[1].TestMethod == "TrailingEofCase" &&
+                   edgeFailures[1].StackTrace.Contains("at ExampleTests.TrailingEofCase()"),
+                   "Expected trailing EOF failure and stack trace to be preserved.");
+
+            // 3. Streaming lookahead cap enforcement on both custom-runner and VSTest oversized blocks, plus clean recovery for subsequent failures
+            int cap = TestExecutionLogParser.MaxFailureLookaheadLines;
+            var streamedFailures = new List<TestFailure>();
+            using (var trackingReader = new BoundedLookaheadTrackingReader(cap, streamedFailures))
+            {
+                var lineReader = new PeekableLineReader(trackingReader);
+                parser.ParseFromReader(ref lineReader, streamedFailures);
+
+                Assert(trackingReader.MaxLinesReadBeforeFirstFailureEmitted == cap + 1,
+                    $"Expected custom failure lookahead to read at most cap + 1 ({cap + 1}) lines before emitting failure, got {trackingReader.MaxLinesReadBeforeFirstFailureEmitted}.");
+                Assert(trackingReader.MaxLinesReadDuringSecondFailure <= cap + 1,
+                    $"Expected VSTest failure block to read at most cap + 1 ({cap + 1}) lines before emitting failure, got {trackingReader.MaxLinesReadDuringSecondFailure}.");
+                Assert(streamedFailures.Count == 3, $"Expected 3 failures (oversized custom, oversized VSTest, and recovery failure), got {streamedFailures.Count}.");
+                Assert(streamedFailures[0].TestMethod == "OversizedBlankRun", $"Unexpected first failure '{streamedFailures[0].TestMethod}'.");
+                Assert(streamedFailures[1].TestMethod == "OversizedVstestError", $"Unexpected second failure '{streamedFailures[1].TestMethod}'.");
+                int vstestErrorLineCount = streamedFailures[1].AssertionFailureMessage.Split('\n').Length;
+                Assert(vstestErrorLineCount <= cap, $"Expected VSTest error message line count <= {cap}, got {vstestErrorLineCount}.");
+                Assert(streamedFailures[2].TestMethod == "RecoveredAfterCaps" &&
+                       streamedFailures[2].StackTrace.Contains("at ExampleTests.RecoveredAfterCaps()"),
+                       "Expected parser to recover cleanly after capped failure blocks.");
+            }
+        }
+
+        private sealed class BoundedLookaheadTrackingReader : TextReader
+        {
+            private readonly int _cap;
+            private readonly List<TestFailure> _observedResults;
+            private int _index;
+            private int _secondFailureHeaderReadCount = -1;
+            public int LinesRead { get; private set; }
+            public int MaxLinesReadBeforeFirstFailureEmitted { get; private set; }
+            public int MaxLinesReadDuringSecondFailure { get; private set; }
+
+            public BoundedLookaheadTrackingReader(int cap, List<TestFailure> observedResults)
+            {
+                _cap = cap;
+                _observedResults = observedResults;
+            }
+
+            public override string? ReadLine()
+            {
+                int current = _index++;
+                LinesRead++;
+
+                if (_observedResults.Count == 0)
+                {
+                    MaxLinesReadBeforeFirstFailureEmitted = LinesRead;
+                }
+
+                int blankRunEnd = _cap * 3;
+                if (current == blankRunEnd + 2)
+                {
+                    _secondFailureHeaderReadCount = LinesRead;
+                }
+                else if (_secondFailureHeaderReadCount > 0 && _observedResults.Count == 1)
+                {
+                    MaxLinesReadDuringSecondFailure = LinesRead - _secondFailureHeaderReadCount;
+                }
+
+                if (current == 0)
+                {
+                    return "[FAIL] ExampleTests.OversizedBlankRun - marker";
+                }
+
+                if (current <= blankRunEnd)
+                {
+                    return string.Empty;
+                }
+
+                if (current == blankRunEnd + 1)
+                {
+                    return "   at ExampleTests.OversizedBlankRun()";
+                }
+
+                if (current == blankRunEnd + 2)
+                {
+                    return "Failed ExampleTests.OversizedVstestError [10 ms]";
+                }
+
+                if (current == blankRunEnd + 3)
+                {
+                    return "  Error Message:";
+                }
+
+                int vstestBodyEnd = blankRunEnd + 3 + (_cap * 2);
+                if (current <= vstestBodyEnd)
+                {
+                    return $"   Oversized VSTest payload line {current}";
+                }
+
+                if (current == vstestBodyEnd + 1)
+                {
+                    return "[FAIL] ExampleTests.RecoveredAfterCaps - recovered marker";
+                }
+
+                if (current == vstestBodyEnd + 2)
+                {
+                    return "   at ExampleTests.RecoveredAfterCaps()";
+                }
+
+                return null;
+            }
         }
 
         // 3. InterfaceDefinitionResolver Tests
