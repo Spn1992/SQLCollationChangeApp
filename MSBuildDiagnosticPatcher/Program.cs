@@ -127,6 +127,7 @@ namespace MSBuildDiagnosticPatcher
                 var applicator = customApplicator ?? new PatchApplicator();
                 ApplyAndVerifyCandidates(patchCandidates, applicator, autoConfirm);
 
+                reporter.PrintConsoleSummary(report);
                 reporter.WriteReportFiles(report, outputDir);
                 Console.WriteLine("[INFO] Updated diagnostic reports and candidate statuses on disk after patch application.");
             }

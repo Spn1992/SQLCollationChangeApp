@@ -117,6 +117,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("ReportGenerator_GenerateMarkdownReport_UsesDynamicFencesAndHandlesTrailingNewlines", Test_ReportGenerator_Markdown_UsesDynamicFencesAndHandlesTrailingNewlines);
             RunTest("ReportGenerator_GenerateJsonReport_ProducesValidJson", Test_ReportGenerator_Json);
             RunTest("ReportGenerator_PrintConsoleSummary_DisambiguatesFailuresAndAvoidsParserMatches", Test_ReportGenerator_PrintConsoleSummary_DisambiguatesFailuresAndAvoidsParserMatches);
+            RunTest("ReportGenerator_MarkdownAndConsole_ReportsPatchStatusAppliedCountAndUnresolvedErrors", Test_ReportGenerator_MarkdownAndConsole_ReportsPatchStatusAppliedCountAndUnresolvedErrors);
+            RunTest("ReportGenerator_WriteReportFiles_PurgesStaleTopLevelPatchFilesAndPreservesArtifacts", Test_ReportGenerator_WriteReportFiles_PurgesStaleTopLevelPatchFilesAndPreservesArtifacts);
+            RunTest("ReportGenerator_WriteReportFiles_ValidatesPatchFileNameContainmentBeforeDeletingPatches", Test_ReportGenerator_WriteReportFiles_ValidatesPatchFileNameContainmentBeforeDeletingPatches);
 
             // 7. End-to-End Diagnostic & Patching Workflow
             RunTest("EndToEnd_ParseLogAndGeneratePatch_RestoresInterfaceImplementation", Test_EndToEnd_Workflow);
@@ -137,6 +140,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Program_Main_ReturnsOne_WhenInputFileNotFound", Test_Program_Main_ReturnsOne_WhenInputFileNotFound);
             RunTest("Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches", Test_Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches);
             RunTest("Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne", Test_Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne);
+            RunTest("Program_Main_ApplyVerifiedAndRolledBack_UpdatesMarkdownAndPrintsPostApplyConsoleSummary", Test_Program_Main_ApplyVerifiedAndRolledBack_UpdatesMarkdownAndPrintsPostApplyConsoleSummary);
             RunTest("Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines", Test_Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines);
             RunTest("Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild", Test_Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild);
             RunTest("Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject", Test_Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject);
@@ -3457,6 +3461,257 @@ public class SyncService : ISyncService
             Assert(parsedDiagnostics.Count == 0, $"Expected 0 MSBuildLogParser matches from PrintConsoleSummary output, got {parsedDiagnostics.Count}");
         }
 
+        static void Test_ReportGenerator_MarkdownAndConsole_ReportsPatchStatusAppliedCountAndUnresolvedErrors()
+        {
+            var report = new DiagnosticReport
+            {
+                SourceLogPath = "/tmp/mixed-patches.log",
+                ParseDuration = TimeSpan.FromMilliseconds(14.2),
+                Diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic { Code = "CS0535", Severity = DiagnosticSeverity.Error, FilePath = "Services/DatabaseService.cs", LineNumber = 10, ColumnNumber = 14, Message = "Missing member 1" },
+                    new CompilerDiagnostic { Code = "CS0535", Severity = DiagnosticSeverity.Error, FilePath = "Services/DatabaseService.cs", LineNumber = 10, ColumnNumber = 14, Message = "Missing member 2" },
+                    new CompilerDiagnostic { Code = "CS0535", Severity = DiagnosticSeverity.Error, FilePath = "ViewModels/MainViewModel.cs", LineNumber = 20, ColumnNumber = 18, Message = "Missing member 3" },
+                    new CompilerDiagnostic { Code = "CS0168", Severity = DiagnosticSeverity.Warning, FilePath = "ViewModels/MainViewModel.cs", LineNumber = 40, ColumnNumber = 9, Message = "Unused variable" }
+                },
+                CandidatePatches = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        PatchFileName = "DatabaseService.patch",
+                        TargetFilePath = "Services/DatabaseService.cs",
+                        InterfaceName = "IDatabaseService",
+                        TargetTypeName = "DatabaseService",
+                        DiagnosticCode = "CS0535",
+                        IsApplied = true,
+                        ResolvedErrorCount = 2,
+                        Description = "Implement 2 missing members of IDatabaseService",
+                        UnifiedDiff = "--- a/Services/DatabaseService.cs\n+++ b/Services/DatabaseService.cs\n"
+                    },
+                    new PatchCandidate
+                    {
+                        PatchFileName = "MainViewModel.patch",
+                        TargetFilePath = "ViewModels/MainViewModel.cs",
+                        InterfaceName = "IMainViewModel",
+                        TargetTypeName = "MainViewModel",
+                        DiagnosticCode = "CS0535",
+                        IsApplied = false,
+                        ResolvedErrorCount = 1,
+                        Description = "Implement 1 missing member of IMainViewModel",
+                        UnifiedDiff = "--- a/ViewModels/MainViewModel.cs\n+++ b/ViewModels/MainViewModel.cs\n"
+                    }
+                }
+            };
+
+            var reporter = new ReportGenerator();
+            string md = reporter.GenerateMarkdownReport(report);
+
+            Assert(md.Contains("- **Roslyn Errors**: `3`"), $"Expected 3 Roslyn Errors in Markdown:\n{md}");
+            Assert(md.Contains("- **Unresolved Errors**: `1`"), $"Expected 1 Unresolved Error in Markdown:\n{md}");
+            Assert(md.Contains("- **Roslyn Warnings**: `1`"), $"Expected 1 Roslyn Warning in Markdown:\n{md}");
+            Assert(md.Contains("- **Candidate Patches**: `2`"), $"Expected 2 Candidate Patches in Markdown:\n{md}");
+            Assert(md.Contains("- **Applied Patches**: `1`"), $"Expected 1 Applied Patch in Markdown:\n{md}");
+
+            int dbPatchIdx = md.IndexOf("### Patch: `DatabaseService.patch`", StringComparison.Ordinal);
+            int vmPatchIdx = md.IndexOf("### Patch: `MainViewModel.patch`", StringComparison.Ordinal);
+            Assert(dbPatchIdx > 0 && vmPatchIdx > dbPatchIdx, "Expected both patch sections in Markdown.");
+
+            string dbPatchSection = md.Substring(dbPatchIdx, vmPatchIdx - dbPatchIdx);
+            string vmPatchSection = md.Substring(vmPatchIdx);
+
+            Assert(dbPatchSection.Contains("- **Status**: `Applied`"), $"Expected Applied status for DatabaseService.patch:\n{dbPatchSection}");
+            Assert(dbPatchSection.Contains("- **Resolved Errors**: `2`"), $"Expected Resolved Errors 2 for DatabaseService.patch:\n{dbPatchSection}");
+            Assert(vmPatchSection.Contains("- **Status**: `Not Applied`"), $"Expected Not Applied status for MainViewModel.patch:\n{vmPatchSection}");
+            Assert(vmPatchSection.Contains("- **Resolved Errors**: `1`"), $"Expected Resolved Errors 1 for MainViewModel.patch:\n{vmPatchSection}");
+
+            TextWriter originalOut = Console.Out;
+            string consoleOutput;
+            using (var sw = new StringWriter())
+            {
+                try
+                {
+                    Console.SetOut(sw);
+                    reporter.PrintConsoleSummary(report);
+                    consoleOutput = sw.ToString();
+                }
+                finally
+                {
+                    Console.SetOut(originalOut);
+                }
+            }
+
+            Assert(consoleOutput.Contains("Compiler Errors:  3"), $"Expected Compiler Errors:  3 in console output:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("Unresolved Errors:1"), $"Expected Unresolved Errors:1 in console output:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("Patches Created:  2"), $"Expected Patches Created:  2 in console output:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("Patches Applied:  1"), $"Expected Patches Applied:  1 in console output:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("  [PATCH] DatabaseService.patch -> Services/DatabaseService.cs (Status: Applied, Resolved Errors: 2)"),
+                $"Expected applied patch status line in console output:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("  [PATCH] MainViewModel.patch -> ViewModels/MainViewModel.cs (Status: Not Applied, Resolved Errors: 1)"),
+                $"Expected unapplied patch status line in console output:\n{consoleOutput}");
+            Assert(!consoleOutput.Contains("[FAIL]"), "Console summary must not contain [FAIL].");
+
+            var workflowErrorGrep = new Regex(@"(:[ \t]*(fatal[ \t]+)?error([ \t]|:)|\[FAIL\]|^FAIL:|^Failed[ \t]+)", RegexOptions.IgnoreCase | RegexOptions.Multiline);
+            Assert(!workflowErrorGrep.IsMatch(consoleOutput), $"Console summary must not match CI fallback error grep:\n{consoleOutput}");
+            Assert(new TestExecutionLogParser().ParseText(consoleOutput).Count == 0, "Console summary must produce 0 TestExecutionLogParser matches.");
+            Assert(new MSBuildLogParser().ParseText(consoleOutput).Count == 0, "Console summary must produce 0 MSBuildLogParser matches.");
+        }
+
+        static void Test_ReportGenerator_WriteReportFiles_PurgesStaleTopLevelPatchFilesAndPreservesArtifacts()
+        {
+            WithTempDirectory("purge_stale_patches", tempDir =>
+            {
+                string outputDir = Path.Combine(tempDir, "build-diagnostics");
+                string nestedDir = Path.Combine(outputDir, "nested");
+                Directory.CreateDirectory(nestedDir);
+
+                string buildLogPath = Path.Combine(outputDir, "build-and-test.log");
+                File.WriteAllText(buildLogPath, "raw tee build log content\n");
+
+                string staleMulti1 = Path.Combine(outputDir, "MultiHandlers.FirstHandler.patch");
+                string staleMulti2 = Path.Combine(outputDir, "MultiHandlers.SecondHandler.patch");
+                string staleLegacy = Path.Combine(outputDir, "OldDeletedService.patch");
+                string nestedPatch = Path.Combine(nestedDir, "NestedArchive.patch");
+
+                File.WriteAllText(staleMulti1, "stale diff 1");
+                File.WriteAllText(staleMulti2, "stale diff 2");
+                File.WriteAllText(staleLegacy, "stale legacy diff");
+                File.WriteAllText(nestedPatch, "nested diff to preserve");
+
+                var reporter = new ReportGenerator();
+
+                // Run 1: Multi-type file transitions to a single broken type -> MultiHandlers.patch
+                var singlePatchReport = new DiagnosticReport
+                {
+                    SourceLogPath = buildLogPath,
+                    CandidatePatches = new List<PatchCandidate>
+                    {
+                        new PatchCandidate
+                        {
+                            PatchFileName = "MultiHandlers.patch",
+                            TargetFilePath = "MultiHandlers.cs",
+                            UnifiedDiff = "--- a/MultiHandlers.cs\n+++ b/MultiHandlers.cs\n"
+                        }
+                    }
+                };
+
+                reporter.WriteReportFiles(singlePatchReport, outputDir);
+
+                Assert(!File.Exists(staleMulti1), "Expected stale MultiHandlers.FirstHandler.patch to be purged.");
+                Assert(!File.Exists(staleMulti2), "Expected stale MultiHandlers.SecondHandler.patch to be purged.");
+                Assert(!File.Exists(staleLegacy), "Expected stale OldDeletedService.patch to be purged.");
+                Assert(File.Exists(Path.Combine(outputDir, "MultiHandlers.patch")), "Expected active MultiHandlers.patch to be written.");
+                Assert(File.ReadAllText(buildLogPath) == "raw tee build log content\n", "Expected build-and-test.log to remain intact.");
+                Assert(File.Exists(Path.Combine(outputDir, "diagnostic-report.md")), "Expected diagnostic-report.md to exist.");
+                Assert(File.Exists(Path.Combine(outputDir, "diagnostic-report.json")), "Expected diagnostic-report.json to exist.");
+                Assert(File.ReadAllText(nestedPatch) == "nested diff to preserve", "Expected nested subdirectory .patch file not to be deleted.");
+
+                // Run 2: Subsequent run generates 0 candidate patches -> MultiHandlers.patch must also be purged
+                var zeroPatchReport = new DiagnosticReport
+                {
+                    SourceLogPath = buildLogPath
+                };
+
+                reporter.WriteReportFiles(zeroPatchReport, outputDir);
+
+                string[] remainingTopLevelPatches = Directory.GetFiles(outputDir, "*.patch", SearchOption.TopDirectoryOnly);
+                Assert(remainingTopLevelPatches.Length == 0,
+                    $"Expected 0 top-level .patch files when CandidatePatches is empty, found [{string.Join(", ", remainingTopLevelPatches)}]");
+                Assert(File.ReadAllText(buildLogPath) == "raw tee build log content\n", "Expected build-and-test.log to remain intact after zero-patch run.");
+                Assert(File.Exists(Path.Combine(outputDir, "diagnostic-report.md")), "Expected diagnostic-report.md to remain intact.");
+                Assert(File.Exists(Path.Combine(outputDir, "diagnostic-report.json")), "Expected diagnostic-report.json to remain intact.");
+                Assert(File.ReadAllText(nestedPatch) == "nested diff to preserve", "Expected nested subdirectory .patch file to remain intact.");
+            });
+        }
+
+        static void Test_ReportGenerator_WriteReportFiles_ValidatesPatchFileNameContainmentBeforeDeletingPatches()
+        {
+            WithTempDirectory("validate_patch_filename", tempDir =>
+            {
+                string outputDir = Path.Combine(tempDir, "build-diagnostics");
+                Directory.CreateDirectory(outputDir);
+
+                string existingPatchPath = Path.Combine(outputDir, "ExistingValid.patch");
+                string buildLogPath = Path.Combine(outputDir, "build-and-test.log");
+                File.WriteAllText(existingPatchPath, "keep existing diff");
+                File.WriteAllText(buildLogPath, "keep log");
+
+                string[] invalidNames =
+                {
+                    string.Empty,
+                    "   ",
+                    "\t\n",
+                    ".",
+                    "..",
+                    "...",
+                    "../escape.patch",
+                    "..\\escape.patch",
+                    "sub/escape.patch",
+                    "sub\\escape.patch",
+                    "a/../escape.patch",
+                    "a\\..\\escape.patch",
+                    "C:escape.patch",
+                    "C:\\escape.patch",
+                    "/tmp/escape.patch",
+                    "\\server\\share\\escape.patch",
+                    "file:stream.patch",
+                    " leading.patch",
+                    "trailing.patch "
+                };
+
+                var reporter = new ReportGenerator();
+                foreach (string badName in invalidNames)
+                {
+                    var invalidReport = new DiagnosticReport
+                    {
+                        SourceLogPath = buildLogPath,
+                        CandidatePatches = new List<PatchCandidate>
+                        {
+                            new PatchCandidate
+                            {
+                                PatchFileName = "ValidFirst.patch",
+                                UnifiedDiff = "valid diff"
+                            },
+                            new PatchCandidate
+                            {
+                                PatchFileName = badName,
+                                UnifiedDiff = "malicious diff"
+                            }
+                        }
+                    };
+
+                    bool threwArgumentException = false;
+                    try
+                    {
+                        reporter.WriteReportFiles(invalidReport, outputDir);
+                    }
+                    catch (ArgumentException)
+                    {
+                        threwArgumentException = true;
+                    }
+
+                    Assert(threwArgumentException, $"Expected WriteReportFiles to throw ArgumentException for invalid PatchFileName '{badName}'.");
+                    Assert(File.Exists(existingPatchPath) && File.ReadAllText(existingPatchPath) == "keep existing diff",
+                        $"Expected ExistingValid.patch not to be deleted when validation rejects '{badName}'.");
+                    Assert(!File.Exists(Path.Combine(tempDir, "escape.patch")),
+                        $"Expected no escaped patch file outside outputDir for '{badName}'.");
+                    Assert(!File.Exists(Path.Combine(outputDir, "ValidFirst.patch")),
+                        $"Expected no partial patch writes when validation rejects '{badName}'.");
+                }
+
+                // Empty outputDir must still throw ArgumentException via Directory.CreateDirectory(outputDir)
+                bool emptyDirThrew = false;
+                try
+                {
+                    reporter.WriteReportFiles(new DiagnosticReport(), string.Empty);
+                }
+                catch (ArgumentException)
+                {
+                    emptyDirThrew = true;
+                }
+                Assert(emptyDirThrew, "Expected empty outputDir to throw ArgumentException.");
+            });
+        }
+
         // 7. End-to-End Workflow Test
         static void Test_EndToEnd_Workflow()
         {
@@ -4722,6 +4977,172 @@ namespace RollbackLib
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        }
+
+        static void Test_Program_Main_ApplyVerifiedAndRolledBack_UpdatesMarkdownAndPrintsPostApplyConsoleSummary()
+        {
+            // 1. Verified --apply scenario (also verifies stale .patch cleanup in outputDir)
+            WithTempDirectory("apply_verified_output", tempDir =>
+            {
+                string csprojPath = Path.Combine(tempDir, "VerifiedApp.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                string sourceFile = Path.Combine(tempDir, "StoreImpl.cs");
+                File.WriteAllText(sourceFile, @"namespace VerifiedApp;
+
+public interface IKeyStore
+{
+    string Get(string key);
+    void Set(string key, string value);
+}
+
+public sealed class MemoryKeyStore : IKeyStore
+{
+}
+");
+
+                var applicator = new PatchApplicator();
+                Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
+
+                string outputDir = Path.Combine(tempDir, "build-diagnostics");
+                Directory.CreateDirectory(outputDir);
+                string logFile = Path.Combine(outputDir, "build-and-test.log");
+                File.WriteAllText(logFile, buildLog);
+
+                string stalePatch = Path.Combine(outputDir, "StoreImpl.LegacyType.patch");
+                File.WriteAllText(stalePatch, "stale patch content");
+
+                int exitCode = InvokePatcherMain(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    out string stdout,
+                    out _);
+
+                Assert(exitCode == 0, $"Expected exit code 0 after verified --apply, got {exitCode}.\nStdout:\n{stdout}");
+
+                string[] summarySplits = stdout.Split(new[] { "MSBuild Log Diagnostic & Patch Generator Report" }, StringSplitOptions.None);
+                Assert(summarySplits.Length == 3,
+                    $"Expected 2 console summary banners (initial + post-apply), got {summarySplits.Length - 1}:\n{stdout}");
+
+                string initialBanner = summarySplits[1];
+                string postApplyBanner = summarySplits[2];
+
+                Assert(initialBanner.Contains("Compiler Errors:  2") &&
+                       initialBanner.Contains("Unresolved Errors:2") &&
+                       initialBanner.Contains("Patches Created:  1") &&
+                       initialBanner.Contains("Patches Applied:  0") &&
+                       initialBanner.Contains("(Status: Not Applied, Resolved Errors: 2)"),
+                    $"Expected initial banner to report unapplied candidate status:\n{initialBanner}");
+
+                Assert(postApplyBanner.Contains("Compiler Errors:  2") &&
+                       postApplyBanner.Contains("Unresolved Errors:0") &&
+                       postApplyBanner.Contains("Patches Created:  1") &&
+                       postApplyBanner.Contains("Patches Applied:  1") &&
+                       postApplyBanner.Contains("(Status: Applied, Resolved Errors: 2)"),
+                    $"Expected post-apply banner to report verified Applied status and 0 unresolved errors:\n{postApplyBanner}");
+
+                string mdReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.md"));
+                Assert(mdReport.Contains("- **Roslyn Errors**: `2`"), $"Expected Roslyn Errors 2 in Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Unresolved Errors**: `0`"), $"Expected Unresolved Errors 0 in Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Candidate Patches**: `1`"), $"Expected Candidate Patches 1 in Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Applied Patches**: `1`"), $"Expected Applied Patches 1 in Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Status**: `Applied`"), $"Expected Status Applied in Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Resolved Errors**: `2`"), $"Expected Resolved Errors 2 in Markdown:\n{mdReport}");
+
+                Assert(!File.Exists(stalePatch), "Expected stale StoreImpl.LegacyType.patch to be purged.");
+                Assert(File.Exists(Path.Combine(outputDir, "StoreImpl.patch")), "Expected StoreImpl.patch to exist.");
+                Assert(File.Exists(logFile), "Expected build-and-test.log in outputDir to remain intact.");
+            });
+
+            // 2. Rolled-back --apply scenario
+            WithTempDirectory("apply_rollback_output", tempDir =>
+            {
+                string csprojPath = Path.Combine(tempDir, "RollbackOutLib.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                string sourceFile = Path.Combine(tempDir, "BrokenRecord.cs");
+                File.WriteAllText(sourceFile, @"using System;
+using System.Data;
+
+namespace RollbackOutLib;
+
+public sealed class BrokenRecord : IDataRecord
+{
+    public int FieldCount => 0;
+    public object this[int i] => throw new NotImplementedException();
+    public object this[string name] => throw new NotImplementedException();
+    public bool GetBoolean(int i) => throw new NotImplementedException();
+    public byte GetByte(int i) => throw new NotImplementedException();
+    public long GetBytes(int i, long fieldOffset, byte[]? buffer, int bufferoffset, int length) => throw new NotImplementedException();
+    public char GetChar(int i) => throw new NotImplementedException();
+    public long GetChars(int i, long fieldoffset, char[]? buffer, int bufferoffset, int length) => throw new NotImplementedException();
+    public IDataReader GetData(int i) => throw new NotImplementedException();
+    public string GetDataTypeName(int i) => throw new NotImplementedException();
+    public DateTime GetDateTime(int i) => throw new NotImplementedException();
+    public decimal GetDecimal(int i) => throw new NotImplementedException();
+    public double GetDouble(int i) => throw new NotImplementedException();
+    public Type GetFieldType(int i) => throw new NotImplementedException();
+    public float GetFloat(int i) => throw new NotImplementedException();
+    public Guid GetGuid(int i) => throw new NotImplementedException();
+    public short GetInt16(int i) => throw new NotImplementedException();
+    public long GetInt64(int i) => throw new NotImplementedException();
+    public string GetName(int i) => throw new NotImplementedException();
+    public int GetOrdinal(string name) => throw new NotImplementedException();
+    public string GetString(int i) => throw new NotImplementedException();
+    public object GetValue(int i) => throw new NotImplementedException();
+    public int GetValues(object[] values) => throw new NotImplementedException();
+    public bool IsDBNull(int i) => throw new NotImplementedException();
+}
+");
+
+                var applicator = new PatchApplicator();
+                Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
+
+                string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
+                string logFile = Path.Combine(tempDir, "rollback.log");
+                File.WriteAllText(logFile, buildLog);
+
+                int exitCode = InvokePatcherMain(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    out string stdout,
+                    out _);
+
+                Assert(exitCode == 1, $"Expected exit code 1 after rolled-back --apply, got {exitCode}.\nStdout:\n{stdout}");
+
+                int rollbackMsgIdx = stdout.IndexOf("Rolling back applied patches...", StringComparison.Ordinal);
+                int lastBannerIdx = stdout.LastIndexOf("MSBuild Log Diagnostic & Patch Generator Report", StringComparison.Ordinal);
+                Assert(rollbackMsgIdx > 0 && lastBannerIdx > rollbackMsgIdx,
+                    $"Expected post-apply console summary to be printed after rollback:\n{stdout}");
+
+                string postRollbackBanner = stdout.Substring(lastBannerIdx);
+                Assert(postRollbackBanner.Contains("Compiler Errors:  1") &&
+                       postRollbackBanner.Contains("Unresolved Errors:1") &&
+                       postRollbackBanner.Contains("Patches Created:  1") &&
+                       postRollbackBanner.Contains("Patches Applied:  0") &&
+                       postRollbackBanner.Contains("(Status: Not Applied, Resolved Errors: 1)"),
+                    $"Expected post-rollback banner to report 0 applied patches, 1 unresolved error, and Not Applied status:\n{postRollbackBanner}");
+
+                string mdReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.md"));
+                Assert(mdReport.Contains("- **Roslyn Errors**: `1`"), $"Expected Roslyn Errors 1 in rolled-back Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Unresolved Errors**: `1`"), $"Expected Unresolved Errors 1 in rolled-back Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Candidate Patches**: `1`"), $"Expected Candidate Patches 1 in rolled-back Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Applied Patches**: `0`"), $"Expected Applied Patches 0 in rolled-back Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Status**: `Not Applied`"), $"Expected Status Not Applied in rolled-back Markdown:\n{mdReport}");
+                Assert(mdReport.Contains("- **Resolved Errors**: `1`"), $"Expected Resolved Errors 1 in rolled-back Markdown:\n{mdReport}");
+            });
         }
 
         static void Test_PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun()
