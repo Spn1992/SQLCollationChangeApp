@@ -13,36 +13,13 @@ namespace CollationModifier.Services
 {
     public class DatabaseService : IDatabaseService
     {
-        private const string DatabaseCatalogQuery = @"
-                        IF OBJECT_ID('tempdb..#CollationModifierColCounts') IS NOT NULL
-                            DROP TABLE #CollationModifierColCounts;
-
-                        CREATE TABLE #CollationModifierColCounts (
-                            database_id INT PRIMARY KEY,
-                            user_character_column_count INT NOT NULL
-                        );
-
-                        DECLARE @colCountSql NVARCHAR(MAX) = N'';
-                        SELECT @colCountSql = @colCountSql +
-                            N'BEGIN TRY INSERT INTO #CollationModifierColCounts (database_id, user_character_column_count) ' +
-                            N'SELECT ' + CAST(d.database_id AS NVARCHAR(20)) + N', COUNT(*) ' +
-                            N'FROM [' + REPLACE(d.name, N']', N']]') + N'].sys.columns c ' +
-                            N'JOIN [' + REPLACE(d.name, N']', N']]') + N'].sys.tables t ON c.object_id = t.object_id ' +
-                            N'WHERE t.is_ms_shipped = 0 AND c.is_computed = 0 AND c.collation_name IS NOT NULL; ' +
-                            N'END TRY BEGIN CATCH END CATCH; '
-                        FROM sys.databases d
-                        WHERE d.database_id > 4 AND d.state = 0 AND HAS_DBACCESS(d.name) = 1;
-
-                        IF @colCountSql <> N''
-                            EXEC sp_executesql @colCountSql;
-
+        internal const string DatabaseCatalogQuery = @"
                         SELECT
                             d.name,
                             d.collation_name,
                             d.compatibility_level,
                             SUSER_SNAME(d.owner_sid) as owner,
-                            mf.size_mb,
-                            cc.user_character_column_count
+                            mf.size_mb
                         FROM sys.databases d
                         LEFT JOIN (
                             SELECT
@@ -51,10 +28,7 @@ namespace CollationModifier.Services
                             FROM sys.master_files
                             GROUP BY database_id
                         ) mf ON d.database_id = mf.database_id
-                        LEFT JOIN #CollationModifierColCounts cc ON d.database_id = cc.database_id
-                        WHERE d.database_id > 4;
-
-                        DROP TABLE #CollationModifierColCounts";
+                        WHERE d.database_id > 4";
 
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
         private const string DefaultBackupDirectoryQuery = @"
@@ -104,6 +78,7 @@ namespace CollationModifier.Services
                         SELECT ISNULL(@path, '') AS DefaultBackupPath;";
         private readonly LoggerService _logger;
         private string _connectionString = string.Empty;
+        internal bool HasConnectionString => !string.IsNullOrWhiteSpace(_connectionString);
         private readonly object _collationCacheLock = new object();
         private HashSet<string>? _cachedSupportedCollations;
 
@@ -192,7 +167,7 @@ namespace CollationModifier.Services
             }
 
             int userCharacterColumnCount = 0;
-            string userCharacterColumns = "0";
+            string userCharacterColumns = "Unknown";
             if (record.FieldCount > 5)
             {
                 if (record.IsDBNull(5))
@@ -483,7 +458,7 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await connection.OpenAsync(cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken);
 
                     var query = $@"
                         USE [{safeDbName}];
@@ -511,8 +486,14 @@ namespace CollationModifier.Services
                     }
                 }
             }
+            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInfo($"Column collation scope inspection cancelled for {databaseName}.");
+                throw new OperationCanceledException($"Column collation scope inspection cancelled for {databaseName}.", ex, cancellationToken);
+            }
             catch (OperationCanceledException)
             {
+                _logger.LogInfo($"Column collation scope inspection cancelled for {databaseName}.");
                 throw;
             }
             catch (Exception ex)
