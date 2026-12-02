@@ -83,6 +83,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes", Test_InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes);
             RunTest("InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads", Test_InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads);
             RunTest("InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile", Test_InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile);
+            RunTest("InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache", Test_InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache);
 
             // 4. PatchGenerator Tests
             RunTest("PatchGenerator_FindClassInsertionPoint_FindsClassClosingBrace", Test_PatchGenerator_FindClassInsertionPoint);
@@ -138,6 +139,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             // 9. CI Workflow & VSTest Target Configuration Tests
             RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
             RunTest("Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix", Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix);
+            RunTest("Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles", Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
             Console.WriteLine("=================================================");
@@ -1334,10 +1336,7 @@ public interface IConfigService
 
         static void Test_InterfaceDefinitionResolver_Caching_ReadsFileOnce()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"cache_test_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-
-            try
+            WithTempDirectory("cache_test", tempDir =>
             {
                 string ifaceFile = Path.Combine(tempDir, "ICacheDemoService.cs");
                 File.WriteAllText(ifaceFile, @"
@@ -1363,19 +1362,12 @@ public interface ICacheDemoService
                 var memberB = resolver.ResolveInterfaceMember("ICacheDemoService", "MethodB", "int", contextFile, tempDir);
                 Assert(memberB != null, "Expected MethodB to be resolved from in-memory cache even though file was deleted from disk.");
                 Assert(memberB!.ReturnType == "int", "Expected return type int for MethodB from cache.");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            });
         }
 
         static void Test_InterfaceDefinitionResolver_NegativeCaching_PreventsRepetitiveSearches()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"neg_cache_test_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-
-            try
+            WithTempDirectory("neg_cache_test", tempDir =>
             {
                 string contextFile = Path.Combine(tempDir, "SampleClass.cs");
                 var resolver = new InterfaceDefinitionResolver();
@@ -1397,19 +1389,12 @@ public interface ICacheDemoService
                 string? refreshedResult = resolver.FindInterfaceFile("IMissingInterface", contextFile, tempDir);
                 Assert(refreshedResult != null, "Expected non-null after ClearCache re-scans disk.");
                 Assert(Path.GetFullPath(refreshedResult!) == Path.GetFullPath(lateFile), "Expected resolved path to match created file.");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            });
         }
 
         static void Test_InterfaceDefinitionResolver_ClearCache_InvalidatesFileAndContentCache()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"clear_cache_test_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-
-            try
+            WithTempDirectory("clear_cache_test", tempDir =>
             {
                 string ifaceFile = Path.Combine(tempDir, "IMutableInterface.cs");
                 File.WriteAllText(ifaceFile, @"
@@ -1440,11 +1425,7 @@ public interface IMutableInterface
                 resolver.ClearCache();
                 var memberRefreshed = resolver.ResolveInterfaceMember("IMutableInterface", "GetValue", "", contextFile, tempDir);
                 Assert(memberRefreshed != null && memberRefreshed.ReturnType == "int", "Expected refreshed return type 'int' after ClearCache.");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            });
         }
 
         static void Test_InterfaceDefinitionResolver_ExtractMember_IgnoresDefaultCallsAndComments()
@@ -1612,6 +1593,91 @@ namespace Shifted.Namespace.Declaration
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache()
+        {
+            string outerTempDir = Path.Combine(Path.GetTempPath(), $"root_index_test_{Guid.NewGuid():N}");
+            // Place root itself inside a folder named 'bin' under /tmp to verify ShouldRecursePredicate checks only child entry.FileName
+            string rootDir = Path.Combine(outerTempDir, "bin");
+            Directory.CreateDirectory(rootDir);
+
+            try
+            {
+                string testsProjectDir = Path.Combine(rootDir, "App.Tests", "Unit");
+                string contractsDir = Path.Combine(rootDir, "App.Core", "Contracts");
+                Directory.CreateDirectory(testsProjectDir);
+                Directory.CreateDirectory(contractsDir);
+
+                string contextFile = Path.Combine(testsProjectDir, "MockServiceTests.cs");
+                File.WriteAllText(contextFile, "public class MockServiceTests { }");
+
+                // Populate decoy files inside excluded directories (.git, bin, obj, .vs, node_modules, packages, build-diagnostics)
+                string[] excludedDirs = { ".git", "bin", "obj", ".vs", "node_modules", "packages", "build-diagnostics" };
+                foreach (string excluded in excludedDirs)
+                {
+                    string decoyFolder = Path.Combine(rootDir, excluded, "nested");
+                    Directory.CreateDirectory(decoyFolder);
+                    File.WriteAllText(Path.Combine(decoyFolder, "ICrossProjectAlpha.cs"), "public interface ICrossProjectAlpha { string WrongDecoy(); }");
+                    File.WriteAllText(Path.Combine(decoyFolder, "IDecoyOnlyInterface.cs"), "public interface IDecoyOnlyInterface { void Decoy(); }");
+                }
+
+                // Real source interfaces in cross-project folder (misses dir, parent, and parent/Services local checks)
+                string realAlphaPath = Path.Combine(contractsDir, "ICrossProjectAlpha.cs");
+                string realBetaPath = Path.Combine(contractsDir, "ICrossProjectBeta.cs");
+                File.WriteAllText(realAlphaPath, "public interface ICrossProjectAlpha { int ComputeAlpha(string key); }");
+                File.WriteAllText(realBetaPath, "public interface ICrossProjectBeta { bool CheckBeta(); }");
+
+                var resolver = new InterfaceDefinitionResolver();
+
+                // 1. Cross-directory lookup skips .git, bin, obj, etc. decoys and resolves real source file
+                string? resolvedAlpha = resolver.FindInterfaceFile("ICrossProjectAlpha", contextFile, rootDir);
+                Assert(resolvedAlpha != null, "Expected ICrossProjectAlpha to resolve from cross-project Contracts folder.");
+                Assert(Path.GetFullPath(resolvedAlpha!) == Path.GetFullPath(realAlphaPath),
+                    $"Expected real source path '{realAlphaPath}', got '{resolvedAlpha}'");
+
+                var alphaMember = resolver.ResolveInterfaceMember("ICrossProjectAlpha", "ComputeAlpha", "string", contextFile, rootDir);
+                Assert(alphaMember != null && alphaMember.ReturnType == "int",
+                    $"Expected return type 'int' from real source interface (not decoy), got '{alphaMember?.ReturnType}'");
+
+                // Interface present only inside excluded decoy folders must return null
+                string? decoyOnly = resolver.FindInterfaceFile("IDecoyOnlyInterface", contextFile, rootDir);
+                Assert(decoyOnly == null, $"Expected null for interface existing only in excluded directories, got '{decoyOnly}'");
+
+                // 2. Mutate filesystem WITHOUT calling ClearCache to prove per-root index is reused in memory
+                File.Delete(realBetaPath);
+                string lateGammaPath = Path.Combine(contractsDir, "ICrossProjectGamma.cs");
+                File.WriteAllText(lateGammaPath, "public interface ICrossProjectGamma { void RunGamma(); }");
+
+                // ICrossProjectBeta was never queried before (not in _filePathCache), yet resolves from cached _rootFileIndexCache
+                string? cachedBeta = resolver.FindInterfaceFile("ICrossProjectBeta", contextFile, rootDir);
+                Assert(cachedBeta != null && Path.GetFullPath(cachedBeta) == Path.GetFullPath(realBetaPath),
+                    "Expected ICrossProjectBeta to resolve from cached root index without re-scanning disk.");
+
+                // ICrossProjectGamma was added after index build, so cached root index returns null without re-scanning disk
+                string? unindexedGamma = resolver.FindInterfaceFile("ICrossProjectGamma", contextFile, rootDir);
+                Assert(unindexedGamma == null,
+                    "Expected null for ICrossProjectGamma prior to ClearCache because root index is reused.");
+
+                // 3. ClearCache() invalidates _rootFileIndexCache and refreshes from disk on next lookup
+                resolver.ClearCache();
+
+                string? refreshedBeta = resolver.FindInterfaceFile("ICrossProjectBeta", contextFile, rootDir);
+                Assert(refreshedBeta == null, "Expected null for deleted ICrossProjectBeta after ClearCache.");
+
+                string? refreshedGamma = resolver.FindInterfaceFile("ICrossProjectGamma", contextFile, rootDir);
+                Assert(refreshedGamma != null && Path.GetFullPath(refreshedGamma) == Path.GetFullPath(lateGammaPath),
+                    "Expected ICrossProjectGamma to be discovered after ClearCache rebuilds root index.");
+
+                // 4. Missing root directory returns null cleanly without throwing
+                string missingRoot = Path.Combine(outerTempDir, "non_existent_root");
+                string? missingRootResult = resolver.FindInterfaceFile("ICrossProjectGamma", contextFile, missingRoot);
+                Assert(missingRootResult == null, "Expected null when projectRoot directory does not exist.");
+            }
+            finally
+            {
+                if (Directory.Exists(outerTempDir)) Directory.Delete(outerTempDir, true);
             }
         }
 
@@ -2290,10 +2356,7 @@ public class EmptyService : ISampleService
 
         static void Test_PatchGenerator_RepeatedMemberLookups_UseCacheAndGenerateCorrectStubs()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_cache_test_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-
-            try
+            WithTempDirectory("patch_cache_test", tempDir =>
             {
                 string ifaceFile = Path.Combine(tempDir, "ISqlWorker.cs");
                 File.WriteAllText(ifaceFile, @"
@@ -2355,11 +2418,7 @@ public class SqlWorker : ISqlWorker
                 var patches2 = generator.GeneratePatches(diagnostics, tempDir);
                 Assert(patches2.Count == 1, "Expected patch generation to succeed from cache after file deletion.");
                 Assert(patches2[0].UnifiedDiff == diff, "Expected identical diff output from cache.");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            });
         }
 
         static void Test_PatchGenerator_ProjectRelativePaths_ResolvesViaProjectPathAndSearchRoot()
@@ -3395,10 +3454,7 @@ public class SyncService : ISyncService
         // 7. End-to-End Workflow Test
         static void Test_EndToEnd_Workflow()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"e2e_test_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-
-            try
+            WithTempDirectory("e2e_test", tempDir =>
             {
                 string ifaceFile = Path.Combine(tempDir, "IGreeter.cs");
                 File.WriteAllText(ifaceFile, @"
@@ -3438,11 +3494,7 @@ public class Greeter : IGreeter
                 string patchedClass = File.ReadAllText(classFile);
                 Assert(patchedClass.Contains("public virtual string Greet(string name)"), "Expected Greet method in patched source file");
                 Assert(patchedClass.Contains("// Greeter implementation"), "Comments must be preserved");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            });
         }
 
         // 8. Exit Code & Unresolved Error Count Tests
@@ -3524,6 +3576,7 @@ public class Greeter : IGreeter
 
             var report = new DiagnosticReport { Diagnostics = diagnostics };
 
+            // Warm up JIT tiers before measuring current-thread heap allocations
             int warmupTotal = 0;
             for (int i = 0; i < 100; i++)
             {
@@ -3579,74 +3632,38 @@ public class Greeter : IGreeter
 
         static void Test_Program_Main_ReturnsExitCode0_ForCleanBuildLog()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"main_test_clean_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                string logFile = Path.Combine(tempDir, "clean.log");
-                File.WriteAllText(logFile, "Build succeeded.\n    0 Warning(s)\n    0 Error(s)\n\nTime Elapsed 00:00:01.23\n");
-                string outputDir = Path.Combine(tempDir, "out");
-
-                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
-                Assert(exitCode == 0, $"Expected exit code 0 for clean build log, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            int exitCode = RunMainWithLog(
+                "main_test_clean",
+                "clean.log",
+                "Build succeeded.\n    0 Warning(s)\n    0 Error(s)\n\nTime Elapsed 00:00:01.23\n");
+            Assert(exitCode == 0, $"Expected exit code 0 for clean build log, got {exitCode}");
         }
 
         static void Test_Program_Main_ReturnsZero_WhenNoErrorsOrFailures()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"exit_zero_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                string logFile = Path.Combine(tempDir, "clean_build.log");
-                string outputDir = Path.Combine(tempDir, "out");
-                File.WriteAllText(logFile, @"
+            int exitCode = RunMainWithLog("exit_zero", "clean_build.log", @"
 Build succeeded.
     0 Warning(s)
     0 Error(s)
 Time Elapsed 00:00:01.23
 ");
-                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
-                Assert(exitCode == 0, $"Expected exit code 0 for clean build log, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            Assert(exitCode == 0, $"Expected exit code 0 for clean build log, got {exitCode}");
         }
 
         static void Test_Program_Main_ReturnsZero_WhenWarningsOnly()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"exit_warn_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                string logFile = Path.Combine(tempDir, "warning_build.log");
-                string outputDir = Path.Combine(tempDir, "out");
-                File.WriteAllText(logFile, @"
+            int exitCode = RunMainWithLog("exit_warn", "warning_build.log", @"
 ViewModels/MainViewModel.cs(120,15): warning CS0168: The variable 'ex' is declared but never used [CollationModifier.csproj]
 Build succeeded.
     1 Warning(s)
     0 Error(s)
 ");
-                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
-                Assert(exitCode == 0, $"Expected exit code 0 when only warnings are present, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            Assert(exitCode == 0, $"Expected exit code 0 when only warnings are present, got {exitCode}");
         }
 
         static void Test_Program_Main_ReturnsExitCode1_WhenBuildErrorsRemainWithoutPatch()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"main_test_unpatched_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
+            WithTempDirectory("main_test_unpatched", tempDir =>
             {
                 string classFile = Path.Combine(tempDir, "Greeter.cs");
                 File.WriteAllText(classFile, @"
@@ -3661,110 +3678,55 @@ public class Greeter : IGreeter
 
                 int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir, "-p", tempDir });
                 Assert(exitCode == 1, $"Expected exit code 1 when build errors remain unpatched, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            });
         }
 
         static void Test_Program_Main_ReturnsOne_WhenCompilerErrorsPresent()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"exit_error_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                string logFile = Path.Combine(tempDir, "error_build.log");
-                string outputDir = Path.Combine(tempDir, "out");
-                File.WriteAllText(logFile, @"
+            int exitCode = RunMainWithLog("exit_error", "error_build.log", @"
 Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [CollationModifier.csproj]
 Build FAILED.
     1 Error(s)
 ");
-                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
-                Assert(exitCode == 1, $"Expected exit code 1 for compiler errors, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            Assert(exitCode == 1, $"Expected exit code 1 for compiler errors, got {exitCode}");
         }
 
         static void Test_Program_Main_ReturnsExitCode1_WhenTestFailuresExist()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"main_test_failures_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                string logFile = Path.Combine(tempDir, "test_failure.log");
-                File.WriteAllText(logFile, @"
+            int exitCode = RunMainWithLog("main_test_failures", "test_failure.log", @"
 === Running Unit Tests ===
   [FAIL] GreeterTests.TestGreeting - Expected 'Hello' but was null
   [PASS] GreeterTests.TestConstructor
 Test Suite Summary: 1 Passed, 1 Failed
 ");
-                string outputDir = Path.Combine(tempDir, "out");
-
-                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
-                Assert(exitCode == 1, $"Expected exit code 1 when test runner failures exist, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            Assert(exitCode == 1, $"Expected exit code 1 when test runner failures exist, got {exitCode}");
         }
 
         static void Test_Program_Main_ReturnsOne_WhenTestFailuresPresent()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"exit_fail_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                string logFile = Path.Combine(tempDir, "test_failure.log");
-                string outputDir = Path.Combine(tempDir, "out");
-                File.WriteAllText(logFile, @"
+            int exitCode = RunMainWithLog("exit_fail", "test_failure.log", @"
 Failed MainViewModelTests.ProcessCollationChangeAsync_UpdatesCollationInMemory [45 ms]
   Error Message:
    Assertion Failed: Expected status ready
 Total tests: 2. Passed: 1. Failed: 1. Skipped: 0.
 ");
-                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
-                Assert(exitCode == 1, $"Expected exit code 1 for test failures, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            Assert(exitCode == 1, $"Expected exit code 1 for test failures, got {exitCode}");
         }
 
         static void Test_Program_Main_ReturnsOne_WhenBothErrorsAndFailuresPresent()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"exit_both_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                string logFile = Path.Combine(tempDir, "errors_and_failures.log");
-                string outputDir = Path.Combine(tempDir, "out");
-                File.WriteAllText(logFile, @"
+            int exitCode = RunMainWithLog("exit_both", "errors_and_failures.log", @"
 Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [CollationModifier.csproj]
 Failed MainViewModelTests.ProcessCollationChangeAsync_UpdatesCollationInMemory [45 ms]
   Error Message:
    Assertion Failed: Expected status ready
 ");
-                int exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
-                Assert(exitCode == 1, $"Expected exit code 1 for both compiler errors and test failures, got {exitCode}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            Assert(exitCode == 1, $"Expected exit code 1 for both compiler errors and test failures, got {exitCode}");
         }
 
         static void Test_Program_Main_ReturnsExitCode0_WhenPatchesRemediateAllCompilerDiagnostics()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"main_test_remediated_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
+            WithTempDirectory("main_test_remediated", tempDir =>
             {
                 string ifaceFile = Path.Combine(tempDir, "IGreeter.cs");
                 File.WriteAllText(ifaceFile, @"
@@ -3821,11 +3783,7 @@ Time Elapsed 00:00:01.42
                 Assert(mdContent.Contains("- **Roslyn Warnings**: `1`"), "Expected Markdown report to record 1 Roslyn warning");
                 int greetRows = mdContent.Split(new[] { "IGreeter.Greet\\(string\\)" }, StringSplitOptions.None).Length - 1;
                 Assert(greetRows == 1, $"Expected 1 diagnostic row for IGreeter.Greet(string) in Markdown report, got {greetRows}");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
+            });
         }
 
         static void Test_Program_Main_ReturnsOne_WhenInputFileNotFound()
@@ -3930,7 +3888,7 @@ Time Elapsed 00:00:01.42
 
             // Requirement 1: Create build-diagnostics/ first and pipe all build/test output to build-diagnostics/build-and-test.log in order
             string mkdirCmd = "mkdir -p build-diagnostics";
-            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln 2>&1 | tee build-diagnostics/build-and-test.log";
+            string restoreCmd = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
             string buildCmd = "dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
             string testCmd = "dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
 
@@ -3993,6 +3951,158 @@ Time Elapsed 00:00:01.42
                 "Workflow must build MSBuildDiagnosticPatcher before net8.0-windows verification step");
         }
 
+        static void Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles()
+        {
+            string workflowPath = FindWorkflowPath();
+            string repoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(workflowPath)!, "..", ".."));
+            string workflow = File.ReadAllText(workflowPath);
+
+            // Post-merge trigger guardrails
+            Assert(workflow.Contains("push:") && workflow.Contains("- main") && workflow.Contains("- feature/collation-modifier-app-7995951850818249286"),
+                "Workflow must retain post-merge push triggers on main and feature branch");
+            Assert(workflow.Contains("workflow_dispatch:"), "Workflow must retain workflow_dispatch trigger");
+            Assert(!workflow.Contains("pull_request"), "Workflow must not add pre-merge pull_request triggers");
+
+            // NuGet V3 configuration in nuget.config
+            string nugetConfigPath = Path.Combine(repoRoot, "nuget.config");
+            Assert(File.Exists(nugetConfigPath), "Root nuget.config must exist");
+            string nugetConfig = File.ReadAllText(nugetConfigPath);
+            Assert(nugetConfig.Contains("<clear />"), "nuget.config must clear inherited package sources");
+            Assert(nugetConfig.Contains("https://api.nuget.org/v3/index.json"), "nuget.config must register NuGet V3 index endpoint");
+            Assert(nugetConfig.Contains("protocolVersion=\"3\""), "nuget.config must specify protocolVersion=\"3\"");
+            Assert(!nugetConfig.Contains("api/v2"), "nuget.config must not reference legacy NuGet V2 feed");
+
+            // Directory.Build.props audits and lockfile settings (RestoreLockedMode left unset for local restores)
+            string dirBuildPropsPath = Path.Combine(repoRoot, "Directory.Build.props");
+            Assert(File.Exists(dirBuildPropsPath), "Root Directory.Build.props must exist");
+            string dirBuildProps = File.ReadAllText(dirBuildPropsPath);
+            Assert(dirBuildProps.Contains("<NuGetAudit>true</NuGetAudit>"), "Directory.Build.props must set NuGetAudit=true");
+            Assert(dirBuildProps.Contains("<NuGetAuditMode>all</NuGetAuditMode>"), "Directory.Build.props must set NuGetAuditMode=all");
+            Assert(dirBuildProps.Contains("<NuGetAuditLevel>low</NuGetAuditLevel>"), "Directory.Build.props must set NuGetAuditLevel=low");
+            foreach (string code in new[] { "NU1901", "NU1902", "NU1903", "NU1904" })
+            {
+                Assert(dirBuildProps.Contains(code), $"Directory.Build.props WarningsAsErrors must include {code}");
+            }
+            Assert(dirBuildProps.Contains("<RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>"),
+                "Directory.Build.props must set RestorePackagesWithLockFile=true");
+            Assert(!dirBuildProps.Contains("RestoreLockedMode"),
+                "Directory.Build.props must leave RestoreLockedMode unset so developers can update lockfiles locally");
+
+            // CollationModifier.csproj must omit NuGetLockFilePath with $(TargetFramework)
+            string collationCsproj = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "CollationModifier.csproj"));
+            Assert(!collationCsproj.Contains("NuGetLockFilePath"),
+                "CollationModifier.csproj must omit NuGetLockFilePath so multi-target restores use unified packages.lock.json");
+
+            // Unified lockfiles exist for all four projects; orphaned per-framework lockfiles are deleted
+            string[] expectedLockFiles =
+            {
+                "MSBuildDiagnosticPatcher/packages.lock.json",
+                "CollationModifier/packages.lock.json",
+                "CollationModifier.Tests/packages.lock.json",
+                "MSBuildDiagnosticPatcher.Tests/packages.lock.json"
+            };
+            foreach (string relLockFile in expectedLockFiles)
+            {
+                string fullLockPath = Path.Combine(repoRoot, relLockFile.Replace('/', Path.DirectorySeparatorChar));
+                Assert(File.Exists(fullLockPath), $"Expected unified lockfile to exist: {fullLockPath}");
+                Assert(workflow.Contains($"\"{relLockFile}\""), $"Pre-restore workflow check must verify '{relLockFile}'");
+            }
+
+            string[] orphanedLockFiles =
+            {
+                Path.Combine(repoRoot, "CollationModifier", "packages.net48.lock.json"),
+                Path.Combine(repoRoot, "CollationModifier", "packages.net8.0.lock.json"),
+                Path.Combine(repoRoot, "CollationModifier", "packages..lock.json")
+            };
+            foreach (string orphan in orphanedLockFiles)
+            {
+                Assert(!File.Exists(orphan), $"Orphaned per-framework lockfile must not exist: {orphan}");
+            }
+
+            // Validate unified CollationModifier/packages.lock.json pins 2 Direct and 33 Transitive packages for net8.0 and net8.0-windows7.0
+            string collationLockJson = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "packages.lock.json"));
+            using (var lockDoc = System.Text.Json.JsonDocument.Parse(collationLockJson))
+            {
+                var depsElement = lockDoc.RootElement.GetProperty("dependencies");
+                foreach (string tfm in new[] { "net8.0", "net8.0-windows7.0" })
+                {
+                    Assert(depsElement.TryGetProperty(tfm, out var tfmPackages),
+                        $"CollationModifier/packages.lock.json must contain '{tfm}' target framework section");
+
+                    int directCount = 0;
+                    int transitiveCount = 0;
+                    foreach (var pkg in tfmPackages.EnumerateObject())
+                    {
+                        string pkgType = pkg.Value.GetProperty("type").GetString() ?? string.Empty;
+                        string hash = pkg.Value.GetProperty("contentHash").GetString() ?? string.Empty;
+                        Assert(!string.IsNullOrWhiteSpace(hash), $"Package '{pkg.Name}' under '{tfm}' must record a non-empty contentHash");
+
+                        if (pkgType == "Direct") directCount++;
+                        else if (pkgType == "Transitive") transitiveCount++;
+                    }
+
+                    Assert(directCount == 2, $"Expected 2 Direct packages under '{tfm}', found {directCount}");
+                    Assert(transitiveCount == 33, $"Expected 33 Transitive packages under '{tfm}', found {transitiveCount}");
+                    Assert(tfmPackages.GetProperty("Microsoft.Data.SqlClient").GetProperty("resolved").GetString() == "5.2.2",
+                        $"Expected Microsoft.Data.SqlClient 5.2.2 under '{tfm}'");
+                    Assert(tfmPackages.GetProperty("System.Threading.Channels").GetProperty("resolved").GetString() == "8.0.0",
+                        $"Expected System.Threading.Channels 8.0.0 under '{tfm}'");
+                }
+            }
+
+            // Verify all three workflow restore commands pass --locked-mode and log to build-diagnostics/build-and-test.log
+            string slnRestore = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
+            string patcherRestore = "dotnet restore MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
+            string patcherTestsRestore = "dotnet restore MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
+
+            Assert(workflow.Contains(slnRestore), "Workflow must run locked restore on SQLCollationChangeApp.sln");
+            Assert(workflow.Contains(patcherRestore), "Workflow must run locked restore on MSBuildDiagnosticPatcher.csproj");
+            Assert(workflow.Contains(patcherTestsRestore), "Workflow must run locked restore on MSBuildDiagnosticPatcher.Tests.csproj");
+
+            foreach (string rawLine in workflow.Split('\n'))
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.StartsWith("run: dotnet restore", StringComparison.Ordinal) ||
+                    trimmed.StartsWith("dotnet restore", StringComparison.Ordinal))
+                {
+                    Assert(trimmed.Contains("--locked-mode", StringComparison.Ordinal),
+                        $"Every dotnet restore command in workflow must pass --locked-mode, found: '{trimmed}'");
+                    Assert(trimmed.Contains("build-diagnostics/build-and-test.log", StringComparison.Ordinal),
+                        $"Every dotnet restore command in workflow must redirect output to build-diagnostics/build-and-test.log, found: '{trimmed}'");
+                }
+            }
+
+            // Verify pre-restore and post-restore checks surround the restore steps and log NU1004 to build-diagnostics/build-and-test.log
+            int preCheckIdx = workflow.IndexOf("Verify NuGet lockfiles exist before restore", StringComparison.Ordinal);
+            int firstRestoreIdx = workflow.IndexOf(slnRestore, StringComparison.Ordinal);
+            int lastRestoreIdx = workflow.IndexOf(patcherTestsRestore, StringComparison.Ordinal);
+            int postCheckIdx = workflow.IndexOf("Verify lockfiles remain clean after restore", StringComparison.Ordinal);
+            int slnBuildIdx = workflow.IndexOf("dotnet build SQLCollationChangeApp.sln --no-restore", StringComparison.Ordinal);
+
+            Assert(preCheckIdx != -1 && preCheckIdx < firstRestoreIdx,
+                "Pre-restore lockfile existence check must run before the first dotnet restore step");
+            Assert(postCheckIdx != -1 && lastRestoreIdx < postCheckIdx && postCheckIdx < slnBuildIdx,
+                "Post-restore git status check must run after all dotnet restore steps and before solution build");
+            Assert(workflow.Contains("git status --porcelain"),
+                "Post-restore check must inspect git status --porcelain for dirty or untracked lockfiles");
+            Assert(workflow.Contains("error NU1004:"),
+                "Pre-restore and post-restore checks must emit MSBuild-formatted error NU1004 lines into build-diagnostics/build-and-test.log");
+
+            // Verify MSBuildLogParser parses NU1004 and NU1403 lockfile/hash diagnostics on Linux and Windows paths
+            var parser = new MSBuildLogParser();
+            var missingLockDiag = parser.ParseLine("CollationModifier/CollationModifier.csproj : error NU1004: Required NuGet lock file 'CollationModifier/packages.lock.json' is missing. Run 'dotnet restore' and commit 'CollationModifier/packages.lock.json'. [CollationModifier/CollationModifier.csproj]");
+            Assert(missingLockDiag != null && missingLockDiag.Code == "NU1004" && missingLockDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse pre-restore missing lockfile NU1004 error");
+
+            var dirtyLockDiag = parser.ParseLine("CollationModifier/packages.lock.json : error NU1004: NuGet restore left untracked or modified lock file 'CollationModifier/packages.lock.json' (?? CollationModifier/packages.lock.json). Commit updated packages.lock.json changes. [CollationModifier/packages.lock.json]");
+            Assert(dirtyLockDiag != null && dirtyLockDiag.Code == "NU1004" && dirtyLockDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse post-restore dirty lockfile NU1004 error");
+
+            var hashTamperDiag = parser.ParseLine(@"D:\a\SQLCollationChangeApp\SQLCollationChangeApp\CollationModifier\CollationModifier.csproj : error NU1403: Package content hash validation failed for System.Threading.Channels.8.0.0. The package is different than the last restore. [D:\a\SQLCollationChangeApp\SQLCollationChangeApp\SQLCollationChangeApp.sln]");
+            Assert(hashTamperDiag != null && hashTamperDiag.Code == "NU1403" && hashTamperDiag.Severity == DiagnosticSeverity.Error,
+                "MSBuildLogParser must parse NU1403 content hash validation error on Windows and Linux");
+        }
+
         private static string FindWorkflowPath()
         {
             string? dir = Directory.GetCurrentDirectory();
@@ -4040,6 +4150,36 @@ Time Elapsed 00:00:01.42
         }
 
         private static string FindLauncherCmdPath() => FindLauncherScriptPath("msbuild-patcher.cmd");
+
+        private static void WithTempDirectory(string prefix, Action<string> testAction)
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"{prefix}_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                testAction(tempDir);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, true);
+                }
+            }
+        }
+
+        private static int RunMainWithLog(string prefix, string logFileName, string logContent)
+        {
+            int exitCode = 0;
+            WithTempDirectory(prefix, tempDir =>
+            {
+                string logFile = Path.Combine(tempDir, logFileName);
+                string outputDir = Path.Combine(tempDir, "out");
+                File.WriteAllText(logFile, logContent);
+                exitCode = InvokePatcherMain(new[] { logFile, "-o", outputDir });
+            });
+            return exitCode;
+        }
 
         // 10. Lexical C# Scanning, Complex Types, Multi-Type & Build Verification Regression Tests
         static void Test_InterfaceDefinitionResolver_ExtractsMembersWithLineXmlAndBlockComments()

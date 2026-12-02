@@ -140,7 +140,7 @@
                                 <Border.Effect>
                                     <DropShadowEffect Color="#CBD5E1" BlurRadius="10" ShadowDepth="2" Opacity="0.3" />
                                 </Border.Effect>
-                                <Grid Grid.IsSharedSizeScope="True">
+                                <Grid>
                                     <!-- Property Grid (Visible when a database is selected) -->
                                     <Grid x:Name="MetadataPropertyGrid">
                                         <Grid.Style>
@@ -154,7 +154,7 @@
                                             </Style>
                                         </Grid.Style>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" SharedSizeGroup="MetadataLabelCol" />
+                                            <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <Grid.RowDefinitions>
