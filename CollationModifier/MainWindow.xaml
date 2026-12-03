@@ -367,6 +367,11 @@
                                             </DataTemplate>
                                         </ComboBox.ItemTemplate>
                                     </ComboBox>
+                                    <TextBlock x:Name="TargetCollationHintText"
+                                               Text="Format example: SQL_Latin1_General_CP1_CI_AS (or search by keyword such as UTF8 or CI_AS)."
+                                               FontSize="12"
+                                               Margin="0,4,0,0"
+                                               TextWrapping="Wrap" />
                                     <Border x:Name="TargetCollationValidationBanner"
                                             Background="#FEF2F2"
                                             BorderBrush="#FECACA"
@@ -405,7 +410,8 @@
                                 <StackPanel>
                                     <TextBlock x:Name="BackupDirectoryLabel" Text="Backup Directory (Server Host)" TextWrapping="Wrap" Margin="0,0,0,4"
                                                ToolTip="Path is evaluated on the SQL Server host filesystem, not the local client." />
-                                    <TextBox Text="{Binding BackupDirectory, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotBusy}"
+                                    <TextBox x:Name="BackupDirectoryInput"
+                                             Text="{Binding BackupDirectory, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotBusy}"
                                              AutomationProperties.LabeledBy="{Binding ElementName=BackupDirectoryLabel}"
                                              AutomationProperties.Name="Backup Directory (Server Host)"
                                              AutomationProperties.HelpText="Path is evaluated on the SQL Server host filesystem, not the local client."
@@ -429,7 +435,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"
@@ -668,28 +674,99 @@
         <!-- Status Bar at the bottom -->
         <Border Background="#E2E8F0" Grid.Row="2" MinHeight="32" Padding="0,4" Grid.ZIndex="10">
             <DockPanel Margin="10,0">
-                <Button x:Name="btnOpenLog" Content="_Open Log File" Command="{Binding OpenLogCommand}"
+                <Button x:Name="btnOpenLog" Content="Open Log File" Command="{Binding OpenLogCommand}"
                         Style="{StaticResource SecondaryButtonSmall}"
                         DockPanel.Dock="Right" VerticalAlignment="Center" Padding="8,2"
                         AutomationProperties.Name="Open Log File" ToolTip="Open execution log file or folder" />
-                <Button x:Name="btnErrorDetails" Content="D_etails..." Command="{Binding ShowErrorDetailsCommand}"
+                <Button x:Name="btnErrorDetails" Content="Details..." Command="{Binding ShowErrorDetailsCommand}"
                         Style="{StaticResource SecondaryButtonSmall}"
                         DockPanel.Dock="Right" VerticalAlignment="Center" Padding="8,2" Margin="0,0,8,0"
                         AutomationProperties.Name="Details..."
                         AutomationProperties.HelpText="View detailed error information"
                         ToolTip="View detailed error information"
                         Visibility="{Binding HasDetailedError, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                <Border x:Name="StatusSeverityBadge"
+                        DockPanel.Dock="Left"
+                        CornerRadius="10"
+                        Padding="8,2"
+                        Margin="0,0,8,0"
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="{Binding StatusBadgeText, StringFormat='Status severity: {0}'}"
+                        ToolTip="{Binding EffectiveStatusToolTip}"
+                        ToolTipService.ShowDuration="60000">
+                    <Border.Style>
+                        <Style TargetType="Border">
+                            <Setter Property="Background" Value="{StaticResource StatusIdleBrush}" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding StatusSeverity}" Value="Idle">
+                                    <Setter Property="Background" Value="{StaticResource StatusIdleBrush}" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding StatusSeverity}" Value="Busy">
+                                    <Setter Property="Background" Value="{StaticResource StatusBusyBrush}" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding StatusSeverity}" Value="Success">
+                                    <Setter Property="Background" Value="{StaticResource StatusSuccessBrush}" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding StatusSeverity}" Value="Warning">
+                                    <Setter Property="Background" Value="{StaticResource StatusWarningBrush}" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding StatusSeverity}" Value="Error">
+                                    <Setter Property="Background" Value="{StaticResource StatusErrorBrush}" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="StatusSeverityIcon"
+                                   Text="{Binding StatusBadgeIcon}"
+                                   Foreground="#FFFFFF"
+                                   FontSize="11"
+                                   FontWeight="Bold"
+                                   Margin="0,0,4,0"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="StatusSeverityText"
+                                   Text="{Binding StatusBadgeText}"
+                                   Foreground="#FFFFFF"
+                                   FontSize="11"
+                                   FontWeight="Bold"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
                 <Grid VerticalAlignment="Center">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock x:Name="StatusTextBlock" Grid.Column="0"
-                               Text="{Binding StatusMessage}" FontWeight="SemiBold" Foreground="#334155"
+                               Text="{Binding StatusMessage}" FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis"
                                ToolTip="{Binding EffectiveStatusToolTip}"
+                               ToolTipService.ShowDuration="60000"
                                AutomationProperties.LiveSetting="Polite"
-                               AutomationProperties.Name="Status Message" />
+                               AutomationProperties.Name="Status Message">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+                                <Setter Property="Foreground" Value="{StaticResource StatusIdleBrush}" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Idle">
+                                        <Setter Property="Foreground" Value="{StaticResource StatusIdleBrush}" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Busy">
+                                        <Setter Property="Foreground" Value="{StaticResource StatusBusyBrush}" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Success">
+                                        <Setter Property="Foreground" Value="{StaticResource StatusSuccessTextBrush}" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Warning">
+                                        <Setter Property="Foreground" Value="{StaticResource StatusWarningTextBrush}" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Error">
+                                        <Setter Property="Foreground" Value="{StaticResource StatusErrorBrush}" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
                     <ProgressBar Grid.Column="1"
                                  Value="{Binding ProgressPercent}" IsIndeterminate="{Binding IsIndeterminateProgress}" Minimum="0" Maximum="100" Width="100" Height="10" Margin="10,0,0,0"
                                  AutomationProperties.Name="Operation Progress"
