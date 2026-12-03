@@ -5324,8 +5324,8 @@ namespace CollationModifier.Tests
                 string statusBarBorderTag = content.Substring(statusBarBorderStart, statusBarBorderEnd - statusBarBorderStart + 1);
 
                 Assert(statusBarBorderTag.Contains("Grid.Row=\"2\""), "Status bar Border should be placed in Grid.Row=\"2\"");
-                Assert(statusBarBorderTag.Contains("MinHeight=\"32\""), "Status bar Border should set MinHeight=\"32\"");
-                Assert(!statusBarBorderTag.Contains("Height=\"30\""), "Status bar Border must not use fixed Height=\"30\"");
+                Assert(statusBarBorderTag.Contains("MinHeight=\"30\""), "Status bar Border should set MinHeight=\"30\"");
+                Assert(!System.Text.RegularExpressions.Regex.IsMatch(statusBarBorderTag, @"(?<!Min|Max)\bHeight=""30"""), "Status bar Border must not use fixed Height=\"30\"");
                 Assert(statusBarBorderTag.Contains("Grid.ZIndex=\"10\""), "Status bar Border should preserve Grid.ZIndex=\"10\"");
             });
 
@@ -9285,6 +9285,709 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
+            RunSyncTest("MainWindowXaml_ReflowSplitLayout_MinDimensions_BoundedColumns_AndKeyboardGridSplitter_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var root = doc.Root;
+                Assert(root != null && root.Name.LocalName == "Window", "MainWindow.xaml root must be Window.");
+                Assert(root!.Attribute("MinWidth")?.Value == "680",
+                    $"MainWindow.xaml must set MinWidth=\"680\", got '{root.Attribute("MinWidth")?.Value}'");
+                Assert(root.Attribute("MinHeight")?.Value == "520",
+                    $"MainWindow.xaml must set MinHeight=\"520\", got '{root.Attribute("MinHeight")?.Value}'");
+
+                var rootGrid = root.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(rootGrid != null, "MainWindow.xaml must contain root Grid.");
+
+                var mainContentGrid = rootGrid!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" && e.Attribute("Grid.Row")?.Value == "1");
+                Assert(mainContentGrid != null, "MainWindow.xaml must contain Main Content Grid at Grid.Row=\"1\".");
+                Assert(mainContentGrid!.Attribute("Margin") == null,
+                    "Main Content Grid should omit hardcoded bottom margin now that Status Bar occupies an Auto-height row.");
+
+                var colDefs = mainContentGrid.Elements()
+                    .Where(e => e.Name.LocalName == "Grid.ColumnDefinitions")
+                    .SelectMany(e => e.Elements().Where(c => c.Name.LocalName == "ColumnDefinition"))
+                    .ToList();
+                Assert(colDefs.Count == 3, $"Main Content Grid must define 3 columns (Auth, Splitter, Operations), got {colDefs.Count}.");
+
+                string authWidth = colDefs[0].Attribute("Width")?.Value ?? string.Empty;
+                double authMinWidth = double.TryParse(colDefs[0].Attribute("MinWidth")?.Value, out var amw) ? amw : 0;
+                double authMaxWidth = double.TryParse(colDefs[0].Attribute("MaxWidth")?.Value, out var axw) ? axw : 0;
+                Assert(authWidth.EndsWith("*", StringComparison.Ordinal),
+                    $"Authentication column Width must be proportional (*), got '{authWidth}'.");
+                Assert(authMinWidth >= 220 && authMaxWidth >= authMinWidth && authMaxWidth <= 480,
+                    $"Authentication column must define bounded MinWidth/MaxWidth, got MinWidth={authMinWidth}, MaxWidth={authMaxWidth}.");
+
+                Assert(colDefs[1].Attribute("Width")?.Value == "Auto",
+                    $"GridSplitter column must have Width=\"Auto\", got '{colDefs[1].Attribute("Width")?.Value}'.");
+
+                string opsWidth = colDefs[2].Attribute("Width")?.Value ?? string.Empty;
+                double opsMinWidth = double.TryParse(colDefs[2].Attribute("MinWidth")?.Value, out var omw) ? omw : 0;
+                Assert(opsWidth.EndsWith("*", StringComparison.Ordinal),
+                    $"Operations column Width must be proportional (*), got '{opsWidth}'.");
+                Assert(opsMinWidth >= 320,
+                    $"Operations column must enforce MinWidth >= 320, got {opsMinWidth}.");
+
+                var splitter = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "GridSplitter");
+                Assert(splitter != null, "Main Content Grid must declare a GridSplitter.");
+                Assert(splitter!.Attribute("Grid.Column")?.Value == "1", "GridSplitter must be placed in Grid.Column=\"1\".");
+                Assert(splitter.Attribute("ResizeDirection")?.Value == "Columns", "GridSplitter must set ResizeDirection=\"Columns\".");
+                Assert(splitter.Attribute("ResizeBehavior")?.Value == "PreviousAndNext", "GridSplitter must set ResizeBehavior=\"PreviousAndNext\".");
+                Assert(splitter.Attribute("Focusable")?.Value == "True", "GridSplitter must be Focusable=\"True\" for keyboard resizing.");
+                Assert(splitter.Attribute("IsTabStop")?.Value == "True", "GridSplitter must set IsTabStop=\"True\".");
+                double kbIncrement = double.TryParse(splitter.Attribute("KeyboardIncrement")?.Value, out var kbi) ? kbi : 0;
+                Assert(kbIncrement > 0, $"GridSplitter must set positive KeyboardIncrement, got {kbIncrement}.");
+                Assert(splitter.Attribute("FocusVisualStyle")?.Value == "{StaticResource FocusVisualStyle}",
+                    "GridSplitter must use shared FocusVisualStyle.");
+                Assert(!string.IsNullOrWhiteSpace(splitter.Attribute("AutomationProperties.Name")?.Value),
+                    "GridSplitter must set AutomationProperties.Name for screen readers.");
+                Assert(splitter.Attribute(xNs + "Name")?.Value == "MainSplitGridSplitter",
+                    "GridSplitter should declare x:Name=\"MainSplitGridSplitter\".");
+            });
+
+            RunSyncTest("MainWindowXaml_AuthenticationScrollViewer_AndWrappingOperationsActionBar_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var authScrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "AuthScrollViewer");
+                Assert(authScrollViewer != null, "MainWindow.xaml must wrap Authentication controls in AuthScrollViewer.");
+                Assert(authScrollViewer!.Attribute("Focusable")?.Value == "False",
+                    "AuthScrollViewer must set Focusable=\"False\".");
+                Assert(authScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
+                    "AuthScrollViewer must set VerticalScrollBarVisibility=\"Auto\".");
+                Assert(authScrollViewer.Attribute("HorizontalScrollBarVisibility")?.Value == "Disabled",
+                    "AuthScrollViewer must set HorizontalScrollBarVisibility=\"Disabled\".");
+
+                Assert(authScrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "ServerNameInput"),
+                    "AuthScrollViewer must contain ServerNameInput.");
+                Assert(authScrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "btnConnect"),
+                    "AuthScrollViewer must contain btnConnect.");
+                Assert(authScrollViewer.Descendants().Any(e => e.Attribute(xNs + "Name")?.Value == "btnCancelConnect"),
+                    "AuthScrollViewer must contain btnCancelConnect.");
+
+                var actionWrapPanel = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "WrapPanel" && e.Attribute(xNs + "Name")?.Value == "OperationsActionPanel");
+                Assert(actionWrapPanel != null, "MainWindow.xaml must wrap operation action buttons in WrapPanel OperationsActionPanel.");
+                Assert(actionWrapPanel!.Attribute("Orientation")?.Value == "Horizontal",
+                    "OperationsActionPanel WrapPanel must set Orientation=\"Horizontal\".");
+
+                var actionButtons = actionWrapPanel.Elements().Where(e => e.Name.LocalName == "Button").ToList();
+                Assert(actionButtons.Count == 3, $"OperationsActionPanel must contain 3 action buttons, found {actionButtons.Count}.");
+                foreach (var btn in actionButtons)
+                {
+                    double minW = double.TryParse(btn.Attribute("MinWidth")?.Value, out var mw) ? mw : 0;
+                    double minH = double.TryParse(btn.Attribute("MinHeight")?.Value, out var mh) ? mh : 0;
+                    Assert(minW >= 80, $"Action button '{btn.Attribute(xNs + "Name")?.Value}' must specify content-sized MinWidth >= 80, got {minW}.");
+                    Assert(minH >= 36, $"Action button '{btn.Attribute(xNs + "Name")?.Value}' must specify MinHeight >= 36, got {minH}.");
+                    Assert(btn.Attribute("Width") == null && btn.Attribute("Height") == null,
+                        $"Action button '{btn.Attribute(xNs + "Name")?.Value}' must omit fixed Width/Height.");
+                }
+            });
+
+            RunSyncTest("MainWindowXaml_StatusBar_AutoHeightRow_MinHeightBorder_AndDynamicUtilityButtons_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var rootGrid = doc.Root!.Elements().First(e => e.Name.LocalName == "Grid");
+                var rowDefs = rootGrid.Elements()
+                    .Where(e => e.Name.LocalName == "Grid.RowDefinitions")
+                    .SelectMany(e => e.Elements().Where(r => r.Name.LocalName == "RowDefinition"))
+                    .Select(r => r.Attribute("Height")?.Value)
+                    .ToList();
+                Assert(rowDefs.SequenceEqual(new[] { "Auto", "*", "Auto" }),
+                    $"Root Grid RowDefinitions must be [Auto, *, Auto], got [{string.Join(", ", rowDefs)}].");
+
+                var statusText = doc.Descendants().First(e => e.Attribute(xNs + "Name")?.Value == "StatusTextBlock");
+                var statusBorder = statusText.Ancestors().FirstOrDefault(e => e.Name.LocalName == "Border");
+                Assert(statusBorder != null, "StatusTextBlock must be enclosed in Status Bar Border.");
+                Assert(statusBorder!.Attribute("Grid.Row")?.Value == "2",
+                    $"Status Bar Border must be placed in Grid.Row=\"2\", got '{statusBorder.Attribute("Grid.Row")?.Value}'.");
+                Assert(statusBorder.Attribute("MinHeight")?.Value == "30",
+                    $"Status Bar Border must set MinHeight=\"30\", got '{statusBorder.Attribute("MinHeight")?.Value}'.");
+                Assert(statusBorder.Attribute("Height") == null,
+                    "Status Bar Border must omit fixed Height attribute so scaled text does not clip.");
+
+                foreach (string buttonName in new[] { "btnOpenLog", "btnErrorDetails" })
+                {
+                    var btn = statusBorder.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == buttonName);
+                    Assert(btn != null, $"Status Bar must contain {buttonName}.");
+                    Assert(btn!.Attribute("MinHeight")?.Value == "24",
+                        $"{buttonName} must set MinHeight=\"24\", got '{btn.Attribute("MinHeight")?.Value}'.");
+                    Assert(btn.Attribute("Height") == null && btn.Attribute("Width") == null,
+                        $"{buttonName} must omit fixed Width/Height attributes.");
+                }
+            });
+
+            RunSyncTest("ErrorDetailsWindow_MinDimensions_WrappingButtons_AndTimedCopiedStatusReset_Configured", () =>
+            {
+                string errorXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                string errorCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var root = doc.Root;
+                Assert(root != null && root.Name.LocalName == "Window", "ErrorDetailsWindow.xaml root must be Window.");
+                Assert(root!.Attribute("MinWidth")?.Value == "420",
+                    $"ErrorDetailsWindow.xaml must set MinWidth=\"420\", got '{root.Attribute("MinWidth")?.Value}'.");
+                Assert(root.Attribute("MinHeight")?.Value == "280",
+                    $"ErrorDetailsWindow.xaml must set MinHeight=\"280\", got '{root.Attribute("MinHeight")?.Value}'.");
+
+                var wrapPanel = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "WrapPanel" && e.Attribute("Grid.Row")?.Value == "2");
+                Assert(wrapPanel != null, "ErrorDetailsWindow.xaml Grid.Row=\"2\" must use a WrapPanel for reflowing dialog actions.");
+                Assert(wrapPanel!.Attribute("Orientation")?.Value == "Horizontal",
+                    "ErrorDetailsWindow action WrapPanel must set Orientation=\"Horizontal\".");
+
+                var btnCopy = wrapPanel.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "btnCopy");
+                var btnClose = wrapPanel.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "btnClose");
+                var lblCopied = wrapPanel.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "lblCopiedStatus");
+                Assert(btnCopy != null && btnClose != null && lblCopied != null,
+                    "ErrorDetailsWindow WrapPanel must contain lblCopiedStatus, btnCopy, and btnClose.");
+
+                double copyMinWidth = double.TryParse(btnCopy!.Attribute("MinWidth")?.Value, out var cmw) ? cmw : 0;
+                double copyMinHeight = double.TryParse(btnCopy.Attribute("MinHeight")?.Value, out var cmh) ? cmh : 0;
+                Assert(copyMinWidth >= 110 && copyMinHeight >= 28,
+                    $"btnCopy must set MinWidth >= 110 and MinHeight >= 28, got {copyMinWidth}x{copyMinHeight}.");
+                Assert(btnCopy.Attribute("Width") == null && btnCopy.Attribute("Height") == null,
+                    "btnCopy must omit fixed Width and Height attributes.");
+
+                double closeMinWidth = double.TryParse(btnClose!.Attribute("MinWidth")?.Value, out var clmw) ? clmw : 0;
+                double closeMinHeight = double.TryParse(btnClose.Attribute("MinHeight")?.Value, out var clmh) ? clmh : 0;
+                Assert(closeMinWidth >= 80 && closeMinHeight >= 28,
+                    $"btnClose must set MinWidth >= 80 and MinHeight >= 28, got {closeMinWidth}x{closeMinHeight}.");
+                Assert(btnClose.Attribute("Width") == null && btnClose.Attribute("Height") == null,
+                    "btnClose must omit fixed Width and Height attributes.");
+
+                string csContent = System.IO.File.ReadAllText(errorCsPath);
+                Assert(csContent.Contains("DispatcherTimer", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must use DispatcherTimer to auto-dismiss lblCopiedStatus.");
+                Assert(csContent.Contains("_copiedStatusTimer.Start()", StringComparison.Ordinal),
+                    "BtnCopy_Click must start _copiedStatusTimer.");
+                Assert(csContent.Contains("lblCopiedStatus.Visibility = Visibility.Collapsed", StringComparison.Ordinal),
+                    "Timer tick handler must collapse lblCopiedStatus.");
+                Assert(csContent.Contains("Closed +=", StringComparison.Ordinal),
+                    "ErrorDetailsWindow must clean up _copiedStatusTimer on Closed.");
+            });
+
+            await RunAsyncTest("MainWindowCodeBehind_BusyFocusHandoffAndRestoration_ConfiguredAndVerified", async () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
+
+                Assert(csContent.Contains("nameof(MainViewModel.IsBusy)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs ViewModel_PropertyChanged must observe MainViewModel.IsBusy.");
+                Assert(csContent.Contains("viewModel.IsConnecting ? btnCancelConnect : btnCancel", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must route busy focus to btnCancelConnect while connecting and btnCancel during connected operations.");
+                Assert(csContent.Contains("_preBusyFocusedElement", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must capture and restore pre-busy focused element across IsBusy transitions.");
+                Assert(csContent.Contains("Keyboard.Focus", StringComparison.Ordinal) &&
+                       csContent.Contains("DispatcherPriority.ContextIdle", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must transfer and restore keyboard focus with DispatcherPriority.ContextIdle follow-up.");
+
+                // Verify ViewModel IsBusy notification states observed by MainWindow.xaml.cs during Connect and Preflight
+                var connectGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var preflightGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "FocusDb", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = new List<string> { "Latin1_General_100_CI_AS" },
+                    OnGetServerInitializationData = async ct =>
+                    {
+                        using (ct.Register(() => connectGate.TrySetCanceled(ct)))
+                        {
+                            await connectGate.Task;
+                        }
+                    },
+                    OnPreflightCheck = async ct =>
+                    {
+                        using (ct.Register(() => preflightGate.TrySetCanceled(ct)))
+                        {
+                            await preflightGate.Task;
+                        }
+                    }
+                };
+
+                var busyCancelTargetsObserved = new List<string>();
+                using var vm = new MainViewModel(mockService);
+                vm.PropertyChanged += (s, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.IsBusy) && s is MainViewModel model)
+                    {
+                        busyCancelTargetsObserved.Add(model.IsBusy
+                            ? (model.IsConnecting ? "btnCancelConnect" : "btnCancel")
+                            : "restore");
+                    }
+                };
+
+                // 1. Connect busy start -> btnCancelConnect, cancel -> restore
+                Task connectTask = vm.ConnectAsync();
+                Assert(vm.IsBusy && vm.IsConnecting, "ConnectAsync must enter IsBusy && IsConnecting.");
+                vm.Cancel();
+                await connectTask;
+                Assert(!vm.IsBusy && !vm.IsConnected, "Cancelled ConnectAsync must exit IsBusy.");
+                Assert(busyCancelTargetsObserved.SequenceEqual(new[] { "btnCancelConnect", "restore" }),
+                    $"Expected connecting busy transitions [btnCancelConnect, restore], got [{string.Join(", ", busyCancelTargetsObserved)}].");
+
+                // 2. Complete connection, then run pre-flight check -> btnCancel, finish -> restore
+                connectGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                connectGate.SetResult(true);
+                busyCancelTargetsObserved.Clear();
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                busyCancelTargetsObserved.Clear();
+
+                Task preflightTask = vm.RunPreflightCheckAsync();
+                Assert(vm.IsBusy && vm.IsConnected && !vm.IsConnecting, "RunPreflightCheckAsync must enter IsBusy with IsConnecting == false.");
+                preflightGate.SetResult(true);
+                await preflightTask;
+                Assert(!vm.IsBusy, "Completed RunPreflightCheckAsync must exit IsBusy.");
+
+                Assert(busyCancelTargetsObserved.SequenceEqual(new[] { "btnCancel", "restore" }),
+                    $"Expected connected busy transitions [btnCancel, restore], got [{string.Join(", ", busyCancelTargetsObserved)}].");
+
+                // 3. Verify compiled net8.0-windows assembly contains focus handoff & timer methods
+                string collationModifierDir = Path.GetDirectoryName(ResolveCollationModifierFilePath("CollationModifier.csproj"))!;
+                string winDebugDll = Path.Combine(collationModifierDir, "bin", "Debug", "net8.0-windows", "CollationModifier.dll");
+                string winReleaseDll = Path.Combine(collationModifierDir, "bin", "Release", "net8.0-windows", "CollationModifier.dll");
+                string? winDllPath = File.Exists(winDebugDll) ? winDebugDll : (File.Exists(winReleaseDll) ? winReleaseDll : null);
+                if (winDllPath != null)
+                {
+                    using var stream = File.OpenRead(winDllPath);
+                    using var peReader = new System.Reflection.PortableExecutable.PEReader(stream);
+                    var metadataReader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(peReader);
+                    var methodNames = metadataReader.MethodDefinitions
+                        .Select(h => metadataReader.GetString(metadataReader.GetMethodDefinition(h).Name))
+                        .ToHashSet(StringComparer.Ordinal);
+                    Assert(methodNames.Contains("HandleBusyFocusTransition"),
+                        "Compiled net8.0-windows MainWindow must include HandleBusyFocusTransition.");
+                    Assert(methodNames.Contains("TryRestorePostBusyFocus"),
+                        "Compiled net8.0-windows MainWindow must include TryRestorePostBusyFocus.");
+                    Assert(methodNames.Contains("CopiedStatusTimer_Tick"),
+                        "Compiled net8.0-windows ErrorDetailsWindow must include CopiedStatusTimer_Tick.");
+                }
+            });
+
+            RunSyncTest("DatabaseService_SupportedCollationsQuery_SelectsNameAndDescription", () =>
+            {
+                string query = DatabaseService.SupportedCollationsQuery;
+                Assert(query.Contains("sys.fn_helpcollations()", StringComparison.OrdinalIgnoreCase),
+                    "SupportedCollationsQuery must query sys.fn_helpcollations().");
+                Assert(query.Contains("name", StringComparison.OrdinalIgnoreCase) &&
+                       query.Contains("description", StringComparison.OrdinalIgnoreCase),
+                    $"SupportedCollationsQuery must select both name and description columns, got: {query}");
+                Assert(query.Contains("ORDER BY name", StringComparison.OrdinalIgnoreCase),
+                    $"SupportedCollationsQuery must preserve deterministic ORDER BY name, got: {query}");
+            });
+
+            await RunAsyncTest("ConnectAsync_LoadsCollationDescriptions_AndCachesSupportedCollations_AvoidingDuplicatePreflightQuery", async () =>
+            {
+                foreach (bool skipInternalInitCache in new[] { false, true })
+                {
+                    using var logger = new LoggerService(Path.Combine(Path.GetTempPath(), $"CollationCacheTest_{Guid.NewGuid():N}.log"));
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        SkipInternalCacheInInit = skipInternalInitCache,
+                        InitializationDataToReturn = new ServerInitializationData
+                        {
+                            DefaultBackupDirectory = "/var/opt/mssql/backup",
+                            Databases = new List<DatabaseInfo>
+                            {
+                                new DatabaseInfo { Name = "ProdAnalyticsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                            },
+                            SupportedCollations = new List<string>
+                            {
+                                "SQL_Latin1_General_CP1_CI_AS",
+                                "Latin1_General_100_CI_AS_SC_UTF8"
+                            },
+                            CollationCatalog = new List<CollationInfo>
+                            {
+                                new CollationInfo
+                                {
+                                    Name = "SQL_Latin1_General_CP1_CI_AS",
+                                    Description = "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252 for non-Unicode Data"
+                                },
+                                new CollationInfo
+                                {
+                                    Name = "Latin1_General_100_CI_AS_SC_UTF8",
+                                    Description = "Latin1-General, version 100, case-insensitive, accent-sensitive, supplementary characters, UTF-8"
+                                }
+                            }
+                        }
+                    };
+
+                    dbService.OnOpenConnection = (_, _) => throw new InvalidOperationException("Reached SQL connection open after in-memory collation cache validation.");
+
+                    using var vm = new MainViewModel(dbService);
+                    await vm.ConnectAsync();
+
+                    Assert(vm.IsConnected, "Expected MainViewModel to be connected.");
+                    Assert(dbService.HasCachedSupportedCollations,
+                        $"Expected DatabaseService._cachedSupportedCollations to be populated during ConnectAsync (skipInternalInitCache={skipInternalInitCache}).");
+                    Assert(vm.FilteredCollations.Count == 2, $"Expected 2 FilteredCollations, got {vm.FilteredCollations.Count}.");
+                    Assert(vm.FilteredCollations[1].Name == "Latin1_General_100_CI_AS_SC_UTF8" &&
+                           vm.FilteredCollations[1].Description.Contains("UTF-8", StringComparison.Ordinal),
+                        "Expected FilteredCollations to retain plain-language descriptions loaded during ConnectAsync.");
+
+                    // 1. Unsupported collation should fail from cache without calling GetSupportedCollationsAsync
+                    var unsupportedReport = await dbService.PreflightCheckAsync("ProdAnalyticsDB", "/var/opt/mssql/backup", "Unknown_Collation_XYZ");
+                    Assert(dbService.GetSupportedCollationsCallCount == 0,
+                        $"Expected 0 duplicate GetSupportedCollationsAsync calls on unsupported preflight check, got {dbService.GetSupportedCollationsCallCount}.");
+                    Assert(unsupportedReport.ValidationErrors.Any(e => e.Contains("not supported by SQL Server", StringComparison.OrdinalIgnoreCase)),
+                        "Expected cached supported-collations check to flag unsupported collation.");
+
+                    // 2. Supported collation should pass cached collation lookup without calling GetSupportedCollationsAsync
+                    var supportedReport = await dbService.PreflightCheckAsync("ProdAnalyticsDB", "/var/opt/mssql/backup", "Latin1_General_100_CI_AS_SC_UTF8");
+                    Assert(dbService.GetSupportedCollationsCallCount == 0,
+                        $"Expected 0 duplicate GetSupportedCollationsAsync calls on supported preflight check, got {dbService.GetSupportedCollationsCallCount}.");
+                    Assert(!supportedReport.ValidationErrors.Any(e => e.Contains("not supported by SQL Server", StringComparison.OrdinalIgnoreCase)),
+                        "Supported collation must pass cached validation without unsupported-collation error.");
+
+                    // 3. Switching server invalidates cached collations
+                    dbService.SetConnectionString("other-sql-host", "Windows Authentication", string.Empty, string.Empty);
+                    Assert(!dbService.HasCachedSupportedCollations, "Changing connection string must clear cached supported collations.");
+                }
+            });
+
+            await RunAsyncTest("TargetCollation_SubstringAndDescriptionSearch_Filters3885EntriesUnder50Ms_WithoutBinaryAutocompletion", async () =>
+            {
+                const int targetCatalogSize = 3885;
+                var catalog = new List<CollationInfo>(targetCatalogSize)
+                {
+                    new CollationInfo
+                    {
+                        Name = "French_100_CI_AS_SC_UTF8",
+                        Description = "French-100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Japanese_XJIS_140_CI_AS_UTF8",
+                        Description = "Japanese-XJIS-140, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_100_BIN2",
+                        Description = "Latin1-General, version 100, binary code point comparison sort"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_100_CI_AS",
+                        Description = "Latin1-General, version 100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_100_CI_AS_SC_UTF8",
+                        Description = "Latin1-General, version 100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Latin1_General_BIN",
+                        Description = "Latin1-General, binary sort"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "Modern_Spanish_100_CI_AS_SC_UTF8",
+                        Description = "Modern-Spanish-100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF-8"
+                    },
+                    new CollationInfo
+                    {
+                        Name = "SQL_Latin1_General_CP1_CI_AS",
+                        Description = "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252"
+                    }
+                };
+
+                string[] locales = { "Albanian", "Arabic", "Chinese_PRC", "Czech", "Danish_Norwegian", "Finnish_Swedish", "German_PhoneBook", "Greek", "Hebrew", "Hungarian", "Icelandic", "Korean_Wansung", "Polish", "Turkish", "Ukrainian", "Vietnamese" };
+                int index = 0;
+                while (catalog.Count < targetCatalogSize)
+                {
+                    string locale = locales[index % locales.Length];
+                    bool caseSensitive = (index % 2) == 0;
+                    bool accentSensitive = (index % 3) == 0;
+                    string csToken = caseSensitive ? "CS" : "CI";
+                    string asToken = accentSensitive ? "AS" : "AI";
+                    string name = $"{locale}_100_{csToken}_{asToken}_V{index:D4}";
+                    string desc = $"{locale}, version 100, {(caseSensitive ? "case-sensitive" : "case-insensitive")}, {(accentSensitive ? "accent-sensitive" : "accent-insensitive")}, kanatype-insensitive, width-insensitive";
+                    catalog.Add(new CollationInfo { Name = name, Description = desc });
+                    index++;
+                }
+
+                catalog.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal));
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "ProdAnalyticsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = catalog.Select(c => c.Name).ToList(),
+                    CollationCatalogToReturn = catalog
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                Assert(vm.TotalCollationCount == targetCatalogSize, $"Expected TotalCollationCount {targetCatalogSize}, got {vm.TotalCollationCount}.");
+                Assert(vm.FilteredCollationCount == targetCatalogSize, $"Expected initial FilteredCollationCount {targetCatalogSize}, got {vm.FilteredCollationCount}.");
+                Assert(vm.CollationMatchCountText == "Showing 3,885 of 3,885 collations",
+                    $"Unexpected initial CollationMatchCountText: '{vm.CollationMatchCountText}'.");
+
+                // Warm up JIT for filtering path before timing assertions
+                vm.TargetCollation = "Warmup_Token";
+                vm.TargetCollation = string.Empty;
+
+                var sw = new System.Diagnostics.Stopwatch();
+
+                // 1. Substring search by encoding suffix ("UTF8")
+                sw.Restart();
+                vm.TargetCollation = "UTF8";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Filtering 3,885 collations for 'UTF8' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount == 4, $"Expected 4 UTF8 matches, got {vm.FilteredCollationCount}.");
+                Assert(vm.CollationMatchCountText == "Showing 4 of 3,885 collations",
+                    $"Expected 'Showing 4 of 3,885 collations', got '{vm.CollationMatchCountText}'.");
+
+                // 2. Substring search by sensitivity token ("100_CI_AS_SC_UTF8")
+                sw.Restart();
+                vm.TargetCollation = "100_CI_AS_SC_UTF8";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Filtering 3,885 collations for '100_CI_AS_SC_UTF8' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount == 3, $"Expected 3 matches for '100_CI_AS_SC_UTF8', got {vm.FilteredCollationCount}.");
+                Assert(vm.CollationMatchCountText == "Showing 3 of 3,885 collations",
+                    $"Expected 'Showing 3 of 3,885 collations', got '{vm.CollationMatchCountText}'.");
+
+                // 3. Plain-language description search ("accent-sensitive" and "case-insensitive")
+                sw.Restart();
+                vm.TargetCollation = "accent-sensitive";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Filtering 3,885 collations by description 'accent-sensitive' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount > 100, $"Expected > 100 accent-sensitive matches from descriptions, got {vm.FilteredCollationCount}.");
+
+                // 4. Multi-token space-separated case-insensitive search across name + description
+                sw.Restart();
+                vm.TargetCollation = "french supplementary utf-8";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Multi-token filtering across 3,885 collations took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.FilteredCollationCount == 1 && vm.FilteredCollations[0].Name == "French_100_CI_AS_SC_UTF8",
+                    "Expected multi-token search 'french supplementary utf-8' to match French_100_CI_AS_SC_UTF8.");
+
+                // 5. Partial prefix typing ("Latin1_General_") must NOT jump to Latin1_General_BIN
+                sw.Restart();
+                vm.TargetCollation = "Latin1_General_";
+                sw.Stop();
+                Assert(sw.Elapsed.TotalMilliseconds < 50.0,
+                    $"Prefix filtering for 'Latin1_General_' took {sw.Elapsed.TotalMilliseconds:F2} ms (must be < 50 ms).");
+                Assert(vm.TargetCollation == "Latin1_General_",
+                    $"TargetCollation must remain 'Latin1_General_' without prefix autocompletion to _BIN, got '{vm.TargetCollation}'.");
+                Assert(vm.FilteredCollations.Any(c => c.Name == "Latin1_General_100_CI_AS_SC_UTF8") &&
+                       vm.FilteredCollations.Any(c => c.Name == "Latin1_General_BIN"),
+                    "FilteredCollations should retain all matching Latin1_General_* collations.");
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "Incomplete collation prefix 'Latin1_General_' must not allow execution.");
+            });
+
+            await RunAsyncTest("TargetCollation_InlineValidationAndCanExecute_BlocksInvalidIdenticalIncompleteUnrecognized_AndSupportsOfflineMode", async () =>
+            {
+                var prodDb = new DatabaseInfo { Name = "ProdAnalyticsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { prodDb },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "Latin1_General_100_CI_AS",
+                        "Latin1_General_100_CI_AS_SC_UTF8",
+                        "Latin1_General_BIN"
+                    },
+                    CollationDescriptionsToReturn = new Dictionary<string, string>
+                    {
+                        ["SQL_Latin1_General_CP1_CI_AS"] = "Latin1-General, case-insensitive, accent-sensitive, SQL Server Sort Order 52",
+                        ["Latin1_General_100_CI_AS"] = "Latin1-General, version 100, case-insensitive, accent-sensitive",
+                        ["Latin1_General_100_CI_AS_SC_UTF8"] = "Latin1-General, version 100, case-insensitive, accent-sensitive, supplementary characters, UTF-8",
+                        ["Latin1_General_BIN"] = "Latin1-General, binary sort"
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                // 1. Blank input: disabled, no error banner, no valid banner
+                vm.TargetCollation = string.Empty;
+                Assert(!vm.ProcessCommand.CanExecute(null), "Empty TargetCollation must disable ProcessCommand.");
+                Assert(!vm.HasTargetCollationValidationError, "Empty TargetCollation must not display inline validation error.");
+                Assert(!vm.ShowTargetCollationValidConfirmation, "Empty TargetCollation must not display valid confirmation.");
+
+                // 2. Identical to SelectedDatabase.Collation (case-insensitive & trimmed)
+                vm.TargetCollation = "  sql_latin1_general_cp1_ci_as  ";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Identical TargetCollation must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError, "Identical TargetCollation must display inline validation error.");
+                Assert(vm.TargetCollationValidationMessage.Contains("matches the current database collation", StringComparison.OrdinalIgnoreCase) &&
+                       vm.TargetCollationValidationMessage.Contains("SQL_Latin1_General_CP1_CI_AS", StringComparison.Ordinal),
+                    $"Unexpected identical validation message: '{vm.TargetCollationValidationMessage}'.");
+
+                // 3. Malformed syntax (spaces/hyphens/SQL punctuation)
+                vm.TargetCollation = "case-insensitive";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Description keyword 'case-insensitive' is not a valid collation identifier and must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError, "Description keyword search string must show inline validation guidance until an item is selected.");
+                Assert(vm.FilteredCollationCount == 3, $"Expected 3 matching collations for 'case-insensitive', got {vm.FilteredCollationCount}.");
+                Assert(vm.TargetCollationValidationMessage.Contains("Select one of the 3 matching collations", StringComparison.Ordinal),
+                    $"Expected matching-dropdown guidance for search phrase, got: '{vm.TargetCollationValidationMessage}'.");
+
+                vm.TargetCollation = "Invalid;DROP TABLE";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Malformed SQL-like input must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage.Contains("letters, numbers, and underscores", StringComparison.OrdinalIgnoreCase),
+                    $"Expected malformed character validation message, got: '{vm.TargetCollationValidationMessage}'.");
+
+                // 4. Incomplete collation prefix with matches in catalog
+                vm.TargetCollation = "Latin1_General_";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Incomplete collation prefix must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage.Contains("incomplete or not an exact collation name", StringComparison.OrdinalIgnoreCase),
+                    $"Expected incomplete collation message, got: '{vm.TargetCollationValidationMessage}'.");
+
+                // 5. Syntactically valid identifier missing from loaded SupportedCollations catalog
+                vm.TargetCollation = "NonExistent_Collation_100_CI_AS";
+                Assert(!vm.ProcessCommand.CanExecute(null), "Unrecognized collation missing from server catalog must disable ProcessCommand.");
+                Assert(vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage.Contains("not recognized in the server's supported collation catalog", StringComparison.OrdinalIgnoreCase),
+                    $"Expected unrecognized catalog message, got: '{vm.TargetCollationValidationMessage}'.");
+
+                // 6. Valid distinct collation from catalog
+                vm.TargetCollation = "Latin1_General_100_CI_AS_SC_UTF8";
+                Assert(vm.ProcessCommand.CanExecute(null), "Valid distinct supported collation must enable ProcessCommand.");
+                Assert(!vm.HasTargetCollationValidationError, "Valid collation must clear inline error message.");
+                Assert(vm.IsTargetCollationValid && vm.ShowTargetCollationValidConfirmation,
+                    "Valid distinct collation while connected must show confirmation banner.");
+                Assert(vm.TargetCollationValidMessage == "Valid target collation selected (differs from SQL_Latin1_General_CP1_CI_AS).",
+                    $"Unexpected TargetCollationValidMessage: '{vm.TargetCollationValidMessage}'.");
+
+                // 7. Mutating SelectedDatabase.Collation in-place re-evaluates validation & CanExecute
+                prodDb.Collation = "Latin1_General_100_CI_AS_SC_UTF8";
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "Mutating SelectedDatabase.Collation to match TargetCollation must disable ProcessCommand immediately.");
+                Assert(vm.HasTargetCollationValidationError,
+                    "Mutating SelectedDatabase.Collation to match TargetCollation must surface inline validation message.");
+
+                // 8. Offline / empty SupportedCollations fallback: manual entry validated by DatabaseService.IsValidCollationName
+                var offlineService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OfflineCatalogDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = new List<string>()
+                };
+
+                using var offlineVm = new MainViewModel(offlineService);
+                await offlineVm.ConnectAsync();
+                offlineVm.SelectedDatabase = offlineVm.Databases[0];
+
+                Assert(!offlineVm.HasSupportedCollations && offlineVm.CollationMatchCountText == string.Empty,
+                    "When SupportedCollations is empty, match counter should be hidden/empty.");
+
+                offlineVm.TargetCollation = "Custom_Manual_Collation_100_CI_AS";
+                Assert(offlineVm.ProcessCommand.CanExecute(null),
+                    "When SupportedCollations is empty, manual valid collation identifier must be permitted.");
+                Assert(!offlineVm.HasTargetCollationValidationError,
+                    "Manual valid collation identifier should not report validation error when catalog is empty.");
+
+                offlineVm.TargetCollation = "Invalid Manual Collation!";
+                Assert(!offlineVm.ProcessCommand.CanExecute(null),
+                    "Invalid collation syntax must still block execution even when SupportedCollations is empty.");
+                Assert(offlineVm.HasTargetCollationValidationError,
+                    "Invalid collation syntax must show inline error when SupportedCollations is empty.");
+            });
+
+            RunSyncTest("MainWindowXaml_TargetCollationSubstringSearchDescriptionsMatchCounterAndPoliteValidation_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string mainWindowCodeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+
+                var doc = System.Xml.Linq.XDocument.Parse(File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var targetConfigLabel = doc.Descendants()
+                    .First(e => e.Name.LocalName == "Label" && e.Attribute("Content")?.Value == "Target Configuration");
+                var siblings = targetConfigLabel.Parent!.Elements().ToList();
+                var targetConfigContainer = siblings[siblings.IndexOf(targetConfigLabel) + 1];
+                var targetCollationPanel = targetConfigContainer.Elements().First(e => e.Name.LocalName == "StackPanel");
+
+                // Verify ComboBox configuration inside first inner StackPanel
+                var combo = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ComboBox" && e.Attribute(xNs + "Name")?.Value == "TargetCollationInput");
+                Assert(combo != null, "TargetCollationInput ComboBox must reside inside the first inner StackPanel of Target Configuration.");
+                Assert(combo!.Attribute("ItemsSource")?.Value == "{Binding FilteredCollations}",
+                    "TargetCollationInput must bind ItemsSource to FilteredCollations.");
+                Assert(combo.Attribute("IsTextSearchEnabled")?.Value == "False",
+                    "TargetCollationInput must set IsTextSearchEnabled=\"False\" to prevent WPF prefix autocompletion to _BIN.");
+                Assert(combo.Attribute("StaysOpenOnEdit")?.Value == "True",
+                    "TargetCollationInput must set StaysOpenOnEdit=\"True\".");
+                Assert(combo.Attribute("TextSearch.TextPath")?.Value == "Name",
+                    "TargetCollationInput must set TextSearch.TextPath=\"Name\".");
+                Assert(combo.Attribute("VirtualizingPanel.IsVirtualizing")?.Value == "True" &&
+                       combo.Attribute("VirtualizingPanel.VirtualizationMode")?.Value == "Recycling",
+                    "TargetCollationInput must preserve VirtualizingStackPanel recycling virtualization.");
+
+                // Verify ItemTemplate renders both Name and Description
+                var itemTemplate = combo.Elements().FirstOrDefault(e => e.Name.LocalName == "ComboBox.ItemTemplate");
+                Assert(itemTemplate != null, "TargetCollationInput must define a ComboBox.ItemTemplate.");
+                var templateTextBlocks = itemTemplate!.Descendants().Where(e => e.Name.LocalName == "TextBlock").ToList();
+                Assert(templateTextBlocks.Any(tb => tb.Attribute("Text")?.Value == "{Binding Name}") &&
+                       templateTextBlocks.Any(tb => tb.Attribute("Text")?.Value == "{Binding Description}"),
+                    "TargetCollationInput ItemTemplate must render both {Binding Name} and {Binding Description}.");
+
+                // Verify visible match counter inside first inner StackPanel
+                var matchCounter = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "CollationMatchCountText");
+                Assert(matchCounter != null, "CollationMatchCountText must reside inside the first inner StackPanel.");
+                Assert(matchCounter!.Attribute("Text")?.Value == "{Binding CollationMatchCountText}",
+                    "CollationMatchCountText must bind to CollationMatchCountText.");
+                Assert(matchCounter.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "CollationMatchCountText must announce politely to screen readers.");
+
+                // Verify polite inline validation error and confirmation banners inside first inner StackPanel
+                var validationText = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "lblTargetCollationValidation");
+                Assert(validationText != null, "lblTargetCollationValidation must reside inside the first inner StackPanel.");
+                Assert(validationText!.Attribute("Text")?.Value == "{Binding TargetCollationValidationMessage}",
+                    "lblTargetCollationValidation must bind to TargetCollationValidationMessage.");
+                Assert(validationText.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "lblTargetCollationValidation must set AutomationProperties.LiveSetting=\"Polite\".");
+
+                var validText = targetCollationPanel.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "lblTargetCollationValid");
+                Assert(validText != null && validText.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "lblTargetCollationValid must reside inside the first inner StackPanel with Polite LiveSetting.");
+
+                // Verify MainWindow.xaml.cs preserves PART_EditableTextBox AutomationProperties forwarding and cleanup
+                string codeBehind = File.ReadAllText(mainWindowCodeBehindPath);
+                Assert(codeBehind.Contains("PART_EditableTextBox", StringComparison.Ordinal) &&
+                       codeBehind.Contains("AutomationProperties.SetName(textBox", StringComparison.Ordinal) &&
+                       codeBehind.Contains("AutomationProperties.SetLabeledBy(textBox", StringComparison.Ordinal) &&
+                       codeBehind.Contains("AutomationProperties.SetHelpText(textBox", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must preserve PART_EditableTextBox AutomationProperties forwarding.");
+                Assert(codeBehind.Contains("_editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must unsubscribe EditableCollationTextBox_TextChanged to prevent leaks.");
+            });
+
             RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>
             {
                 string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
@@ -9348,9 +10051,9 @@ namespace CollationModifier.Tests
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
                 var window = doc.Root!;
 
-                // Requirement 4: Window MinWidth="640" and MinHeight="420"
-                Assert(window.Attribute("MinWidth")?.Value == "640", "MainWindow root Window must set MinWidth=\"640\".");
-                Assert(window.Attribute("MinHeight")?.Value == "420", "MainWindow root Window must set MinHeight=\"420\".");
+                // Requirement 4: Window MinWidth="680" and MinHeight="520"
+                Assert(window.Attribute("MinWidth")?.Value == "680", "MainWindow root Window must set MinWidth=\"680\".");
+                Assert(window.Attribute("MinHeight")?.Value == "520", "MainWindow root Window must set MinHeight=\"520\".");
 
                 // Requirement 9: Fluid root Grid with Window Header (row 0), Main Content Grid (row 1), and Status Bar Border (row 2)
                 var rootGrid = window.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
@@ -9368,8 +10071,8 @@ namespace CollationModifier.Tests
                     "Main Content Grid must not hardcode bottom Margin=\"0,0,0,30\" now that Status Bar occupies its own Auto row.");
                 Assert(statusBarBorder.Name.LocalName == "Border" && statusBarBorder.Attribute("Grid.Row")?.Value == "2",
                     "Status Bar Border must be third child in Grid.Row=\"2\".");
-                Assert(statusBarBorder.Attribute("MinHeight")?.Value == "32" && statusBarBorder.Attribute("Height") == null,
-                    "Status Bar Border must set MinHeight=\"32\" without a fixed Height.");
+                Assert(statusBarBorder.Attribute("MinHeight")?.Value == "30" && statusBarBorder.Attribute("Height") == null,
+                    "Status Bar Border must set MinHeight=\"30\" without a fixed Height.");
 
                 // Status bar buttons omit fixed Height so SecondaryButtonSmall MinHeight="24" + 2 DIP focus border never clip
                 var btnOpenLog = statusBarBorder.Descendants()
@@ -9381,17 +10084,19 @@ namespace CollationModifier.Tests
                 Assert(btnErrorDetails != null && btnErrorDetails.Attribute("Height") == null,
                     "btnErrorDetails must omit fixed Height so scaled text and focus borders are unclipped.");
 
-                // Requirement 5: Proportional 2* (MinWidth=240, MaxWidth=350) and 3* (MinWidth=340) columns
+                // Requirement 5: Proportional 35* (MinWidth=250, MaxWidth=420), Auto GridSplitter, and 55* (MinWidth=360) columns
                 var mainCols = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid.ColumnDefinitions")
                     ?.Elements().Where(e => e.Name.LocalName == "ColumnDefinition").ToList();
-                Assert(mainCols != null && mainCols.Count == 2, "Main Content Grid must declare 2 ColumnDefinitions.");
-                Assert(mainCols![0].Attribute("Width")?.Value == "2*" &&
-                       mainCols[0].Attribute("MinWidth")?.Value == "240" &&
-                       mainCols[0].Attribute("MaxWidth")?.Value == "350",
-                    "Left column must configure Width=\"2*\", MinWidth=\"240\", and MaxWidth=\"350\".");
-                Assert(mainCols[1].Attribute("Width")?.Value == "3*" &&
-                       mainCols[1].Attribute("MinWidth")?.Value == "340",
-                    "Right column must configure Width=\"3*\" and MinWidth=\"340\".");
+                Assert(mainCols != null && mainCols.Count == 3, "Main Content Grid must declare 3 ColumnDefinitions (Auth, GridSplitter, Operations).");
+                Assert(mainCols![0].Attribute("Width")?.Value == "35*" &&
+                       mainCols[0].Attribute("MinWidth")?.Value == "250" &&
+                       mainCols[0].Attribute("MaxWidth")?.Value == "420",
+                    "Left column must configure Width=\"35*\", MinWidth=\"250\", and MaxWidth=\"420\".");
+                Assert(mainCols[1].Attribute("Width")?.Value == "Auto",
+                    "Middle column must configure Width=\"Auto\" for the GridSplitter.");
+                Assert(mainCols[2].Attribute("Width")?.Value == "55*" &&
+                       mainCols[2].Attribute("MinWidth")?.Value == "360",
+                    "Right column must configure Width=\"55*\" and MinWidth=\"360\".");
 
                 // Requirement 6: Authentication StackPanel wrapped inside a ScrollViewer with VerticalScrollBarVisibility="Auto"
                 var authBorder = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute("Grid.Column")?.Value == "0");
@@ -9406,7 +10111,7 @@ namespace CollationModifier.Tests
                 var preflightButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
                 var processButton = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && StripWpfAccessKey(e.Attribute("Content")?.Value) == "Process Collation Change");
                 var cancelOpButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
                 Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",
@@ -9433,9 +10138,9 @@ namespace CollationModifier.Tests
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
                 var window = doc.Root!;
 
-                // Requirement 10: MinWidth="420" and MinHeight="260", wrapping header, and fluid button bounds
+                // Requirement 10: MinWidth="420" and MinHeight="280", wrapping header, and fluid button bounds
                 Assert(window.Attribute("MinWidth")?.Value == "420", "ErrorDetailsWindow must set MinWidth=\"420\".");
-                Assert(window.Attribute("MinHeight")?.Value == "260", "ErrorDetailsWindow must set MinHeight=\"260\".");
+                Assert(window.Attribute("MinHeight")?.Value == "280", "ErrorDetailsWindow must set MinHeight=\"280\".");
 
                 var headerTb = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute("Grid.Row")?.Value == "0");

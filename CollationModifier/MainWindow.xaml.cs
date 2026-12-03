@@ -14,7 +14,12 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private MainViewModel? _subscribedViewModel;
+        private bool _wasBusy;
+        private IInputElement? _preBusyFocusedElement;
+        private int _busyFocusVersion;
 
         public MainWindow()
             : this((Application.Current as App)?.Logger)
@@ -44,11 +49,21 @@ namespace CollationModifier
                 DetachViewModelHandlers(oldViewModel);
             }
 
+            _wasBusy = false;
+            _preBusyFocusedElement = null;
+            _busyFocusVersion++;
+
             if (e.NewValue is MainViewModel viewModel)
             {
                 _subscribedViewModel = viewModel;
+                _wasBusy = viewModel.IsBusy;
                 AttachViewModelHandlers(viewModel);
                 SyncPasswordBoxFromViewModel(viewModel);
+                if (viewModel.IsBusy)
+                {
+                    FocusActiveCancelButton(viewModel, _busyFocusVersion);
+                }
+
                 if (viewModel.CurrentPreflightReport != null)
                 {
                     QueuePreflightLiveRegionAnnouncement(viewModel);
@@ -62,6 +77,7 @@ namespace CollationModifier
             viewModel.CloseBannerFocusRequested += ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow += ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged += ViewModel_PropertyChanged;
+            viewModel.ErrorsChanged += ViewModel_ErrorsChanged;
         }
 
         private void DetachViewModelHandlers(MainViewModel viewModel)
@@ -69,6 +85,7 @@ namespace CollationModifier
             viewModel.CloseBannerFocusRequested -= ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow -= ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
+            viewModel.ErrorsChanged -= ViewModel_ErrorsChanged;
         }
 
         private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
@@ -83,7 +100,7 @@ namespace CollationModifier
                 nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
                 nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
                 nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
-                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
+                nameof(MainViewModel.TargetCollation) => (viewModel.HasTargetCollationValidationError || viewModel.HasTargetCollationError) ? lblTargetCollationValidation : null,
                 _ => null
             };
 
@@ -106,6 +123,16 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.IsBusy))
+            {
+                HandleBusyFocusTransition(viewModel);
+            }
+
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            {
+                QueuePreflightLiveRegionAnnouncement(viewModel);
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +140,149 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        }
+
+        private void HandleBusyFocusTransition(MainViewModel viewModel)
+        {
+            if (viewModel.IsBusy == _wasBusy)
+            {
+                return;
+            }
+
+            _wasBusy = viewModel.IsBusy;
+            int transitionVersion = ++_busyFocusVersion;
+
+            if (viewModel.IsBusy)
+            {
+                IInputElement? currentFocus = Keyboard.FocusedElement ?? FocusManager.GetFocusedElement(this);
+                if (currentFocus != null &&
+                    !ReferenceEquals(currentFocus, btnCancel) &&
+                    !ReferenceEquals(currentFocus, btnCancelConnect))
+                {
+                    _preBusyFocusedElement = currentFocus;
+                }
+
+                FocusActiveCancelButton(viewModel, transitionVersion);
+            }
+            else
+            {
+                IInputElement? savedFocus = _preBusyFocusedElement;
+                _preBusyFocusedElement = null;
+
+                TryRestorePostBusyFocus(viewModel, savedFocus);
+
+                Dispatcher.BeginInvoke(
+                    DispatcherPriority.ContextIdle,
+                    new Action(() =>
+                    {
+                        if (_busyFocusVersion != transitionVersion || !ReferenceEquals(DataContext, viewModel) || viewModel.IsBusy)
+                        {
+                            return;
+                        }
+
+                        TryRestorePostBusyFocus(viewModel, savedFocus);
+                    }));
+            }
+        }
+
+        private void FocusActiveCancelButton(MainViewModel viewModel, int transitionVersion)
+        {
+            Button? cancelTarget = ResolveBusyCancelTarget(viewModel);
+            TryMoveKeyboardFocus(cancelTarget);
+
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.ContextIdle,
+                new Action(() =>
+                {
+                    if (_busyFocusVersion != transitionVersion || !ReferenceEquals(DataContext, viewModel) || !viewModel.IsBusy)
+                    {
+                        return;
+                    }
+
+                    TryMoveKeyboardFocus(ResolveBusyCancelTarget(viewModel));
+                }));
+        }
+
+        private Button? ResolveBusyCancelTarget(MainViewModel viewModel)
+        {
+            return viewModel.IsConnecting ? btnCancelConnect : btnCancel;
+        }
+
+        private bool TryRestorePostBusyFocus(MainViewModel viewModel, IInputElement? savedFocus)
+        {
+            if (TryMoveKeyboardFocus(savedFocus))
+            {
+                return true;
+            }
+
+            if (viewModel.IsConnected)
+            {
+                return TryMoveKeyboardFocus(btnRunPreflightCheck)
+                    || TryMoveKeyboardFocus(btnProcessCollationChange)
+                    || TryMoveKeyboardFocus(SelectDatabaseInput)
+                    || TryMoveKeyboardFocus(btnConnect);
+            }
+
+            return TryMoveKeyboardFocus(btnConnect)
+                || TryMoveKeyboardFocus(ServerNameInput);
+        }
+
+        private bool TryMoveKeyboardFocus(IInputElement? element)
+        {
+            if (element == null)
+            {
+                return false;
+            }
+
+            if (element is UIElement uiElement)
+            {
+                if (!uiElement.IsVisible || !uiElement.IsEnabled || !uiElement.Focusable)
+                {
+                    return false;
+                }
+
+                FocusManager.SetFocusedElement(this, uiElement);
+                bool focused = uiElement.Focus();
+                IInputElement? keyboardFocused = Keyboard.Focus(uiElement);
+                return focused || ReferenceEquals(keyboardFocused, uiElement) || uiElement.IsKeyboardFocusWithin;
+            }
+
+            FocusManager.SetFocusedElement(this, element);
+            return ReferenceEquals(Keyboard.Focus(element), element);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -232,6 +402,9 @@ namespace CollationModifier
                 DetachViewModelHandlers(_subscribedViewModel);
                 _subscribedViewModel = null;
             }
+
+            _preBusyFocusedElement = null;
+            _busyFocusVersion++;
 
             if (DataContext is MainViewModel viewModel)
             {
