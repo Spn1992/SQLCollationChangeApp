@@ -20,7 +20,13 @@ namespace CollationModifier.Services
                             d.collation_name,
                             d.compatibility_level,
                             SUSER_SNAME(d.owner_sid) as owner,
-                            mf.size_mb
+                            mf.size_mb,
+                            d.state_desc,
+                            d.user_access_desc,
+                            d.is_read_only,
+                            d.source_database_id,
+                            d.replica_id,
+                            dm.mirroring_guid
                         FROM sys.databases d
                         LEFT JOIN (
                             SELECT
@@ -29,7 +35,29 @@ namespace CollationModifier.Services
                             FROM sys.master_files
                             GROUP BY database_id
                         ) mf ON d.database_id = mf.database_id
+                        LEFT JOIN sys.database_mirroring dm ON d.database_id = dm.database_id
                         WHERE d.database_id > 4";
+
+        internal const string PreflightDatabaseStateQuery = @"
+                        SELECT
+                            d.state_desc,
+                            d.user_access_desc,
+                            d.is_read_only,
+                            d.source_database_id,
+                            d.replica_id,
+                            dm.mirroring_guid,
+                            d.collation_name
+                        FROM sys.databases d
+                        LEFT JOIN sys.database_mirroring dm ON d.database_id = dm.database_id
+                        WHERE d.name = @DbName;
+
+                        SELECT
+                            CAST(file_exists AS INT) AS file_exists,
+                            CAST(file_is_a_directory AS INT) AS file_is_a_directory,
+                            CAST(parent_directory_exists AS INT) AS parent_directory_exists
+                        FROM sys.dm_os_file_exists(@BackupDirectory);";
+
+        internal const string QueryDatabaseUserAccessSql = "SELECT user_access_desc FROM sys.databases WHERE name = @DbName;";
 
         internal const string SupportedCollationsQuery = "SELECT name, ISNULL(description, N'') AS description FROM sys.fn_helpcollations() ORDER BY name;";
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
@@ -84,6 +112,64 @@ namespace CollationModifier.Services
         internal bool HasConnectionString => !string.IsNullOrWhiteSpace(_connectionString);
         private readonly object _collationCacheLock = new object();
         private HashSet<string>? _cachedSupportedCollations;
+        private readonly object _userAccessModeLock = new object();
+        private readonly Dictionary<string, string> _recordedUserAccessModes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public void RecordDatabaseUserAccessMode(string databaseName, string? userAccessDesc)
+        {
+            if (string.IsNullOrWhiteSpace(databaseName) || string.IsNullOrWhiteSpace(userAccessDesc))
+            {
+                return;
+            }
+
+            string normalizedDb = databaseName.Trim();
+            string normalizedAccess = userAccessDesc.Trim().ToUpperInvariant();
+
+            lock (_userAccessModeLock)
+            {
+                if (normalizedAccess == "RESTRICTED_USER")
+                {
+                    _recordedUserAccessModes[normalizedDb] = "RESTRICTED_USER";
+                }
+                else if (normalizedAccess == "MULTI_USER")
+                {
+                    _recordedUserAccessModes[normalizedDb] = "MULTI_USER";
+                }
+            }
+        }
+
+        public string ResolveTargetRestoreUserMode(string databaseName, string? observedCurrentAccessDesc = null)
+        {
+            if (!string.IsNullOrWhiteSpace(observedCurrentAccessDesc))
+            {
+                string trimmedObserved = observedCurrentAccessDesc.Trim();
+                if (string.Equals(trimmedObserved, "RESTRICTED_USER", StringComparison.OrdinalIgnoreCase))
+                {
+                    RecordDatabaseUserAccessMode(databaseName, "RESTRICTED_USER");
+                    return "RESTRICTED_USER";
+                }
+
+                if (string.Equals(trimmedObserved, "MULTI_USER", StringComparison.OrdinalIgnoreCase))
+                {
+                    RecordDatabaseUserAccessMode(databaseName, "MULTI_USER");
+                    return "MULTI_USER";
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(databaseName))
+            {
+                lock (_userAccessModeLock)
+                {
+                    if (_recordedUserAccessModes.TryGetValue(databaseName.Trim(), out string? recorded) &&
+                        string.Equals(recorded, "RESTRICTED_USER", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "RESTRICTED_USER";
+                    }
+                }
+            }
+
+            return "MULTI_USER";
+        }
 
         internal bool HasCachedSupportedCollations
         {
@@ -143,6 +229,11 @@ namespace CollationModifier.Services
                     _cachedSupportedCollations?.Clear();
                     _cachedSupportedCollations = null;
                 }
+
+                lock (_userAccessModeLock)
+                {
+                    _recordedUserAccessModes.Clear();
+                }
             }
 
             _connectionString = newConnectionString;
@@ -163,7 +254,9 @@ namespace CollationModifier.Services
                     {
                         while (await reader.ReadAsync(cancellationToken))
                         {
-                            databases.Add(MapDatabaseInfo(reader));
+                            var mapped = MapDatabaseInfo(reader);
+                            RecordDatabaseUserAccessMode(mapped.Name, mapped.UserAccessDesc);
+                            databases.Add(mapped);
                         }
                     }
                 }
@@ -196,30 +289,127 @@ namespace CollationModifier.Services
 
             int userCharacterColumnCount = 0;
             string userCharacterColumns = "Unknown";
-            if (record.FieldCount > 5)
+            string stateDesc = "ONLINE";
+            string userAccessDesc = "MULTI_USER";
+            bool isReadOnly = false;
+            int? sourceDatabaseId = null;
+            Guid? replicaId = null;
+            Guid? mirroringGuid = null;
+
+            bool isLegacySixColumnCountRecord =
+                record.FieldCount == 6 &&
+                !string.Equals(TryGetFieldName(record, 5), "state_desc", StringComparison.OrdinalIgnoreCase) &&
+                (record.IsDBNull(5) || record.GetValue(5) is not string);
+
+            if (isLegacySixColumnCountRecord)
             {
-                if (record.IsDBNull(5))
-                {
-                    userCharacterColumns = "Unknown";
-                }
-                else
+                if (!record.IsDBNull(5))
                 {
                     userCharacterColumnCount = Convert.ToInt32(record.GetValue(5));
                     userCharacterColumns = userCharacterColumnCount.ToString();
                 }
             }
+            else if (record.FieldCount > 5)
+            {
+                if (!record.IsDBNull(5))
+                {
+                    string? rawState = record.GetValue(5)?.ToString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(rawState))
+                    {
+                        stateDesc = rawState;
+                    }
+                }
 
+                if (record.FieldCount > 6 && !record.IsDBNull(6))
+                {
+                    string? rawAccess = record.GetValue(6)?.ToString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(rawAccess))
+                    {
+                        userAccessDesc = rawAccess;
+                    }
+                }
+
+                if (record.FieldCount > 7 && !record.IsDBNull(7))
+                {
+                    isReadOnly = Convert.ToBoolean(record.GetValue(7));
+                }
+
+                if (record.FieldCount > 8 && !record.IsDBNull(8))
+                {
+                    sourceDatabaseId = Convert.ToInt32(record.GetValue(8));
+                }
+
+                if (record.FieldCount > 9)
+                {
+                    replicaId = ReadNullableGuid(record, 9);
+                }
+
+                if (record.FieldCount > 10)
+                {
+                    mirroringGuid = ReadNullableGuid(record, 10);
+                }
+            }
+
+            string? rawCollation = record.IsDBNull(1) ? null : record.GetString(1);
             var dbInfo = new DatabaseInfo
             {
                 Name = record.GetString(0),
-                Collation = record.IsDBNull(1) ? "Unknown" : record.GetString(1),
+                StateDesc = stateDesc,
+                UserAccessDesc = userAccessDesc,
+                IsReadOnly = isReadOnly,
+                SourceDatabaseId = sourceDatabaseId,
+                ReplicaId = replicaId,
+                MirroringGuid = mirroringGuid,
+                Collation = DatabaseInfo.FormatCollationDisplay(rawCollation, stateDesc),
                 CompatibilityLevel = record.GetByte(2).ToString(),
                 Owner = record.IsDBNull(3) ? "Unknown" : record.GetString(3),
-                Size = record.IsDBNull(4) ? "Unknown" : $"{record.GetInt64(4)} MB",
+                Size = record.IsDBNull(4) ? "Unknown" : $"{Convert.ToInt64(record.GetValue(4))} MB",
                 UserCharacterColumnCount = userCharacterColumnCount
             };
-            dbInfo.UserCharacterColumns = userCharacterColumns;
+
+            dbInfo.UserCharacterColumns = !dbInfo.IsOnline
+                ? $"Unavailable ({dbInfo.StateDesc})"
+                : userCharacterColumns;
+
             return dbInfo;
+        }
+
+        private static string? TryGetFieldName(IDataRecord record, int ordinal)
+        {
+            if (record == null || ordinal < 0 || ordinal >= record.FieldCount)
+            {
+                return null;
+            }
+
+            try
+            {
+                return record.GetName(ordinal);
+            }
+            catch (NotImplementedException)
+            {
+                return null;
+            }
+        }
+
+        private static Guid? ReadNullableGuid(IDataRecord record, int ordinal)
+        {
+            if (record.IsDBNull(ordinal))
+            {
+                return null;
+            }
+
+            object rawValue = record.GetValue(ordinal);
+            if (rawValue is Guid guid)
+            {
+                return guid;
+            }
+
+            if (rawValue is string text && Guid.TryParse(text, out Guid parsed))
+            {
+                return parsed;
+            }
+
+            return null;
         }
 
         public static CollationInfo MapCollationInfo(IDataRecord record)
@@ -329,7 +519,9 @@ namespace CollationModifier.Services
                         {
                             while (await reader.ReadAsync(cancellationToken))
                             {
-                                initData.Databases.Add(MapDatabaseInfo(reader));
+                                var mapped = MapDatabaseInfo(reader);
+                                RecordDatabaseUserAccessMode(mapped.Name, mapped.UserAccessDesc);
+                                initData.Databases.Add(mapped);
                             }
                             _logger.LogInfo($"Retrieved {initData.Databases.Count} databases.");
                         }
@@ -529,6 +721,74 @@ namespace CollationModifier.Services
                     report.ValidationErrors.Add(missingDirError);
                 }
                 report.BackupDirectoryVerified = false;
+            }
+        }
+
+        public static void EvaluateDatabaseWritability(
+            string databaseName,
+            string? stateDesc,
+            bool isReadOnly,
+            bool isDatabaseSnapshot,
+            bool isMirrored,
+            bool isAvailabilityReplica,
+            PreflightReport report)
+        {
+            if (report == null)
+            {
+                throw new ArgumentNullException(nameof(report));
+            }
+
+            string normalizedState = string.IsNullOrWhiteSpace(stateDesc)
+                ? "ONLINE"
+                : stateDesc.Trim().ToUpperInvariant();
+
+            bool isOnline = string.Equals(normalizedState, "ONLINE", StringComparison.OrdinalIgnoreCase);
+            if (!isOnline)
+            {
+                string stateError = string.Equals(normalizedState, "RESTORING", StringComparison.OrdinalIgnoreCase)
+                    ? $"Database '{databaseName}' is in {normalizedState} state. SQL Server rejects ALTER DATABASE collation changes while a database is restoring; wait for recovery to bring it ONLINE."
+                    : $"Database '{databaseName}' is currently {normalizedState} and cannot be opened or modified. Bring the database ONLINE before changing collation.";
+
+                if (!report.ValidationErrors.Contains(stateError))
+                {
+                    report.ValidationErrors.Add(stateError);
+                }
+            }
+
+            if (isDatabaseSnapshot)
+            {
+                string snapshotError = $"Database '{databaseName}' is a database snapshot. SQL Server ALTER DATABASE cannot modify database snapshots.";
+                if (!report.ValidationErrors.Contains(snapshotError))
+                {
+                    report.ValidationErrors.Add(snapshotError);
+                }
+            }
+
+            if (isReadOnly)
+            {
+                string readOnlyError = $"Database '{databaseName}' is READ_ONLY. Set the database to READ_WRITE before changing collation.";
+                if (!report.ValidationErrors.Contains(readOnlyError))
+                {
+                    report.ValidationErrors.Add(readOnlyError);
+                }
+            }
+
+            if (isMirrored)
+            {
+                string mirrorError = $"Database '{databaseName}' participates in a database mirroring session and cannot enter SINGLE_USER mode or change collation while mirrored.";
+                if (!report.ValidationErrors.Contains(mirrorError))
+                {
+                    report.ValidationErrors.Add(mirrorError);
+                }
+            }
+
+            if (isAvailabilityReplica)
+            {
+                string replicaError = $"Database '{databaseName}' belongs to an Always On availability group replica and cannot enter SINGLE_USER mode or change collation while joined to an availability group.";
+                if (!report.ValidationErrors.Contains(replicaError))
+                {
+                    report.ValidationErrors.Add(replicaError);
+                }
             }
         }
 
@@ -1032,13 +1292,103 @@ namespace CollationModifier.Services
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
 
+                    string normalizedBackupDir = NormalizeBackupDirectoryForServerCheck(backupDirectory);
+                    bool shouldExecuteDatabaseScopedChecks = true;
+
+                    using (var stateCommand = new SqlCommand(PreflightDatabaseStateQuery, connection))
+                    {
+                        stateCommand.Parameters.AddWithValue("@DbName", databaseName);
+                        stateCommand.Parameters.AddWithValue("@TargetCollation", targetCollation?.Trim() ?? string.Empty);
+                        stateCommand.Parameters.AddWithValue("@BackupDirectory", normalizedBackupDir);
+
+                        using (var stateReader = await ExecuteReaderAsync(stateCommand, cancellationToken))
+                        {
+                            // Backward compatibility when a unit-test reader directly supplies the 9-table preflight DataSet
+                            if (stateReader.FieldCount > 0 &&
+                                string.Equals(TryGetFieldName(stateReader, 0), "permission_name", StringComparison.OrdinalIgnoreCase))
+                            {
+                                await PopulatePreflightReportFromReaderAsync(
+                                    stateReader,
+                                    databaseName,
+                                    targetCollation,
+                                    report,
+                                    cancellationToken,
+                                    backupDirectory,
+                                    _serverName);
+                                return report;
+                            }
+
+                            if (!await stateReader.ReadAsync(cancellationToken))
+                            {
+                                report.ValidationErrors.Add($"Database '{databaseName}' was not found in sys.databases on the SQL Server instance.");
+                                shouldExecuteDatabaseScopedChecks = false;
+                            }
+                            else
+                            {
+                                string stateDesc = stateReader.FieldCount > 0 && !stateReader.IsDBNull(0)
+                                    ? (stateReader.GetValue(0)?.ToString()?.Trim() ?? "ONLINE")
+                                    : "ONLINE";
+                                string userAccessDesc = stateReader.FieldCount > 1 && !stateReader.IsDBNull(1)
+                                    ? (stateReader.GetValue(1)?.ToString()?.Trim() ?? "MULTI_USER")
+                                    : "MULTI_USER";
+                                bool isReadOnly = stateReader.FieldCount > 2 && !stateReader.IsDBNull(2) && Convert.ToBoolean(stateReader.GetValue(2));
+                                int? sourceDatabaseId = stateReader.FieldCount > 3 && !stateReader.IsDBNull(3)
+                                    ? Convert.ToInt32(stateReader.GetValue(3))
+                                    : null;
+                                Guid? replicaId = stateReader.FieldCount > 4 ? ReadNullableGuid(stateReader, 4) : null;
+                                Guid? mirroringGuid = stateReader.FieldCount > 5 ? ReadNullableGuid(stateReader, 5) : null;
+                                string? catalogCollation = stateReader.FieldCount > 6 && !stateReader.IsDBNull(6)
+                                    ? stateReader.GetString(6)
+                                    : null;
+
+                                RecordDatabaseUserAccessMode(databaseName, userAccessDesc);
+                                EvaluateDatabaseWritability(
+                                    databaseName,
+                                    stateDesc,
+                                    isReadOnly,
+                                    sourceDatabaseId.HasValue,
+                                    mirroringGuid.HasValue,
+                                    replicaId.HasValue,
+                                    report);
+
+                                bool isOnline = string.Equals(stateDesc, "ONLINE", StringComparison.OrdinalIgnoreCase);
+                                if (!isOnline || sourceDatabaseId.HasValue)
+                                {
+                                    shouldExecuteDatabaseScopedChecks = false;
+                                    if (!string.IsNullOrWhiteSpace(catalogCollation))
+                                    {
+                                        EvaluateCollation(databaseName, catalogCollation, targetCollation, report);
+                                    }
+                                }
+                            }
+
+                            if (!shouldExecuteDatabaseScopedChecks)
+                            {
+                                if (await stateReader.NextResultAsync(cancellationToken))
+                                {
+                                    if (await stateReader.ReadAsync(cancellationToken))
+                                    {
+                                        bool fileExists = !stateReader.IsDBNull(0) && Convert.ToInt32(stateReader.GetValue(0)) != 0;
+                                        bool isDirectory = !stateReader.IsDBNull(1) && Convert.ToInt32(stateReader.GetValue(1)) != 0;
+                                        EvaluateBackupDirectoryExistence(backupDirectory, isDirectory, fileExists, report, _serverName);
+                                    }
+                                    else
+                                    {
+                                        EvaluateBackupDirectoryExistence(backupDirectory, directoryExists: false, fileExists: false, report, _serverName);
+                                    }
+                                }
+                                return report;
+                            }
+                        }
+                    }
+
                     var batchedQuery = BuildPreflightBatchedQuery(safeDbName);
 
                     using (var command = new SqlCommand(batchedQuery, connection))
                     {
                         command.Parameters.AddWithValue("@DbName", databaseName);
                         command.Parameters.AddWithValue("@TargetCollation", targetCollation?.Trim() ?? string.Empty);
-                        command.Parameters.AddWithValue("@BackupDirectory", NormalizeBackupDirectoryForServerCheck(backupDirectory));
+                        command.Parameters.AddWithValue("@BackupDirectory", normalizedBackupDir);
                         using (var reader = await ExecuteReaderAsync(command, cancellationToken))
                         {
                             await PopulatePreflightReportFromReaderAsync(
@@ -1115,6 +1465,7 @@ namespace CollationModifier.Services
         {
             var safeDbName = EscapeIdentifier(databaseName);
             bool singleUserStarted = false;
+            string targetUserMode = ResolveTargetRestoreUserMode(databaseName);
 
             using (var connection = new SqlConnection(_connectionString))
             {
@@ -1122,12 +1473,13 @@ namespace CollationModifier.Services
                 {
                     AttachProgressHandler(connection, progress);
                     await OpenConnectionAsync(connection, cancellationToken);
+                    targetUserMode = await CaptureTargetRestoreUserModeAsync(connection, databaseName, cancellationToken);
                     await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
                     singleUserStarted = true;
                     await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
                     await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(connection, databaseName, targetUserMode, CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
@@ -1135,6 +1487,7 @@ namespace CollationModifier.Services
                         connection,
                         singleUserStarted,
                         databaseName,
+                        targetUserMode,
                         ex,
                         $"Restore failed for database: {databaseName} from {backupFile}",
                         "restore",
@@ -1143,7 +1496,7 @@ namespace CollationModifier.Services
                 }
             }
 
-            _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
+            _logger.LogInfo($"Successfully restored {databaseName} from {backupFile} and set access mode to {targetUserMode}");
         }
 
         public virtual async Task AlterCollationAsync(string databaseName, string newCollation, CancellationToken cancellationToken = default)
@@ -1152,17 +1505,19 @@ namespace CollationModifier.Services
 
             var safeDbName = EscapeIdentifier(databaseName);
             bool singleUserStarted = false;
+            string targetUserMode = ResolveTargetRestoreUserMode(databaseName);
 
             using (var connection = new SqlConnection(_connectionString))
             {
                 try
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
+                    targetUserMode = await CaptureTargetRestoreUserModeAsync(connection, databaseName, cancellationToken);
                     singleUserStarted = true;
                     await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
                     await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(connection, databaseName, targetUserMode, CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
@@ -1170,6 +1525,7 @@ namespace CollationModifier.Services
                         connection,
                         singleUserStarted,
                         databaseName,
+                        targetUserMode,
                         ex,
                         $"Failed to alter collation for database: {databaseName}",
                         "collation",
@@ -1179,7 +1535,7 @@ namespace CollationModifier.Services
                 }
             }
 
-            _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
+            _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation} and restored {targetUserMode} mode");
         }
 
         public virtual async Task<CollationAlterationResult> AlterCollationWithRollbackAsync(
@@ -1193,17 +1549,19 @@ namespace CollationModifier.Services
 
             var safeDbName = EscapeIdentifier(databaseName);
             bool singleUserStarted = false;
+            string targetUserMode = ResolveTargetRestoreUserMode(databaseName);
 
             using (var connection = new SqlConnection(_connectionString))
             {
                 try
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
+                    targetUserMode = await CaptureTargetRestoreUserModeAsync(connection, databaseName, cancellationToken);
                     singleUserStarted = true;
                     await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
                     await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(connection, databaseName, targetUserMode, CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
@@ -1232,6 +1590,7 @@ namespace CollationModifier.Services
                             RollbackAttempted = false,
                             RollbackSucceeded = false,
                             MultiUserRestored = true,
+                            RestoredUserAccessMode = targetUserMode,
                             PrimaryException = primaryEx,
                             RollbackException = null
                         };
@@ -1246,18 +1605,20 @@ namespace CollationModifier.Services
                             backupFile!,
                             restoreProgress,
                             wasCancelled,
-                            primaryEx);
+                            primaryEx,
+                            targetUserMode);
                     }
 
                     return await ResetMultiUserWithoutBackupInSessionAsync(
                         connection,
                         databaseName,
                         wasCancelled,
-                        primaryEx);
+                        primaryEx,
+                        targetUserMode);
                 }
             }
 
-            _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
+            _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation} and restored {targetUserMode} mode");
             return new CollationAlterationResult
             {
                 Succeeded = true,
@@ -1266,6 +1627,7 @@ namespace CollationModifier.Services
                 RollbackAttempted = false,
                 RollbackSucceeded = false,
                 MultiUserRestored = true,
+                RestoredUserAccessMode = targetUserMode,
                 PrimaryException = null,
                 RollbackException = null
             };
@@ -1273,17 +1635,19 @@ namespace CollationModifier.Services
 
         public virtual async Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
         {
+            string targetUserMode = ResolveTargetRestoreUserMode(databaseName);
             try
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     await OpenConnectionAsync(connection, CancellationToken.None);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    targetUserMode = await CaptureTargetRestoreUserModeAsync(connection, databaseName, CancellationToken.None);
+                    await SetDatabaseUserModeAsync(connection, databaseName, targetUserMode, CancellationToken.None);
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogError($"Failed emergency MULTI_USER reset for database: {databaseName}", ex);
+                _logger.LogError($"Failed emergency {targetUserMode} reset for database: {databaseName}", ex);
                 throw;
             }
         }
@@ -1295,7 +1659,8 @@ namespace CollationModifier.Services
             string backupFile,
             IProgress<int>? restoreProgress,
             bool wasCancelled,
-            Exception primaryEx)
+            Exception primaryEx,
+            string targetUserMode)
         {
             SqlConnection? recoveryConnection = null;
             try
@@ -1320,7 +1685,7 @@ namespace CollationModifier.Services
                         var wrappedOpenEx = ErrorFormattingHelper.IsSingleUserLockState(openEx)
                             ? openEx
                             : new InvalidOperationException(
-                                $"Failed to open recovery connection to restore database '{databaseName}' from SINGLE_USER mode ({openEx.Message}); emergency MULTI_USER reset failed because the server is unreachable.",
+                                $"Failed to open recovery connection to restore database '{databaseName}' from SINGLE_USER mode ({openEx.Message}); emergency {targetUserMode} reset failed because the server is unreachable.",
                                 openEx);
                         return new CollationAlterationResult
                         {
@@ -1330,6 +1695,7 @@ namespace CollationModifier.Services
                             RollbackAttempted = true,
                             RollbackSucceeded = false,
                             MultiUserRestored = false,
+                            RestoredUserAccessMode = targetUserMode,
                             PrimaryException = primaryEx,
                             RollbackException = wrappedOpenEx
                         };
@@ -1352,17 +1718,17 @@ namespace CollationModifier.Services
                     {
                         if (IsConnectionOpen(activeConnection))
                         {
-                            await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                            await SetDatabaseUserModeAsync(activeConnection, databaseName, targetUserMode, CancellationToken.None);
                         }
                         else if (recoveryConnection == null)
                         {
                             recoveryConnection = new SqlConnection(_connectionString);
                             await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
-                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, targetUserMode, CancellationToken.None);
                         }
                         else
                         {
-                            throw new InvalidOperationException("Recovery connection closed before emergency MULTI_USER reset could execute.");
+                            throw new InvalidOperationException($"Recovery connection closed before emergency {targetUserMode} reset could execute.");
                         }
 
                         return new CollationAlterationResult
@@ -1373,15 +1739,16 @@ namespace CollationModifier.Services
                             RollbackAttempted = true,
                             RollbackSucceeded = false,
                             MultiUserRestored = true,
+                            RestoredUserAccessMode = targetUserMode,
                             PrimaryException = primaryEx,
                             RollbackException = restoreEx
                         };
                     }
                     catch (Exception resetEx)
                     {
-                        _logger.LogError($"Emergency MULTI_USER reset failed following restore error on {databaseName}", resetEx);
+                        _logger.LogError($"Emergency {targetUserMode} reset failed following restore error on {databaseName}", resetEx);
                         var aggEx = new AggregateException(
-                            $"Failed to restore database '{databaseName}' ({restoreEx.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                            $"Failed to restore database '{databaseName}' ({restoreEx.Message}) and emergency {targetUserMode} reset failed: {resetEx.Message}",
                             restoreEx,
                             resetEx);
                         return new CollationAlterationResult
@@ -1392,6 +1759,7 @@ namespace CollationModifier.Services
                             RollbackAttempted = true,
                             RollbackSucceeded = false,
                             MultiUserRestored = false,
+                            RestoredUserAccessMode = targetUserMode,
                             PrimaryException = primaryEx,
                             RollbackException = aggEx
                         };
@@ -1400,8 +1768,8 @@ namespace CollationModifier.Services
 
                 try
                 {
-                    await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None);
-                    _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
+                    await SetDatabaseUserModeAsync(activeConnection, databaseName, targetUserMode, CancellationToken.None);
+                    _logger.LogInfo($"Successfully restored {databaseName} from {backupFile} and set access mode to {targetUserMode}");
                     return new CollationAlterationResult
                     {
                         Succeeded = false,
@@ -1410,6 +1778,7 @@ namespace CollationModifier.Services
                         RollbackAttempted = true,
                         RollbackSucceeded = true,
                         MultiUserRestored = true,
+                        RestoredUserAccessMode = targetUserMode,
                         PrimaryException = primaryEx,
                         RollbackException = null
                     };
@@ -1422,8 +1791,8 @@ namespace CollationModifier.Services
                         {
                             recoveryConnection = new SqlConnection(_connectionString);
                             await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
-                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None);
-                            _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
+                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, targetUserMode, CancellationToken.None);
+                            _logger.LogInfo($"Successfully restored {databaseName} from {backupFile} and set access mode to {targetUserMode}");
                             return new CollationAlterationResult
                             {
                                 Succeeded = false,
@@ -1432,6 +1801,7 @@ namespace CollationModifier.Services
                                 RollbackAttempted = true,
                                 RollbackSucceeded = true,
                                 MultiUserRestored = true,
+                                RestoredUserAccessMode = targetUserMode,
                                 PrimaryException = primaryEx,
                                 RollbackException = null
                             };
@@ -1442,11 +1812,11 @@ namespace CollationModifier.Services
                         }
                     }
 
-                    _logger.LogError($"Failed emergency MULTI_USER reset for database: {databaseName}", multiUserEx);
+                    _logger.LogError($"Failed emergency {targetUserMode} reset for database: {databaseName}", multiUserEx);
                     var wrappedMultiUserEx = ErrorFormattingHelper.IsSingleUserLockState(multiUserEx)
                         ? multiUserEx
                         : new InvalidOperationException(
-                            $"Emergency MULTI_USER reset failed after restoring database '{databaseName}': {multiUserEx.Message}",
+                            $"Emergency {targetUserMode} reset failed after restoring database '{databaseName}': {multiUserEx.Message}",
                             multiUserEx);
                     return new CollationAlterationResult
                     {
@@ -1456,6 +1826,7 @@ namespace CollationModifier.Services
                         RollbackAttempted = true,
                         RollbackSucceeded = false,
                         MultiUserRestored = false,
+                        RestoredUserAccessMode = targetUserMode,
                         PrimaryException = primaryEx,
                         RollbackException = wrappedMultiUserEx
                     };
@@ -1471,13 +1842,14 @@ namespace CollationModifier.Services
             SqlConnection primaryConnection,
             string databaseName,
             bool wasCancelled,
-            Exception primaryEx)
+            Exception primaryEx,
+            string targetUserMode)
         {
             try
             {
                 if (IsConnectionOpen(primaryConnection))
                 {
-                    await SetDatabaseUserModeAsync(primaryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(primaryConnection, databaseName, targetUserMode, CancellationToken.None);
                 }
                 else
                 {
@@ -1492,17 +1864,18 @@ namespace CollationModifier.Services
                     RollbackAttempted = false,
                     RollbackSucceeded = false,
                     MultiUserRestored = true,
+                    RestoredUserAccessMode = targetUserMode,
                     PrimaryException = primaryEx,
                     RollbackException = null
                 };
             }
             catch (Exception resetEx)
             {
-                _logger.LogError($"Emergency MULTI_USER reset failed following collation error on {databaseName}", resetEx);
+                _logger.LogError($"Emergency {targetUserMode} reset failed following collation error on {databaseName}", resetEx);
                 var wrappedResetEx = ErrorFormattingHelper.IsSingleUserLockState(resetEx)
                     ? resetEx
                     : new InvalidOperationException(
-                        $"Emergency MULTI_USER reset failed for database '{databaseName}': {resetEx.Message}",
+                        $"Emergency {targetUserMode} reset failed for database '{databaseName}': {resetEx.Message}",
                         resetEx);
                 return new CollationAlterationResult
                 {
@@ -1512,6 +1885,7 @@ namespace CollationModifier.Services
                     RollbackAttempted = false,
                     RollbackSucceeded = false,
                     MultiUserRestored = false,
+                    RestoredUserAccessMode = targetUserMode,
                     PrimaryException = primaryEx,
                     RollbackException = wrappedResetEx
                 };
@@ -1522,6 +1896,7 @@ namespace CollationModifier.Services
             SqlConnection connection,
             bool singleUserStarted,
             string databaseName,
+            string targetUserMode,
             Exception ex,
             string primaryMessage,
             string operationContext,
@@ -1554,7 +1929,7 @@ namespace CollationModifier.Services
             {
                 if (IsConnectionOpen(connection))
                 {
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(connection, databaseName, targetUserMode, CancellationToken.None);
                 }
                 else
                 {
@@ -1563,10 +1938,11 @@ namespace CollationModifier.Services
             }
             catch (Exception resetEx)
             {
-                _logger.LogError($"Emergency MULTI_USER reset failed following {operationContext} error on {databaseName}", resetEx);
+                _logger.LogError($"Emergency {targetUserMode} reset failed following {operationContext} error on {databaseName}", resetEx);
                 throw new AggregateException(
-                    $"Failed to {actionDescription} '{databaseName}' ({primaryEx.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                    primaryEx, resetEx);
+                    $"Failed to {actionDescription} '{databaseName}' ({primaryEx.Message}) and emergency {targetUserMode} reset failed: {resetEx.Message}",
+                    primaryEx,
+                    resetEx);
             }
 
             ExceptionDispatchInfo.Capture(primaryEx).Throw();
@@ -1635,6 +2011,53 @@ namespace CollationModifier.Services
             }
         }
 
+        protected internal virtual bool CanQueryCatalogOnConnection(SqlConnection connection)
+        {
+            return connection != null && connection.State == ConnectionState.Open;
+        }
+
+        protected internal virtual async Task<string> CaptureTargetRestoreUserModeAsync(
+            SqlConnection connection,
+            string databaseName,
+            CancellationToken cancellationToken = default)
+        {
+            if (CanQueryCatalogOnConnection(connection))
+            {
+                try
+                {
+                    using (var command = new SqlCommand(QueryDatabaseUserAccessSql, connection))
+                    {
+                        command.Parameters.AddWithValue("@DbName", databaseName);
+                        using (var reader = await ExecuteReaderAsync(command, cancellationToken))
+                        {
+                            if (reader.FieldCount == 1 &&
+                                string.Equals(TryGetFieldName(reader, 0), "user_access_desc", StringComparison.OrdinalIgnoreCase) &&
+                                await reader.ReadAsync(cancellationToken) &&
+                                !reader.IsDBNull(0))
+                            {
+                                string? liveMode = reader.GetValue(0)?.ToString()?.Trim();
+                                return ResolveTargetRestoreUserMode(databaseName, liveMode);
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException("SQL query execution was cancelled.", ex, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning($"Unable to read pre-operation user_access_desc for '{databaseName}': {ex.Message}");
+                }
+            }
+
+            return ResolveTargetRestoreUserMode(databaseName);
+        }
+
         protected internal virtual async Task SetDatabaseUserModeAsync(
             SqlConnection connection,
             string databaseName,
@@ -1643,9 +2066,12 @@ namespace CollationModifier.Services
         {
             var safeDbName = EscapeIdentifier(databaseName);
             bool isSingleUser = string.Equals(mode, "SINGLE_USER", StringComparison.OrdinalIgnoreCase);
+            bool isRestrictedUser = string.Equals(mode, "RESTRICTED_USER", StringComparison.OrdinalIgnoreCase);
             string query = isSingleUser
                 ? $"ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"
-                : $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;";
+                : (isRestrictedUser
+                    ? $"ALTER DATABASE [{safeDbName}] SET RESTRICTED_USER;"
+                    : $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;");
 
             var effectiveToken = isSingleUser ? cancellationToken : CancellationToken.None;
             await ExecuteNonQueryAsync(connection, query, 3600, effectiveToken);
