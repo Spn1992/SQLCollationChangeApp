@@ -194,31 +194,27 @@ namespace CollationModifier.Services
                 throw new ArgumentNullException(nameof(record));
             }
 
-            int userCharacterColumnCount = 0;
-            string userCharacterColumns = "Unknown";
-            if (record.FieldCount > 5)
-            {
-                if (record.IsDBNull(5))
-                {
-                    userCharacterColumns = "Unknown";
-                }
-                else
-                {
-                    userCharacterColumnCount = Convert.ToInt32(record.GetValue(5));
-                    userCharacterColumns = userCharacterColumnCount.ToString();
-                }
-            }
-
             var dbInfo = new DatabaseInfo
             {
                 Name = record.GetString(0),
                 Collation = record.IsDBNull(1) ? "Unknown" : record.GetString(1),
                 CompatibilityLevel = record.GetByte(2).ToString(),
                 Owner = record.IsDBNull(3) ? "Unknown" : record.GetString(3),
-                Size = record.IsDBNull(4) ? "Unknown" : $"{record.GetInt64(4)} MB",
-                UserCharacterColumnCount = userCharacterColumnCount
+                Size = record.IsDBNull(4) ? "Unknown" : $"{record.GetInt64(4)} MB"
             };
-            dbInfo.UserCharacterColumns = userCharacterColumns;
+
+            if (record.FieldCount > 5)
+            {
+                if (record.IsDBNull(5))
+                {
+                    dbInfo.UserCharacterColumns = "Unknown";
+                }
+                else
+                {
+                    dbInfo.UserCharacterColumnCount = Convert.ToInt32(record.GetValue(5));
+                }
+            }
+
             return dbInfo;
         }
 

@@ -197,6 +197,24 @@ namespace CollationModifier
             return ("Failed to load databases.", $"Failed to load databases: {summary}", detailed);
         }
 
+        public static (string InlineErrorText, string StatusText, string ToolTipText, string DetailedError) FormatScopeInspectionError(string? databaseName, Exception ex)
+        {
+            string dbLabel = string.IsNullOrWhiteSpace(databaseName)
+                ? "selected database"
+                : $"'{Models.PreflightReport.NormalizeSingleLine(databaseName.Trim(), 128)}'";
+            string rawSafeMessage = GetSafeErrorMessage(ex);
+            string singleLineReason = Models.PreflightReport.NormalizeSingleLine(rawSafeMessage, Models.PreflightReport.MaxRenderedDetailLength);
+            if (string.IsNullOrWhiteSpace(singleLineReason))
+            {
+                singleLineReason = "Database could not be accessed.";
+            }
+
+            string inlineError = $"Unable to inspect column scope for database {dbLabel}: {singleLineReason}";
+            string toolTip = $"{inlineError} Click 'Details...' for full error information.";
+            string detailed = $"Unable to inspect column scope for database {dbLabel}.\n\n=== Error Details ===\n{GetDetailedErrorText(ex)}";
+            return (inlineError, inlineError, toolTip, detailed);
+        }
+
         public static bool IsSingleUserLockState(Exception? ex)
         {
             if (ex == null || ex is PreflightValidationException) return false;
