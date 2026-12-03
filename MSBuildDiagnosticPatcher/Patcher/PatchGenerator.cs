@@ -27,10 +27,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             RegexOptions.Compiled | RegexOptions.NonBacktracking,
             RegexTimeout);
 
-        private static readonly Regex WindowsDrivePrefixRegex = new Regex(
-            @"^[a-zA-Z]:[\\/]",
-            RegexOptions.Compiled | RegexOptions.NonBacktracking,
-            RegexTimeout);
+        internal const int MaxTypeNormalizationDepth = 64;
 
         private readonly InterfaceDefinitionResolver _resolver;
 
@@ -78,19 +75,27 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string? projectRoot = null)
         {
             var candidates = new List<PatchCandidate>();
+            if (diagnostics == null)
+            {
+                return candidates;
+            }
+
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return candidates;
+            }
+
             bool hasExplicitProjectRoot = !string.IsNullOrWhiteSpace(projectRoot);
-            string root = hasExplicitProjectRoot ? Path.GetFullPath(projectRoot!) : Directory.GetCurrentDirectory();
-            bool isCaseInsensitiveFs = OperatingSystem.IsWindows();
-            var patchedClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            var patchedClasses = new HashSet<string>(PathBoundary.PathComparer);
             var usedPatchFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var affectedInterfaces = new Dictionary<string, (string SampleContextFile, string SearchRoot, List<InterfaceMemberInfo> DiagnosticMembers)>(
                 StringComparer.Ordinal);
-            var downstreamScanRoots = new HashSet<string>(
-                isCaseInsensitiveFs ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            var downstreamScanRoots = new HashSet<string>(PathBoundary.PathComparer);
 
             if (hasExplicitProjectRoot)
             {
-                downstreamScanRoots.Add(root);
+                downstreamScanRoots.Add(canonicalRoot);
             }
 
             // Parse and group CS0535 diagnostics by (targetFilePath, ClassName)
@@ -98,7 +103,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             foreach (var diag in diagnostics)
             {
-                if (!diag.Code.Equals("CS0535", StringComparison.OrdinalIgnoreCase))
+                if (diag == null || !diag.Code.Equals("CS0535", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -109,11 +114,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                string targetFilePath = ResolveAbsoluteFilePath(diag.FilePath, root, diag.ProjectPath);
-                string fullTarget = Path.GetFullPath(targetFilePath);
-                string fileKey = isCaseInsensitiveFs ? fullTarget.ToUpperInvariant() : fullTarget;
+                string? targetFilePath = ResolveAbsoluteFilePath(diag.FilePath, canonicalRoot, diag.ProjectPath);
+                if (string.IsNullOrEmpty(targetFilePath))
+                {
+                    continue;
+                }
+
+                string fileKey = OperatingSystem.IsWindows() ? targetFilePath!.ToUpperInvariant() : targetFilePath!;
                 parsedEntries.Add((
-                    targetFilePath,
+                    targetFilePath!,
                     fileKey,
                     parsed.Value.ClassName,
                     parsed.Value.InterfaceName,
@@ -128,8 +137,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 .ToList();
 
             var typeCountPerFile = groupedByFileAndType
-                .GroupBy(g => g.Key.FileKey)
+                .GroupBy(g => g.Key.FileKey, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+            var scannedFileCache = new Dictionary<string, (string ContentWithoutBom, bool HasUtf8Bom, string Newline, ScannedSource Scanned)>(StringComparer.Ordinal);
 
             foreach (var group in groupedByFileAndType)
             {
@@ -137,16 +148,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string targetFilePath = first.TargetFilePath;
                 string targetClassName = group.Key.ClassName;
 
-                if (!File.Exists(targetFilePath))
+                // Re-verify confinement and .cs extension immediately prior to reading file content
+                if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                    !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string verifiedTargetPath) ||
+                    !PathBoundary.HasExtension(verifiedTargetPath, ".cs") ||
+                    !File.Exists(verifiedTargetPath))
                 {
                     continue;
                 }
 
-                string normalizedTargetPath = Path.GetFullPath(targetFilePath);
-                patchedClasses.Add($"{normalizedTargetPath}|{targetClassName}");
+                patchedClasses.Add($"{verifiedTargetPath}|{targetClassName}");
 
-                var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(targetFilePath);
-                string newline = DetectNewline(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(group.Key.FileKey, out var cachedFile))
+                {
+                    var (readContent, _, readBom) = ReadFileWithEncoding(verifiedTargetPath);
+                    cachedFile = (readContent, readBom, DetectNewline(readContent), CSharpLexer.Scan(readContent));
+                    scannedFileCache[group.Key.FileKey] = cachedFile;
+                }
+
+                var (contentWithoutBom, hasUtf8Bom, newline, scanned) = cachedFile;
 
                 var memberInfos = new List<InterfaceMemberInfo>();
                 var seenMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -172,10 +192,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
 
                     string interfaceSearchRoot = hasExplicitProjectRoot
-                        ? root
-                        : FindRepoRoot(targetFilePath)
-                            ?? ResolveProjectDirectory(entry.ProjectPath, root)
-                            ?? root;
+                        ? canonicalRoot
+                        : FindRepoRoot(verifiedTargetPath, canonicalRoot)
+                            ?? ResolveProjectDirectory(entry.ProjectPath, canonicalRoot)
+                            ?? canonicalRoot;
 
                     if (!hasExplicitProjectRoot && !string.IsNullOrWhiteSpace(interfaceSearchRoot))
                     {
@@ -186,7 +206,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         entry.InterfaceName,
                         entry.MemberName,
                         entry.ExpectedParamTypes,
-                        targetFilePath,
+                        verifiedTargetPath,
                         interfaceSearchRoot);
 
                     if (member != null)
@@ -200,7 +220,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                         if (!affectedInterfaces.TryGetValue(entry.InterfaceName, out var ifaceEntry))
                         {
-                            ifaceEntry = (targetFilePath, interfaceSearchRoot, new List<InterfaceMemberInfo>());
+                            ifaceEntry = (verifiedTargetPath, interfaceSearchRoot, new List<InterfaceMemberInfo>());
                             affectedInterfaces[entry.InterfaceName] = ifaceEntry;
                         }
                         ifaceEntry.DiagnosticMembers.Add(member);
@@ -212,7 +232,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                string searchScopeSource = ExtractClassBodyScope(contentWithoutBom, targetClassName, out bool omitVirtual);
+                string searchScopeSource = ExtractClassBodyScope(contentWithoutBom, scanned, targetClassName, out bool omitVirtual);
                 List<PatchMemberEntry> parsedClassMembers = ParseMemberEntriesFromCode(searchScopeSource, null, preserveParameterLiterals: true);
 
                 var memberEntries = new List<PatchMemberEntry>(memberInfos.Count);
@@ -233,21 +253,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         GeneratedCode = normalizedStub
                     });
                 }
-
                 string stubsCode = string.Join(newline + newline, memberEntries.Select(m => m.GeneratedCode));
                 string diffSourceContent = hasUtf8Bom ? "\uFEFF" + contentWithoutBom : contentWithoutBom;
                 string interfaceSummary = string.Join(", ", distinctInterfaces);
 
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
-                string patchFileName = BuildUniquePatchFileName(targetFilePath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
+                string patchFileName = BuildUniquePatchFileName(verifiedTargetPath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
-                    targetFilePath,
+                var patchCandidate = CreatePatchForFileCore(
+                    verifiedTargetPath,
                     diffSourceContent,
+                    hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
+                    checkDiskBom: false,
                     stubsCode,
                     targetClassName,
                     interfaceSummary,
-                    root,
+                    canonicalRoot,
                     memberEntries,
                     patchFileName);
 
@@ -267,6 +288,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     {
                         DiscoverDownstreamCs0535Patches(
                             scanRoot,
+                            canonicalRoot,
                             affectedInterfaces,
                             patchedClasses,
                             usedPatchFileNames,
@@ -280,6 +302,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private void DiscoverDownstreamCs0535Patches(
             string scanRoot,
+            string canonicalRoot,
             Dictionary<string, (string SampleContextFile, string SearchRoot, List<InterfaceMemberInfo> DiagnosticMembers)> affectedInterfaces,
             HashSet<string> patchedClasses,
             HashSet<string> usedPatchFileNames,
@@ -324,14 +347,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return;
             }
 
-            foreach (string csFile in EnumerateSourceFiles(scanRoot))
+            foreach (string confinedCsFile in EnumerateSourceFiles(scanRoot, canonicalRoot))
             {
-                string normalizedPath = Path.GetFullPath(csFile);
                 string contentWithoutBom;
                 bool hasUtf8Bom;
                 try
                 {
-                    (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(csFile);
+                    (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(confinedCsFile);
                 }
                 catch
                 {
@@ -358,7 +380,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 foreach (var cls in discoveredClasses)
                 {
-                    string classKey = $"{normalizedPath}|{cls.ClassName}";
+                    if (!PathBoundary.IsValidTypeOrInterfaceName(cls.ClassName))
+                    {
+                        continue;
+                    }
+
+                    string classKey = $"{confinedCsFile}|{cls.ClassName}";
                     if (!patchedClasses.Add(classKey))
                     {
                         continue;
@@ -425,15 +452,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                     string stubsCode = string.Join(newline + newline, memberEntries.Select(m => m.GeneratedCode));
                     string diffSourceContent = hasUtf8Bom ? "\uFEFF" + contentWithoutBom : contentWithoutBom;
-                    string patchFileName = BuildUniquePatchFileName(csFile, cls.ClassName, hasMultipleTypesInFile: false, usedPatchFileNames);
+                    string patchFileName = BuildUniquePatchFileName(confinedCsFile, cls.ClassName, hasMultipleTypesInFile: false, usedPatchFileNames);
 
                     var patchCandidate = CreatePatchForFile(
-                        csFile,
+                        confinedCsFile,
                         diffSourceContent,
                         stubsCode,
                         cls.ClassName,
                         primaryInterface,
-                        scanRoot,
+                        canonicalRoot,
                         memberEntries,
                         patchFileName);
 
@@ -447,8 +474,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
         }
 
-        private static IEnumerable<string> EnumerateSourceFiles(string root)
+        private static IEnumerable<string> EnumerateSourceFiles(string root, string canonicalRoot)
         {
+            if (!PathBoundary.TryResolveConfinedPath(root, canonicalRoot, out string confinedRoot) ||
+                !Directory.Exists(confinedRoot))
+            {
+                yield break;
+            }
+
             var excludedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 ".git",
@@ -460,8 +493,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 "build-diagnostics"
             };
 
+            var visitedDirs = new HashSet<string>(PathBoundary.PathComparer);
             var stack = new Stack<string>();
-            stack.Push(root);
+            visitedDirs.Add(confinedRoot);
+            stack.Push(confinedRoot);
 
             while (stack.Count > 0)
             {
@@ -479,7 +514,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 Array.Sort(files, StringComparer.OrdinalIgnoreCase);
                 foreach (string file in files)
                 {
-                    yield return file;
+                    if (PathBoundary.HasExtension(file, ".cs") &&
+                        PathBoundary.TryResolveConfinedPath(file, canonicalRoot, out string confinedFile) &&
+                        PathBoundary.HasExtension(confinedFile, ".cs"))
+                    {
+                        yield return confinedFile;
+                    }
                 }
 
                 string[] subDirs;
@@ -496,9 +536,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 for (int i = subDirs.Length - 1; i >= 0; i--)
                 {
                     string dirName = Path.GetFileName(subDirs[i]);
-                    if (!excludedDirs.Contains(dirName))
+                    if (!excludedDirs.Contains(dirName) &&
+                        PathBoundary.TryResolveConfinedPath(subDirs[i], canonicalRoot, out string confinedSubDir) &&
+                        visitedDirs.Add(confinedSubDir))
                     {
-                        stack.Push(subDirs[i]);
+                        stack.Push(confinedSubDir);
                     }
                 }
             }
@@ -904,7 +946,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return string.Empty;
             }
 
-            if (CSharpLexer.TryFindTypeScope(classSource, targetClassName, out var scope))
+            var scanned = CSharpLexer.Scan(classSource);
+            return ExtractClassBodyScope(classSource, scanned, targetClassName, out omitVirtual);
+        }
+
+        private static string ExtractClassBodyScope(string classSource, ScannedSource scanned, string? targetClassName, out bool omitVirtual)
+        {
+            omitVirtual = false;
+            if (string.IsNullOrEmpty(classSource))
+            {
+                return string.Empty;
+            }
+
+            if (CSharpLexer.TryFindTypeScopeFromMasked(scanned.CommentsAndLiteralsMasked, targetClassName ?? string.Empty, out var scope))
             {
                 omitVirtual = scope.IsSealed || scope.IsStruct;
                 if (scope.CloseBraceIndex > scope.OpenBraceIndex)
@@ -916,6 +970,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             return classSource;
+        }
+
+        private static string BuildMemberSignature(InterfaceMemberInfo member, bool omitVirtual = false)
+        {
+            string modifierPrefix = omitVirtual ? "public" : "public virtual";
+            if (member.IsProperty)
+            {
+                return $"{modifierPrefix} {member.ReturnType} {member.MemberName}";
+            }
+            return $"{modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})";
         }
 
         private static string GenerateMemberStubCore(
@@ -942,6 +1006,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return sb.ToString();
             }
 
+            // Check if target class has an existing overload of the same method
             string? delegationCall = FindDelegationCall(member, parsedClassMembers ?? Array.Empty<PatchMemberEntry>());
 
             sb.AppendLine($"        {modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})");
@@ -967,19 +1032,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
-        private static string BuildMemberSignature(InterfaceMemberInfo member, bool omitVirtual = false)
-        {
-            string modifierPrefix = omitVirtual ? "public" : "public virtual";
-            if (member.IsProperty)
-            {
-                return $"{modifierPrefix} {member.ReturnType} {member.MemberName}";
-            }
-            return $"{modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})";
-        }
-
         private static string? FindDelegationCall(InterfaceMemberInfo member, string classBodySource)
         {
-            var entries = ParseMemberEntriesFromCode(classBodySource, null, preserveParameterLiterals: true);
+            if (string.IsNullOrWhiteSpace(classBodySource))
+            {
+                return null;
+            }
+
+            var scanned = CSharpLexer.ScanUnmetered(classBodySource);
+            string bodyScope = ExtractClassBodyScope(classBodySource, scanned, null, out _);
+            var entries = ParseMemberEntriesFromCode(bodyScope, null, preserveParameterLiterals: true);
             return FindDelegationCall(member, entries);
         }
 
@@ -1007,6 +1069,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 var existingParams = ParseParameters(entry.ParameterList);
+                // If existing method has strictly more parameters than the missing member
                 if (existingParams.Count > myParamNames.Count)
                 {
                     var callArgs = new List<string>(existingParams.Count);
@@ -1070,22 +1133,31 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return trimmed;
         }
 
-        private static List<string> ExtractParameterNames(string paramList)
+        private static List<string> ExtractParameterNames(string? paramList)
         {
             var result = new List<string>();
             if (string.IsNullOrWhiteSpace(paramList)) return result;
 
-            var parts = CSharpLexer.SplitTopLevelCommas(paramList);
+            var parts = CSharpLexer.SplitTopLevelCommas(paramList!);
             foreach (var part in parts)
             {
                 string clean = StripTopLevelDefaultValue(part, out _, out _);
+                if (string.IsNullOrWhiteSpace(clean))
+                {
+                    continue;
+                }
+
                 string typePart = InterfaceDefinitionResolver.ExtractParameterType(clean);
                 if (!string.IsNullOrEmpty(typePart) && clean.Length > typePart.Length)
                 {
-                    int idx = clean.LastIndexOfAny(new[] { ' ', '\t', '\r', '\n' });
-                    if (idx >= 0 && idx + 1 < clean.Length)
+                    int nameStart = clean.Length;
+                    while (nameStart > 0 && !char.IsWhiteSpace(clean[nameStart - 1]))
                     {
-                        result.Add(clean.Substring(idx + 1).Trim());
+                        nameStart--;
+                    }
+                    if (nameStart > 0 && nameStart < clean.Length)
+                    {
+                        result.Add(clean.Substring(nameStart).Trim());
                         continue;
                     }
                 }
@@ -1099,23 +1171,35 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return result;
         }
 
-        private static List<(string Type, string Name, bool HasDefault, string DefaultValue)> ParseParameters(string paramList)
+        private static List<(string Type, string Name, bool HasDefault, string DefaultValue)> ParseParameters(string? paramList)
         {
             var result = new List<(string, string, bool, string)>();
-            if (string.IsNullOrWhiteSpace(paramList)) return result;
+            if (string.IsNullOrWhiteSpace(paramList))
+            {
+                return result;
+            }
 
-            var parts = CSharpLexer.SplitTopLevelCommas(paramList);
+            var parts = CSharpLexer.SplitTopLevelCommas(paramList!);
             foreach (var part in parts)
             {
                 string clean = StripTopLevelDefaultValue(part, out bool hasDefault, out string defVal);
+                if (string.IsNullOrWhiteSpace(clean))
+                {
+                    continue;
+                }
+
                 string extractedType = InterfaceDefinitionResolver.ExtractParameterType(clean);
                 if (!string.IsNullOrEmpty(extractedType) && clean.Length > extractedType.Length)
                 {
-                    int lastSpace = clean.LastIndexOfAny(new[] { ' ', '\t', '\r', '\n' });
-                    if (lastSpace > 0 && lastSpace + 1 < clean.Length)
+                    int nameStart = clean.Length;
+                    while (nameStart > 0 && !char.IsWhiteSpace(clean[nameStart - 1]))
                     {
-                        string name = clean.Substring(lastSpace + 1).Trim();
-                        result.Add((extractedType, name, hasDefault, defVal));
+                        nameStart--;
+                    }
+                    if (nameStart > 0 && nameStart < clean.Length)
+                    {
+                        string name = clean.Substring(nameStart).Trim();
+                        result.Add((CollapseWhitespace(extractedType), name, hasDefault, defVal));
                         continue;
                     }
                 }
@@ -1128,15 +1212,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     result.Add((type, name, hasDefault, defVal));
                 }
             }
+
             return result;
         }
+
+        private static readonly char[] CommentOrLiteralTriggerChars = { '"', '\'', '/' };
 
         private static string StripTopLevelDefaultValue(string paramText, out bool hasDefault, out string defaultValue)
         {
             hasDefault = false;
             defaultValue = string.Empty;
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(paramText);
+            string masked = paramText.IndexOfAny(CommentOrLiteralTriggerChars) >= 0
+                ? CSharpLexer.ScanUnmetered(paramText).CommentsAndLiteralsMasked
+                : paramText;
             int angle = 0;
             int bracket = 0;
             int paren = 0;
@@ -1171,14 +1260,63 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
+            return CreatePatchForFileCore(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride)
+        {
+            if (string.IsNullOrWhiteSpace(className) || !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
             string effectiveOriginal = originalContent;
-            if (!effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath))
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
             {
                 effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
             }
 
             // Find insertion point before class closing brace
-            int insertPos = FindClassInsertionPoint(effectiveOriginal, className);
+            int insertPos = effectiveMasked != null
+                ? FindClassInsertionPointFromMasked(effectiveOriginal, effectiveMasked, className)
+                : FindClassInsertionPoint(effectiveOriginal, className);
             if (insertPos < 0)
             {
                 return null;
@@ -1188,8 +1326,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string normalizedStubs = NormalizeNewlines(stubsCode.Trim('\r', '\n'), newline);
             string newContent = SpliceCodeAtInsertionPoint(effectiveOriginal, insertPos, normalizedStubs, newline);
 
-            string baseDir = FindRepoRoot(targetFilePath) ?? projectRoot;
-            string relPath = GetRelativePath(baseDir, targetFilePath).Replace('\\', '/');
+            // Format relative path for diff headers (prefer git root within canonicalRoot if found)
+            string baseDir = FindRepoRoot(confinedTargetPath, canonicalRoot) ?? canonicalRoot;
+            string relPath = GetRelativePath(baseDir, confinedTargetPath).Replace('\\', '/');
 
             string unifiedDiff = GenerateUnifiedDiff(
                 effectiveOriginal,
@@ -1197,7 +1336,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 $"a/{relPath}",
                 $"b/{relPath}");
 
-            string safeFileName = Path.GetFileNameWithoutExtension(targetFilePath);
+            string safeFileName = Path.GetFileNameWithoutExtension(confinedTargetPath);
             string patchFileName = string.IsNullOrWhiteSpace(patchFileNameOverride)
                 ? $"{safeFileName}.patch"
                 : patchFileNameOverride!;
@@ -1223,7 +1362,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             return new PatchCandidate
             {
-                TargetFilePath = targetFilePath,
+                TargetFilePath = confinedTargetPath,
                 DiagnosticCode = "CS0535",
                 InterfaceName = interfaceName,
                 TargetTypeName = className,
@@ -1247,32 +1386,55 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static int FindClassInsertionPoint(string source, string className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
             {
                 return -1;
             }
 
-            string scanInput = source[0] == '\uFEFF' ? " " + source.Substring(1) : source;
-            var scanned = CSharpLexer.Scan(scanInput);
-            string masked = scanned.CommentsAndLiteralsMasked;
-
-            if (string.IsNullOrWhiteSpace(className))
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
-                int fallbackBrace = masked.LastIndexOf('}');
-                if (fallbackBrace < 0)
-                {
-                    return source.LastIndexOf('}');
-                }
-                return ResolveClosingBraceInsertionIndex(source, -1, fallbackBrace);
+                return -1;
             }
 
-            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, className, out var scope) &&
-                scope.CloseBraceIndex > scope.OpenBraceIndex)
+            var scanned = CSharpLexer.Scan(source);
+            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, className);
+        }
+
+        internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
             {
-                return ResolveClosingBraceInsertionIndex(source, scope.OpenBraceIndex, scope.CloseBraceIndex);
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
+            {
+                return -1;
+            }
+
+            if (CSharpLexer.TryFindTypeScopeFromMasked(masked, trimmedClassName, out var scope))
+            {
+                return ResolveScopeInsertionPoint(source, scope);
             }
 
             return -1;
+        }
+
+        internal static int ResolveScopeInsertionPoint(string source, TypeScopeInfo scope)
+        {
+            if (string.IsNullOrEmpty(source) || scope.CloseBraceIndex < 0 || scope.CloseBraceIndex >= source.Length)
+            {
+                return -1;
+            }
+
+            return ResolveClosingBraceInsertionIndex(source, scope.OpenBraceIndex, scope.CloseBraceIndex);
+        }
+
+        internal static int FindMatchingClosingBrace(string maskedSource, int openBrace)
+        {
+            return CSharpLexer.FindMatchingBrace(maskedSource, openBrace);
         }
 
         private static int ResolveClosingBraceInsertionIndex(string source, int openBrace, int closingBrace)
@@ -1309,6 +1471,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     return false;
                 }
             }
+
             return true;
         }
 
@@ -1578,6 +1741,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
+        internal static string MaskCommentsAndStrings(string source)
+        {
+            return CSharpLexer.MaskCommentsAndLiterals(source);
+        }
+
         internal static List<PatchMemberEntry> ParseMemberEntriesFromCode(
             string generatedCode,
             string? fallbackSignature,
@@ -1597,7 +1765,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return entries;
             }
 
-            var scanned = CSharpLexer.Scan(generatedCode, preserveQuoteDelimiters: false);
+            var scanned = CSharpLexer.ScanUnmetered(generatedCode, preserveQuoteDelimiters: false);
             string masked = scanned.CommentsAndLiteralsMasked;
             string? commentStripped = preserveParameterLiterals ? scanned.CommentStripped : null;
             int n = masked.Length;
@@ -1684,7 +1852,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     PatchMemberEntry fallbackEntry;
                     if (!string.IsNullOrWhiteSpace(fallbackSignature))
                     {
-                        var scannedSig = CSharpLexer.Scan(fallbackSignature!, preserveQuoteDelimiters: false);
+                        var scannedSig = CSharpLexer.ScanUnmetered(fallbackSignature!, preserveQuoteDelimiters: false);
                         fallbackEntry = BuildEntryFromHeaderAndBlock(
                             scannedSig.CommentsAndLiteralsMasked,
                             trimmed,
@@ -1706,7 +1874,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
                 if (string.IsNullOrWhiteSpace(entries[0].MemberName))
                 {
-                    var scannedSig = CSharpLexer.Scan(fallbackSignature!, preserveQuoteDelimiters: false);
+                    var scannedSig = CSharpLexer.ScanUnmetered(fallbackSignature!, preserveQuoteDelimiters: false);
                     var parsedSig = TryParseMemberHeader(
                         scannedSig.CommentsAndLiteralsMasked,
                         preserveParameterLiterals ? scannedSig.CommentStripped : null);
@@ -1725,7 +1893,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static PatchMemberEntry? CreateEntryFromSignatureOnly(string signature, bool preserveParameterLiterals = false)
         {
-            var scannedSig = CSharpLexer.Scan(signature, preserveQuoteDelimiters: false);
+            var scannedSig = CSharpLexer.ScanUnmetered(signature, preserveQuoteDelimiters: false);
             var parsed = TryParseMemberHeader(
                 scannedSig.CommentsAndLiteralsMasked,
                 preserveParameterLiterals ? scannedSig.CommentStripped : null);
@@ -1825,7 +1993,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string simpleMemberName = ExtractUnqualifiedMemberName(rawMemberName) + genericAritySuffix;
-                var normalizedParamTypes = ExtractNormalizedParameterTypes(maskedParams);
+                var normalizedParamTypes = ExtractNormalizedParameterTypes(maskedParams, alreadyMasked: true);
 
                 return (simpleMemberName, returnType, false, rawParams, normalizedParamTypes);
             }
@@ -2052,7 +2220,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return -1;
         }
 
-        internal static List<string> ExtractNormalizedParameterTypes(string paramList)
+        internal static List<string> ExtractNormalizedParameterTypes(string paramList, bool alreadyMasked = false)
         {
             var result = new List<string>();
             if (string.IsNullOrWhiteSpace(paramList))
@@ -2060,11 +2228,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return result;
             }
 
-            var parts = SplitTopLevelParameters(paramList);
+            string workingList = !alreadyMasked && paramList.IndexOfAny(CommentOrLiteralTriggerChars) >= 0
+                ? CSharpLexer.ScanUnmetered(paramList, preserveQuoteDelimiters: false).CommentsAndLiteralsMasked
+                : paramList;
+
+            var parts = SplitTopLevelParameters(workingList);
             foreach (var rawPart in parts)
             {
                 string part = StripLeadingAttributes(rawPart);
-                part = StripTopLevelDefaultValue(part);
+                part = StripTopLevelDefaultValueFromMasked(part);
                 part = CollapseWhitespace(part);
                 if (string.IsNullOrWhiteSpace(part))
                 {
@@ -2138,7 +2310,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string beforeId = s.Substring(0, idStart + 1).Trim();
-                if (!string.IsNullOrEmpty(beforeId) && !beforeId.EndsWith(".", StringComparison.Ordinal) && !beforeId.EndsWith("::", StringComparison.Ordinal))
+                if (!string.IsNullOrEmpty(beforeId) &&
+                    !beforeId.EndsWith(".", StringComparison.Ordinal) &&
+                    !beforeId.EndsWith("::", StringComparison.Ordinal))
                 {
                     return beforeId;
                 }
@@ -2147,7 +2321,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return s;
         }
 
-        internal static string NormalizeTypeName(string rawType)
+        internal static string NormalizeTypeName(string rawType, int depth = 0)
         {
             if (string.IsNullOrWhiteSpace(rawType))
             {
@@ -2160,22 +2334,101 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 t = t.Substring(8).TrimStart();
             }
 
-            if (t.EndsWith("?", StringComparison.Ordinal))
+            // Iteratively peel trailing '?' and '[...]' suffixes from right to left without call-stack recursion
+            int endIdx = t.Length;
+            List<string>? suffixes = null;
+            while (endIdx > 0)
             {
-                string withoutQ = t.Substring(0, t.Length - 1).TrimEnd();
-                string normBase = NormalizeTypeName(withoutQ);
-                return IsKnownValueType(normBase) ? normBase + "?" : normBase;
+                if (t[endIdx - 1] == '?')
+                {
+                    suffixes ??= new List<string>();
+                    suffixes.Add("?");
+                    endIdx--;
+                    while (endIdx > 0 && char.IsWhiteSpace(t[endIdx - 1]))
+                    {
+                        endIdx--;
+                    }
+                    continue;
+                }
+
+                if (t[endIdx - 1] == ']')
+                {
+                    int openBracket = t.LastIndexOf('[', endIdx - 1, endIdx);
+                    if (openBracket > 0)
+                    {
+                        var rankSb = new StringBuilder(endIdx - openBracket);
+                        for (int k = openBracket; k < endIdx; k++)
+                        {
+                            if (!char.IsWhiteSpace(t[k]))
+                            {
+                                rankSb.Append(t[k]);
+                            }
+                        }
+                        suffixes ??= new List<string>();
+                        suffixes.Add(rankSb.ToString());
+                        endIdx = openBracket;
+                        while (endIdx > 0 && char.IsWhiteSpace(t[endIdx - 1]))
+                        {
+                            endIdx--;
+                        }
+                        continue;
+                    }
+                }
+
+                break;
             }
 
-            if (t.EndsWith("]", StringComparison.Ordinal))
+            if (endIdx < t.Length)
             {
-                int openBracket = t.LastIndexOf('[');
-                if (openBracket > 0)
+                t = t.Substring(0, endIdx);
+            }
+
+            if (t.StartsWith("global::", StringComparison.Ordinal))
+            {
+                t = t.Substring(8).TrimStart();
+            }
+
+            string core = NormalizeCoreTypeName(t, depth);
+            if (suffixes == null || suffixes.Count == 0)
+            {
+                return core;
+            }
+
+            var sb = new StringBuilder(core.Length + suffixes.Count * 2);
+            sb.Append(core);
+            bool currentIsValueType = IsKnownValueType(core);
+
+            for (int i = suffixes.Count - 1; i >= 0; i--)
+            {
+                string suffix = suffixes[i];
+                if (suffix == "?")
                 {
-                    string elemType = t.Substring(0, openBracket).TrimEnd();
-                    string rank = StripAllWhitespace(t.Substring(openBracket));
-                    return NormalizeTypeName(elemType) + rank;
+                    if (currentIsValueType)
+                    {
+                        sb.Append('?');
+                        currentIsValueType = false;
+                    }
                 }
+                else
+                {
+                    sb.Append(suffix);
+                    currentIsValueType = false;
+                }
+            }
+
+            return sb.ToString();
+        }
+
+        private static string NormalizeCoreTypeName(string t, int depth)
+        {
+            if (string.IsNullOrWhiteSpace(t))
+            {
+                return string.Empty;
+            }
+
+            if (depth >= MaxTypeNormalizationDepth)
+            {
+                return t;
             }
 
             if (t.StartsWith("(", StringComparison.Ordinal) && t.EndsWith(")", StringComparison.Ordinal) &&
@@ -2183,7 +2436,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             {
                 string inner = t.Substring(1, t.Length - 2);
                 var elems = SplitTopLevelParameters(inner)
-                    .Select(e => NormalizeTypeName(ExtractTypeFromParameterDeclaration(e)));
+                    .Select(e => NormalizeTypeName(ExtractTypeFromParameterDeclaration(e), depth + 1));
                 return "(" + string.Join(",", elems) + ")";
             }
 
@@ -2195,7 +2448,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string outerRaw = t.Substring(0, openAngle).Trim();
                     string outerSimple = StripNamespaceAndMapBuiltin(outerRaw);
                     string innerRaw = t.Substring(openAngle + 1, t.Length - openAngle - 2);
-                    var normArgs = SplitTopLevelParameters(innerRaw).Select(NormalizeTypeName).ToList();
+                    var normArgs = SplitTopLevelParameters(innerRaw)
+                        .Select(arg => NormalizeTypeName(arg, depth + 1))
+                        .ToList();
 
                     if (outerSimple == "Nullable" && normArgs.Count == 1)
                     {
@@ -2291,19 +2546,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return result;
         }
 
-        private static string StripTopLevelDefaultValue(string param)
+        private static string StripTopLevelDefaultValueFromMasked(string maskedParam)
         {
-            return StripTopLevelDefaultValue(param, out _, out _);
+            int eqIdx = FindTopLevelEqualsInMasked(maskedParam);
+            return eqIdx >= 0 ? maskedParam.Substring(0, eqIdx).Trim() : maskedParam;
         }
 
-        private static int FindTopLevelEquals(string param)
+        private static int FindTopLevelEqualsInMasked(string maskedParam)
         {
             int angleDepth = 0;
             int parenDepth = 0;
             int bracketDepth = 0;
-            for (int i = 0; i < param.Length; i++)
+            for (int i = 0; i < maskedParam.Length; i++)
             {
-                char c = param[i];
+                char c = maskedParam[i];
                 if (c == '<') angleDepth++;
                 else if (c == '>' && angleDepth > 0) angleDepth--;
                 else if (c == '(') parenDepth++;
@@ -2320,34 +2576,51 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal static string CollapseWhitespace(string text)
         {
-            if (string.IsNullOrWhiteSpace(text))
+            if (string.IsNullOrEmpty(text))
             {
                 return string.Empty;
             }
 
-            var sb = new StringBuilder(text.Length);
-            bool prevSpace = false;
-            for (int i = 0; i < text.Length; i++)
+            return CollapseWhitespace(text.AsSpan());
+        }
+
+        internal static string CollapseWhitespace(ReadOnlySpan<char> span)
+        {
+            int start = 0;
+            while (start < span.Length && char.IsWhiteSpace(span[start]))
             {
-                char c = text[i];
+                start++;
+            }
+
+            int end = span.Length - 1;
+            while (end >= start && char.IsWhiteSpace(span[end]))
+            {
+                end--;
+            }
+
+            if (start > end)
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(end - start + 1);
+            bool prevWasSpace = false;
+            for (int i = start; i <= end; i++)
+            {
+                char c = span[i];
                 if (char.IsWhiteSpace(c))
                 {
-                    if (!prevSpace && sb.Length > 0)
+                    if (!prevWasSpace)
                     {
                         sb.Append(' ');
-                        prevSpace = true;
+                        prevWasSpace = true;
                     }
                 }
                 else
                 {
-                    prevSpace = false;
                     sb.Append(c);
+                    prevWasSpace = false;
                 }
-            }
-
-            if (sb.Length > 0 && sb[sb.Length - 1] == ' ')
-            {
-                sb.Length--;
             }
 
             return sb.ToString();
@@ -2368,6 +2641,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     sb.Append(text[i]);
                 }
             }
+
             return sb.ToString();
         }
 
@@ -2406,70 +2680,89 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return trimmedEnd.Substring(lineStart);
         }
 
-        private static string ResolveAbsoluteFilePath(string path, string root, string? projectPath = null)
+        private static string? ResolveAbsoluteFilePath(string? path, string? root, string? projectPath = null)
         {
-            if (Path.IsPathRooted(path))
+            if (string.IsNullOrWhiteSpace(path) || !PathBoundary.HasExtension(path, ".cs"))
             {
-                return path;
+                return null;
             }
 
-            string normalizedPath = NormalizeRelativePath(path);
-            string? projectDir = ResolveProjectDirectory(projectPath, root);
-            if (!string.IsNullOrEmpty(projectDir))
+            if (!PathBoundary.TryNormalizeProjectRoot(root, out string canonicalRoot))
             {
-                try
+                return null;
+            }
+
+            string trimmedPath = path.Trim();
+            string? projectDir = null;
+
+            if (!string.IsNullOrWhiteSpace(projectPath))
+            {
+                projectDir = ResolveProjectDirectory(projectPath, canonicalRoot);
+                if (projectDir == null)
                 {
-                    string projectCandidate = Path.GetFullPath(Path.Combine(projectDir, normalizedPath));
-                    if (File.Exists(projectCandidate))
+                    // Reject diagnostics whose ProjectPath escapes canonicalRoot
+                    return null;
+                }
+            }
+
+            bool isInputRooted = Path.IsPathRooted(trimmedPath) ||
+                                 PathBoundary.IsUncPath(trimmedPath) ||
+                                 PathBoundary.HasWindowsDrivePrefix(trimmedPath);
+
+            if (!isInputRooted && !string.IsNullOrEmpty(projectDir))
+            {
+                string relNormalized = PathBoundary.NormalizeRelativeSeparators(trimmedPath);
+                if (!Path.IsPathRooted(relNormalized))
+                {
+                    string rawProjectCandidate = Path.Combine(projectDir!, relNormalized);
+                    if (PathBoundary.TryResolveConfinedPath(rawProjectCandidate, canonicalRoot, out string confinedProjCandidate) &&
+                        PathBoundary.HasExtension(confinedProjCandidate, ".cs") &&
+                        File.Exists(confinedProjCandidate))
                     {
-                        return projectCandidate;
+                        return confinedProjCandidate;
                     }
                 }
-                catch
-                {
-                    // Fall back to root below
-                }
             }
 
-            return Path.GetFullPath(Path.Combine(root, normalizedPath));
+            if (!PathBoundary.TryResolveConfinedPath(trimmedPath, canonicalRoot, out string confinedPath) ||
+                !PathBoundary.HasExtension(confinedPath, ".cs"))
+            {
+                return null;
+            }
+
+            return confinedPath;
         }
 
-        private static string? ResolveProjectDirectory(string? projectPath, string root)
+        private static string? ResolveProjectDirectory(string? projectPath, string? root)
         {
             if (string.IsNullOrWhiteSpace(projectPath))
             {
                 return null;
             }
 
-            try
-            {
-                string resolvedProjectPath = Path.IsPathRooted(projectPath)
-                    ? Path.GetFullPath(projectPath)
-                    : Path.GetFullPath(Path.Combine(root, NormalizeRelativePath(projectPath)));
-
-                if (Directory.Exists(resolvedProjectPath))
-                {
-                    return resolvedProjectPath;
-                }
-
-                return Path.GetDirectoryName(resolvedProjectPath);
-            }
-            catch
+            if (!PathBoundary.TryNormalizeProjectRoot(root, out string canonicalRoot))
             {
                 return null;
             }
-        }
 
-        private static string NormalizeRelativePath(string path)
-        {
-            if (!OperatingSystem.IsWindows() &&
-                path.Contains('\\') &&
-                !SafeIsMatch(WindowsDrivePrefixRegex, path))
+            if (!PathBoundary.TryResolveConfinedPath(projectPath, canonicalRoot, out string confinedProjectPath))
             {
-                return path.Replace('\\', Path.DirectorySeparatorChar);
+                return null;
             }
 
-            return path;
+            if (Directory.Exists(confinedProjectPath))
+            {
+                return confinedProjectPath;
+            }
+
+            string? dir = Path.GetDirectoryName(confinedProjectPath);
+            if (string.IsNullOrEmpty(dir) ||
+                !PathBoundary.TryResolveConfinedPath(dir, canonicalRoot, out string confinedDir))
+            {
+                return null;
+            }
+
+            return confinedDir;
         }
 
         private static string GetRelativePath(string relativeTo, string path)
@@ -2484,25 +2777,43 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
         }
 
-        private static string? FindRepoRoot(string filePath)
+        private static string? FindRepoRoot(string filePath, string? root)
         {
             try
             {
+                if (!PathBoundary.TryNormalizeProjectRoot(root, out string canonicalRoot))
+                {
+                    return null;
+                }
+
                 string? dir = Path.GetDirectoryName(filePath);
                 while (!string.IsNullOrEmpty(dir))
                 {
-                    string gitPath = Path.Combine(dir, ".git");
+                    if (!PathBoundary.TryResolveConfinedPath(dir, canonicalRoot, out string confinedDir))
+                    {
+                        break;
+                    }
+
+                    string gitPath = Path.Combine(confinedDir, ".git");
                     if (Directory.Exists(gitPath) || File.Exists(gitPath))
                     {
-                        return dir;
+                        return confinedDir;
                     }
-                    dir = Path.GetDirectoryName(dir);
+
+                    // Do not walk above projectRoot
+                    if (PathBoundary.PathsEqual(confinedDir, canonicalRoot))
+                    {
+                        break;
+                    }
+
+                    dir = Directory.GetParent(confinedDir)?.FullName;
                 }
             }
             catch
             {
                 // Fallback to null
             }
+
             return null;
         }
     }

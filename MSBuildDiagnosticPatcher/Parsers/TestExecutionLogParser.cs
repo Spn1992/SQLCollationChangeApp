@@ -59,6 +59,8 @@ namespace MSBuildDiagnosticPatcher.Parsers
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking,
             RegexTimeout);
 
+        internal const int MaxFailureLookaheadLines = 4096;
+
         private enum VstestSection
         {
             None,
@@ -93,7 +95,20 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             public bool TryPeek(ref PeekableLineReader reader, int offset, out string rawLine, out string cleanLine)
             {
+                if (offset < 0 || offset >= MaxFailureLookaheadLines)
+                {
+                    rawLine = string.Empty;
+                    cleanLine = string.Empty;
+                    return false;
+                }
+
                 _buffer ??= new List<(string Raw, string Clean)>();
+                if (_head >= MaxFailureLookaheadLines)
+                {
+                    _buffer.RemoveRange(0, _head);
+                    _head = 0;
+                }
+
                 while ((_buffer.Count - _head) <= offset)
                 {
                     if (!reader.TryRead(out string nextRaw, out string nextClean))
@@ -297,8 +312,9 @@ namespace MSBuildDiagnosticPatcher.Parsers
             var errorLines = new List<string>();
             var stackLines = new List<string>();
             VstestSection section = VstestSection.None;
+            int scannedLines = 0;
 
-            while (cursor.TryPeek(ref lineReader, 0, out _, out string lookAhead))
+            while (scannedLines < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, 0, out _, out string lookAhead))
             {
                 if (IsVstestBlockBoundary(lookAhead))
                 {
@@ -308,6 +324,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 if (lookAhead.StartsWith("Error Message:", StringComparison.OrdinalIgnoreCase))
                 {
                     cursor.ConsumeOne();
+                    scannedLines++;
                     section = VstestSection.ErrorMessage;
                     string inlineMsg = lookAhead.Substring("Error Message:".Length).Trim();
                     if (!string.IsNullOrEmpty(inlineMsg))
@@ -320,6 +337,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 if (lookAhead.StartsWith("Stack Trace:", StringComparison.OrdinalIgnoreCase))
                 {
                     cursor.ConsumeOne();
+                    scannedLines++;
                     section = VstestSection.StackTrace;
                     string inlineFrame = lookAhead.Substring("Stack Trace:".Length).Trim();
                     if (!string.IsNullOrEmpty(inlineFrame))
@@ -333,6 +351,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     lookAhead.StartsWith("Standard Error Messages:", StringComparison.OrdinalIgnoreCase))
                 {
                     cursor.ConsumeOne();
+                    scannedLines++;
                     section = VstestSection.Other;
                     continue;
                 }
@@ -340,6 +359,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 if (section == VstestSection.ErrorMessage)
                 {
                     cursor.ConsumeOne();
+                    scannedLines++;
                     errorLines.Add(lookAhead);
                     continue;
                 }
@@ -349,12 +369,14 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     if (string.IsNullOrWhiteSpace(lookAhead))
                     {
                         cursor.ConsumeOne();
+                        scannedLines++;
                         continue;
                     }
 
                     if (IsStackFrameOrBoundaryLine(lookAhead) || IsInnerExceptionHeader(lookAhead))
                     {
                         cursor.ConsumeOne();
+                        scannedLines++;
                         stackLines.Add(lookAhead);
                         continue;
                     }
@@ -363,6 +385,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 }
 
                 cursor.ConsumeOne();
+                scannedLines++;
             }
 
             TrimBlankEdges(errorLines);
@@ -391,13 +414,13 @@ namespace MSBuildDiagnosticPatcher.Parsers
             // Look ahead to determine the extent of the candidate block and whether stack/inner markers exist
             int scanLen = 0;
             bool blockHasStackOrInnerMarkers = false;
-            while (cursor.TryPeek(ref lineReader, scanLen, out _, out string peek))
+            while (scanLen < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, scanLen, out _, out string peek))
             {
                 if (string.IsNullOrEmpty(peek))
                 {
-                    if (NextNonEmptyContinuesException(ref cursor, ref lineReader, scanLen + 1))
+                    if (NextNonEmptyContinuesException(ref cursor, ref lineReader, scanLen + 1, out int nextNonEmptyOffset))
                     {
-                        scanLen++;
+                        scanLen = nextNonEmptyOffset;
                         continue;
                     }
                     break;
@@ -484,10 +507,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
         private static bool NextNonEmptyContinuesException(
             ref LineLookahead cursor,
             ref PeekableLineReader lineReader,
-            int startOffset)
+            int startOffset,
+            out int nextNonEmptyOffset)
         {
             int k = startOffset;
-            while (cursor.TryPeek(ref lineReader, k, out _, out string peek))
+            while (k < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, k, out _, out string peek))
             {
                 if (string.IsNullOrEmpty(peek))
                 {
@@ -495,9 +519,16 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     continue;
                 }
 
-                return IsStackFrameOrBoundaryLine(peek) || IsInnerExceptionHeader(peek);
+                if (IsStackFrameOrBoundaryLine(peek) || IsInnerExceptionHeader(peek))
+                {
+                    nextNonEmptyOffset = k;
+                    return true;
+                }
+
+                break;
             }
 
+            nextNonEmptyOffset = startOffset;
             return false;
         }
 

@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -40,6 +41,44 @@ namespace CollationModifier
         {
             if (obj == null) throw new ArgumentNullException(nameof(obj));
             obj.SetValue(TrackEditableFocusProperty, value);
+        }
+
+        internal void FormFieldLabel_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e == null)
+            {
+                return;
+            }
+
+            if (TryFocusLabelTarget(sender as Label))
+            {
+                e.Handled = true;
+            }
+        }
+
+        public static bool TryFocusLabelTarget(Label? label)
+        {
+            if (label?.Target is not UIElement target || !target.IsEnabled || !target.IsVisible)
+            {
+                return false;
+            }
+
+            if (target is ComboBox comboBox && comboBox.IsEditable)
+            {
+                comboBox.ApplyTemplate();
+                if (comboBox.Template?.FindName("PART_EditableTextBox", comboBox) is TextBox editableTextBox &&
+                    editableTextBox.IsEnabled &&
+                    editableTextBox.IsVisible)
+                {
+                    editableTextBox.Focus();
+                    Keyboard.Focus(editableTextBox);
+                    return true;
+                }
+            }
+
+            target.Focus();
+            Keyboard.Focus(target);
+            return true;
         }
 
         public LoggerService Logger => _logger;
@@ -287,6 +326,7 @@ namespace CollationModifier
         {
             try
             {
+                CollationModifier.ViewModels.MainViewModel.WaitForAllActiveOperations(TimeSpan.FromSeconds(30));
                 _logger?.Dispose();
             }
             catch (Exception ex)
@@ -329,9 +369,42 @@ namespace CollationModifier
             GlobalExceptionHandler.HandleUnobservedTaskException(e.Exception, () => e.SetObserved(), _logger);
         }
 
+        internal static Window? ResolveLoadedOwnerWindow(Window? excludeWindow = null)
+        {
+            var app = Current;
+            if (app?.Dispatcher == null || !app.Dispatcher.CheckAccess())
+            {
+                return null;
+            }
+
+            foreach (Window? candidate in app.Windows)
+            {
+                if (candidate != null &&
+                    !ReferenceEquals(candidate, excludeWindow) &&
+                    candidate.IsLoaded &&
+                    candidate.IsActive)
+                {
+                    return candidate;
+                }
+            }
+
+            var mainWindow = app.MainWindow;
+            if (mainWindow != null &&
+                !ReferenceEquals(mainWindow, excludeWindow) &&
+                mainWindow.IsLoaded)
+            {
+                return mainWindow;
+            }
+
+            return null;
+        }
+
         private static bool DefaultPromptHandler(string message, string caption)
         {
-            var result = MessageBox.Show(message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            var owner = ResolveLoadedOwnerWindow();
+            var result = owner != null
+                ? MessageBox.Show(owner, message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                : MessageBox.Show(message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
             return result == MessageBoxResult.Yes;
         }
     }
