@@ -81,7 +81,8 @@ namespace CollationModifier.Tests
         }
 
         public int GetServerInitializationDataCount { get; set; }
-        public string? DefaultBackupDirectoryToReturn { get; set; }
+        public string? DefaultBackupDirectoryToReturn { get; set; } = @"C:\SQLBackups";
+        public bool BackupDirectoryExistsOnServer { get; set; } = true;
         public Func<CancellationToken, Task>? OnGetServerInitializationData { get; set; }
         public Exception? GetServerInitializationDataExceptionToThrow { get; set; }
 
@@ -210,6 +211,9 @@ namespace CollationModifier.Tests
             LastPreflightTargetCollation = targetCollation;
             PreflightReportToReturn.DatabaseName = databaseName;
             PreflightReportToReturn.TargetCollation = targetCollation;
+            PreflightReportToReturn.BackupDirectory = string.IsNullOrWhiteSpace(backupDirectory)
+                ? (DefaultBackupDirectoryToReturn ?? @"C:\SQLBackups")
+                : backupDirectory.Trim();
             if (!string.IsNullOrEmpty(targetCollation))
             {
                 try
@@ -242,6 +246,29 @@ namespace CollationModifier.Tests
                             : currentDb.UserCharacterColumnCount;
                     }
                 }
+            }
+
+            if (!BackupDirectoryExistsOnServer)
+            {
+                DatabaseService.EvaluateBackupDirectoryExistence(
+                    PreflightReportToReturn.BackupDirectory,
+                    directoryExists: false,
+                    fileExists: false,
+                    PreflightReportToReturn,
+                    LastServer);
+            }
+
+            if (PreflightReportToReturn.IsValid)
+            {
+                PreflightReportToReturn.PermissionsVerified = true;
+                PreflightReportToReturn.ActiveSessionsVerified = true;
+                PreflightReportToReturn.SchemaDependenciesVerified = true;
+                if (string.IsNullOrWhiteSpace(PreflightReportToReturn.TargetCollation))
+                {
+                    PreflightReportToReturn.TargetCollation = "SQL_Latin1_General_CP1_CI_AS";
+                }
+                PreflightReportToReturn.CollationVerified = true;
+                PreflightReportToReturn.BackupDirectoryVerified = true;
             }
             return PreflightReportToReturn;
         }
@@ -564,11 +591,13 @@ namespace CollationModifier.Tests
         public bool SimulateConnectionOpen { get; set; } = false;
         public Func<SqlConnection, CancellationToken, Task>? OnOpenConnection { get; set; }
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
+        public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecuteReader { get; set; }
         public PreflightReport? SimulatedPreflightReport { get; set; }
         public List<CancellationToken> RecordedOpenTokens { get; } = new List<CancellationToken>();
         public List<SqlConnection> OpenedConnections { get; } = new List<SqlConnection>();
         public List<string> OpenedConnectionStrings { get; } = new List<string>();
         public List<RecordedSqlCommand> ExecutedCommands { get; } = new List<RecordedSqlCommand>();
+        public List<RecordedSqlCommand> ExecutedReaderCommands { get; } = new List<RecordedSqlCommand>();
 
         public TestableDatabaseService(LoggerService logger) : base(logger) { }
 
@@ -664,7 +693,7 @@ namespace CollationModifier.Tests
                 return;
             }
 
-            if (SimulateConnectionOpen || OnExecuteCommand != null)
+            if (SimulateConnectionOpen || OnExecuteCommand != null || OnExecuteReader != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 MarkConnectionOpen(connection);
@@ -672,6 +701,107 @@ namespace CollationModifier.Tests
             }
 
             await base.OpenConnectionAsync(connection, cancellationToken);
+        }
+
+        protected internal override async Task<System.Data.Common.DbDataReader> ExecuteReaderAsync(
+            SqlCommand command,
+            CancellationToken cancellationToken = default)
+        {
+            var recordedParams = new SqlParameter[command.Parameters.Count];
+            for (int i = 0; i < command.Parameters.Count; i++)
+            {
+                recordedParams[i] = command.Parameters[i];
+            }
+
+            ExecutedReaderCommands.Add(new RecordedSqlCommand(
+                command.CommandText,
+                command.CommandTimeout,
+                cancellationToken,
+                recordedParams,
+                command.Connection));
+
+            if (OnExecuteReader != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return await OnExecuteReader(command, cancellationToken);
+            }
+
+            return await base.ExecuteReaderAsync(command, cancellationToken);
+        }
+
+        public static System.Data.Common.DbDataReader CreatePreflightDataReader(
+            IEnumerable<string>? permissions = null,
+            string currentCollation = "SQL_Latin1_General_CP1_CI_AS",
+            int userCharacterColumnCount = 8,
+            int retainedColumnCount = 8,
+            int fileExists = 1,
+            int fileIsDirectory = 1,
+            int parentDirectoryExists = 1)
+        {
+            var dataSet = new DataSet();
+
+            var permTable = new DataTable("Permissions");
+            permTable.Columns.Add("permission_name", typeof(string));
+            foreach (var perm in permissions ?? new[] { "ALTER", "BACKUP DATABASE" })
+            {
+                permTable.Rows.Add(perm);
+            }
+            dataSet.Tables.Add(permTable);
+
+            var sessionTable = new DataTable("ActiveSessions");
+            sessionTable.Columns.Add("session_id", typeof(int));
+            sessionTable.Columns.Add("login_name", typeof(string));
+            sessionTable.Columns.Add("host_name", typeof(string));
+            sessionTable.Columns.Add("program_name", typeof(string));
+            sessionTable.Columns.Add("status", typeof(string));
+            dataSet.Tables.Add(sessionTable);
+
+            var schemaBoundTable = new DataTable("SchemaBound");
+            schemaBoundTable.Columns.Add("schema_name", typeof(string));
+            schemaBoundTable.Columns.Add("object_name", typeof(string));
+            schemaBoundTable.Columns.Add("object_type", typeof(string));
+            dataSet.Tables.Add(schemaBoundTable);
+
+            var computedTable = new DataTable("ComputedColumns");
+            computedTable.Columns.Add("schema_name", typeof(string));
+            computedTable.Columns.Add("table_name", typeof(string));
+            computedTable.Columns.Add("column_name", typeof(string));
+            computedTable.Columns.Add("expression", typeof(string));
+            dataSet.Tables.Add(computedTable);
+
+            var fkTable = new DataTable("ForeignKeys");
+            fkTable.Columns.Add("schema_name", typeof(string));
+            fkTable.Columns.Add("constraint_name", typeof(string));
+            fkTable.Columns.Add("parent_table", typeof(string));
+            fkTable.Columns.Add("referenced_table", typeof(string));
+            dataSet.Tables.Add(fkTable);
+
+            var checkTable = new DataTable("CheckConstraints");
+            checkTable.Columns.Add("schema_name", typeof(string));
+            checkTable.Columns.Add("constraint_name", typeof(string));
+            checkTable.Columns.Add("table_name", typeof(string));
+            checkTable.Columns.Add("expression", typeof(string));
+            dataSet.Tables.Add(checkTable);
+
+            var collationTable = new DataTable("CurrentCollation");
+            collationTable.Columns.Add("collation_name", typeof(string));
+            collationTable.Rows.Add(currentCollation);
+            dataSet.Tables.Add(collationTable);
+
+            var columnAuditTable = new DataTable("ColumnAudit");
+            columnAuditTable.Columns.Add("user_character_column_count", typeof(int));
+            columnAuditTable.Columns.Add("retained_column_count", typeof(int));
+            columnAuditTable.Rows.Add(userCharacterColumnCount, retainedColumnCount);
+            dataSet.Tables.Add(columnAuditTable);
+
+            var dirExistsTable = new DataTable("BackupDirectoryExists");
+            dirExistsTable.Columns.Add("file_exists", typeof(int));
+            dirExistsTable.Columns.Add("file_is_a_directory", typeof(int));
+            dirExistsTable.Columns.Add("parent_directory_exists", typeof(int));
+            dirExistsTable.Rows.Add(fileExists, fileIsDirectory, parentDirectoryExists);
+            dataSet.Tables.Add(dirExistsTable);
+
+            return dataSet.CreateDataReader();
         }
 
         protected internal override async Task<int> ExecuteNonQueryAsync(
@@ -1167,7 +1297,7 @@ namespace CollationModifier.Tests
                 var dbService = new DatabaseService(logger);
                 dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
 
-                var report = await dbService.PreflightCheckAsync("TestDB");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
 
                 Assert(report != null, "Report should not be null");
                 Assert(report!.DatabaseName == "TestDB", "Report DatabaseName should match requested database");
@@ -2664,7 +2794,7 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new DatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "Invalid;Collation!DropTable");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "Invalid;Collation!DropTable");
 
                 Assert(report.HasBlockingConditions, "Report should have blocking conditions for invalid collation format.");
                 Assert(report.ValidationErrors.Any(e => e.Contains("Invalid target collation format")), "ValidationErrors should report invalid collation format error.");
@@ -2676,7 +2806,7 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new DatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "SQL Latin1 General");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL Latin1 General");
 
                 Assert(report.HasBlockingConditions, "Report should have blocking conditions when collation contains spaces.");
                 Assert(report.ValidationErrors.Count == 1, $"Expected exactly 1 validation error, got {report.ValidationErrors.Count}");
@@ -2689,7 +2819,7 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new DatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
 
                 Assert(!report.ValidationErrors.Any(e => e.Contains("Invalid target collation format")), "ValidationErrors should not report format error for valid collation format.");
             });
@@ -2701,17 +2831,17 @@ namespace CollationModifier.Tests
 
                 Assert(dbService.GetSupportedCollationsCallCount == 0, "Collation query count should initially be 0");
 
-                var report1 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report1 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, $"Expected 1 collation query to populate cache, got {dbService.GetSupportedCollationsCallCount}");
                 Assert(!report1.ValidationErrors.Any(e => e.Contains("is not supported by SQL Server")), "Expected valid collation in cache to not generate error");
 
                 // Second check with another valid collation from cache - should not issue new query
-                var report2 = await dbService.PreflightCheckAsync("TestDB", "", "Latin1_General_100_CI_AS");
+                var report2 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "Latin1_General_100_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, $"Expected zero additional queries when cache is populated, got {dbService.GetSupportedCollationsCallCount}");
                 Assert(!report2.ValidationErrors.Any(e => e.Contains("is not supported by SQL Server")), "Expected valid collation in cache to not generate error");
 
                 // Case-insensitive lookup check
-                var report3 = await dbService.PreflightCheckAsync("TestDB", "", "sql_latin1_general_cp1_ci_as");
+                var report3 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "sql_latin1_general_cp1_ci_as");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, $"Expected zero additional queries for case-insensitive check, got {dbService.GetSupportedCollationsCallCount}");
                 Assert(!report3.ValidationErrors.Any(e => e.Contains("is not supported by SQL Server")), "Expected case-insensitive collation to be recognized");
             });
@@ -2721,14 +2851,14 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new TestableDatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "NonExistentCollation_XYZ");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "NonExistentCollation_XYZ");
 
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected collation fetch to populate cache");
                 Assert(report.ValidationErrors.Any(e => e.Contains("Target collation 'NonExistentCollation_XYZ' is not supported by SQL Server.")),
                     "Expected unsupported collation to be reported in validation errors.");
 
                 // Re-check another unsupported collation uses cache without new query
-                var report2 = await dbService.PreflightCheckAsync("TestDB", "", "Another_Unknown_Collation");
+                var report2 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "Another_Unknown_Collation");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected no new queries for second collation check");
                 Assert(report2.ValidationErrors.Any(e => e.Contains("Target collation 'Another_Unknown_Collation' is not supported by SQL Server.")),
                     "Expected second unsupported collation to also be rejected from cache.");
@@ -2740,17 +2870,17 @@ namespace CollationModifier.Tests
                 var dbService = new TestableDatabaseService(logger);
                 dbService.SetConnectionString("ServerA", "Windows Authentication", "", "");
 
-                var report1 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report1 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected 1 collation fetch for initial connection");
 
                 // Same connection string should not invalidate cache
                 dbService.SetConnectionString("ServerA", "Windows Authentication", "", "");
-                var report2 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report2 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected cache to be preserved when connection string unchanged");
 
                 // Changed server/credentials must invalidate cache
                 dbService.SetConnectionString("ServerB", "Windows Authentication", "", "");
-                var report3 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report3 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 2, $"Expected cache to be re-populated after connection string changed, got {dbService.GetSupportedCollationsCallCount}");
             });
 
@@ -2762,7 +2892,7 @@ namespace CollationModifier.Tests
                     ThrowOnGetSupportedCollations = true
                 };
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
 
                 Assert(report != null, "Report should not be null when collation cache population fails");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected attempt to fetch collations");
@@ -6345,8 +6475,12 @@ namespace CollationModifier.Tests
                 Assert(mockService.LastPreflightDatabase == "SalesDb", $"Expected LastPreflightDatabase 'SalesDb', got '{mockService.LastPreflightDatabase}'");
                 Assert(mockService.LastPreflightBackupDirectory == "/var/opt/mssql/backup", $"Expected LastPreflightBackupDirectory '/var/opt/mssql/backup', got '{mockService.LastPreflightBackupDirectory}'");
                 Assert(mockService.LastPreflightTargetCollation == "Latin1_General_100_CI_AS", $"Expected LastPreflightTargetCollation 'Latin1_General_100_CI_AS', got '{mockService.LastPreflightTargetCollation}'");
-                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid && vm.CurrentPreflightReport.PassedChecks.Count == 4,
-                    "Passed pre-flight check must expose CurrentPreflightReport with HasPreflightReport == true and default PassedChecks.");
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid && vm.CurrentPreflightReport.PassedChecks.Count == 5,
+                    "Passed pre-flight check must expose CurrentPreflightReport with HasPreflightReport == true and dynamic PassedChecks.");
+                Assert(vm.CurrentPreflightReport!.PassedChecks.Any(c => c.Contains("Latin1_General_100_CI_AS", StringComparison.Ordinal)),
+                    "Dynamic PassedChecks must name the verified target collation.");
+                Assert(vm.CurrentPreflightReport.PassedChecks.Any(c => c.Contains("/var/opt/mssql/backup", StringComparison.Ordinal)),
+                    "Dynamic PassedChecks must name the verified server backup directory.");
 
                 // Changing TargetCollation invalidates stale pre-flight report
                 vm.TargetCollation = "Latin1_General_100_BIN2";
@@ -9660,6 +9794,265 @@ namespace CollationModifier.Tests
                     Assert(builder.InitialCatalog == "master",
                         $"Expected InitialCatalog='master' on connection, got '{builder.InitialCatalog}'.");
                 }
+            });
+
+            await RunAsyncTest("MainViewModel_BackupDirectory_StartsEmptyWithoutClientFallback_AndStaysEmptyWhenServerDefaultBlank", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "InventoryDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    DefaultBackupDirectoryToReturn = string.Empty
+                };
+
+                var vm = new MainViewModel(mockService);
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"BackupDirectory must start empty rather than client MyDocuments fallback, got '{vm.BackupDirectory}'.");
+
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"BackupDirectory must remain empty when SQL Server returns no default backup path, got '{vm.BackupDirectory}'.");
+
+                // Connecting to a server with a valid default backup path populates it
+                vm.Disconnect();
+                mockService.DefaultBackupDirectoryToReturn = @"D:\SQLServer\Backups";
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"D:\SQLServer\Backups",
+                    $"Expected server default backup path 'D:\\SQLServer\\Backups', got '{vm.BackupDirectory}'.");
+
+                // Reconnecting (without custom user input) to a server that returns null/empty resets BackupDirectory to empty
+                vm.Disconnect();
+                mockService.DefaultBackupDirectoryToReturn = null;
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"Reconnecting to a server with no default backup path must clear non-custom BackupDirectory to empty, got '{vm.BackupDirectory}'.");
+            });
+
+            await RunAsyncTest("MainViewModel_CanProcessCollationChange_RequiresNonEmptyBackupDirectory_WhileRunPreflightCheckRemainsEnabled", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    DefaultBackupDirectoryToReturn = string.Empty
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must be disabled when BackupDirectory is empty.");
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null),
+                    "RunPreflightCheckCommand must remain enabled when BackupDirectory is empty so users can surface inline guidance.");
+
+                vm.BackupDirectory = "   ";
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must remain disabled when BackupDirectory contains only whitespace.");
+
+                vm.BackupDirectory = @"E:\SQLBackups";
+                Assert(vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must enable once BackupDirectory, SelectedDatabase, and TargetCollation are populated.");
+
+                vm.BackupDirectory = string.Empty;
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must disable immediately when BackupDirectory is cleared.");
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null),
+                    "RunPreflightCheckCommand must stay enabled when BackupDirectory is cleared.");
+            });
+
+            await RunAsyncTest("DatabaseService_PreflightCheckAsync_UnconditionallyRejectsBlankInputs_WithoutOpeningSqlConnection", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger);
+                dbService.SetConnectionString("sql-host-01", "Windows Authentication", "", "");
+
+                // 1. Both inputs blank
+                var bothBlankReport = await dbService.PreflightCheckAsync("TestDB", "   ", "");
+                Assert(bothBlankReport.HasBlockingConditions, "Blank inputs must produce a blocked pre-flight report.");
+                Assert(bothBlankReport.StatusBadgeText == "BLOCKED", $"Expected StatusBadgeText 'BLOCKED', got '{bothBlankReport.StatusBadgeText}'.");
+                Assert(bothBlankReport.ValidationErrors.Count == 2, $"Expected 2 validation errors when both inputs are blank, got {bothBlankReport.ValidationErrors.Count}.");
+                Assert(bothBlankReport.ValidationErrors.Any(e => e.Contains("Backup Directory (Server Host)", StringComparison.Ordinal)),
+                    "Missing backup directory error must name 'Backup Directory (Server Host)'.");
+                Assert(bothBlankReport.ValidationErrors.Any(e => e.Contains("New Collation Name", StringComparison.Ordinal)),
+                    "Missing collation error must name 'New Collation Name'.");
+                Assert(bothBlankReport.PassedChecks.Count == 0,
+                    $"Short-circuited pre-flight report must have 0 PassedChecks, got {bothBlankReport.PassedChecks.Count}.");
+                Assert(dbService.RecordedOpenTokens.Count == 0 && dbService.GetSupportedCollationsCallCount == 0,
+                    "Both-blank pre-flight check must short-circuit without opening any SQL connection.");
+
+                // 2. Only BackupDirectory blank
+                var missingBackupDirReport = await dbService.PreflightCheckAsync("TestDB", "", "Latin1_General_100_CI_AS");
+                Assert(missingBackupDirReport.HasBlockingConditions, "Blank BackupDirectory must block pre-flight check.");
+                Assert(missingBackupDirReport.ValidationErrors.Count == 1 &&
+                       missingBackupDirReport.ValidationErrors[0].Contains("Backup Directory (Server Host)", StringComparison.Ordinal),
+                    "Missing BackupDirectory must report clear validation error.");
+                Assert(dbService.RecordedOpenTokens.Count == 0,
+                    "Blank BackupDirectory must short-circuit before opening batched pre-flight SQL connection.");
+
+                // 3. Only TargetCollation blank
+                var missingCollationReport = await dbService.PreflightCheckAsync("TestDB", @"D:\SQLBackups", "  ");
+                Assert(missingCollationReport.HasBlockingConditions, "Blank TargetCollation must block pre-flight check.");
+                Assert(missingCollationReport.ValidationErrors.Count == 1 &&
+                       missingCollationReport.ValidationErrors[0].Contains("New Collation Name", StringComparison.Ordinal),
+                    "Missing TargetCollation must report clear validation error.");
+                Assert(dbService.RecordedOpenTokens.Count == 0,
+                    "Blank TargetCollation must short-circuit before opening batched pre-flight SQL connection.");
+            });
+
+            RunSyncTest("DatabaseService_NormalizeBackupDirectoryForServerCheck_PreservesRootsAndTrimsTrailingSlashes", () =>
+            {
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"C:\") == @"C:\", "Drive root C:\\ must be preserved.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"d:///") == @"d:\", "Drive root with slashes must normalize to d:\\.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck("/") == "/", "Linux root / must be preserved.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck("///") == "/", "Multiple Linux root slashes must normalize to /.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"D:\SQLBackups\") == @"D:\SQLBackups", "Windows folder trailing backslash must be trimmed.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck("/var/opt/mssql/backup/") == "/var/opt/mssql/backup", "Linux folder trailing slash must be trimmed.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"\\fileserver\sqlbackups\") == @"\\fileserver\sqlbackups", "UNC path trailing backslash must be trimmed.");
+            });
+
+            await RunAsyncTest("DatabaseService_PreflightCheckAsync_VerifiesBackupDirectoryViaSingleBatchedQuery_AndPopulatesDynamicPassedChecks", async () =>
+            {
+                using var logger = new LoggerService();
+                int nextFileExists = 1;
+                int nextIsDirectory = 1;
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnExecuteReader = (_, _) => Task.FromResult(TestableDatabaseService.CreatePreflightDataReader(
+                        permissions: new[] { "ALTER", "BACKUP DATABASE" },
+                        currentCollation: "SQL_Latin1_General_CP1_CI_AS",
+                        userCharacterColumnCount: 12,
+                        retainedColumnCount: 12,
+                        fileExists: nextFileExists,
+                        fileIsDirectory: nextIsDirectory))
+                };
+                dbService.SetConnectionString("sql-prod-01", "Windows Authentication", "", "");
+
+                // Unverified report starts with empty PassedChecks
+                var unexecutedReport = new PreflightReport();
+                Assert(unexecutedReport.PassedChecks.Count == 0,
+                    $"Unexecuted PreflightReport must have 0 PassedChecks, got {unexecutedReport.PassedChecks.Count}.");
+
+                // 1. Existing directory on SQL Server host -> PASSED in a single batched query
+                var passedReport = await dbService.PreflightCheckAsync("CustomerDB", "/var/opt/mssql/backup/", "Latin1_General_100_CI_AS");
+                Assert(dbService.ExecutedReaderCommands.Count == 1,
+                    $"PreflightCheckAsync must execute exactly 1 batched reader query, got {dbService.ExecutedReaderCommands.Count}.");
+                var recordedCmd = dbService.ExecutedReaderCommands[0];
+                Assert(recordedCmd.CommandText.Contains("FROM sys.dm_os_file_exists(@BackupDirectory)", StringComparison.Ordinal),
+                    "Batched pre-flight SQL must verify backup directory via sys.dm_os_file_exists(@BackupDirectory).");
+                var backupParam = recordedCmd.Parameters.FirstOrDefault(p => p.ParameterName == "@BackupDirectory");
+                Assert(backupParam != null && Equals(backupParam.Value, "/var/opt/mssql/backup"),
+                    $"Expected normalized @BackupDirectory '/var/opt/mssql/backup', got '{backupParam?.Value}'.");
+
+                Assert(passedReport.IsValid && passedReport.StatusBadgeText == "PASSED",
+                    "Pre-flight check must pass when all database, collation, and server backup directory checks pass.");
+                Assert(passedReport.PassedChecks.Count == 5,
+                    $"Expected 5 dynamic PassedChecks, got {passedReport.PassedChecks.Count}.");
+                Assert(passedReport.PassedChecks.Contains("Target collation 'Latin1_General_100_CI_AS' verified on SQL Server."),
+                    "PassedChecks must dynamically name verified target collation.");
+                Assert(passedReport.PassedChecks.Contains("Backup directory '/var/opt/mssql/backup/' verified on SQL Server host.") ||
+                       passedReport.PassedChecks.Contains("Backup directory '/var/opt/mssql/backup' verified on SQL Server host."),
+                    "PassedChecks must dynamically name verified server backup directory.");
+                Assert(passedReport.GetDiagnosticSummary().Contains("[Passed Checks (5)]", StringComparison.Ordinal),
+                    "GetDiagnosticSummary must list dynamic passed checks.");
+
+                // 2. Non-existent directory on SQL Server host -> BLOCKED with explicit server host message
+                nextFileExists = 0;
+                nextIsDirectory = 0;
+                var missingDirReport = await dbService.PreflightCheckAsync("CustomerDB", @"Z:\MissingServerFolder", "Latin1_General_100_CI_AS");
+                Assert(dbService.ExecutedReaderCommands.Count == 2,
+                    "Second pre-flight check must also execute as a single batched SQL query.");
+                Assert(missingDirReport.HasBlockingConditions && missingDirReport.StatusBadgeText == "BLOCKED",
+                    "Missing server backup directory must block pre-flight check.");
+                Assert(missingDirReport.ValidationErrors.Any(e =>
+                        e.Contains(@"Z:\MissingServerFolder", StringComparison.Ordinal) &&
+                        e.Contains("does not exist on SQL Server host 'sql-prod-01'", StringComparison.Ordinal)),
+                    $"Expected missing server directory error naming path and host, got: {string.Join(" | ", missingDirReport.ValidationErrors)}");
+                Assert(!missingDirReport.PassedChecks.Any(c => c.Contains("Backup directory", StringComparison.Ordinal)),
+                    "Missing backup directory must NOT appear in PassedChecks.");
+
+                // 3. Path points to a file instead of a directory on SQL Server host -> BLOCKED
+                nextFileExists = 1;
+                nextIsDirectory = 0;
+                var fileInsteadOfDirReport = await dbService.PreflightCheckAsync("CustomerDB", @"D:\Backups\existing.bak", "Latin1_General_100_CI_AS");
+                Assert(fileInsteadOfDirReport.HasBlockingConditions,
+                    "Backup directory pointing to a file on the SQL Server host must block pre-flight check.");
+                Assert(fileInsteadOfDirReport.ValidationErrors.Any(e =>
+                        e.Contains(@"D:\Backups\existing.bak", StringComparison.Ordinal) &&
+                        e.Contains("points to a file rather than a directory on SQL Server host 'sql-prod-01'", StringComparison.Ordinal)),
+                    $"Expected file-not-directory error naming path and host, got: {string.Join(" | ", fileInsteadOfDirReport.ValidationErrors)}");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_WhenBackupDirectoryMissingOnServer_BlocksBeforeSingleUserConfirmationPrompt", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnExecuteReader = (_, _) => Task.FromResult(TestableDatabaseService.CreatePreflightDataReader(
+                        permissions: new[] { "ALTER", "BACKUP DATABASE" },
+                        currentCollation: "SQL_Latin1_General_CP1_CI_AS",
+                        userCharacterColumnCount: 5,
+                        retainedColumnCount: 5,
+                        fileExists: 0,
+                        fileIsDirectory: 0))
+                };
+                dbService.SetConnectionString("sql-prod-02", "Windows Authentication", "", "");
+
+                var vm = new MainViewModel(dbService);
+                bool confirmationPromptShown = false;
+                vm.ConfirmCollationChangeHandler = (_, _) =>
+                {
+                    confirmationPromptShown = true;
+                    return true;
+                };
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) =>
+                {
+                    confirmationPromptShown = true;
+                    return true;
+                };
+
+                var targetDb = new DatabaseInfo { Name = "BillingDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "200 MB" };
+                vm.Databases.Add(targetDb);
+                vm.SelectedDatabase = targetDb;
+                vm.BackupDirectory = @"D:\NonExistentServerBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(!confirmationPromptShown,
+                    "Missing server backup directory must block BEFORE showing the SINGLE_USER confirmation dialog.");
+                Assert(dbService.ExecutedCommands.Count == 0,
+                    "Missing server backup directory must block before executing BACKUP DATABASE or ALTER DATABASE.");
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.HasBlockingConditions,
+                    "ProcessCollationChangeAsync must surface the blocked pre-flight report inline.");
+                Assert(vm.PreflightStatusText == "BLOCKED", $"Expected PreflightStatusText 'BLOCKED', got '{vm.PreflightStatusText}'.");
+                Assert(vm.CurrentPreflightReport!.ValidationErrors.Any(e => e.Contains(@"D:\NonExistentServerBackups", StringComparison.Ordinal)),
+                    "Inline pre-flight report must identify the missing server backup directory.");
+            });
+
+            RunSyncTest("MainWindowXaml_BackupDirectoryHint_DeclaresServerHostGuidanceAndPreservesAccessibilityInvariants", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var hintTextBlock = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" &&
+                                         (string?)e.Attribute(xNs + "Name") == "BackupDirectoryHintText");
+                Assert(hintTextBlock != null, "MainWindow.xaml must declare BackupDirectoryHintText helper TextBlock.");
+                string? hintText = (string?)hintTextBlock!.Attribute("Text");
+                Assert(hintText == "Evaluated on the SQL Server host filesystem, not this client machine.",
+                    $"Unexpected BackupDirectoryHintText copy: '{hintText}'.");
+                Assert((string?)hintTextBlock.Attribute("TextWrapping") == "Wrap",
+                    "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
+                Assert(hintTextBlock.Attribute("Foreground") == null,
+                    "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
