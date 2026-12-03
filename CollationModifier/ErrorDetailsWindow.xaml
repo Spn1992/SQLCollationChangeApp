@@ -20,7 +20,7 @@
                    FontWeight="SemiBold" Margin="0,0,0,8" Foreground="#334155" />
 
         <TextBox x:Name="txtErrorDetails" Grid.Row="1" IsReadOnly="True" VerticalScrollBarVisibility="Auto"
-                 HorizontalScrollBarVisibility="Auto" TextWrapping="Wrap" FontFamily="Consolas, Monospace"
+                 HorizontalScrollBarVisibility="Auto" TextWrapping="Wrap" FontFamily="Segoe UI"
                  Margin="0,0,0,12" Padding="8" Background="#F8FAFC"
                  AutomationProperties.Name="Error Details Text" />
 
@@ -31,6 +31,12 @@
                     AutomationProperties.Name="Copy Details"
                     AutomationProperties.HelpText="Copy error details to clipboard"
                     ToolTip="Copy error details to clipboard" />
+            <Button x:Name="btnOpenLog" Content="Open Log File" Click="BtnOpenLog_Click"
+                    Style="{StaticResource SecondaryButtonSmall}"
+                    MinWidth="96" Padding="12,4" Margin="0,4,12,0"
+                    AutomationProperties.Name="Open Log File"
+                    AutomationProperties.HelpText="Open execution log file"
+                    ToolTip="Open execution log file" />
             <TextBlock x:Name="lblCopiedStatus" Text="Copied to clipboard!" Foreground="{StaticResource StatusSuccessBrush}"
                        FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,4,12,0" Visibility="Collapsed"
                        AutomationProperties.LiveSetting="Polite"

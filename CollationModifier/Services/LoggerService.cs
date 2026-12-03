@@ -36,17 +36,7 @@ namespace CollationModifier.Services
             }
             else
             {
-                try
-                {
-                    var appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                    var appDirectory = Path.Combine(appDataPath, "CollationModifier");
-                    _logFilePath = Path.Combine(appDirectory, $"log_{DateTime.Now:yyyyMMdd}.txt");
-                }
-                catch (Exception ex)
-                {
-                    _logFilePath = $"log_{DateTime.Now:yyyyMMdd}.txt";
-                    System.Diagnostics.Debug.WriteLine($"Failed to resolve app log directory: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}");
-                }
+                _logFilePath = GetDefaultLogFilePath();
             }
 
             var options = new UnboundedChannelOptions
@@ -58,6 +48,21 @@ namespace CollationModifier.Services
             _processQueueTask = Task.Run(() => queueProcessor != null
                 ? queueProcessor(_logChannel.Reader)
                 : ProcessQueueAsync());
+        }
+
+        internal static string GetDefaultLogFilePath()
+        {
+            try
+            {
+                var appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                var appDirectory = Path.Combine(appDataPath, "CollationModifier");
+                return Path.Combine(appDirectory, $"log_{DateTime.Now:yyyyMMdd}.txt");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Failed to resolve app log directory: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}");
+                return $"log_{DateTime.Now:yyyyMMdd}.txt";
+            }
         }
 
         public void LogInfo(string message)
