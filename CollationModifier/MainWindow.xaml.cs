@@ -14,6 +14,8 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private MainViewModel? _subscribedViewModel;
 
         public MainWindow()
@@ -71,29 +73,6 @@ namespace CollationModifier
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         }
 
-        private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
-        {
-            if (sender is not MainViewModel viewModel || !AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
-            {
-                return;
-            }
-
-            TextBlock? errorElement = e.PropertyName switch
-            {
-                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
-                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
-                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
-                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
-                _ => null
-            };
-
-            if (errorElement != null)
-            {
-                var peer = UIElementAutomationPeer.FromElement(errorElement) ?? UIElementAutomationPeer.CreatePeerForElement(errorElement);
-                peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-            }
-        }
-
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (sender is not MainViewModel viewModel)
@@ -106,6 +85,16 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (e.PropertyName == nameof(MainViewModel.CurrentPreflightReport) && viewModel.CurrentPreflightReport != null)
+            {
+                QueuePreflightLiveRegionAnnouncement(viewModel);
+            }
+
+            if (e.PropertyName == nameof(MainViewModel.CurrentAlert) && viewModel.HasActiveAlert)
+            {
+                RaiseAlertBannerLiveRegionChanged(viewModel);
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +102,58 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (viewModel.CurrentPreflightReport != null && PreflightReadinessCard?.IsVisible == true)
+                {
+                    RaiseLiveRegionChanged(PreflightStatusBadge);
+                    RaiseLiveRegionChanged(PreflightSummaryText);
+                    RaiseLiveRegionChanged(PreflightReadinessCard);
+                }
+            }));
+        }
+
+        private void RaiseAlertBannerLiveRegionChanged(MainViewModel viewModel)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!viewModel.HasActiveAlert)
+                {
+                    return;
+                }
+
+                if (viewModel.IsConnected && OperationsAlertBanner?.IsVisible == true)
+                {
+                    RaiseLiveRegionChanged(OperationsAlertBanner);
+                    RaiseLiveRegionChanged(OperationsAlertMessageTextBlock);
+                }
+                else if (!viewModel.IsConnected && AuthAlertBanner?.IsVisible == true)
+                {
+                    RaiseLiveRegionChanged(AuthAlertBanner);
+                    RaiseLiveRegionChanged(AuthAlertMessageTextBlock);
+                }
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element)
+                ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -227,6 +268,12 @@ namespace CollationModifier
 
         private async void MainWindow_Closed(object? sender, EventArgs e)
         {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+
             if (_subscribedViewModel != null)
             {
                 DetachViewModelHandlers(_subscribedViewModel);
@@ -247,6 +294,31 @@ namespace CollationModifier
             }
 
             (DataContext as IDisposable)?.Dispose();
+        }
+
+        private void BtnInlineCopyDetails_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is not MainViewModel viewModel)
+            {
+                return;
+            }
+
+            if (viewModel.CurrentAlert.TryCopyDetails(Clipboard.SetText, out string errorMessage))
+            {
+                RaiseLiveRegionChanged(viewModel.IsConnected ? lblOperationsCopiedStatus : lblAuthCopiedStatus);
+            }
+            else
+            {
+                viewModel.CurrentAlert.ResetCopiedStatus();
+                if (IsLoaded)
+                {
+                    MessageBox.Show(this, errorMessage, "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else
+                {
+                    MessageBox.Show(errorMessage, "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
         }
 
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)

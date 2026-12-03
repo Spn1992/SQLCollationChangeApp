@@ -915,9 +915,63 @@ namespace CollationModifier.Tests
         }
 
         public static SqlException CreateSimulatedSqlException(
-            string message = "A severe error occurred on the current command.  The results, if any, should be discarded.")
+            string message = "A severe error occurred on the current command.  The results, if any, should be discarded.",
+            int? errorNumber = null,
+            byte errorClass = 14)
         {
             var errorCollection = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true)!;
+            if (errorNumber.HasValue)
+            {
+                object? sqlError = null;
+                foreach (var errCtor in typeof(SqlError).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+                {
+                    var p = errCtor.GetParameters();
+                    if (p.Length >= 7 &&
+                        p[0].ParameterType == typeof(int) &&
+                        p[1].ParameterType == typeof(byte) &&
+                        p[2].ParameterType == typeof(byte) &&
+                        p[3].ParameterType == typeof(string) &&
+                        p[4].ParameterType == typeof(string) &&
+                        p[5].ParameterType == typeof(string) &&
+                        p[6].ParameterType == typeof(int))
+                    {
+                        var args = new object?[p.Length];
+                        args[0] = errorNumber.Value;
+                        args[1] = (byte)1;
+                        args[2] = errorClass;
+                        args[3] = "sql-host.corp.local";
+                        args[4] = message;
+                        args[5] = "Connect";
+                        args[6] = 1;
+                        for (int idx = 7; idx < p.Length; idx++)
+                        {
+                            if (p[idx].ParameterType == typeof(uint))
+                            {
+                                args[idx] = 0u;
+                            }
+                            else if (p[idx].ParameterType == typeof(int))
+                            {
+                                args[idx] = 0;
+                            }
+                            else
+                            {
+                                args[idx] = null;
+                            }
+                        }
+                        sqlError = errCtor.Invoke(args);
+                        break;
+                    }
+                }
+
+                if (sqlError != null)
+                {
+                    var addMethod = typeof(SqlErrorCollection).GetMethod(
+                        "Add",
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                    addMethod?.Invoke(errorCollection, new[] { sqlError });
+                }
+            }
+
             foreach (var ctor in typeof(SqlException).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
             {
                 var pars = ctor.GetParameters();
@@ -4530,11 +4584,11 @@ namespace CollationModifier.Tests
                 var cancelEx = new OperationCanceledException("The operation was canceled.");
                 var resetEx = new Exception("Emergency MULTI_USER reset failed");
                 var (preBackupStatus, preBackupToolTip, preBackupDetailed) = ErrorFormattingHelper.FormatProcessError(cancelEx, null, resetEx);
-                Assert(preBackupStatus == "Process failed before backup: The operation was canceled.. WARNING: Database remains locked in SINGLE_USER mode.",
+                Assert(preBackupStatus == "WARNING: Database remains locked in SINGLE_USER mode. Process failed before backup: The operation was canceled..",
                     $"Unexpected pre-backup cancellation recovery status: '{preBackupStatus}'");
                 Assert(preBackupToolTip == preBackupStatus, "Pre-backup tooltip should match status.");
-                Assert(preBackupDetailed.Contains("Process failed before backup: The operation was canceled.") &&
-                       preBackupDetailed.Contains("WARNING: Database remains locked in SINGLE_USER mode."),
+                Assert(preBackupDetailed.StartsWith("WARNING: Database remains locked in SINGLE_USER mode.", StringComparison.Ordinal) &&
+                       preBackupDetailed.Contains("Process failed before backup: The operation was canceled."),
                     $"Unexpected pre-backup detailed text: '{preBackupDetailed}'");
 
                 // 2. Restore success when backupFile != null, restoreEx == null, and not locked
@@ -4549,10 +4603,10 @@ namespace CollationModifier.Tests
                 // 3. SINGLE_USER lock warning selected over restore message when backupFile != null and restoreEx == null
                 var lockedPrimaryEx = new Exception("Failed while database remained in SINGLE_USER mode");
                 var (lockedStatus, lockedToolTip, lockedDetailed) = ErrorFormattingHelper.FormatProcessError(lockedPrimaryEx, "C:\\backup.bak", restoreEx: null);
-                Assert(lockedStatus == "Process failed: Failed while database remained in SINGLE_USER mode. WARNING: Database remains locked in SINGLE_USER mode.",
+                Assert(lockedStatus == "WARNING: Database remains locked in SINGLE_USER mode. Process failed: Failed while database remained in SINGLE_USER mode.",
                     $"Expected SINGLE_USER lock warning status over restore message, got: '{lockedStatus}'");
                 Assert(lockedToolTip == lockedStatus, "Locked tooltip should match status.");
-                Assert(lockedDetailed.Contains("WARNING: Database remains locked in SINGLE_USER mode.") &&
+                Assert(lockedDetailed.StartsWith("WARNING: Database remains locked in SINGLE_USER mode.", StringComparison.Ordinal) &&
                        !lockedDetailed.Contains("Database was restored to MULTI_USER mode successfully"),
                     $"Expected SINGLE_USER lock warning in detailed text without restore success message, got: '{lockedDetailed}'");
             });
@@ -10162,6 +10216,406 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("DiagnosticAlert_Model_SupportsAllSeverities_SanitizesDetails_AndResetsCopiedStatusOnFailureAndCollapse", () =>
+            {
+                // 1. Verify DiagnosticSeverity enum members: Idle, Busy, Success, Warning, Error
+                var severities = Enum.GetNames(typeof(DiagnosticSeverity));
+                foreach (string expected in new[] { "Idle", "Busy", "Success", "Warning", "Error" })
+                {
+                    Assert(severities.Contains(expected), $"DiagnosticSeverity must define '{expected}'.");
+                }
+
+                // 2. Idle and Busy do not render alert banners; Success, Warning, and Error render distinct icons
+                var idleAlert = new DiagnosticAlert(DiagnosticSeverity.Idle, "Ready");
+                var busyAlert = new DiagnosticAlert(DiagnosticSeverity.Busy, "Connecting to server...");
+                var successAlert = new DiagnosticAlert(DiagnosticSeverity.Success, "Operation succeeded.");
+                var warningAlert = new DiagnosticAlert(DiagnosticSeverity.Warning, "Pre-flight check blocked.");
+                var errorAlert = new DiagnosticAlert(
+                    DiagnosticSeverity.Error,
+                    "Connection failed.",
+                    "Server=sql01;User ID=sa_secret;Password=TopSecret!99;StackTrace: line 42");
+
+                Assert(!idleAlert.IsVisible && string.IsNullOrEmpty(idleAlert.SeverityIcon), "Idle alert must be hidden.");
+                Assert(!busyAlert.IsVisible && string.IsNullOrEmpty(busyAlert.SeverityIcon), "Busy alert must be hidden.");
+                Assert(successAlert.IsVisible && !successAlert.HasDetails, "Success alert without details must be visible with HasDetails=false.");
+                Assert(warningAlert.IsVisible && warningAlert.SeverityLabel == "Warning", "Warning alert must be visible.");
+                Assert(errorAlert.IsVisible && errorAlert.HasDetails && errorAlert.SeverityLabel == "Error", "Error alert with details must set HasDetails=true.");
+                Assert(successAlert.SeverityIcon != warningAlert.SeverityIcon &&
+                       warningAlert.SeverityIcon != errorAlert.SeverityIcon &&
+                       successAlert.SeverityIcon != errorAlert.SeverityIcon,
+                    "Success, Warning, and Error severities must expose distinct icons.");
+
+                // 3. DetailedDiagnostics sanitizes credentials and TryCopyDetails resets IsCopiedStatusVisible on failure and drawer collapse
+                Assert(errorAlert.DetailedDiagnostics != null &&
+                       !errorAlert.DetailedDiagnostics.Contains("TopSecret!99", StringComparison.Ordinal) &&
+                       !errorAlert.DetailedDiagnostics.Contains("sa_secret", StringComparison.Ordinal) &&
+                       errorAlert.DetailedDiagnostics.Contains("Password=********", StringComparison.Ordinal),
+                    "DiagnosticAlert.DetailedDiagnostics must sanitize credentials via GlobalExceptionHandler.SanitizeExceptionMessage.");
+
+                errorAlert.IsDetailsExpanded = true;
+                string? copiedPayload = null;
+                bool copiedOk = errorAlert.TryCopyDetails(text => copiedPayload = text, out string copyErr);
+                Assert(copiedOk && string.IsNullOrEmpty(copyErr), "TryCopyDetails must return true when clipboard succeeds.");
+                Assert(errorAlert.IsCopiedStatusVisible, "IsCopiedStatusVisible must become true after successful copy.");
+                Assert(copiedPayload != null && !copiedPayload.Contains("TopSecret!99", StringComparison.Ordinal),
+                    "Copied payload must be sanitized.");
+
+                // Subsequent clipboard failure must reset IsCopiedStatusVisible to false and sanitize error message
+                bool failedOk = errorAlert.TryCopyDetails(
+                    _ => throw new InvalidOperationException("Clipboard locked for User ID=clip_user;Password=ClipSecret!1"),
+                    out string failErr);
+                Assert(!failedOk, "TryCopyDetails must return false when clipboard throws.");
+                Assert(!errorAlert.IsCopiedStatusVisible, "IsCopiedStatusVisible must reset to false on clipboard failure.");
+                Assert(!failErr.Contains("ClipSecret!1", StringComparison.Ordinal) && failErr.Contains("Password=********", StringComparison.Ordinal),
+                    $"Clipboard failure message must be sanitized, got: '{failErr}'");
+
+                // Re-copy then collapse drawer -> IsCopiedStatusVisible resets to false
+                Assert(errorAlert.TryCopyDetails(_ => { }, out _), "Second copy should succeed.");
+                Assert(errorAlert.IsCopiedStatusVisible, "IsCopiedStatusVisible must be true before collapsing drawer.");
+                errorAlert.IsDetailsExpanded = false;
+                Assert(!errorAlert.IsCopiedStatusVisible, "Collapsing Technical Details drawer must reset IsCopiedStatusVisible.");
+            });
+
+            RunSyncTest("ErrorDetailsWindow_CodeBehind_ResetsCopiedStatusOnClipboardFailure", () =>
+            {
+                string errorWindowCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+                string csCode = System.IO.File.ReadAllText(errorWindowCsPath);
+
+                int btnCopyIdx = csCode.IndexOf("private void BtnCopy_Click", StringComparison.Ordinal);
+                Assert(btnCopyIdx >= 0, "ErrorDetailsWindow.xaml.cs must declare BtnCopy_Click.");
+                int closeIdx = csCode.IndexOf("private void BtnClose_Click", btnCopyIdx, StringComparison.Ordinal);
+                string btnCopyBody = closeIdx > btnCopyIdx ? csCode.Substring(btnCopyIdx, closeIdx - btnCopyIdx) : csCode.Substring(btnCopyIdx);
+
+                Assert(CountOccurrences(btnCopyBody, "lblCopiedStatus.Visibility = Visibility.Collapsed;") >= 1,
+                    "BtnCopy_Click must reset lblCopiedStatus.Visibility = Visibility.Collapsed when clipboard copy fails.");
+                Assert(csCode.Contains("GlobalExceptionHandler.SanitizeExceptionMessage", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must sanitize details before copying to clipboard.");
+            });
+
+            await RunAsyncTest("ErrorFormattingHelper_FormatProcessError_PrependsSingleUserLockWarningAtIndexZero_AndSyncsErrorSeverity", async () =>
+            {
+                string prefix = ErrorFormattingHelper.SingleUserLockWarningPrefix;
+                Assert(prefix == "WARNING: Database remains locked in SINGLE_USER mode.",
+                    $"Unexpected SingleUserLockWarningPrefix: '{prefix}'");
+
+                // Branch 1: pre-backup lock
+                var (b1Status, b1Tip, b1Detail) = ErrorFormattingHelper.FormatProcessError(
+                    new InvalidOperationException("Pre-backup fault"),
+                    backupFile: null,
+                    restoreEx: new InvalidOperationException("Emergency MULTI_USER reset failed"));
+                Assert(b1Status.IndexOf(prefix, StringComparison.Ordinal) == 0 &&
+                       b1Tip.IndexOf(prefix, StringComparison.Ordinal) == 0 &&
+                       b1Detail.IndexOf(prefix, StringComparison.Ordinal) == 0,
+                    $"Branch 1 must prepend SINGLE_USER lock warning at index 0: '{b1Status}'");
+
+                // Branch 2: failed restore lock
+                var (b2Status, b2Tip, b2Detail) = ErrorFormattingHelper.FormatProcessError(
+                    new InvalidOperationException("Alter fault"),
+                    backupFile: @"D:\SQLBackups\db.bak",
+                    restoreEx: new InvalidOperationException("Restore fault; emergency MULTI_USER reset failed"));
+                Assert(b2Status.IndexOf(prefix, StringComparison.Ordinal) == 0 &&
+                       b2Tip.IndexOf(prefix, StringComparison.Ordinal) == 0 &&
+                       b2Detail.IndexOf(prefix, StringComparison.Ordinal) == 0,
+                    $"Branch 2 must prepend SINGLE_USER lock warning at index 0: '{b2Status}'");
+
+                // Branch 3: primary exception indicates SINGLE_USER lock with restoreEx == null
+                var (b3Status, b3Tip, b3Detail) = ErrorFormattingHelper.FormatProcessError(
+                    new InvalidOperationException("Database stuck in SINGLE_USER mode"),
+                    backupFile: @"D:\SQLBackups\db.bak",
+                    restoreEx: null);
+                Assert(b3Status.IndexOf(prefix, StringComparison.Ordinal) == 0 &&
+                       b3Tip.IndexOf(prefix, StringComparison.Ordinal) == 0 &&
+                       b3Detail.IndexOf(prefix, StringComparison.Ordinal) == 0,
+                    $"Branch 3 must prepend SINGLE_USER lock warning at index 0: '{b3Status}'");
+
+                // End-to-end ViewModel synchronization
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "LockedOrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    ShouldAlterCollationThrow = true,
+                    RestoreExceptionToThrow = new InvalidOperationException("Restore fault"),
+                    ShouldTrySetMultiUserFail = true
+                };
+                using var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"D:\SQLBackups";
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(vm.StatusMessage.IndexOf(prefix, StringComparison.Ordinal) == 0,
+                    $"Expected StatusMessage to start with SINGLE_USER warning, got: '{vm.StatusMessage}'");
+                Assert(vm.StatusSeverity == DiagnosticSeverity.Error,
+                    $"Expected StatusSeverity Error on SINGLE_USER lock failure, got {vm.StatusSeverity}");
+                Assert(vm.HasOperationsAlert && !vm.HasAuthAlert,
+                    "Connected SINGLE_USER failure must activate OperationsAlertBanner.");
+                Assert(vm.CurrentAlert.HasDetails && vm.CurrentAlert.DetailedDiagnostics!.IndexOf(prefix, StringComparison.Ordinal) == 0,
+                    "Inline Technical Details drawer must carry prepended SINGLE_USER lock warning.");
+            });
+
+            await RunAsyncTest("MainViewModel_SetStatus_CentralizesAllStatusUpdates_AndClearsStaleBannersDetailsAndTooltips", async () =>
+            {
+                string vmPath = ResolveCollationModifierFilePath(System.IO.Path.Combine("ViewModels", "MainViewModel.cs"));
+                string vmCode = System.IO.File.ReadAllText(vmPath);
+
+                // Req 5: Zero direct StatusMessage = assignments in MainViewModel.cs
+                var directAssignments = System.Text.RegularExpressions.Regex.Matches(vmCode, @"\bStatusMessage\s*=");
+                Assert(directAssignments.Count == 0,
+                    $"MainViewModel.cs must route all StatusMessage updates through SetStatus (found {directAssignments.Count} direct 'StatusMessage =' assignments).");
+
+                // Req 7: _backupDirectory initialized to string.Empty with no MyDocuments/SQLBackups client fallback
+                Assert(vmCode.Contains("private string _backupDirectory = string.Empty;", StringComparison.Ordinal),
+                    "MainViewModel.cs must keep _backupDirectory initialized to string.Empty.");
+                Assert(!vmCode.Contains("MyDocuments", StringComparison.Ordinal) && !vmCode.Contains("SpecialFolder", StringComparison.Ordinal),
+                    "MainViewModel.cs must not fall back to client MyDocuments\\SQLBackups.");
+
+                // Runtime verification of stale banner / DetailedError / StatusToolTip clearing across transitions
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "CleanStateDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                using var vm = new MainViewModel(mockService);
+
+                // Seed auth error banner + expanded drawer + copied badge
+                vm.SetStatus("Connection error occurred: Login failed.", "Login failed tooltip", "Detailed auth trace", DiagnosticSeverity.Error);
+                vm.CurrentAlert.IsDetailsExpanded = true;
+                vm.CurrentAlert.IsCopiedStatusVisible = true;
+                Assert(vm.HasAuthAlert && vm.HasDetailedError && vm.StatusToolTip != null, "Precondition: auth error alert active.");
+
+                // Toggling SelectedAuthenticationType routes through SetStatus(Idle) and clears stale banner, drawer, tooltip, and DetailedError
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                Assert(!vm.HasAuthAlert && !vm.HasActiveAlert, "Switching auth type must clear stale AuthAlertBanner.");
+                Assert(!vm.HasDetailedError && vm.DetailedError == null && vm.StatusToolTip == null,
+                    "Switching auth type must clear DetailedError and StatusToolTip.");
+                Assert(!vm.CurrentAlert.IsDetailsExpanded && !vm.CurrentAlert.IsCopiedStatusVisible,
+                    "Switching auth type must reset drawer expansion and copied badge.");
+
+                // Connect -> seed operations error -> RefreshDatabasesAsync clears stale error banner
+                vm.SelectedAuthenticationType = "Windows Authentication";
+                await vm.ConnectAsync();
+                vm.SetStatus("Process failed: Simulated fault.", "Fault tooltip", "Fault stack trace", DiagnosticSeverity.Error);
+                Assert(vm.HasOperationsAlert && vm.HasDetailedError, "Precondition: operations error alert active.");
+
+                await vm.RefreshDatabasesAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null,
+                    "RefreshDatabasesAsync must clear stale DetailedError and StatusToolTip.");
+                Assert(vm.StatusSeverity == DiagnosticSeverity.Success && vm.HasOperationsAlert,
+                    "RefreshDatabasesAsync completion must update CurrentAlert to Success.");
+
+                // Disconnect clears OperationsAlertBanner and resets to Idle
+                vm.Disconnect();
+                Assert(!vm.HasOperationsAlert && !vm.HasAuthAlert && vm.StatusSeverity == DiagnosticSeverity.Idle,
+                    "Disconnect must clear active alert banners and reset StatusSeverity to Idle.");
+            });
+
+            await RunAsyncTest("MainViewModel_ConnectCoreAsync_ClassifiesSqlLoginNumbersTransportFaultsAndArgumentExceptionViaFormatConnectionError", async () =>
+            {
+                // Req 8 & Req 9: Verify SqlException 18456, 4060, 4064, transport SqlException (53 / Class 20), SocketException, and ArgumentException
+                var connectionFaultCases = new (string Label, Exception Fault)[]
+                {
+                    ("SqlException 18456", TestableDatabaseService.CreateSimulatedSqlException(
+                        "Login failed for user 'sa_app'. Reason: Password did not match that for the login provided for database 'OrdersDb'.",
+                        errorNumber: 18456,
+                        errorClass: 14)),
+                    ("SqlException 4060", TestableDatabaseService.CreateSimulatedSqlException(
+                        "Cannot open database \"OrdersDb\" requested by the login. The login failed.",
+                        errorNumber: 4060,
+                        errorClass: 11)),
+                    ("SqlException 4064", TestableDatabaseService.CreateSimulatedSqlException(
+                        "Cannot open user default database. Login failed for user 'corp\\analyst'.",
+                        errorNumber: 4064,
+                        errorClass: 11)),
+                    ("SqlException 53 Transport", TestableDatabaseService.CreateSimulatedSqlException(
+                        "A network-related or instance-specific error occurred while establishing a connection to SQL Server.",
+                        errorNumber: 53,
+                        errorClass: 20)),
+                    ("SocketException", new System.Net.Sockets.SocketException(10061)),
+                    ("ArgumentException", new ArgumentException("Format of the initialization string does not conform to specification starting at index 0; Password=BadSecret!9"))
+                };
+
+                foreach (var (label, fault) in connectionFaultCases)
+                {
+                    var mockService = new MockDatabaseService
+                    {
+                        GetServerInitializationDataExceptionToThrow = fault
+                    };
+                    using var vm = new MainViewModel(mockService);
+                    await vm.ConnectAsync();
+
+                    Assert(!vm.IsConnected, $"{label}: IsConnected must remain false.");
+                    Assert(vm.StatusMessage.StartsWith("Connection error occurred: ", StringComparison.Ordinal),
+                        $"{label}: Expected FormatConnectionError prefix 'Connection error occurred: ', got '{vm.StatusMessage}'.");
+                    Assert(!vm.StatusMessage.Contains("BadSecret!9", StringComparison.Ordinal),
+                        $"{label}: StatusMessage must redact credentials.");
+                    Assert(vm.HasAuthAlert && !vm.HasOperationsAlert && vm.StatusSeverity == DiagnosticSeverity.Error,
+                        $"{label}: Failed connection must show Error AuthAlertBanner.");
+                    Assert(vm.CurrentAlert.HasDetails, $"{label}: AuthAlertBanner must expose sanitized Technical Details.");
+                }
+
+                // Post-login catalog query failure (SqlException 208 on sys.databases) still routes to FormatLoadDatabasesError
+                var catalogSqlFault = TestableDatabaseService.CreateSimulatedSqlException(
+                    "SELECT permission was denied on the object 'databases', database 'master', schema 'sys'.",
+                    errorNumber: 229,
+                    errorClass: 14);
+                var catalogMock = new MockDatabaseService
+                {
+                    GetServerInitializationDataExceptionToThrow = catalogSqlFault
+                };
+                using var catalogVm = new MainViewModel(catalogMock);
+                await catalogVm.ConnectAsync();
+
+                Assert(catalogVm.StatusMessage.StartsWith("Failed to load databases: ", StringComparison.Ordinal),
+                    $"Expected post-login catalog error to use FormatLoadDatabasesError with cause in StatusText, got '{catalogVm.StatusMessage}'.");
+            });
+
+            RunSyncTest("MainWindowAndAppXaml_AlertBanners_DiagnosticDrawer_HelperCallouts_ShowDuration_AndWcagContrast_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var appDoc = System.Xml.Linq.XDocument.Load(appXamlPath);
+                var mainDoc = System.Xml.Linq.XDocument.Load(mainWindowXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                static (int R, int G, int B) ParseHex(string hex)
+                {
+                    string h = hex.TrimStart('#');
+                    if (h.Length == 8) h = h.Substring(2);
+                    return (
+                        Convert.ToInt32(h.Substring(0, 2), 16),
+                        Convert.ToInt32(h.Substring(2, 2), 16),
+                        Convert.ToInt32(h.Substring(4, 2), 16));
+                }
+
+                static double Luminance((int R, int G, int B) c)
+                {
+                    static double Chan(int v)
+                    {
+                        double s = v / 255.0;
+                        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                    }
+                    return 0.2126 * Chan(c.R) + 0.7152 * Chan(c.G) + 0.0722 * Chan(c.B);
+                }
+
+                static double ContrastRatio(string hex1, string hex2)
+                {
+                    double l1 = Luminance(ParseHex(hex1));
+                    double l2 = Luminance(ParseHex(hex2));
+                    double lighter = Math.Max(l1, l2);
+                    double darker = Math.Min(l1, l2);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                var brushColors = appDoc.Descendants()
+                    .Where(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xNs + "Key") != null && e.Attribute("Color") != null)
+                    .ToDictionary(e => e.Attribute(xNs + "Key")!.Value, e => e.Attribute("Color")!.Value);
+
+                // 1. Verify StatusSuccessBrush, StatusWarningBrush, StatusErrorBrush and banner/callout contrast >= 4.5:1
+                foreach (var (fgKey, bgKey) in new[]
+                {
+                    ("StatusSuccessBrush", "AlertSuccessBackgroundBrush"),
+                    ("StatusWarningBrush", "AlertWarningBackgroundBrush"),
+                    ("StatusErrorBrush", "AlertErrorBackgroundBrush"),
+                    ("CardSecondaryTextBrush", "HelperCalloutBackgroundBrush"),
+                    ("CardPrimaryTextBrush", "CardBackgroundBrush")
+                })
+                {
+                    Assert(brushColors.TryGetValue(fgKey, out string? fgHex), $"App.xaml must declare '{fgKey}'.");
+                    Assert(brushColors.TryGetValue(bgKey, out string? bgHex), $"App.xaml must declare '{bgKey}'.");
+                    double bannerContrast = ContrastRatio(fgHex!, bgHex!);
+                    double whiteContrast = ContrastRatio(fgHex!, "#FFFFFF");
+                    Assert(bannerContrast >= 4.5, $"{fgKey} ({fgHex}) on {bgKey} ({bgHex}) contrast {bannerContrast:F2}:1 must be >= 4.5:1.");
+                    Assert(whiteContrast >= 4.5, $"{fgKey} ({fgHex}) on #FFFFFF contrast {whiteContrast:F2}:1 must be >= 4.5:1.");
+                }
+
+                // 2. Verify ToolTipService.ShowDuration="60000" across App.xaml styles (WCAG 2.2 SC 1.4.13)
+                var appStyles = appDoc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
+                var showDurationSetters = appStyles
+                    .SelectMany(s => s.Elements().Where(e => e.Name.LocalName == "Setter"))
+                    .Where(setter => setter.Attribute("Property")?.Value == "ToolTipService.ShowDuration")
+                    .ToList();
+                Assert(showDurationSetters.Count >= 10 && showDurationSetters.All(s => s.Attribute("Value")?.Value == "60000"),
+                    $"App.xaml styles must set ToolTipService.ShowDuration='60000' (found {showDurationSetters.Count} setters).");
+
+                // 3. Verify AuthAlertBanner in AuthenticationScrollViewer and OperationsAlertBanner in OperationsScrollViewer
+                var authScroll = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "AuthenticationScrollViewer");
+                var opsScroll = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer" && e.Attribute(xNs + "Name")?.Value == "OperationsScrollViewer");
+                Assert(authScroll != null && opsScroll != null, "Both AuthenticationScrollViewer and OperationsScrollViewer must exist.");
+
+                var authBanner = authScroll!.Descendants().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "AuthAlertBanner");
+                var opsBanner = opsScroll!.Descendants().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "OperationsAlertBanner");
+                Assert(authBanner != null, "AuthenticationScrollViewer must mount AuthAlertBanner.");
+                Assert(opsBanner != null, "OperationsScrollViewer must mount OperationsAlertBanner.");
+
+                // Logical focus order: banner precedes primary inputs in both containers
+                var authElements = authScroll.Descendants().ToList();
+                var serverInput = authScroll.Descendants().First(e => e.Attribute(xNs + "Name")?.Value == "ServerNameInput");
+                Assert(authElements.IndexOf(authBanner!) < authElements.IndexOf(serverInput),
+                    "AuthAlertBanner must precede ServerNameInput in AuthenticationScrollViewer focus/reading order.");
+
+                var opsElements = opsScroll.Descendants().ToList();
+                var selectDbInput = opsScroll.Descendants().First(e => e.Attribute(xNs + "Name")?.Value == "SelectDatabaseInput");
+                Assert(opsElements.IndexOf(opsBanner!) < opsElements.IndexOf(selectDbInput),
+                    "OperationsAlertBanner must precede SelectDatabaseInput in OperationsScrollViewer focus/reading order.");
+
+                // Verify inline Technical Details drawer, Copy Details action, and resettable Copied status in both banners
+                foreach (var (banner, expanderName, copyBtnName, copiedLblName, detailsBoxName) in new[]
+                {
+                    (authBanner!, "AuthDiagnosticExpander", "btnCopyAuthDetails", "lblAuthCopiedStatus", "txtAuthTechnicalDetails"),
+                    (opsBanner!, "OperationsDiagnosticExpander", "btnCopyOperationsDetails", "lblOperationsCopiedStatus", "txtOperationsTechnicalDetails")
+                })
+                {
+                    var expander = banner.Descendants().FirstOrDefault(e => e.Name.LocalName == "Expander" && e.Attribute(xNs + "Name")?.Value == expanderName);
+                    Assert(expander != null && expander.Attribute("Header")?.Value == "Technical Details",
+                        $"Banner must embed Expander '{expanderName}' with Header='Technical Details'.");
+                    Assert(expander!.Attribute("Visibility")?.Value.Contains("CurrentAlert.HasDetails") == true,
+                        $"Expander '{expanderName}' Visibility must bind to CurrentAlert.HasDetails.");
+
+                    var copyBtn = expander.Descendants().FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == copyBtnName);
+                    Assert(copyBtn != null && copyBtn.Attribute("Click")?.Value == "BtnInlineCopyDetails_Click",
+                        $"Expander '{expanderName}' must declare Copy Details button '{copyBtnName}'.");
+
+                    var copiedLbl = expander.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == copiedLblName);
+                    Assert(copiedLbl != null &&
+                           copiedLbl.Attribute("Text")?.Value == "Copied to clipboard!" &&
+                           copiedLbl.Attribute("Visibility")?.Value.Contains("CurrentAlert.IsCopiedStatusVisible") == true,
+                        $"Expander '{expanderName}' must declare resettable '{copiedLblName}' bound to CurrentAlert.IsCopiedStatusVisible.");
+
+                    var detailsBox = expander.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBox" && e.Attribute(xNs + "Name")?.Value == detailsBoxName);
+                    Assert(detailsBox != null &&
+                           detailsBox.Attribute("IsReadOnly")?.Value == "True" &&
+                           detailsBox.Attribute("Text")?.Value.Contains("CurrentAlert.DetailedDiagnostics") == true,
+                        $"Expander '{expanderName}' must declare read-only diagnostic TextBox '{detailsBoxName}'.");
+                }
+
+                // 4. Verify bordered helper callouts beneath TargetCollationInput and BackupDirectoryInput (WCAG 2.2 SC 3.3.2)
+                var collationCallout = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "TargetCollationHelperCallout");
+                var backupCallout = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "BackupDirectoryHelperCallout");
+                Assert(collationCallout != null && collationCallout.Attribute("BorderThickness")?.Value == "1",
+                    "MainWindow.xaml must render bordered TargetCollationHelperCallout beneath TargetCollationInput.");
+                Assert(backupCallout != null && backupCallout.Attribute("BorderThickness")?.Value == "1",
+                    "MainWindow.xaml must render bordered BackupDirectoryHelperCallout beneath BackupDirectoryInput.");
+
+                // 5. Verify StatusTextBlock synchronizes StatusSeverity across Success, Warning, and Error
+                var statusTextBlock = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "StatusTextBlock");
+                Assert(statusTextBlock != null, "StatusTextBlock must exist.");
+                string statusXml = statusTextBlock!.ToString();
+                Assert(statusXml.Contains("StatusSeverity") &&
+                       statusXml.Contains("StatusSuccessBrush") &&
+                       statusXml.Contains("StatusWarningBrush") &&
+                       statusXml.Contains("StatusErrorBrush"),
+                    "StatusTextBlock must synchronize severity styling across Success, Warning, and Error.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
