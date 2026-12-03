@@ -997,9 +997,10 @@ namespace CollationModifier.ViewModels
                 CurrentPreflightReport = report;
                 if (report.HasBlockingConditions)
                 {
-                    var summary = ErrorFormattingHelper.GetDetailedErrorText(new PreflightValidationException(report));
+                    string summary = report.GetDiagnosticSummary().TrimEnd();
                     _logger.LogWarning($"Pre-flight check found blocking conditions for {dbName}:\n{summary}");
-                    SetStatus($"Pre-flight check blocked for '{dbName}': Blocking conditions found.", summary, summary);
+                    string singleLine = $"Pre-flight check blocked for '{dbName}': {report.GetSingleLineFailureSummary().TrimEnd('.')}.";
+                    SetStatus(singleLine, singleLine, summary);
                 }
                 else
                 {
@@ -1015,9 +1016,10 @@ namespace CollationModifier.ViewModels
             catch (Exception ex)
             {
                 _logger.LogError($"Pre-flight check failed for {dbName}.", ex);
-                string summary = ErrorFormattingHelper.GetSafeErrorMessage(ex);
+                string summary = PreflightReport.NormalizeSingleLine(ErrorFormattingHelper.GetSafeErrorMessage(ex), PreflightReport.MaxRenderedDetailLength);
                 string detailed = ErrorFormattingHelper.GetDetailedErrorText(ex);
-                SetStatus($"Pre-flight check error: {summary}", $"Pre-flight check error: {summary}", detailed);
+                string status = $"Pre-flight check error: {summary}";
+                SetStatus(status, status, detailed);
             }
             finally
             {
@@ -1066,16 +1068,16 @@ namespace CollationModifier.ViewModels
                 CurrentPreflightReport = preflightReport;
                 if (preflightReport.HasBlockingConditions)
                 {
-                    var summary = preflightReport.GetDiagnosticSummary();
+                    string summary = preflightReport.GetDiagnosticSummary().TrimEnd();
                     _logger.LogWarning($"Pre-flight validation failed for {SelectedDatabase.Name}:\n{summary}");
-                    throw new PreflightValidationException(preflightReport);
+                    throw new PreflightValidationException(preflightReport.GetSingleLineFailureSummary(), preflightReport, summary);
                 }
 
                 int retainedColumns = preflightReport.RetainedColumnCount;
                 _logger.LogInfo(
                     $"Pre-flight check passed for '{SelectedDatabase.Name}': {preflightReport.UserCharacterColumnCount} character column(s) in user tables; " +
                     $"{retainedColumns} user column(s) differ from target collation '{TargetCollation}' and will retain prior collations.\n" +
-                    preflightReport.GetDiagnosticSummary());
+                    preflightReport.GetDiagnosticSummary().TrimEnd());
 
                 token.ThrowIfCancellationRequested();
 
@@ -1172,7 +1174,7 @@ namespace CollationModifier.ViewModels
                     }
                 }
 
-                if (alterPhaseStarted && SelectedDatabase != null)
+                if ((alterPhaseStarted || restoreEx != null) && SelectedDatabase != null)
                 {
                     IsInDestructivePhase = true;
                     try
@@ -1207,6 +1209,11 @@ namespace CollationModifier.ViewModels
                 {
                     SetStatus("Operation cancelled by user.");
                 }
+            }
+            catch (PreflightValidationException preflightEx)
+            {
+                var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(preflightEx, null);
+                SetStatus(statusText, toolTipText, detailedError);
             }
             catch (Exception ex)
             {
