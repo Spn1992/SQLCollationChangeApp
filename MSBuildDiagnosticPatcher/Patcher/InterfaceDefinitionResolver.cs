@@ -34,10 +34,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "ref", "out", "in", "params", "this", "scoped", "readonly"
         };
 
+        internal const int MaxExpectedParamsLength = 4096;
+        internal const int MaxTupleNestingDepth = 64;
+
         private readonly object _cacheLock = new object();
-        private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(PathBoundary.PathComparer);
-        private readonly Dictionary<string, Dictionary<string, string>> _rootFileIndexCache = new Dictionary<string, Dictionary<string, string>>(PathBoundary.PathComparer);
-        private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(PathBoundary.PathComparer);
+        private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Dictionary<string, string>> _rootFileIndexCache = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ScannedSource> _scannedFileCache = new Dictionary<string, ScannedSource>(StringComparer.OrdinalIgnoreCase);
 
         public void ClearCache()
         {
@@ -46,6 +50,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 _filePathCache.Clear();
                 _rootFileIndexCache.Clear();
                 _fileContentCache.Clear();
+                _scannedFileCache.Clear();
             }
         }
 
@@ -106,6 +111,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 head = memberSpec.Substring(0, openParen).Trim();
                 expectedParams = memberSpec.Substring(openParen + 1, memberSpec.Length - openParen - 2).Trim();
+                if (expectedParams.Length > MaxExpectedParamsLength)
+                {
+                    return null;
+                }
             }
             else
             {
@@ -171,10 +180,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string? interfaceFile = FindInterfaceFile(interfaceName, contextFilePath, canonicalRoot);
             if (interfaceFile != null)
             {
-                string? content = GetOrReadFileContent(interfaceFile);
-                if (content != null)
+                var scanned = GetOrScanFileContent(interfaceFile);
+                if (scanned != null)
                 {
-                    var memberInfo = ExtractMemberFromInterfaceSource(content, interfaceName, memberName, expectedParamTypes);
+                    var memberInfo = ExtractMemberFromScannedSource(scanned.Value, interfaceName, memberName, expectedParamTypes);
                     if (memberInfo != null)
                     {
                         return memberInfo;
@@ -189,10 +198,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
                 PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
-                string? contextContent = GetOrReadFileContent(confinedContextPath);
-                if (contextContent != null && ContainsInterfaceDeclaration(contextContent, interfaceName))
+                var contextScanned = GetOrScanFileContent(confinedContextPath);
+                if (contextScanned != null && ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
                 {
-                    var contextMember = ExtractMemberFromInterfaceSource(contextContent, interfaceName, memberName, expectedParamTypes);
+                    var contextMember = ExtractMemberFromScannedSource(contextScanned.Value, interfaceName, memberName, expectedParamTypes);
                     if (contextMember != null)
                     {
                         return contextMember;
@@ -204,7 +213,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return FallbackMemberInfo(memberName, expectedParamTypes);
         }
 
-        private static bool ContainsInterfaceDeclaration(string sourceCode, string interfaceName)
+        private static bool ContainsInterfaceDeclaration(string maskedCode, string interfaceName)
         {
             string shortName = GetShortInterfaceName(interfaceName);
             if (string.IsNullOrEmpty(shortName))
@@ -212,8 +221,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(sourceCode);
-            return Regex.IsMatch(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
+            return Regex.IsMatch(maskedCode, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
         }
 
         private static string GetShortInterfaceName(string interfaceName)
@@ -235,6 +243,31 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             return PathBoundary.IsValidCSharpIdentifier(candidate) ? candidate : string.Empty;
+        }
+
+        private ScannedSource? GetOrScanFileContent(string filePath)
+        {
+            lock (_cacheLock)
+            {
+                if (_scannedFileCache.TryGetValue(filePath, out var cached))
+                {
+                    return cached;
+                }
+            }
+
+            string? content = GetOrReadFileContent(filePath);
+            if (content == null)
+            {
+                return null;
+            }
+
+            var scanned = CSharpLexer.Scan(content);
+            lock (_cacheLock)
+            {
+                _scannedFileCache[filePath] = scanned;
+            }
+
+            return scanned;
         }
 
         public List<InterfaceMemberInfo> ResolveRequiredInterfaceMembers(
@@ -267,8 +300,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
                 PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
+                var contextScanned = GetOrScanFileContent(confinedContextPath);
                 string? contextContent = GetOrReadFileContent(confinedContextPath);
-                if (contextContent != null && ContainsInterfaceDeclaration(contextContent, interfaceName))
+                if (contextScanned != null &&
+                    contextContent != null &&
+                    ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
                 {
                     return ExtractRequiredMembersFromInterfaceSource(contextContent, interfaceName);
                 }
@@ -293,7 +329,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
             var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
             if (!ifaceMatch.Success)
             {
@@ -762,6 +798,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var scanned = CSharpLexer.Scan(sourceCode);
+            return ExtractMemberFromScannedSource(scanned, interfaceName, memberName, expectedParamTypes);
+        }
+
+        private InterfaceMemberInfo? ExtractMemberFromScannedSource(
+            ScannedSource scanned,
+            string interfaceName,
+            string memberName,
+            string expectedParamTypes)
+        {
+            if (string.IsNullOrWhiteSpace(memberName))
+            {
+                return null;
+            }
+
             var (bodyStripped, bodyMasked, typeParamMap) = ExtractInterfaceBodySlices(scanned, interfaceName);
 
             var declarations = SplitInterfaceDeclarations(bodyStripped, bodyMasked);
@@ -1464,8 +1514,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
-        private static string StripTupleElementNames(string typeText)
+        internal static string StripTupleElementNames(string typeText, int depth = 0)
         {
+            if (depth >= MaxTupleNestingDepth)
+            {
+                return typeText;
+            }
+
             int openParen = typeText.IndexOf('(');
             if (openParen < 0)
             {
@@ -1487,7 +1542,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         foreach (var elem in elements)
                         {
                             string elemType = ExtractTupleElementType(elem);
-                            normalizedElements.Add(StripTupleElementNames(CleanTypeName(elemType)));
+                            normalizedElements.Add(StripTupleElementNames(CleanTypeName(elemType), depth + 1));
                         }
                         sb.Append('(').Append(string.Join(",", normalizedElements)).Append(')');
                         i = closeParen + 1;

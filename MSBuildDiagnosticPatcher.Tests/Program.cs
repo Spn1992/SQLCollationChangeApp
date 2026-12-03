@@ -169,7 +169,13 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits", Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
-            // 10. Path Confinement & Identifier Security Tests
+            // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
+            RunTest("CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks", Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks);
+            RunTest("CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap", Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap);
+            RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
+            RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
+
+            // 11. Path Confinement & Identifier Security Tests
             RunTest("PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot", Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot);
             RunTest("PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal", Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal);
             RunTest("PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops", Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops);
@@ -3471,6 +3477,198 @@ public class SyncService : ISyncService
             }
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string tempFile = Path.Combine(tempDir, "FormatterService.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
         private static readonly Type CSharpLexerReflectedType =
             typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.CSharpLexer", throwOnError: true)!;
 
@@ -3484,7 +3682,7 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(string) }, null)!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -3600,7 +3798,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3750,7 +3948,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3942,7 +4140,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4123,7 +4321,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -6576,7 +6774,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6676,7 +6874,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
@@ -7917,7 +8115,7 @@ public class FakeCatalogService : ICatalogService
                 File.WriteAllText(logFile, combinedLog);
                 string outputDir = Path.Combine(tempDir, "diagnostics-out");
 
-                var trackingApplicator = new PatchApplicator();
+                var trackingApplicator = new PatchApplicator(tempDir);
                 int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
                     trackingApplicator);
@@ -8040,7 +8238,7 @@ public sealed class BrokenDataRecordFake : IDataRecord
                 File.WriteAllText(logFile, logContent);
                 string outputDir = Path.Combine(tempDir, "out");
 
-                var trackingApplicator = new PatchApplicator();
+                var trackingApplicator = new PatchApplicator(tempDir);
                 int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
                     trackingApplicator);
@@ -8188,7 +8386,7 @@ public class EngineHookTest : ITestRunnerHook
                 File.WriteAllText(logFile, logContent);
                 string outputDir = Path.Combine(tempDir, "out");
 
-                var trackingApplicator = new PatchApplicator();
+                var trackingApplicator = new PatchApplicator(tempDir);
                 int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
                     trackingApplicator);
@@ -8352,6 +8550,308 @@ public static class Program
             proc.WaitForExit();
             string combined = stdoutTask.GetAwaiter().GetResult() + "\n" + stderrTask.GetAwaiter().GetResult();
             return (proc.ExitCode, combined);
+        }
+
+        // =====================================================================
+        // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
+        // =====================================================================
+
+        static void Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks()
+        {
+            // 1. Deeply nested interpolated strings (500 levels mixing $"...", $@"...", and $$"""...{{...}}...""")
+            //    with a quote-bearing block comment inside the innermost hole to verify exact state synchronization.
+            const int depth = 500;
+            var sb = new StringBuilder(depth * 24 + 256);
+            sb.Append("public class Wrapper { string _val = ");
+            for (int d = 0; d < depth; d++)
+            {
+                int mode = d % 3;
+                if (mode == 0)
+                {
+                    sb.Append("$\"a{");
+                }
+                else if (mode == 1)
+                {
+                    sb.Append("$@\"b{");
+                }
+                else
+                {
+                    sb.Append("$$\"\"\"c{{");
+                }
+            }
+
+            sb.Append("/* \" } */ 42");
+
+            for (int d = depth - 1; d >= 0; d--)
+            {
+                int mode = d % 3;
+                if (mode == 0 || mode == 1)
+                {
+                    sb.Append("}\"");
+                }
+                else
+                {
+                    sb.Append("}}\"\"\"");
+                }
+            }
+            sb.Append("; }\npublic class TargetAfterDeepInterpolation : IMyContract {\n}\n");
+
+            var deepScanned = CSharpLexer.Scan(sb.ToString());
+            Assert(
+                CSharpLexer.TryFindTypeScopeFromMasked(deepScanned.CommentsAndLiteralsMasked, "TargetAfterDeepInterpolation", out var afterScope),
+                "Expected lexer to remain synchronized across 500 nested interpolated holes and locate TargetAfterDeepInterpolation.");
+            Assert(afterScope.Name == "TargetAfterDeepInterpolation", $"Unexpected scope name: {afterScope.Name}");
+
+            var deepSpaceScanned = CSharpLexer.Scan(sb.ToString(), preserveQuoteDelimiters: false);
+            Assert(
+                !deepSpaceScanned.CommentsAndLiteralsMasked.Contains('"') && !deepSpaceScanned.CommentsAndLiteralsMasked.Contains('\''),
+                "Expected preserveQuoteDelimiters=false to mask all quote delimiters across 500 nested interpolated holes.");
+
+            // 2. Verify exact LiteralMask span indices and comment stripping for nested raw interpolated strings ($$"""...{{...}}...""")
+            string prefix = "string raw = ";
+            string rawLiteral = "$$\"\"\"head /*keptLiteral*/ {literalBrace} {{ $\"mid {/*comment*/ $$\"\"\"inner {{1 + 2}}\"\"\"}\" }} tail\"\"\"";
+            string suffix = "; int trailing = 7;";
+            string combined = prefix + rawLiteral + suffix;
+
+            var rawScanned = CSharpLexer.Scan(combined);
+            int litStart = prefix.Length;
+            int litEndExclusive = prefix.Length + rawLiteral.Length;
+
+            for (int i = 0; i < combined.Length; i++)
+            {
+                bool expectedMask = i >= litStart && i < litEndExclusive;
+                Assert(
+                    rawScanned.LiteralMask[i] == expectedMask,
+                    $"Expected LiteralMask[{i}] == {expectedMask} (char '{combined[i]}'), got {rawScanned.LiteralMask[i]}");
+            }
+
+            Assert(rawScanned.CommentsAndLiteralsMasked[litStart] == '"',
+                "Expected opening delimiter of outer raw interpolated literal to be masked as '\"'.");
+            Assert(rawScanned.CommentsAndLiteralsMasked[litEndExclusive - 1] == '"',
+                "Expected closing delimiter of outer raw interpolated literal to be masked as '\"'.");
+            Assert(rawScanned.CommentStripped.Contains("/*keptLiteral*/", StringComparison.Ordinal),
+                "Expected /*keptLiteral*/ inside raw string text (outside holes) to be preserved in CommentStripped.");
+            Assert(!rawScanned.CommentStripped.Contains("/*comment*/", StringComparison.Ordinal),
+                "Expected block comment inside nested interpolation hole to be stripped in CommentStripped.");
+            Assert(rawScanned.CommentStripped.Contains("1 + 2", StringComparison.Ordinal),
+                "Expected code expression inside nested raw interpolation hole to remain in CommentStripped.");
+
+            // 3. Long '$' and '}' runs execute in linear time without mis-masking following types
+            string dollarBurst = "// header\nstring x = \"ok\"; /* " + new string('$', 5000) + " */\n$$$\"\"\" {{{ 1 + 2 }}} \"\"\";\npublic class PostBurst { }\n";
+            var burstScanned = CSharpLexer.Scan(dollarBurst);
+            Assert(
+                CSharpLexer.TryFindTypeScopeFromMasked(burstScanned.CommentsAndLiteralsMasked, "PostBurst", out _),
+                "Expected PostBurst class to be found after long '$' and '}}}' runs.");
+        }
+
+        static void Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap()
+        {
+            // 1. Nested namespaces within cap (depth 20 <= MaxScopeNestingDepth) preserve source order
+            var nsWithin = new StringBuilder();
+            nsWithin.Append("public class LeadingType { }\n");
+            for (int i = 0; i < 20; i++)
+            {
+                nsWithin.Append($"namespace Ns{i} {{\n");
+            }
+            nsWithin.Append("public sealed class NestedNsTarget { }\n");
+            for (int i = 0; i < 20; i++)
+            {
+                nsWithin.Append("}\n");
+            }
+            nsWithin.Append("public struct TrailingType { }\n");
+
+            string maskedWithin = CSharpLexer.MaskCommentsAndLiterals(nsWithin.ToString());
+            var withinScopes = CSharpLexer.EnumerateChildTypeScopes(maskedWithin, 0, maskedWithin.Length, allowNamespaceBlocks: true);
+            Assert(withinScopes.Count == 3, $"Expected 3 top-level/namespace type scopes, got {withinScopes.Count}");
+            Assert(withinScopes[0].Name == "LeadingType", $"Expected LeadingType first, got {withinScopes[0].Name}");
+            Assert(withinScopes[1].Name == "NestedNsTarget" && withinScopes[1].IsSealed, "Expected sealed NestedNsTarget second.");
+            Assert(withinScopes[2].Name == "TrailingType" && withinScopes[2].IsStruct, "Expected struct TrailingType third.");
+
+            // 2. Nested namespaces beyond cap (depth 200 > MaxScopeNestingDepth = 64) do not overflow stack and still find trailing types
+            const int deepCount = 200;
+            var nsDeep = new StringBuilder(deepCount * 24 + 128);
+            for (int i = 0; i < deepCount; i++)
+            {
+                nsDeep.Append($"namespace DeepNs{i} {{ ");
+            }
+            nsDeep.Append("public class BeyondCapNsClass { } ");
+            for (int i = 0; i < deepCount; i++)
+            {
+                nsDeep.Append("} ");
+            }
+            nsDeep.Append("public class AfterDeepNamespaces { }");
+
+            string maskedDeepNs = CSharpLexer.MaskCommentsAndLiterals(nsDeep.ToString());
+            var deepNsScopes = CSharpLexer.EnumerateChildTypeScopes(maskedDeepNs, 0, maskedDeepNs.Length, allowNamespaceBlocks: true);
+            Assert(!deepNsScopes.Any(s => s.Name == "BeyondCapNsClass"),
+                "Expected BeyondCapNsClass past MaxScopeNestingDepth to be skipped.");
+            Assert(deepNsScopes.Any(s => s.Name == "AfterDeepNamespaces"),
+                "Expected AfterDeepNamespaces sibling after deep namespace block to still be enumerated.");
+
+            // 3. Nested type scopes via TryFindTypeScope / TryFindAnyDepthTypeScope up to and past MaxScopeNestingDepth (64)
+            var typeDeep = new StringBuilder(deepCount * 24 + 128);
+            for (int d = 1; d <= deepCount; d++)
+            {
+                typeDeep.Append($"public class DepthClass{d} {{ ");
+            }
+            for (int d = 1; d <= deepCount; d++)
+            {
+                typeDeep.Append("} ");
+            }
+
+            string deepTypeSrc = typeDeep.ToString();
+            Assert(CSharpLexer.TryFindTypeScope(deepTypeSrc, $"DepthClass{CSharpLexer.MaxScopeNestingDepth}", out var atCapScope),
+                $"Expected DepthClass{CSharpLexer.MaxScopeNestingDepth} at depth cap to be found.");
+            Assert(atCapScope.Name == $"DepthClass{CSharpLexer.MaxScopeNestingDepth}",
+                $"Unexpected scope name at cap: {atCapScope.Name}");
+            Assert(PatchGenerator.FindClassInsertionPoint(deepTypeSrc, $"DepthClass{CSharpLexer.MaxScopeNestingDepth}") > 0,
+                "Expected valid insertion point at MaxScopeNestingDepth.");
+
+            Assert(!CSharpLexer.TryFindTypeScope(deepTypeSrc, $"DepthClass{deepCount}", out _),
+                $"Expected unqualified lookup for DepthClass{deepCount} beyond MaxScopeNestingDepth to terminate safely and return false.");
+        }
+
+        static void Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap()
+        {
+            // 1. Preserve exact suffix ordering and C# value-type vs reference-type nullability
+            Assert(PatchGenerator.NormalizeTypeName("int?[]") == "int?[]",
+                $"Expected 'int?[]', got '{PatchGenerator.NormalizeTypeName("int?[]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("int[]?") == "int[]",
+                $"Expected 'int[]' for nullable reference array 'int[]?', got '{PatchGenerator.NormalizeTypeName("int[]?")}'");
+            Assert(PatchGenerator.NormalizeTypeName("int?[]?") == "int?[]",
+                $"Expected 'int?[]' for 'int?[]?', got '{PatchGenerator.NormalizeTypeName("int?[]?")}'");
+            Assert(PatchGenerator.NormalizeTypeName("global::System.Int32?[ , ][]") == "int?[,][]",
+                $"Expected 'int?[,][]', got '{PatchGenerator.NormalizeTypeName("global::System.Int32?[ , ][]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("string?[]") == "string[]",
+                $"Expected 'string[]' for 'string?[]', got '{PatchGenerator.NormalizeTypeName("string?[]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)?[,]") == "(int,string)?[,]",
+                $"Expected '(int,string)?[,]', got '{PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)?[,]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)[,]?") == "(int,string)[,]",
+                $"Expected '(int,string)[,]', got '{PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)[,]?")}'");
+
+            // 2. Thousands of chained '?' and '[...]' suffixes peel iteratively without StackOverflowException
+            var manySuffixes = new StringBuilder("System.Int32?");
+            for (int i = 0; i < 3000; i++)
+            {
+                manySuffixes.Append("[]?");
+            }
+            string normalizedChain = PatchGenerator.NormalizeTypeName(manySuffixes.ToString());
+            Assert(normalizedChain.StartsWith("int?[]", StringComparison.Ordinal) && !normalizedChain.EndsWith("?", StringComparison.Ordinal),
+                "Expected iterative suffix peeling to normalize 3,000 array/nullability suffixes cleanly.");
+
+            // 3. Deeply nested generics stop expanding past MaxTypeNormalizationDepth (64)
+            const int deepDepth = 200;
+            var deepGeneric = new StringBuilder(deepDepth * 36);
+            for (int i = 0; i < deepDepth; i++)
+            {
+                deepGeneric.Append("System.Collections.Generic.List<");
+            }
+            deepGeneric.Append("System.Int32");
+            for (int i = 0; i < deepDepth; i++)
+            {
+                deepGeneric.Append('>');
+            }
+
+            string normDeepGeneric = PatchGenerator.NormalizeTypeName(deepGeneric.ToString());
+            Assert(normDeepGeneric.StartsWith("List<List<", StringComparison.Ordinal),
+                "Expected outer generic layers within depth 64 to strip namespaces.");
+            Assert(normDeepGeneric.Contains("System.Int32", StringComparison.Ordinal),
+                "Expected generic arguments deeper than depth 64 to stop expanding and retain 'System.Int32'.");
+
+            // 4. Deeply nested tuples stop expanding past MaxTypeNormalizationDepth (64)
+            string deepTuple = "(System.Int32 innerLeaf, System.String innerLabel)";
+            for (int i = 0; i < deepDepth; i++)
+            {
+                deepTuple = $"({deepTuple} item{i}, System.Int32 count{i})";
+            }
+
+            string normDeepTuple = PatchGenerator.NormalizeTypeName(deepTuple);
+            Assert(normDeepTuple.EndsWith(",int)", StringComparison.Ordinal),
+                "Expected outer tuple layers within depth 64 to strip element names and map System.Int32 -> int.");
+            Assert(normDeepTuple.Contains("innerLeaf", StringComparison.Ordinal),
+                "Expected tuple layers deeper than depth 64 to remain unexpanded.");
+        }
+
+        static void Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard()
+        {
+            // 1. StripTupleElementNames normalizes tuples within cap and stops at MaxTupleNestingDepth (64)
+            string shallowStripped = InterfaceDefinitionResolver.StripTupleElementNames("((int x, string y) point, bool active)");
+            Assert(shallowStripped == "((int,string),bool)",
+                $"Expected '((int,string),bool)', got '{shallowStripped}'");
+
+            const int deepTupleDepth = 200;
+            string deepTuple = "(int preservedLeafName, string otherLeafName)";
+            for (int i = 0; i < deepTupleDepth; i++)
+            {
+                deepTuple = $"({deepTuple} outer{i}, int idx{i})";
+            }
+
+            string deepStripped = InterfaceDefinitionResolver.StripTupleElementNames(deepTuple);
+            Assert(!deepStripped.Contains($"outer{deepTupleDepth - 1}", StringComparison.Ordinal),
+                "Expected outermost tuple element names within depth 64 to be stripped.");
+            Assert(deepStripped.Contains("preservedLeafName", StringComparison.Ordinal),
+                "Expected tuple elements beyond depth 64 to be returned unexpanded.");
+
+            var resolver = new InterfaceDefinitionResolver();
+            string ifaceSrc = $"public interface IDeepTupleSvc {{ void Process({deepTuple} payload); }}";
+            var extracted = resolver.ExtractMemberFromInterfaceSource(ifaceSrc, "IDeepTupleSvc", "Process", deepTuple);
+            Assert(extracted != null && extracted.MemberName == "Process",
+                "Expected ExtractMemberFromInterfaceSource to handle 200-deep tuple signatures without StackOverflowException.");
+
+            // 2. ParseCs0535Message enforces MaxExpectedParamsLength (4096)
+            string exact4096Params = new string('a', InterfaceDefinitionResolver.MaxExpectedParamsLength);
+            var okAtLimit = InterfaceDefinitionResolver.ParseCs0535Message(
+                $"'MyService' does not implement interface member 'IMyService.Execute({exact4096Params})'");
+            Assert(okAtLimit != null && okAtLimit.Value.ExpectedParamTypes.Length == InterfaceDefinitionResolver.MaxExpectedParamsLength,
+                "Expected CS0535 message with expectedParams of exact length 4096 to be accepted.");
+
+            string over4096Params = new string('a', InterfaceDefinitionResolver.MaxExpectedParamsLength + 1);
+            var rejectedOverLimit = InterfaceDefinitionResolver.ParseCs0535Message(
+                $"'MyService' does not implement interface member 'IMyService.Execute({over4096Params})'");
+            Assert(rejectedOverLimit == null,
+                "Expected CS0535 message with expectedParams exceeding 4096 chars to be rejected (return null).");
+
+            // 3. End-to-end PatchGenerator skips oversized CS0535 diagnostics while still patching valid ones
+            string tempDir = Path.Combine(Path.GetTempPath(), $"oversized_cs0535_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string svcFile = Path.Combine(tempDir, "MyService.cs");
+                File.WriteAllText(svcFile, "public interface IMyService { void Ping(); }\npublic class MyService : IMyService {\n}\n");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = svcFile,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = $"'MyService' does not implement interface member 'IMyService.Execute({over4096Params})'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = svcFile,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'MyService' does not implement interface member 'IMyService.Ping()'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+                Assert(patches.Count == 1, $"Expected 1 patch from valid CS0535 diagnostic, got {patches.Count}");
+                Assert(patches[0].GeneratedCode.Contains("Ping()", StringComparison.Ordinal) &&
+                       !patches[0].GeneratedCode.Contains("Execute(", StringComparison.Ordinal),
+                    "Expected valid Ping() stub to be generated while oversized Execute(...) diagnostic was rejected.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
         }
     }
 }

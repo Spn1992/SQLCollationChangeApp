@@ -76,12 +76,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static ScannedSource Scan(string source)
         {
+            return ScanCore(source, preserveQuoteDelimiters: true, recordScan: true);
+        }
+
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters)
+        {
+            return ScanCore(source, preserveQuoteDelimiters, recordScan: true);
+        }
+
+        private static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters, bool recordScan)
+        {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
-            _scanCount++;
+            if (recordScan)
+            {
+                _scanCount++;
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -92,9 +105,28 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
             bool[] literalMask = new bool[source.Length];
 
-            ScanRange(source, stripped, masked, literalMask, 0, source.Length, closingBraceRunRequired: 0, out _, preserveQuoteDelimiters);
+            ScanRange(source, stripped, masked, literalMask, 0, source.Length, preserveQuoteDelimiters);
 
             return new ScannedSource(source, new string(stripped), new string(masked), literalMask);
+        }
+
+        internal const int MaxScopeNestingDepth = 64;
+
+        private enum InterpolationKind : byte
+        {
+            Regular,
+            Verbatim,
+            Raw
+        }
+
+        private struct InterpolationFrame
+        {
+            public InterpolationKind Kind;
+            public int LitStart;
+            public int DollarCount;
+            public int QuoteCount;
+            public bool InHole;
+            public int HoleBraceDepth;
         }
 
         public static string StripComments(string source)
@@ -104,7 +136,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanCore(source, preserveQuoteDelimiters, recordScan: false).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -114,41 +146,172 @@ namespace MSBuildDiagnosticPatcher.Patcher
             bool[] literalMask,
             int start,
             int end,
-            int closingBraceRunRequired,
-            out int nextIndex,
             bool preserveQuoteDelimiters = true)
         {
             int i = start;
-            int holeBraceDepth = 0;
+            Stack<InterpolationFrame>? stack = null;
 
             while (i < end)
             {
+                // When inside the literal body of an interpolated string (not inside an { expression } hole)
+                if (stack != null && stack.Count > 0 && !stack.Peek().InHole)
+                {
+                    var top = stack.Peek();
+                    switch (top.Kind)
+                    {
+                        case InterpolationKind.Verbatim:
+                        {
+                            if (src[i] == '"' && i + 1 < end && src[i + 1] == '"')
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            if ((src[i] == '{' && i + 1 < end && src[i + 1] == '{') ||
+                                (src[i] == '}' && i + 1 < end && src[i + 1] == '}'))
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            if (src[i] == '{')
+                            {
+                                top = stack.Pop();
+                                top.InHole = true;
+                                top.HoleBraceDepth = 0;
+                                stack.Push(top);
+                                i++;
+                                continue;
+                            }
+                            if (src[i] == '"')
+                            {
+                                i++;
+                                stack.Pop();
+                                if (stack.Count == 0)
+                                {
+                                    MaskLiteralSpan(src, masked, literalMask, top.LitStart, i, '"', preserveQuoteDelimiters);
+                                }
+                                continue;
+                            }
+                            i++;
+                            continue;
+                        }
+
+                        case InterpolationKind.Raw:
+                        {
+                            if (src[i] == '"')
+                            {
+                                int closeQuotes = CountCharRun(src, i, end, '"');
+                                i += closeQuotes;
+                                if (closeQuotes >= top.QuoteCount)
+                                {
+                                    stack.Pop();
+                                    if (stack.Count == 0)
+                                    {
+                                        MaskLiteralSpan(src, masked, literalMask, top.LitStart, i, '"', preserveQuoteDelimiters);
+                                    }
+                                }
+                                continue;
+                            }
+                            if (src[i] == '{')
+                            {
+                                int openBraces = CountCharRun(src, i, end, '{');
+                                i += openBraces;
+                                if (openBraces >= top.DollarCount)
+                                {
+                                    top = stack.Pop();
+                                    top.InHole = true;
+                                    top.HoleBraceDepth = 0;
+                                    stack.Push(top);
+                                }
+                                continue;
+                            }
+                            i++;
+                            continue;
+                        }
+
+                        default: // InterpolationKind.Regular
+                        {
+                            if (src[i] == '\r' || src[i] == '\n')
+                            {
+                                stack.Pop();
+                                if (stack.Count == 0)
+                                {
+                                    MaskLiteralSpan(src, masked, literalMask, top.LitStart, i, '"', preserveQuoteDelimiters);
+                                }
+                                continue;
+                            }
+                            if (src[i] == '\\' && i + 1 < end)
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            if ((src[i] == '{' && i + 1 < end && src[i + 1] == '{') ||
+                                (src[i] == '}' && i + 1 < end && src[i + 1] == '}'))
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            if (src[i] == '{')
+                            {
+                                top = stack.Pop();
+                                top.InHole = true;
+                                top.HoleBraceDepth = 0;
+                                stack.Push(top);
+                                i++;
+                                continue;
+                            }
+                            if (src[i] == '"')
+                            {
+                                i++;
+                                stack.Pop();
+                                if (stack.Count == 0)
+                                {
+                                    MaskLiteralSpan(src, masked, literalMask, top.LitStart, i, '"', preserveQuoteDelimiters);
+                                }
+                                continue;
+                            }
+                            i++;
+                            continue;
+                        }
+                    }
+                }
+
                 char c = src[i];
+                int currentDepth = stack?.Count ?? 0;
 
                 // Handle interpolation hole brace tracking when inside an interpolated hole
-                if (closingBraceRunRequired > 0)
+                if (currentDepth > 0)
                 {
+                    var top = stack!.Peek();
                     if (c == '{')
                     {
-                        holeBraceDepth++;
+                        top = stack.Pop();
+                        top.HoleBraceDepth++;
+                        stack.Push(top);
                         i++;
                         continue;
                     }
 
                     if (c == '}')
                     {
-                        if (holeBraceDepth == 0)
+                        if (top.HoleBraceDepth == 0)
                         {
                             int closeRun = CountCharRun(src, i, end, '}');
-                            if (closeRun >= closingBraceRunRequired)
+                            if (closeRun >= top.DollarCount)
                             {
-                                nextIndex = i + closingBraceRunRequired;
-                                return;
+                                i += top.DollarCount;
+                                top = stack.Pop();
+                                top.InHole = false;
+                                stack.Push(top);
+                                continue;
                             }
+                            i += closeRun;
+                            continue;
                         }
                         else
                         {
-                            holeBraceDepth--;
+                            top = stack.Pop();
+                            top.HoleBraceDepth--;
+                            stack.Push(top);
                         }
                         i++;
                         continue;
@@ -217,7 +380,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '\'', preserveQuoteDelimiters);
+                    if (currentDepth == 0)
+                    {
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '\'', preserveQuoteDelimiters);
+                    }
                     continue;
                 }
 
@@ -225,34 +391,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 if ((c == '$' && i + 2 < end && src[i + 1] == '@' && src[i + 2] == '"') ||
                     (c == '@' && i + 2 < end && src[i + 1] == '$' && src[i + 2] == '"'))
                 {
-                    int litStart = i;
-                    i += 3;
-                    while (i < end)
+                    stack ??= new Stack<InterpolationFrame>();
+                    stack.Push(new InterpolationFrame
                     {
-                        if (src[i] == '"' && i + 1 < end && src[i + 1] == '"')
-                        {
-                            i += 2;
-                            continue;
-                        }
-                        if ((src[i] == '{' && i + 1 < end && src[i + 1] == '{') ||
-                            (src[i] == '}' && i + 1 < end && src[i + 1] == '}'))
-                        {
-                            i += 2;
-                            continue;
-                        }
-                        if (src[i] == '{')
-                        {
-                            ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i, preserveQuoteDelimiters);
-                            continue;
-                        }
-                        if (src[i] == '"')
-                        {
-                            i++;
-                            break;
-                        }
-                        i++;
-                    }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                        Kind = InterpolationKind.Verbatim,
+                        LitStart = i,
+                        DollarCount = 1,
+                        QuoteCount = 1,
+                        InHole = false,
+                        HoleBraceDepth = 0
+                    });
+                    i += 3;
                     continue;
                 }
 
@@ -275,7 +424,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                    if (currentDepth == 0)
+                    {
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                    }
                     continue;
                 }
 
@@ -288,7 +440,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                     if (quoteCount >= 3)
                     {
-                        // Raw or interpolated raw string literal ("""...""" or $"""...""" / $$"""...""")
+                        if (dollarCount > 0)
+                        {
+                            stack ??= new Stack<InterpolationFrame>();
+                            stack.Push(new InterpolationFrame
+                            {
+                                Kind = InterpolationKind.Raw,
+                                LitStart = i,
+                                DollarCount = dollarCount,
+                                QuoteCount = quoteCount,
+                                InHole = false,
+                                HoleBraceDepth = 0
+                            });
+                            i = quoteStart + quoteCount;
+                            continue;
+                        }
+
+                        // Non-interpolated raw string literal """..."""
                         int litStart = i;
                         i = quoteStart + quoteCount;
                         while (i < end)
@@ -296,65 +464,35 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             if (src[i] == '"')
                             {
                                 int closeQuotes = CountCharRun(src, i, end, '"');
+                                i += closeQuotes;
                                 if (closeQuotes >= quoteCount)
                                 {
-                                    i += closeQuotes;
                                     break;
                                 }
-                                i += closeQuotes;
                                 continue;
                             }
-
-                            if (dollarCount > 0 && src[i] == '{')
-                            {
-                                int openBraces = CountCharRun(src, i, end, '{');
-                                if (openBraces >= dollarCount)
-                                {
-                                    i += openBraces;
-                                    ScanRange(src, stripped, masked, literalMask, i, end, closingBraceRunRequired: dollarCount, out i, preserveQuoteDelimiters);
-                                    continue;
-                                }
-                                i += openBraces;
-                                continue;
-                            }
-
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                        if (currentDepth == 0)
+                        {
+                            MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                        }
                         continue;
                     }
 
                     if (dollarCount == 1 && quoteCount > 0)
                     {
-                        // Regular interpolated string $"..." (including $"")
-                        int litStart = i;
-                        i = quoteStart + 1;
-                        while (i < end && src[i] != '\r' && src[i] != '\n')
+                        stack ??= new Stack<InterpolationFrame>();
+                        stack.Push(new InterpolationFrame
                         {
-                            if (src[i] == '\\' && i + 1 < end)
-                            {
-                                i += 2;
-                                continue;
-                            }
-                            if ((src[i] == '{' && i + 1 < end && src[i + 1] == '{') ||
-                                (src[i] == '}' && i + 1 < end && src[i + 1] == '}'))
-                            {
-                                i += 2;
-                                continue;
-                            }
-                            if (src[i] == '{')
-                            {
-                                ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i, preserveQuoteDelimiters);
-                                continue;
-                            }
-                            if (src[i] == '"')
-                            {
-                                i++;
-                                break;
-                            }
-                            i++;
-                        }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                            Kind = InterpolationKind.Regular,
+                            LitStart = i,
+                            DollarCount = 1,
+                            QuoteCount = 1,
+                            InHole = false,
+                            HoleBraceDepth = 0
+                        });
+                        i = quoteStart + 1;
                         continue;
                     }
 
@@ -377,7 +515,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             }
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                        if (currentDepth == 0)
+                        {
+                            MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
+                        }
+                        continue;
+                    }
+
+                    if (dollarCount > 0)
+                    {
+                        i += dollarCount;
                         continue;
                     }
                 }
@@ -385,7 +532,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 i++;
             }
 
-            nextIndex = end;
+            if (stack != null && stack.Count > 0)
+            {
+                while (stack.Count > 1)
+                {
+                    stack.Pop();
+                }
+                var outermost = stack.Pop();
+                MaskLiteralSpan(src, masked, literalMask, outermost.LitStart, end, '"', preserveQuoteDelimiters);
+            }
         }
 
         private static void MaskLiteralSpan(
@@ -765,16 +920,38 @@ namespace MSBuildDiagnosticPatcher.Patcher
             out TypeScopeInfo result)
         {
             var top = EnumerateChildTypeScopes(masked, start, end, allowNamespaceBlocks: true);
-            foreach (var child in top)
+            if (top.Count == 0)
             {
-                if (child.Name.Equals(targetName, StringComparison.Ordinal))
+                result = default;
+                return false;
+            }
+
+            var worklist = new Stack<(TypeScopeInfo Scope, int Depth)>();
+            for (int idx = top.Count - 1; idx >= 0; idx--)
+            {
+                worklist.Push((top[idx], 1));
+            }
+
+            while (worklist.Count > 0)
+            {
+                var (current, depth) = worklist.Pop();
+                if (current.Name.Equals(targetName, StringComparison.Ordinal))
                 {
-                    result = child;
+                    result = current;
                     return true;
                 }
-                if (TryFindAnyDepthTypeScope(masked, targetName, child.OpenBraceIndex + 1, child.CloseBraceIndex, out result))
+
+                if (depth < MaxScopeNestingDepth && current.CloseBraceIndex > current.OpenBraceIndex + 1)
                 {
-                    return true;
+                    var children = EnumerateChildTypeScopes(
+                        masked,
+                        current.OpenBraceIndex + 1,
+                        current.CloseBraceIndex,
+                        allowNamespaceBlocks: false);
+                    for (int idx = children.Count - 1; idx >= 0; idx--)
+                    {
+                        worklist.Push((children[idx], depth + 1));
+                    }
                 }
             }
 
@@ -843,116 +1020,136 @@ namespace MSBuildDiagnosticPatcher.Patcher
             bool allowNamespaceBlocks)
         {
             var results = new List<TypeScopeInfo>();
-            int i = rangeStart;
-
-            while (i < rangeEnd)
+            if (rangeStart >= rangeEnd)
             {
-                char c = masked[i];
+                return results;
+            }
 
-                // Skip attributes [...] at current level
-                if (c == '[')
+            var worklist = new Stack<(int BoundStart, int Pos, int End, int Depth)>();
+            worklist.Push((rangeStart, rangeStart, rangeEnd, 0));
+
+            while (worklist.Count > 0)
+            {
+                var (boundStart, i, curEnd, depth) = worklist.Pop();
+
+                while (i < curEnd)
                 {
-                    i = SkipBalanced(masked, i, rangeEnd, '[', ']');
-                    continue;
-                }
+                    char c = masked[i];
 
-                // Skip unrelated blocks (e.g. method or property bodies)
-                if (c == '{')
-                {
-                    int close = FindMatchingBrace(masked, i, rangeEnd);
-                    i = close > i ? close + 1 : rangeEnd;
-                    continue;
-                }
-
-                if (IsIdentifierStart(c))
-                {
-                    int wordStart = i;
-                    int wordEnd = ReadWord(masked, i, rangeEnd);
-                    string word = masked.Substring(wordStart, wordEnd - wordStart);
-
-                    if (allowNamespaceBlocks && word == "namespace")
+                    // Skip attributes [...] at current level
+                    if (c == '[')
                     {
-                        int braceOrSemi = FindNextTopLevelChar(masked, wordEnd, rangeEnd, '{', ';');
-                        if (braceOrSemi >= 0 && masked[braceOrSemi] == '{')
-                        {
-                            int nsClose = FindMatchingBrace(masked, braceOrSemi, rangeEnd);
-                            if (nsClose > braceOrSemi)
-                            {
-                                results.AddRange(EnumerateChildTypeScopes(masked, braceOrSemi + 1, nsClose, allowNamespaceBlocks: true));
-                                i = nsClose + 1;
-                                continue;
-                            }
-                        }
-                        i = braceOrSemi >= 0 ? braceOrSemi + 1 : wordEnd;
+                        i = SkipBalanced(masked, i, curEnd, '[', ']');
                         continue;
                     }
 
-                    if (word == "class" || word == "struct" || word == "record")
+                    // Skip unrelated blocks (e.g. method or property bodies)
+                    if (c == '{')
                     {
-                        if (IsValidTypeDeclarationHeader(masked, rangeStart, wordStart, out bool isSealed))
-                        {
-                            int afterKind = wordEnd;
-                            string kind = word;
+                        int close = FindMatchingBrace(masked, i, curEnd);
+                        i = close > i ? close + 1 : curEnd;
+                        continue;
+                    }
 
-                            if (word == "record")
+                    if (IsIdentifierStart(c))
+                    {
+                        int wordStart = i;
+                        int wordEnd = ReadWord(masked, i, curEnd);
+                        string word = masked.Substring(wordStart, wordEnd - wordStart);
+
+                        if (allowNamespaceBlocks && word == "namespace")
+                        {
+                            int braceOrSemi = FindNextTopLevelChar(masked, wordEnd, curEnd, '{', ';');
+                            if (braceOrSemi >= 0 && masked[braceOrSemi] == '{')
                             {
-                                int nextTokStart = SkipWhitespace(masked, afterKind, rangeEnd);
-                                if (nextTokStart < rangeEnd && IsIdentifierStart(masked[nextTokStart]))
+                                int nsClose = FindMatchingBrace(masked, braceOrSemi, curEnd);
+                                if (nsClose > braceOrSemi)
                                 {
-                                    int nextTokEnd = ReadWord(masked, nextTokStart, rangeEnd);
-                                    string nextWord = masked.Substring(nextTokStart, nextTokEnd - nextTokStart);
-                                    if (nextWord == "class" || nextWord == "struct")
+                                    if (depth < MaxScopeNestingDepth)
                                     {
-                                        kind = $"record {nextWord}";
-                                        afterKind = nextTokEnd;
+                                        if (nsClose + 1 < curEnd)
+                                        {
+                                            worklist.Push((boundStart, nsClose + 1, curEnd, depth));
+                                        }
+                                        worklist.Push((braceOrSemi + 1, braceOrSemi + 1, nsClose, depth + 1));
+                                        break;
                                     }
+
+                                    i = nsClose + 1;
+                                    continue;
                                 }
                             }
+                            i = braceOrSemi >= 0 ? braceOrSemi + 1 : wordEnd;
+                            continue;
+                        }
 
-                            int nameStart = SkipWhitespace(masked, afterKind, rangeEnd);
-                            if (nameStart < rangeEnd && IsIdentifierStart(masked[nameStart]))
+                        if (word == "class" || word == "struct" || word == "record")
+                        {
+                            if (IsValidTypeDeclarationHeader(masked, boundStart, wordStart, out bool isSealed))
                             {
-                                int nameEnd = ReadWord(masked, nameStart, rangeEnd);
-                                string rawName = masked.Substring(nameStart, nameEnd - nameStart);
-                                string cleanName = rawName.TrimStart('@');
+                                int afterKind = wordEnd;
+                                string kind = word;
 
-                                if (rawName.StartsWith("@", StringComparison.Ordinal) || !DisallowedTypeNames.Contains(cleanName))
+                                if (word == "record")
                                 {
-                                    int bodyDelim = FindTypeBodyDelimiter(masked, nameEnd, rangeEnd);
-                                    if (bodyDelim >= 0 && masked[bodyDelim] == '{')
+                                    int nextTokStart = SkipWhitespace(masked, afterKind, curEnd);
+                                    if (nextTokStart < curEnd && IsIdentifierStart(masked[nextTokStart]))
                                     {
-                                        int closeBrace = FindMatchingBrace(masked, bodyDelim, rangeEnd);
-                                        if (closeBrace > bodyDelim)
+                                        int nextTokEnd = ReadWord(masked, nextTokStart, curEnd);
+                                        string nextWord = masked.Substring(nextTokStart, nextTokEnd - nextTokStart);
+                                        if (nextWord == "class" || nextWord == "struct")
                                         {
-                                            bool isStruct = kind == "struct" || kind == "record struct";
-
-                                            results.Add(new TypeScopeInfo(
-                                                cleanName,
-                                                kind,
-                                                isSealed,
-                                                isStruct,
-                                                bodyDelim,
-                                                closeBrace));
-
-                                            i = closeBrace + 1;
-                                            continue;
+                                            kind = $"record {nextWord}";
+                                            afterKind = nextTokEnd;
                                         }
                                     }
-                                    else if (bodyDelim >= 0 && masked[bodyDelim] == ';')
+                                }
+
+                                int nameStart = SkipWhitespace(masked, afterKind, curEnd);
+                                if (nameStart < curEnd && IsIdentifierStart(masked[nameStart]))
+                                {
+                                    int nameEnd = ReadWord(masked, nameStart, curEnd);
+                                    string rawName = masked.Substring(nameStart, nameEnd - nameStart);
+                                    string cleanName = rawName.TrimStart('@');
+
+                                    if (rawName.StartsWith("@", StringComparison.Ordinal) || !DisallowedTypeNames.Contains(cleanName))
                                     {
-                                        i = bodyDelim + 1;
-                                        continue;
+                                        int bodyDelim = FindTypeBodyDelimiter(masked, nameEnd, curEnd);
+                                        if (bodyDelim >= 0 && masked[bodyDelim] == '{')
+                                        {
+                                            int closeBrace = FindMatchingBrace(masked, bodyDelim, curEnd);
+                                            if (closeBrace > bodyDelim)
+                                            {
+                                                bool isStruct = kind == "struct" || kind == "record struct";
+
+                                                results.Add(new TypeScopeInfo(
+                                                    cleanName,
+                                                    kind,
+                                                    isSealed,
+                                                    isStruct,
+                                                    bodyDelim,
+                                                    closeBrace));
+
+                                                i = closeBrace + 1;
+                                                continue;
+                                            }
+                                        }
+                                        else if (bodyDelim >= 0 && masked[bodyDelim] == ';')
+                                        {
+                                            i = bodyDelim + 1;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
                         }
+
+                        i = wordEnd;
+                        continue;
                     }
 
-                    i = wordEnd;
-                    continue;
+                    i++;
                 }
-
-                i++;
             }
 
             return results;
