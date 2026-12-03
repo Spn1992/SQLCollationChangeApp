@@ -2,7 +2,9 @@ using System;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using CollationModifier.Services;
 using CollationModifier.ViewModels;
 
@@ -12,6 +14,7 @@ namespace CollationModifier
     {
         private bool _isSyncingPassword;
         private MainViewModel? _attachedViewModel;
+        private INotifyDataErrorInfo? _subscribedErrorInfo;
         private TextBox? _editableCollationTextBox;
         private bool _preserveEditableStateOnReset;
         private bool _isRestoringEditableState;
@@ -43,9 +46,8 @@ namespace CollationModifier
         private void MainWindow_Closed(object? sender, EventArgs e)
         {
             DetachEditableCollationTextBox();
-            var vm = _attachedViewModel ?? (DataContext as MainViewModel);
             AttachViewModel(null);
-            (vm as IDisposable)?.Dispose();
+            (DataContext as IDisposable)?.Dispose();
         }
 
         private void AttachViewModel(MainViewModel? viewModel)
@@ -62,6 +64,12 @@ namespace CollationModifier
                 _attachedViewModel.PropertyChanged -= ViewModel_PropertyChanged;
             }
 
+            if (_subscribedErrorInfo != null)
+            {
+                _subscribedErrorInfo.ErrorsChanged -= ViewModel_ErrorsChanged;
+                _subscribedErrorInfo = null;
+            }
+
             _attachedViewModel = viewModel;
 
             if (_attachedViewModel != null)
@@ -69,14 +77,47 @@ namespace CollationModifier
                 _attachedViewModel.UpdatingFilteredCollations += OnViewModelUpdatingFilteredCollations;
                 _attachedViewModel.UpdatedFilteredCollations += OnViewModelUpdatedFilteredCollations;
                 _attachedViewModel.PropertyChanged += ViewModel_PropertyChanged;
+                _subscribedErrorInfo = _attachedViewModel;
+                _subscribedErrorInfo.ErrorsChanged += ViewModel_ErrorsChanged;
                 SyncPasswordBoxFromViewModel(_attachedViewModel);
+                if (_attachedViewModel.CurrentPreflightReport != null)
+                {
+                    QueuePreflightLiveRegionAnnouncement(_attachedViewModel);
+                }
+            }
+        }
+
+        private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
+        {
+            if (sender is not MainViewModel viewModel || !AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            {
+                return;
+            }
+
+            TextBlock? errorElement = e.PropertyName switch
+            {
+                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
+                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
+                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
+                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
+                _ => null
+            };
+
+            if (errorElement != null)
+            {
+                var peer = UIElementAutomationPeer.FromElement(errorElement) ?? UIElementAutomationPeer.CreatePeerForElement(errorElement);
+                peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             }
         }
 
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (sender is MainViewModel viewModel &&
-                (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.Password)))
+            if (sender is not MainViewModel viewModel)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.Password))
             {
                 SyncPasswordBoxFromViewModel(viewModel);
             }
@@ -89,6 +130,48 @@ namespace CollationModifier
                     _editableCollationTextBox,
                     AutomationProperties.GetHelpText(TargetCollationInput));
             }
+
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            {
+                if (viewModel.CurrentPreflightReport != null)
+                {
+                    QueuePreflightLiveRegionAnnouncement(viewModel);
+                }
+            }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -159,6 +242,7 @@ namespace CollationModifier
                     AutomationProperties.SetName(textBox, AutomationProperties.GetName(TargetCollationInput));
                     AutomationProperties.SetLabeledBy(textBox, AutomationProperties.GetLabeledBy(TargetCollationInput));
                     AutomationProperties.SetHelpText(textBox, AutomationProperties.GetHelpText(TargetCollationInput));
+                    AutomationProperties.SetIsRequiredForForm(textBox, AutomationProperties.GetIsRequiredForForm(TargetCollationInput));
                     AttachEditableCollationTextBox(textBox);
                 }
             }
