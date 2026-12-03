@@ -5307,7 +5307,7 @@ namespace CollationModifier.Tests
                 Assert(serverNameInputIndex < btnOpenLogIndex, "ServerNameInput must precede btnOpenLog in visual tree for logical tab order");
                 Assert(serverNameInputIndex < btnErrorDetailsIndex, "ServerNameInput must precede btnErrorDetails in visual tree for logical tab order");
 
-                // Verify three-row root Grid (Window Header, Main Content, Status Bar) and fluid status bar MinHeight="32" and z-index attributes
+                // Verify three-row root Grid (Window Header, Main Content, Status Bar) and fluid status bar MinHeight="30" and z-index attributes
                 var doc = System.Xml.Linq.XDocument.Parse(content);
                 var rootGrid = doc.Root!.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
                 Assert(rootGrid != null, "MainWindow.xaml must contain root Grid");
@@ -5324,8 +5324,8 @@ namespace CollationModifier.Tests
                 string statusBarBorderTag = content.Substring(statusBarBorderStart, statusBarBorderEnd - statusBarBorderStart + 1);
 
                 Assert(statusBarBorderTag.Contains("Grid.Row=\"2\""), "Status bar Border should be placed in Grid.Row=\"2\"");
-                Assert(statusBarBorderTag.Contains("MinHeight=\"32\""), "Status bar Border should set MinHeight=\"32\"");
-                Assert(!statusBarBorderTag.Contains("Height=\"30\""), "Status bar Border must not use fixed Height=\"30\"");
+                Assert(statusBarBorderTag.Contains("MinHeight=\"30\""), "Status bar Border should set MinHeight=\"30\"");
+                Assert(!statusBarBorderTag.Contains(" Height=\"30\"") && !statusBarBorderTag.Contains("\nHeight=\"30\""), "Status bar Border must not use fixed Height=\"30\"");
                 Assert(statusBarBorderTag.Contains("Grid.ZIndex=\"10\""), "Status bar Border should preserve Grid.ZIndex=\"10\"");
             });
 
@@ -9348,9 +9348,9 @@ namespace CollationModifier.Tests
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
                 var window = doc.Root!;
 
-                // Requirement 4: Window MinWidth="640" and MinHeight="420"
-                Assert(window.Attribute("MinWidth")?.Value == "640", "MainWindow root Window must set MinWidth=\"640\".");
-                Assert(window.Attribute("MinHeight")?.Value == "420", "MainWindow root Window must set MinHeight=\"420\".");
+                // Requirement 4: Window MinWidth="480" and MinHeight="480"
+                Assert(window.Attribute("MinWidth")?.Value == "480", "MainWindow root Window must set MinWidth=\"480\".");
+                Assert(window.Attribute("MinHeight")?.Value == "480", "MainWindow root Window must set MinHeight=\"480\".");
 
                 // Requirement 9: Fluid root Grid with Window Header (row 0), Main Content Grid (row 1), and Status Bar Border (row 2)
                 var rootGrid = window.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
@@ -9368,8 +9368,8 @@ namespace CollationModifier.Tests
                     "Main Content Grid must not hardcode bottom Margin=\"0,0,0,30\" now that Status Bar occupies its own Auto row.");
                 Assert(statusBarBorder.Name.LocalName == "Border" && statusBarBorder.Attribute("Grid.Row")?.Value == "2",
                     "Status Bar Border must be third child in Grid.Row=\"2\".");
-                Assert(statusBarBorder.Attribute("MinHeight")?.Value == "32" && statusBarBorder.Attribute("Height") == null,
-                    "Status Bar Border must set MinHeight=\"32\" without a fixed Height.");
+                Assert(statusBarBorder.Attribute("MinHeight")?.Value == "30" && statusBarBorder.Attribute("Height") == null,
+                    "Status Bar Border must set MinHeight=\"30\" without a fixed Height.");
 
                 // Status bar buttons omit fixed Height so SecondaryButtonSmall MinHeight="24" + 2 DIP focus border never clip
                 var btnOpenLog = statusBarBorder.Descendants()
@@ -9396,7 +9396,7 @@ namespace CollationModifier.Tests
                 // Requirement 6: Authentication StackPanel wrapped inside a ScrollViewer with VerticalScrollBarVisibility="Auto"
                 var authBorder = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute("Grid.Column")?.Value == "0");
                 Assert(authBorder != null, "Authentication Border must exist in Grid.Column=\"0\".");
-                var authScrollViewer = authBorder!.Elements().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer");
+                var authScrollViewer = authBorder!.Descendants().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer");
                 Assert(authScrollViewer != null && authScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
                     "Authentication sidebar must wrap its StackPanel inside a ScrollViewer with VerticalScrollBarVisibility=\"Auto\".");
                 Assert(authScrollViewer!.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel") != null,
@@ -10162,6 +10162,228 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("MainViewModel_AdaptiveLayoutBreakpoint_TogglesNarrowTopBarSummaryAndExpandState", () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger);
+                var vm = new MainViewModel(dbService, logger);
+
+                Assert(MainViewModel.AdaptiveLayoutBreakpoint == 760.0, "AdaptiveLayoutBreakpoint must be 760.0 DIPs.");
+                Assert(MainViewModel.MinSupportedWindowWidth == 480.0, "MinSupportedWindowWidth must be 480.0 DIPs.");
+                Assert(MainViewModel.MinSupportedWindowHeight == 480.0, "MinSupportedWindowHeight must be 480.0 DIPs.");
+
+                // Default wide viewport (>= 760 DIPs)
+                Assert(!vm.IsNarrowLayout, "Initial state should be wide layout.");
+                Assert(vm.IsAuthenticationContentVisible, "Wide layout must always keep authentication inputs visible.");
+                Assert(!vm.ShowCompactDisconnectButton, "Disconnected wide layout must hide compact disconnect button.");
+                Assert(vm.ConnectionSummaryText.Contains("Disconnected", StringComparison.Ordinal),
+                    $"Expected disconnected summary text, got '{vm.ConnectionSummaryText}'.");
+
+                // Switch below 760 DIPs -> collapses into compact top connection bar by default
+                vm.UpdateViewportWidth(759.9);
+                Assert(vm.IsNarrowLayout, "759.9 DIPs must enter narrow layout (< 760 DIPs).");
+                Assert(!vm.IsAuthenticationExpanded, "Narrow transition (< 760 DIPs) must collapse authentication into the compact top connection bar.");
+                Assert(!vm.IsAuthenticationContentVisible, "Collapsed narrow mode must hide authentication inputs.");
+                Assert(vm.AuthPanelToggleButtonText == "Expand", $"Expected 'Expand' toggle text when collapsed, got '{vm.AuthPanelToggleButtonText}'.");
+                Assert(vm.AuthPanelToggleAccessibleName == "Expand Authentication Panel",
+                    $"Unexpected collapsed accessible name: '{vm.AuthPanelToggleAccessibleName}'.");
+
+                // Manual toggle via command expands and re-collapses
+                Assert(vm.ToggleAuthenticationPanelCommand.CanExecute(null), "ToggleAuthenticationPanelCommand must execute in narrow mode.");
+                vm.ToggleAuthenticationPanelCommand.Execute(null);
+                Assert(vm.IsAuthenticationExpanded, "Toggle must expand authentication in narrow mode.");
+                Assert(vm.IsAuthenticationContentVisible, "Expanded narrow mode must display authentication inputs.");
+                Assert(vm.AuthPanelToggleButtonText == "Collapse", $"Expected 'Collapse' toggle text when expanded, got '{vm.AuthPanelToggleButtonText}'.");
+                Assert(vm.AuthPanelToggleAccessibleName == "Collapse Authentication Panel",
+                    $"Unexpected expanded accessible name: '{vm.AuthPanelToggleAccessibleName}'.");
+
+                vm.ToggleAuthenticationPanelCommand.Execute(null);
+                Assert(!vm.IsAuthenticationExpanded, "Second toggle must collapse authentication again.");
+
+                // Switching back to >= 760 DIPs forces authentication inputs visible again
+                vm.UpdateViewportWidth(760.0);
+                Assert(!vm.IsNarrowLayout, "760.0 DIPs must use two-column split layout.");
+                Assert(vm.IsAuthenticationContentVisible, "Wide layout must always show authentication inputs even if previously collapsed in narrow mode.");
+
+                // Server name and SQL Auth summary formatting
+                vm.ServerName = @"PROD-SQL01\INST1";
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                vm.Username = "sa";
+                vm.Password = "Secret123!";
+                Assert(vm.ConnectionSummaryText == @"Disconnected — PROD-SQL01\INST1 (SQL Auth)",
+                    $"Unexpected SQL Auth summary text: '{vm.ConnectionSummaryText}'.");
+            });
+
+            await RunAsyncTest("MainViewModel_NarrowLayout_ConnectAutoExpandsWhenCollapsed_AndAutoCollapsesOnSuccess", async () =>
+            {
+                using var logger = new LoggerService();
+                var connectGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var connectEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var dbService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "AdventureWorks", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    OnGetServerInitializationData = async ct =>
+                    {
+                        connectEntered.TrySetResult(true);
+                        await connectGate.Task.WaitAsync(ct);
+                    }
+                };
+
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ServerName = "PROD-SQL01.corp.local",
+                    SelectedAuthenticationType = "Windows Authentication"
+                };
+
+                // Enter narrow mode at 480 DIPs (starts collapsed) before initiating connect
+                vm.UpdateViewportWidth(480.0);
+                Assert(!vm.IsAuthenticationContentVisible, "Precondition: narrow auth starts collapsed.");
+
+                var connectTask = vm.ConnectAsync();
+                await connectEntered.Task;
+
+                // While IsConnecting is active, narrow auth must be expanded so btnCancelConnect is visible & focusable
+                Assert(vm.IsConnecting && vm.IsBusy, "ViewModel must report IsConnecting and IsBusy while connection is in flight.");
+                Assert(vm.IsAuthenticationExpanded && vm.IsAuthenticationContentVisible,
+                    "Connecting while collapsed in narrow mode must auto-expand so btnCancelConnect is reachable.");
+                Assert(vm.ConnectionSummaryText == "Connecting to PROD-SQL01.corp.local (Windows Auth)...",
+                    $"Unexpected connecting summary text: '{vm.ConnectionSummaryText}'.");
+
+                connectGate.TrySetResult(true);
+                await connectTask;
+
+                // Upon successful connection in narrow mode, authentication auto-collapses into the compact top bar
+                Assert(vm.IsConnected, "ConnectAsync should succeed.");
+                Assert(!vm.IsAuthenticationExpanded && !vm.IsAuthenticationContentVisible,
+                    "Successful connection in narrow mode must auto-collapse authentication into the compact top bar.");
+                Assert(vm.ShowCompactDisconnectButton && vm.ConnectCommand.CanExecute(null),
+                    "Connected idle narrow top bar must expose an enabled btnCompactDisconnect.");
+                Assert(vm.ConnectionSummaryText == "Connected to PROD-SQL01.corp.local (Windows Auth)",
+                    $"Unexpected connected summary text: '{vm.ConnectionSummaryText}'.");
+
+                // During a busy connected operation, compact Disconnect remains visible in place and disabled via ConnectCommand.CanExecute
+                var refreshGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var refreshEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                dbService.OnGetDatabases = async ct =>
+                {
+                    refreshEntered.TrySetResult(true);
+                    await refreshGate.Task.WaitAsync(ct);
+                };
+                vm.SelectedDatabase = vm.Databases[0];
+                var refreshTask = vm.RefreshDatabasesAsync();
+                await refreshEntered.Task;
+                Assert(vm.IsBusy && vm.ShowCompactDisconnectButton && !vm.ConnectCommand.CanExecute(null),
+                    "While busy in narrow collapsed mode, btnCompactDisconnect must remain visible and disabled.");
+                refreshGate.TrySetResult(true);
+                await refreshTask;
+
+                // Disconnecting from compact top bar hides compact Disconnect and updates summary
+                vm.ConnectCommand.Execute(null);
+                Assert(!vm.IsConnected, "ConnectCommand while connected must disconnect.");
+                Assert(!vm.ShowCompactDisconnectButton, "Disconnected narrow top bar must hide compact Disconnect button.");
+                Assert(vm.ConnectionSummaryText == "Disconnected — PROD-SQL01.corp.local (Windows Auth)",
+                    $"Unexpected post-disconnect summary text: '{vm.ConnectionSummaryText}'.");
+            });
+
+            RunSyncTest("MainWindowXaml_AdaptiveTopBar_SinglePasswordBox_AndReflowBounds_Configured", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string rawXaml = System.IO.File.ReadAllText(xamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(rawXaml);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // Single stateful PasswordBox instance across both wide and narrow modes (no duplicate credential subtree)
+                var passwordBoxes = doc.Descendants().Where(e => e.Name.LocalName == "PasswordBox").ToList();
+                Assert(passwordBoxes.Count == 1 && (string?)passwordBoxes[0].Attribute(xNs + "Name") == "PasswordBoxInput",
+                    $"MainWindow.xaml must contain exactly 1 PasswordBox (PasswordBoxInput), found {passwordBoxes.Count}.");
+
+                // Adaptive Grid rows & columns named for responsive reflow
+                Assert(doc.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "PrimaryContentRowDefinition"),
+                    "MainWindow.xaml must name PrimaryContentRowDefinition.");
+                Assert(doc.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "StackedOperationsRowDefinition"),
+                    "MainWindow.xaml must name StackedOperationsRowDefinition.");
+                Assert(doc.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "AuthColumnDefinition"),
+                    "MainWindow.xaml must name AuthColumnDefinition.");
+                Assert(doc.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "OperationsColumnDefinition"),
+                    "MainWindow.xaml must name OperationsColumnDefinition.");
+
+                // Compact connection top bar elements: status dot, summary text, expand/collapse toggle, and disconnect action
+                var statusDot = doc.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "ConnectionStatusDot");
+                var summaryText = doc.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "ConnectionSummaryText");
+                var toggleBtn = doc.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "btnToggleAuthPanel");
+                var compactDisconnectBtn = doc.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "btnCompactDisconnect");
+                Assert(statusDot != null, "ConnectionHeaderBar must include ConnectionStatusDot.");
+                Assert(summaryText != null && (string?)summaryText.Attribute("TextWrapping") == "Wrap",
+                    "ConnectionHeaderBar must include wrapping ConnectionSummaryText.");
+                Assert(toggleBtn != null && ((string?)toggleBtn.Attribute("Command"))?.Contains("ToggleAuthenticationPanelCommand") == true,
+                    "btnToggleAuthPanel must bind to ToggleAuthenticationPanelCommand.");
+                Assert(compactDisconnectBtn != null && ((string?)compactDisconnectBtn.Attribute("Command"))?.Contains("ConnectCommand") == true,
+                    "btnCompactDisconnect must bind to ConnectCommand.");
+
+                // Authentication precedes Database Operations and Status Bar in XAML declaration order
+                int authIndex = rawXaml.IndexOf("x:Name=\"AuthenticationPanelBorder\"", StringComparison.Ordinal);
+                int opsIndex = rawXaml.IndexOf("x:Name=\"OperationsScrollViewer\"", StringComparison.Ordinal);
+                int statusIndex = rawXaml.IndexOf("<!-- Status Bar at the bottom -->", StringComparison.Ordinal);
+                Assert(authIndex > 0 && opsIndex > authIndex && statusIndex > opsIndex,
+                    "XAML declaration order must keep Authentication before OperationsScrollViewer and Status Bar.");
+
+                var opsScrollViewer = doc.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "OperationsScrollViewer");
+                Assert(opsScrollViewer != null && (string?)opsScrollViewer.Attribute("Focusable") == "False",
+                    "OperationsScrollViewer must keep Focusable=\"False\".");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_AdaptiveLayoutAndKeyboardFocusPreservation_Configured", () =>
+            {
+                string codeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string content = System.IO.File.ReadAllText(codeBehindPath);
+
+                // Responsive 760 DIP layout switch and 480 DIP single-column clearing of column MinWidth
+                Assert(content.Contains("SizeChanged += MainWindow_SizeChanged;", StringComparison.Ordinal),
+                    "MainWindow constructor must subscribe to SizeChanged.");
+                Assert(content.Contains("ApplyAdaptiveLayout(", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must implement ApplyAdaptiveLayout.");
+                Assert(content.Contains("MainViewModel.AdaptiveLayoutBreakpoint", StringComparison.Ordinal),
+                    "ApplyAdaptiveLayout must switch layouts at MainViewModel.AdaptiveLayoutBreakpoint (760 DIPs).");
+                Assert(content.Contains("AuthColumnDefinition.MinWidth = 0;", StringComparison.Ordinal) &&
+                       content.Contains("OperationsColumnDefinition.MinWidth = 0;", StringComparison.Ordinal),
+                    "Stacked narrow mode must reset column MinWidth constraints so controls reflow down to 480 DIPs without horizontal clipping.");
+                Assert(content.Contains("Grid.SetColumnSpan(AuthenticationPanelBorder, 2);", StringComparison.Ordinal) &&
+                       content.Contains("Grid.SetRow(DashboardPanelBorder, 1);", StringComparison.Ordinal) &&
+                       content.Contains("Grid.SetColumnSpan(DashboardPanelBorder, 2);", StringComparison.Ordinal),
+                    "Stacked narrow mode must reposition Authentication above Database Operations spanning single-column width.");
+
+                // WCAG 2.2 SC 2.4.7 Focus Visible preservation across busy transitions, narrow collapse, and disconnect
+                Assert(content.Contains("HandleBusyFocusTransition(", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must handle keyboard focus transitions when IsBusy changes.");
+                Assert(content.Contains("viewModel.IsConnecting ? btnCancelConnect : btnCancel", StringComparison.Ordinal),
+                    "Busy focus handoff must route focus to btnCancelConnect during connection and btnCancel during database operations.");
+                Assert(content.Contains("HandleAuthenticationVisibilityChanged(", StringComparison.Ordinal) &&
+                       content.Contains("AuthenticationScrollViewer.IsKeyboardFocusWithin", StringComparison.Ordinal) &&
+                       content.Contains("btnToggleAuthPanel", StringComparison.Ordinal),
+                    "Collapsing narrow authentication while keyboard focus is inside must hand off focus cleanly to an active visible control.");
+            });
+
+            RunSyncTest("ErrorDetailsWindowCodeBehind_CopyConfirmationAutoHidesViaDispatcherTimer_AndCleansUpOnClosed", () =>
+            {
+                string codeBehindPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+                string content = System.IO.File.ReadAllText(codeBehindPath);
+
+                Assert(content.Contains("CopyConfirmationDisplayDuration = TimeSpan.FromSeconds(3);", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must define CopyConfirmationDisplayDuration of 3 seconds.");
+                Assert(content.Contains("DispatcherTimer", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must use DispatcherTimer to auto-hide lblCopiedStatus.");
+                Assert(content.Contains("lblCopiedStatus.Visibility = Visibility.Visible;", StringComparison.Ordinal) &&
+                       content.Contains("lblCopiedStatus.Visibility = Visibility.Collapsed;", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must show lblCopiedStatus on copy and auto-collapse it when the timer ticks.");
+                Assert(content.Contains("Closed += ErrorDetailsWindow_Closed;", StringComparison.Ordinal) &&
+                       content.Contains("_copyStatusTimer.Stop();", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must stop and detach DispatcherTimer when the window closes.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
