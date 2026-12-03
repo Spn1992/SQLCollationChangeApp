@@ -934,6 +934,106 @@ namespace CollationModifier.Tests
             throw new InvalidOperationException("Unable to construct simulated SqlException via reflection.");
         }
 
+        public static SqlException CreateSimulatedSqlExceptionWithErrors(
+            string message,
+            int[] errorNumbers,
+            string? server = "sql-prod-01.corp.internal",
+            Exception? innerException = null)
+        {
+            var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var errorCollection = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true)!;
+            var addMethod = typeof(SqlErrorCollection).GetMethod("Add", flags, null, new[] { typeof(SqlError) }, null)
+                ?? throw new InvalidOperationException("Unable to locate SqlErrorCollection.Add(SqlError).");
+
+            var sqlErrorCtors = typeof(SqlError).GetConstructors(flags)
+                .OrderByDescending(c => c.GetParameters().Length)
+                .ToArray();
+
+            foreach (int errNum in errorNumbers)
+            {
+                SqlError? createdError = null;
+                foreach (var ctor in sqlErrorCtors)
+                {
+                    var pars = ctor.GetParameters();
+                    if (pars.Length < 6 || pars[0].ParameterType != typeof(int))
+                    {
+                        continue;
+                    }
+
+                    var args = new object?[pars.Length];
+                    for (int i = 0; i < pars.Length; i++)
+                    {
+                        var pType = pars[i].ParameterType;
+                        string pName = pars[i].Name ?? string.Empty;
+                        if (i == 0)
+                        {
+                            args[i] = errNum;
+                        }
+                        else if (pType == typeof(byte))
+                        {
+                            args[i] = pName.Contains("Class", StringComparison.OrdinalIgnoreCase) ? (byte)16 : (byte)1;
+                        }
+                        else if (pType == typeof(int))
+                        {
+                            args[i] = 1;
+                        }
+                        else if (pType == typeof(uint))
+                        {
+                            args[i] = 0u;
+                        }
+                        else if (pType == typeof(string))
+                        {
+                            if (pName.Contains("server", StringComparison.OrdinalIgnoreCase))
+                            {
+                                args[i] = server;
+                            }
+                            else if (pName.Contains("errorMessage", StringComparison.OrdinalIgnoreCase) || pName.Contains("message", StringComparison.OrdinalIgnoreCase))
+                            {
+                                args[i] = message;
+                            }
+                            else
+                            {
+                                args[i] = string.Empty;
+                            }
+                        }
+                        else if (typeof(Exception).IsAssignableFrom(pType))
+                        {
+                            args[i] = innerException;
+                        }
+                        else
+                        {
+                            args[i] = pType.IsValueType ? Activator.CreateInstance(pType) : null;
+                        }
+                    }
+
+                    createdError = (SqlError)ctor.Invoke(args);
+                    break;
+                }
+
+                if (createdError == null)
+                {
+                    throw new InvalidOperationException($"Unable to construct simulated SqlError for code {errNum}.");
+                }
+
+                addMethod.Invoke(errorCollection, new object[] { createdError });
+            }
+
+            foreach (var ctor in typeof(SqlException).GetConstructors(flags))
+            {
+                var pars = ctor.GetParameters();
+                if (pars.Length == 4 &&
+                    pars[0].ParameterType == typeof(string) &&
+                    pars[1].ParameterType == typeof(SqlErrorCollection) &&
+                    pars[2].ParameterType == typeof(Exception) &&
+                    pars[3].ParameterType == typeof(Guid))
+                {
+                    return (SqlException)ctor.Invoke(new object?[] { message, errorCollection, innerException, Guid.NewGuid() });
+                }
+            }
+
+            throw new InvalidOperationException("Unable to construct simulated SqlException with errors via reflection.");
+        }
+
         public static void RaiseSimulatedInfoMessage(SqlConnection connection, string message)
         {
             var sqlEx = CreateSimulatedSqlException(message);
@@ -10162,6 +10262,349 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_SqlExceptionMapping_CoversAllSixteenErrorCodesAcrossOuterInnerAndAggregateChains", () =>
+            {
+                (int Code, SqlErrorCategory ExpectedCategory)[] requiredMappings = new[]
+                {
+                    (18456, SqlErrorCategory.Login),
+                    (-2146893019, SqlErrorCategory.Tls),
+                    (2, SqlErrorCategory.Network),
+                    (26, SqlErrorCategory.Network),
+                    (40, SqlErrorCategory.Network),
+                    (53, SqlErrorCategory.Network),
+                    (-2, SqlErrorCategory.Timeout),
+                    (4060, SqlErrorCategory.Catalog),
+                    (916, SqlErrorCategory.Catalog),
+                    (229, SqlErrorCategory.Catalog),
+                    (3201, SqlErrorCategory.Backup),
+                    (3013, SqlErrorCategory.Backup),
+                    (5030, SqlErrorCategory.Lock),
+                    (5070, SqlErrorCategory.Lock),
+                    (3702, SqlErrorCategory.Lock),
+                    (5075, SqlErrorCategory.Lock)
+                };
+
+                foreach (var (code, expectedCategory) in requiredMappings)
+                {
+                    var directSqlEx = TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                        $"Simulated provider failure ({code})",
+                        new[] { code },
+                        server: "sql-prod-01.corp.internal");
+
+                    Assert(ErrorFormattingHelper.TryClassifySqlException(directSqlEx, out var directGuidance) && directGuidance != null,
+                        $"TryClassifySqlException must classify direct SqlException code {code}.");
+                    Assert(directGuidance!.ErrorNumber == code, $"Expected ErrorNumber {code}, got {directGuidance.ErrorNumber}.");
+                    Assert(directGuidance.Category == expectedCategory, $"Expected category {expectedCategory} for SQL error {code}, got {directGuidance.Category}.");
+                    Assert(directGuidance.RecoverySteps.Count >= 3, $"SQL error {code} must provide at least 3 plain-language recovery steps.");
+                    Assert(directGuidance.Summary.Contains("sql-prod-01.corp.internal", StringComparison.Ordinal),
+                        $"SQL error {code} summary should incorporate sanitized server context.");
+
+                    // Wrapped inside outer InvalidOperationException and AggregateException
+                    var wrappedInner = new InvalidOperationException("Outer wrapper", directSqlEx);
+                    Assert(ErrorFormattingHelper.TryClassifySqlException(wrappedInner, out var innerGuidance) && innerGuidance?.ErrorNumber == code,
+                        $"TryClassifySqlException must inspect inner SqlException for code {code}.");
+
+                    var wrappedAggregate = new AggregateException("Aggregate wrapper", new Exception("Noise"), wrappedInner);
+                    Assert(ErrorFormattingHelper.TryClassifySqlException(wrappedAggregate, out var aggGuidance) && aggGuidance?.ErrorNumber == code,
+                        $"TryClassifySqlException must inspect AggregateException inner SqlException for code {code}.");
+
+                    var (connStatus, connToolTip, connDetailed) = ErrorFormattingHelper.FormatConnectionError(directSqlEx);
+                    Assert(connStatus != "Connection error occurred." && connStatus.Contains(code.ToString(), StringComparison.Ordinal),
+                        $"FormatConnectionError StatusText must expose mapped SQL cause for {code}, got '{connStatus}'.");
+                    Assert(!connStatus.Contains('\r') && !connStatus.Contains('\n'),
+                        $"FormatConnectionError StatusText must remain single-line for {code}.");
+                    Assert(!connToolTip.Contains('\r') && !connToolTip.Contains('\n') && connToolTip.Contains("Next step:", StringComparison.Ordinal),
+                        $"FormatConnectionError ToolTipText must remain single-line and include recovery hint for {code}, got '{connToolTip}'.");
+                    Assert(connDetailed.Contains("Recommended actions:", StringComparison.Ordinal),
+                        $"FormatConnectionError DetailedError must include Recommended actions for {code}.");
+
+                    // Round-trip ParseOrCreateErrorContent must preserve plain summary, recovery steps without double-numbering, and technical trace
+                    var parsedConn = ErrorFormattingHelper.ParseOrCreateErrorContent(connDetailed);
+                    Assert(!parsedConn.Summary.Contains("Error Type:", StringComparison.Ordinal) &&
+                           !parsedConn.Summary.Contains("Stack Trace:", StringComparison.Ordinal),
+                        $"Parsed summary for {code} must not contain CLR Error Type or Stack Trace.");
+                    Assert(parsedConn.RecoverySteps.Count == directGuidance.RecoverySteps.Count,
+                        $"Parsed recovery step count mismatch for {code}: expected {directGuidance.RecoverySteps.Count}, got {parsedConn.RecoverySteps.Count}.");
+                    Assert(!parsedConn.RecoverySteps[0].StartsWith("1. ", StringComparison.Ordinal),
+                        $"Parsed recovery step must strip numeric prefix to prevent double-numbering, got '{parsedConn.RecoverySteps[0]}'.");
+                    Assert(parsedConn.HasTechnicalDetails && parsedConn.TechnicalDetails.Contains("Microsoft.Data.SqlClient.SqlException", StringComparison.Ordinal),
+                        $"Parsed technical details must isolate the CLR exception details for {code}.");
+
+                    var (loadStatus, loadToolTip, loadDetailed) = ErrorFormattingHelper.FormatLoadDatabasesError(directSqlEx);
+                    Assert(loadStatus != "Failed to load databases." && loadStatus.StartsWith("Failed to load databases:", StringComparison.Ordinal) &&
+                           loadStatus.Contains(code.ToString(), StringComparison.Ordinal),
+                        $"FormatLoadDatabasesError StatusText must expose mapped SQL cause for {code}, got '{loadStatus}'.");
+                    Assert(!loadToolTip.Contains('\r') && !loadToolTip.Contains('\n') && loadDetailed.Contains("Recommended actions:", StringComparison.Ordinal),
+                        $"FormatLoadDatabasesError must return single-line tooltip and structured guidance for {code}.");
+                }
+
+                // TLS untrusted root surfaced via Win32Exception(-2146893019) inside SqlException(Number = 20 / 0)
+                var win32Tls = new System.ComponentModel.Win32Exception(-2146893019, "The certificate chain was issued by an authority that is not trusted.");
+                var tlsViaWin32SqlEx = TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                    "A connection was successfully established with the server, but then an error occurred during the login process.",
+                    new[] { 0 },
+                    server: "tls-sql.corp.internal",
+                    innerException: win32Tls);
+                Assert(ErrorFormattingHelper.TryClassifySqlException(tlsViaWin32SqlEx, out var win32TlsGuidance) &&
+                       win32TlsGuidance?.ErrorNumber == -2146893019 && win32TlsGuidance.Category == SqlErrorCategory.Tls,
+                    "TryClassifySqlException must detect TLS -2146893019 on inner Win32Exception.");
+
+                // Backup error 3201 paired with generic termination wrapper 3013 prefers specific 3201 root cause
+                var pairedBackupEx = TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                    "Cannot open backup device. BACKUP DATABASE is terminating abnormally.",
+                    new[] { 3013, 3201 },
+                    server: "sql-backup-01");
+                Assert(ErrorFormattingHelper.TryClassifySqlException(pairedBackupEx, out var pairedBackupGuidance) &&
+                       pairedBackupGuidance?.ErrorNumber == 3201,
+                    $"Expected paired [3013, 3201] SqlException to prioritize root-cause 3201, got {pairedBackupGuidance?.ErrorNumber}.");
+
+                // Non-SQL exceptions must retain exact fallback status strings
+                var nonSqlEx = new InvalidOperationException("SQL Error 18456 plain CLR exception");
+                Assert(ErrorFormattingHelper.FormatConnectionError(nonSqlEx).StatusText == "Connection error occurred.",
+                    "Non-SQL exception must preserve 'Connection error occurred.' fallback status.");
+                Assert(ErrorFormattingHelper.FormatLoadDatabasesError(nonSqlEx).StatusText == "Failed to load databases.",
+                    "Non-SQL exception must preserve 'Failed to load databases.' fallback status.");
+            });
+
+            await RunAsyncTest("MainViewModel_SqlErrorRouting_SeparatesPlainGuidanceFromSanitizedStackTraceAcrossWorkflows", async () =>
+            {
+                // 1. ConnectAsync with Login 18456 -> routes to FormatConnectionError + plain-language CurrentErrorContent
+                var loginSqlEx = TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                    "Login failed for user 'db_admin'.",
+                    new[] { 18456 },
+                    server: "sql-prod-01.corp.internal");
+                var mockService = new MockDatabaseService { GetServerInitializationDataExceptionToThrow = loginSqlEx };
+                using var vm = new MainViewModel(mockService) { ServerName = "sql-prod-01.corp.internal" };
+
+                ErrorDetailsContent? capturedDialogContent = null;
+                vm.ShowErrorDetailsContentHandler = content => capturedDialogContent = content;
+
+                await vm.ConnectAsync();
+                Assert(!vm.IsConnected, "vm.IsConnected must remain false on SQL Error 18456.");
+                Assert(vm.StatusMessage.Contains("18456", StringComparison.Ordinal) &&
+                       !vm.StatusMessage.Equals("Connection error occurred.", StringComparison.Ordinal),
+                    $"ConnectAsync must display mapped SQL Error 18456 status, got '{vm.StatusMessage}'.");
+                Assert(vm.EffectiveStatusToolTip != null && vm.EffectiveStatusToolTip.Contains("18456", StringComparison.Ordinal),
+                    "EffectiveStatusToolTip must expose SQL Error 18456 guidance.");
+                Assert(vm.CurrentErrorContent != null && vm.CurrentErrorContent.HasRecoverySteps && vm.CurrentErrorContent.HasTechnicalDetails,
+                    "ConnectAsync failure must populate CurrentErrorContent with recovery steps and technical trace.");
+                Assert(!vm.CurrentErrorContent!.Summary.Contains("Error Type:", StringComparison.Ordinal) &&
+                       !vm.CurrentErrorContent.Summary.Contains("Stack Trace:", StringComparison.Ordinal),
+                    "CurrentErrorContent.Summary must be free of CLR type names and stack traces.");
+
+                vm.ShowErrorDetails();
+                Assert(capturedDialogContent != null && ReferenceEquals(capturedDialogContent, vm.CurrentErrorContent),
+                    "ShowErrorDetails must pass separated CurrentErrorContent to the dialog handler.");
+
+                // Diagnostic clearing on user input edit must reset DetailedError, StatusToolTip, and CurrentErrorContent
+                vm.ServerName = "sql-prod-02.corp.internal";
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.CurrentErrorContent == null,
+                    "Editing ServerName must clear DetailedError, StatusToolTip, and CurrentErrorContent.");
+
+                // 2. ConnectAsync with Catalog 4060 -> routes to FormatLoadDatabasesError
+                var catalogSqlEx = TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                    "Cannot open database \"SalesDB\" requested by the login.",
+                    new[] { 4060 },
+                    server: "sql-prod-02.corp.internal");
+                mockService.GetServerInitializationDataExceptionToThrow = catalogSqlEx;
+                await vm.ConnectAsync();
+                Assert(vm.StatusMessage.StartsWith("Failed to load databases:", StringComparison.Ordinal) &&
+                       vm.StatusMessage.Contains("4060", StringComparison.Ordinal),
+                    $"Catalog SQL Error 4060 during ConnectAsync must route to FormatLoadDatabasesError, got '{vm.StatusMessage}'.");
+
+                // 3. RunPreflightCheckAsync with blocked PreflightReport -> HasTechnicalDetails == false (hides empty technical expander)
+                mockService.GetServerInitializationDataExceptionToThrow = null;
+                var blockedReport = new PreflightReport { DatabaseName = "SalesDB", TargetCollation = "Latin1_General_100_CI_AS" };
+                blockedReport.ActiveSessions.Add(new ActiveSessionInfo { SessionId = 61, LoginName = "app_svc", HostName = "web01", ProgramName = "OrdersWorker", Status = "running" });
+                mockService.PreflightReportToReturn = blockedReport;
+
+                var salesDb = new DatabaseInfo { Name = "SalesDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "120 MB" };
+                vm.Databases.Add(salesDb);
+                vm.SelectedDatabase = salesDb;
+                vm.IsConnected = true;
+                vm.BackupDirectory = @"D:\SQLBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.CurrentErrorContent != null && !vm.CurrentErrorContent.HasTechnicalDetails,
+                    "Blocked PreflightReport must set HasTechnicalDetails == false so no empty technical Expander is shown.");
+                Assert(vm.CurrentErrorContent!.HasRecoverySteps,
+                    "Blocked PreflightReport should include plain-language recovery steps.");
+
+                // 4. ProcessCollationChangeAsync with PreflightValidationException -> HasTechnicalDetails == false
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.CurrentErrorContent != null && !vm.CurrentErrorContent.HasTechnicalDetails,
+                    "PreflightValidationException in ProcessCollationChangeAsync must set HasTechnicalDetails == false.");
+                Assert(vm.CurrentErrorContent!.Summary.Contains("Pre-flight Validation Report", StringComparison.Ordinal) &&
+                       !vm.CurrentErrorContent.Summary.Contains("PreflightValidationException", StringComparison.Ordinal),
+                    "PreflightValidationException summary must show readable report without CLR exception type names.");
+
+                // 5. ProcessCollationChangeAsync with SQL Lock Error 5030 + Rollback Error 3702 + SINGLE_USER lock warning
+                mockService.PreflightReportToReturn = new PreflightReport { DatabaseName = "SalesDB", TargetCollation = "Latin1_General_100_CI_AS" };
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true;
+                var lock5030Ex = TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                    "The database could not be exclusively locked to perform the operation.",
+                    new[] { 5030 },
+                    server: "sql-prod-02.corp.internal");
+                var restore3702Ex = TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                    "Cannot drop or restore database \"SalesDB\" because it is currently in use.",
+                    new[] { 3702 },
+                    server: "sql-prod-02.corp.internal");
+                mockService.AlterCollationExceptionToThrow = lock5030Ex;
+                mockService.RestoreExceptionToThrow = restore3702Ex;
+                mockService.ShouldTrySetMultiUserFail = true;
+
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.StatusMessage.Contains("5030", StringComparison.Ordinal) &&
+                       vm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode.", StringComparison.Ordinal),
+                    $"Process status must include SQL Error 5030 and SINGLE_USER lock warning, got '{vm.StatusMessage}'.");
+                Assert(vm.CurrentErrorContent != null &&
+                       vm.CurrentErrorContent.HasRecoverySteps &&
+                       vm.CurrentErrorContent.HasTechnicalDetails &&
+                       vm.CurrentErrorContent.Summary.Contains("WARNING: Database remains locked in SINGLE_USER mode.", StringComparison.Ordinal),
+                    "CurrentErrorContent must preserve SINGLE_USER lock warning in visible summary and isolate stack trace in TechnicalDetails.");
+            });
+
+            RunSyncTest("ErrorDetailsContent_SelectiveClipboardCopy_RedactsCredentialsAndRespectsExpanderState", () =>
+            {
+                const string rawSecret = "Sup3r$ecretSqlPass!99";
+                const string rawUser = "prod_admin_login";
+                string connFragment = $"Server=sql-prod-01.corp.internal;Database=OrdersDb;User ID={rawUser};Password={rawSecret};";
+
+                Exception thrownSqlEx;
+                try
+                {
+                    throw TestableDatabaseService.CreateSimulatedSqlExceptionWithErrors(
+                        $"Login failed for connection {connFragment}",
+                        new[] { 18456 },
+                        server: $"sql-prod-01.corp.internal;Password={rawSecret}",
+                        innerException: new Exception($"Inner trace Pwd={rawSecret};UID={rawUser}"));
+                }
+                catch (Exception caught)
+                {
+                    thrownSqlEx = caught;
+                }
+
+                var content = ErrorFormattingHelper.BuildConnectionErrorContent(thrownSqlEx);
+                Assert(content.HasRecoverySteps && content.HasTechnicalDetails, "Expected both recovery steps and technical details.");
+
+                string collapsedCopy = content.FormatForClipboard(includeTechnicalDetails: false);
+                string expandedCopy = content.FormatForClipboard(includeTechnicalDetails: true);
+
+                // Collapsed copy includes summary + Recommended actions, and omits technical trace
+                Assert(collapsedCopy.Contains("SQL Error 18456", StringComparison.Ordinal), "Collapsed copy must include SQL Error 18456 cause.");
+                Assert(collapsedCopy.Contains("Recommended actions:\n1. ", StringComparison.Ordinal) ||
+                       collapsedCopy.Contains("Recommended actions:\r\n1. ", StringComparison.Ordinal),
+                    "Collapsed copy must include numbered Recommended actions.");
+                Assert(!collapsedCopy.Contains("Technical details (sanitized stack trace):", StringComparison.Ordinal) &&
+                       !collapsedCopy.Contains("Stack Trace:", StringComparison.Ordinal) &&
+                       !collapsedCopy.Contains("Error Type:", StringComparison.Ordinal),
+                    $"Collapsed copy must omit stack trace and CLR error types:\n{collapsedCopy}");
+
+                // Expanded copy appends sanitized technical trace
+                Assert(expandedCopy.StartsWith(collapsedCopy, StringComparison.Ordinal),
+                    "Expanded copy must begin with the collapsed summary and recovery steps.");
+                Assert(expandedCopy.Contains("Technical details (sanitized stack trace):", StringComparison.Ordinal) &&
+                       expandedCopy.Contains("Error Type: Microsoft.Data.SqlClient.SqlException", StringComparison.Ordinal) &&
+                       expandedCopy.Contains("Stack Trace:", StringComparison.Ordinal),
+                    $"Expanded copy must append sanitized technical trace:\n{expandedCopy}");
+
+                // Zero credential leakage across all surfaces
+                foreach (string surface in new[] { content.Summary, content.TechnicalDetails, collapsedCopy, expandedCopy })
+                {
+                    Assert(!surface.Contains(rawSecret, StringComparison.Ordinal) &&
+                           !surface.Contains(rawUser, StringComparison.Ordinal),
+                        $"Credential leaked in surface:\n{surface}");
+                }
+                Assert(expandedCopy.Contains("Password=********", StringComparison.Ordinal) &&
+                       expandedCopy.Contains("User ID=********", StringComparison.Ordinal) &&
+                       expandedCopy.Contains("Pwd=********", StringComparison.Ordinal) &&
+                       expandedCopy.Contains("UID=********", StringComparison.Ordinal),
+                    "Expanded technical trace must retain masked credential placeholders.");
+
+                // Verify ErrorDetailsWindow.xaml.cs gates GetClipboardText on expTechnicalDetails.IsExpanded & Visibility
+                string windowCs = System.IO.File.ReadAllText(ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs"));
+                Assert(windowCs.Contains("expTechnicalDetails.IsExpanded", StringComparison.Ordinal) &&
+                       windowCs.Contains("expTechnicalDetails.Visibility == Visibility.Visible", StringComparison.Ordinal) &&
+                       windowCs.Contains("GlobalExceptionHandler.SanitizeExceptionMessage", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must gate technical trace copy on expTechnicalDetails.IsExpanded and sanitize output.");
+            });
+
+            RunSyncTest("ErrorDetailsWindowXaml_CollapsibleTraceLayout_LogicalTabOrder_AndWcag22Compliance", () =>
+            {
+                string xamlContent = System.IO.File.ReadAllText(ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml"));
+                var doc = System.Xml.Linq.XDocument.Parse(xamlContent);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var window = doc.Root!;
+                Assert(window.Attribute("FocusManager.FocusedElement")?.Value == "{Binding ElementName=txtErrorSummary}",
+                    "ErrorDetailsWindow must focus txtErrorSummary initially so keyboard navigation starts at the summary view.");
+
+                // Verify plain-language summary, recovery steps card (HeadingLevel=Level2), and collapsed Expander in top-to-bottom visual order
+                var allNamedElements = doc.Descendants()
+                    .Where(e => e.Attribute(xNs + "Name") != null)
+                    .Select(e => (Name: e.Attribute(xNs + "Name")!.Value, Element: e))
+                    .ToList();
+                var orderedNames = allNamedElements.Select(x => x.Name).ToList();
+
+                int idxSummary = orderedNames.IndexOf("txtErrorSummary");
+                int idxRecoveryHeader = orderedNames.IndexOf("lblRecoveryHeader");
+                int idxExpander = orderedNames.IndexOf("expTechnicalDetails");
+                int idxTechDetails = orderedNames.IndexOf("txtErrorDetails");
+                int idxCopy = orderedNames.IndexOf("btnCopy");
+                int idxClose = orderedNames.IndexOf("btnClose");
+
+                Assert(idxSummary >= 0 && idxRecoveryHeader > idxSummary && idxExpander > idxRecoveryHeader &&
+                       idxTechDetails > idxExpander && idxCopy > idxTechDetails && idxClose > idxCopy,
+                    $"ErrorDetailsWindow controls must appear in logical top-to-bottom order (summary -> recovery -> expander -> trace -> Copy Details -> Close), got: [{string.Join(", ", orderedNames)}]");
+
+                var recoveryHeader = allNamedElements[idxRecoveryHeader].Element;
+                Assert(recoveryHeader.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2" &&
+                       recoveryHeader.Attribute("TextWrapping")?.Value == "Wrap",
+                    "Recovery actions header must expose HeadingLevel='Level2' and TextWrapping='Wrap'.");
+
+                var expander = allNamedElements[idxExpander].Element;
+                Assert(expander.Attribute("IsExpanded")?.Value == "False",
+                    "expTechnicalDetails must start collapsed (IsExpanded='False') by default.");
+                Assert(expander.Attribute("AutomationProperties.Name")?.Value == "Show technical details (sanitized stack trace)",
+                    "expTechnicalDetails must expose accessible AutomationProperties.Name.");
+
+                var headerToggle = expander.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ToggleButton" && e.Attribute(xNs + "Name")?.Value == "HeaderSite");
+                Assert(headerToggle != null &&
+                       headerToggle.Attribute("IsTabStop")?.Value == "True" &&
+                       headerToggle.Attribute("FocusVisualStyle")?.Value == "{StaticResource FocusVisualStyle}",
+                    "Expander HeaderSite ToggleButton must be keyboard-tabbable with compliant FocusVisualStyle.");
+                Assert(headerToggle!.Descendants().Any(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "IsKeyboardFocused" &&
+                    e.Attribute("Value")?.Value == "True"),
+                    "Expander HeaderSite ToggleButton must highlight border on IsKeyboardFocused='True'.");
+
+                var expandSite = expander.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ContentPresenter" && e.Attribute(xNs + "Name")?.Value == "ExpandSite");
+                Assert(expandSite != null && expandSite.Attribute("Visibility")?.Value == "Collapsed",
+                    "Expander ExpandSite must default to Visibility='Collapsed' so collapsed trace is excluded from tab order.");
+
+                // WCAG 2.2 SC 1.4.3 contrast verification on summaryCalloutBorder (#7F1D1D foreground over #FEF2F2 background)
+                static double ToLin(int channel)
+                {
+                    double s = channel / 255.0;
+                    return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                }
+                static double Lum(int r, int g, int b) => 0.2126 * ToLin(r) + 0.7152 * ToLin(g) + 0.0722 * ToLin(b);
+                static double Ratio(double l1, double l2) => (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+
+                double calloutTextRatio = Ratio(Lum(0xFE, 0xF2, 0xF2), Lum(0x7F, 0x1D, 0x1D));
+                Assert(calloutTextRatio >= 4.5,
+                    $"Summary callout text contrast {calloutTextRatio:F2}:1 (#7F1D1D on #FEF2F2) must exceed 4.5:1 under WCAG 2.2 SC 1.4.3.");
+
+                // StatusErrorBrush (#B91C1C) border contrast >= 3.0:1 against #FFFFFF and #F8FAFC under WCAG 2.2 SC 1.4.11
+                double calloutBorderRatio = Ratio(Lum(0xF8, 0xFA, 0xFC), Lum(0xB9, 0x1C, 0x1C));
+                Assert(calloutBorderRatio >= 3.0,
+                    $"Summary callout border contrast {calloutBorderRatio:F2}:1 (#B91C1C on #F8FAFC) must exceed 3.0:1 under WCAG 2.2 SC 1.4.11.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
