@@ -50,7 +50,16 @@
                         <TextBox x:Name="ServerNameInput" Text="{Binding ServerName, UpdateSourceTrigger=PropertyChanged}"
                                  AutomationProperties.LabeledBy="{Binding ElementName=ServerNameLabel}"
                                  AutomationProperties.Name="Server Name"
-                                 Margin="0,0,0,16" IsEnabled="{Binding CanEditConnectionParameters}" />
+                                 Margin="0,0,0,4" IsEnabled="{Binding CanEditConnectionParameters}" />
+                        <TextBlock x:Name="ServerNameErrorText"
+                                   Text="{Binding ServerNameError}"
+                                   AutomationProperties.Name="{Binding ServerNameError}"
+                                   AutomationProperties.LiveSetting="Polite"
+                                   Foreground="{StaticResource StatusErrorBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,12"
+                                   Visibility="{Binding HasServerNameError, Converter={StaticResource BooleanToVisibilityConverter}}" />
 
                         <TextBlock x:Name="AuthTypeLabel" Text="Authentication Type" TextWrapping="Wrap" Margin="0,0,0,4" />
                         <ComboBox x:Name="AuthTypeInput" ItemsSource="{Binding AuthenticationTypes}"
@@ -63,7 +72,16 @@
                         <TextBox x:Name="UsernameInput" Text="{Binding Username, UpdateSourceTrigger=PropertyChanged}"
                                  AutomationProperties.LabeledBy="{Binding ElementName=UsernameLabel}"
                                  AutomationProperties.Name="Username"
-                                 Margin="0,0,0,16" IsEnabled="{Binding CanEditSqlCredentials}" />
+                                 Margin="0,0,0,4" IsEnabled="{Binding CanEditSqlCredentials}" />
+                        <TextBlock x:Name="UsernameErrorText"
+                                   Text="{Binding UsernameError}"
+                                   AutomationProperties.Name="{Binding UsernameError}"
+                                   AutomationProperties.LiveSetting="Polite"
+                                   Foreground="{StaticResource StatusErrorBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,12"
+                                   Visibility="{Binding HasUsernameError, Converter={StaticResource BooleanToVisibilityConverter}}" />
 
                         <TextBlock x:Name="PasswordLabel" Text="Password" TextWrapping="Wrap" Margin="0,0,0,4" />
                         <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,24"
@@ -221,7 +239,7 @@
 
                             <!-- Database Selector -->
                             <TextBlock x:Name="SelectDatabaseLabel" Text="Select Database" TextWrapping="Wrap" Margin="0,0,0,8" FontWeight="SemiBold" />
-                            <Grid Margin="0,0,0,24">
+                            <Grid Margin="0,0,0,4">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -244,6 +262,15 @@
                                         AutomationProperties.HelpText="Reload database catalog from SQL Server"
                                         ToolTip="Reload database catalog from SQL Server" />
                             </Grid>
+                            <TextBlock x:Name="SelectDatabaseErrorText"
+                                       Text="{Binding SelectedDatabaseError}"
+                                       AutomationProperties.Name="{Binding SelectedDatabaseError}"
+                                       AutomationProperties.LiveSetting="Polite"
+                                       Foreground="{StaticResource StatusErrorBrush}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,16"
+                                       Visibility="{Binding HasSelectedDatabaseError, Converter={StaticResource BooleanToVisibilityConverter}}" />
                             <!-- Metadata Panel -->
                             <Border Background="White" CornerRadius="8" Padding="20" Margin="0,24,0,32"
                                     BorderBrush="#E2E8F0" BorderThickness="1">
@@ -367,6 +394,15 @@
                                             </DataTemplate>
                                         </ComboBox.ItemTemplate>
                                     </ComboBox>
+                                    <TextBlock x:Name="TargetCollationErrorText"
+                                               Text="{Binding TargetCollationError}"
+                                               AutomationProperties.Name="{Binding TargetCollationError}"
+                                               AutomationProperties.LiveSetting="Polite"
+                                               Foreground="{StaticResource StatusErrorBrush}"
+                                               FontSize="12"
+                                               TextWrapping="Wrap"
+                                               Margin="0,4,0,0"
+                                               Visibility="{Binding HasTargetCollationError, Converter={StaticResource BooleanToVisibilityConverter}}" />
                                     <Border x:Name="TargetCollationValidationBanner"
                                             Background="#FEF2F2"
                                             BorderBrush="#FECACA"
@@ -429,7 +465,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"
@@ -577,21 +613,23 @@
                                             </ListBox>
                                         </StackPanel>
 
-                                        <StackPanel x:Name="SchemaDependenciesGroup"
+                                        <StackPanel x:Name="CollationBlockersGroup"
                                                     Margin="0,0,0,12"
-                                                    Visibility="{Binding CurrentPreflightReport.HasSchemaDependencies, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock x:Name="SchemaDependenciesHeader"
-                                                       Text="{Binding CurrentPreflightReport.SchemaDependencies.Count, StringFormat='Schema Dependencies ({0})'}"
+                                                    Visibility="{Binding CurrentPreflightReport.HasCollationBlockers, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                            <TextBlock x:Name="CollationBlockersHeader"
+                                                       Text="{Binding CurrentPreflightReport.CollationBlockersHeaderText}"
+                                                       AutomationProperties.Name="{Binding CurrentPreflightReport.CollationBlockersHeaderText}"
                                                        Style="{StaticResource CardSubheader}"
                                                        AutomationProperties.HeadingLevel="Level3"
                                                        Foreground="{StaticResource StatusErrorBrush}"
+                                                       TextWrapping="Wrap"
                                                        Margin="0,0,0,4" />
-                                            <ListBox x:Name="SchemaDependenciesList"
+                                            <ListBox x:Name="CollationBlockersList"
                                                      Style="{StaticResource ReadOnlyChecklistListBox}"
                                                      Focusable="False"
                                                      IsTabStop="False"
-                                                     AutomationProperties.LabeledBy="{Binding ElementName=SchemaDependenciesHeader}"
-                                                     ItemsSource="{Binding CurrentPreflightReport.SchemaDependencies}">
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=CollationBlockersHeader}"
+                                                     ItemsSource="{Binding CurrentPreflightReport.CollationBlockers}">
                                                 <ListBox.ItemTemplate>
                                                     <DataTemplate>
                                                         <TextBlock Text="{Binding DisplaySummary, StringFormat='• {0}'}"
@@ -657,6 +695,61 @@
                                             </ListBox>
                                         </StackPanel>
                                     </StackPanel>
+
+                                    <!-- Collapsible Non-Blocking Informational Schema Objects -->
+                                    <Border x:Name="InformationalSchemaObjectsPanel"
+                                            Background="{StaticResource InformationalSectionBackgroundBrush}"
+                                            BorderBrush="{StaticResource InputRestingBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="12,10"
+                                            Margin="0,12,0,0"
+                                            Visibility="{Binding CurrentPreflightReport.HasInformationalSchemaObjects, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <Expander x:Name="InformationalSchemaObjectsExpander"
+                                                  IsExpanded="False"
+                                                  Foreground="{StaticResource CardPrimaryTextBrush}"
+                                                  FocusVisualStyle="{StaticResource FocusVisualStyle}"
+                                                  AutomationProperties.Name="{Binding CurrentPreflightReport.InformationalSchemaObjectsHeaderText}"
+                                                  AutomationProperties.LiveSetting="Polite">
+                                            <Expander.Header>
+                                                <TextBlock x:Name="InformationalSchemaObjectsHeader"
+                                                           Text="{Binding CurrentPreflightReport.InformationalSchemaObjectsHeaderText}"
+                                                           AutomationProperties.Name="{Binding CurrentPreflightReport.InformationalSchemaObjectsHeaderText}"
+                                                           Style="{StaticResource CardSubheader}"
+                                                           AutomationProperties.HeadingLevel="Level3"
+                                                           Foreground="{StaticResource CardPrimaryTextBrush}"
+                                                           TextWrapping="Wrap"
+                                                           Margin="4,0,0,0" />
+                                            </Expander.Header>
+                                            <StackPanel Margin="0,8,0,0">
+                                                <TextBlock x:Name="InformationalSchemaObjectsScopeNoteText"
+                                                           Text="{Binding CurrentPreflightReport.InformationalSchemaObjectsScopeNote}"
+                                                           AutomationProperties.Name="{Binding CurrentPreflightReport.InformationalSchemaObjectsScopeNote}"
+                                                           AutomationProperties.LiveSetting="Polite"
+                                                           Foreground="{StaticResource CardSecondaryTextBrush}"
+                                                           FontSize="12"
+                                                           TextWrapping="Wrap"
+                                                           Margin="0,0,0,8" />
+                                                <ListBox x:Name="InformationalSchemaObjectsList"
+                                                         Style="{StaticResource ReadOnlyChecklistListBox}"
+                                                         Focusable="False"
+                                                         IsTabStop="False"
+                                                         AutomationProperties.LabeledBy="{Binding ElementName=InformationalSchemaObjectsHeader}"
+                                                         AutomationProperties.Name="Informational Schema Objects"
+                                                         ItemsSource="{Binding CurrentPreflightReport.InformationalSchemaObjects}">
+                                                    <ListBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding DisplaySummary, StringFormat='• {0}'}"
+                                                                       AutomationProperties.Name="{Binding DisplaySummary}"
+                                                                       Foreground="{StaticResource CardSecondaryTextBrush}"
+                                                                       TextWrapping="Wrap"
+                                                                       Margin="8,2,0,2" />
+                                                        </DataTemplate>
+                                                    </ListBox.ItemTemplate>
+                                                </ListBox>
+                                            </StackPanel>
+                                        </Expander>
+                                    </Border>
                                 </StackPanel>
                             </GroupBox>
                         </StackPanel>

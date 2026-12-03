@@ -43,7 +43,10 @@ namespace CollationModifier.Models
         public const int MaxRenderedDetailLength = 256;
 
         private int _totalActiveSessionCount;
-        private int _totalSchemaDependencyCount;
+        private int _totalCollationBlockerCount;
+        private int _totalInformationalSchemaObjectCount;
+        private List<SchemaDependencyInfo> _collationBlockers = new();
+        private List<SchemaDependencyInfo> _informationalSchemaObjects = new();
 
         public string DatabaseName { get; set; } = string.Empty;
         public string TargetCollation { get; set; } = string.Empty;
@@ -52,11 +55,36 @@ namespace CollationModifier.Models
         public int RetainedColumnCount { get; set; }
         public bool PermissionsVerified { get; set; }
         public bool ActiveSessionsVerified { get; set; }
-        public bool SchemaDependenciesVerified { get; set; }
+        public bool CollationBlockersVerified { get; set; }
+
+        public bool SchemaDependenciesVerified
+        {
+            get => CollationBlockersVerified;
+            set => CollationBlockersVerified = value;
+        }
+
         public bool CollationVerified { get; set; }
         public bool BackupDirectoryVerified { get; set; }
         public List<ActiveSessionInfo> ActiveSessions { get; set; } = new();
-        public List<SchemaDependencyInfo> SchemaDependencies { get; set; } = new();
+
+        public List<SchemaDependencyInfo> CollationBlockers
+        {
+            get => _collationBlockers;
+            set => _collationBlockers = value ?? new();
+        }
+
+        public List<SchemaDependencyInfo> InformationalSchemaObjects
+        {
+            get => _informationalSchemaObjects;
+            set => _informationalSchemaObjects = value ?? new();
+        }
+
+        public List<SchemaDependencyInfo> SchemaDependencies
+        {
+            get => _collationBlockers;
+            set => _collationBlockers = value ?? new();
+        }
+
         public List<string> MissingPermissions { get; set; } = new();
         public List<string> ValidationErrors { get; set; } = new();
 
@@ -66,18 +94,32 @@ namespace CollationModifier.Models
             set => _totalActiveSessionCount = Math.Max(0, value);
         }
 
+        public int TotalCollationBlockerCount
+        {
+            get => Math.Max(_totalCollationBlockerCount, _collationBlockers?.Count ?? 0);
+            set => _totalCollationBlockerCount = Math.Max(0, value);
+        }
+
         public int TotalSchemaDependencyCount
         {
-            get => Math.Max(_totalSchemaDependencyCount, SchemaDependencies?.Count ?? 0);
-            set => _totalSchemaDependencyCount = Math.Max(0, value);
+            get => TotalCollationBlockerCount;
+            set => TotalCollationBlockerCount = value;
+        }
+
+        public int TotalInformationalSchemaObjectCount
+        {
+            get => Math.Max(_totalInformationalSchemaObjectCount, _informationalSchemaObjects?.Count ?? 0);
+            set => _totalInformationalSchemaObjectCount = Math.Max(0, value);
         }
 
         public bool HasActiveSessions => TotalActiveSessionCount > 0;
-        public bool HasSchemaDependencies => TotalSchemaDependencyCount > 0;
+        public bool HasCollationBlockers => TotalCollationBlockerCount > 0;
+        public bool HasSchemaDependencies => HasCollationBlockers;
+        public bool HasInformationalSchemaObjects => TotalInformationalSchemaObjectCount > 0;
         public bool HasMissingPermissions => (MissingPermissions?.Count ?? 0) > 0;
         public bool HasValidationErrors => (ValidationErrors?.Count ?? 0) > 0;
 
-        public bool IsValid => !HasActiveSessions && !HasSchemaDependencies && !HasMissingPermissions && !HasValidationErrors;
+        public bool IsValid => !HasActiveSessions && !HasCollationBlockers && !HasMissingPermissions && !HasValidationErrors;
         public bool HasBlockingConditions => !IsValid;
 
         public string StatusBadgeText => IsValid ? "PASSED" : "BLOCKED";
@@ -85,6 +127,15 @@ namespace CollationModifier.Models
         public string SummaryMessage => IsValid
             ? $"All pre-flight readiness checks passed for database '{DatabaseName}'."
             : $"Blocking conditions detected for database '{DatabaseName}'. Resolve the items below before changing collation.";
+
+        public string CollationBlockersHeaderText =>
+            $"Blocking Collation Dependencies ({TotalCollationBlockerCount})";
+
+        public string InformationalSchemaObjectsHeaderText =>
+            $"Informational Schema Objects ({TotalInformationalSchemaObjectCount}) - Not blocking database default collation";
+
+        public string InformationalSchemaObjectsScopeNote =>
+            "Existing user table columns retain their current collations during ALTER DATABASE COLLATE. These objects only affect future column-level collation changes.";
 
         public IReadOnlyList<string> PassedChecks
         {
@@ -104,9 +155,9 @@ namespace CollationModifier.Models
                 {
                     checks.Add("No active user sessions blocking SINGLE_USER mode.");
                 }
-                if (SchemaDependenciesVerified && !HasSchemaDependencies)
+                if (CollationBlockersVerified && !HasCollationBlockers)
                 {
-                    checks.Add("No blocking schema dependencies detected.");
+                    checks.Add("Blocking Collation Dependencies (0): No schema-bound objects or character constraints block ALTER DATABASE COLLATE.");
                 }
                 if (CollationVerified && !string.IsNullOrWhiteSpace(TargetCollation))
                 {
@@ -124,7 +175,7 @@ namespace CollationModifier.Models
         public string GetSingleLineFailureSummary()
         {
             int sessionCount = TotalActiveSessionCount;
-            int dependencyCount = TotalSchemaDependencyCount;
+            int blockerCount = TotalCollationBlockerCount;
             int permissionCount = MissingPermissions?.Count ?? 0;
             int validationCount = ValidationErrors?.Count ?? 0;
 
@@ -137,7 +188,7 @@ namespace CollationModifier.Models
                 sb.Append('\'');
             }
 
-            bool hasAnyCount = sessionCount > 0 || dependencyCount > 0 || permissionCount > 0 || validationCount > 0;
+            bool hasAnyCount = sessionCount > 0 || blockerCount > 0 || permissionCount > 0 || validationCount > 0;
             if (hasAnyCount)
             {
                 sb.Append(" (");
@@ -150,11 +201,11 @@ namespace CollationModifier.Models
                     needSeparator = true;
                 }
 
-                if (dependencyCount > 0)
+                if (blockerCount > 0)
                 {
                     if (needSeparator) sb.Append(", ");
-                    sb.Append(dependencyCount);
-                    sb.Append(dependencyCount == 1 ? " schema dependency" : " schema dependencies");
+                    sb.Append(blockerCount);
+                    sb.Append(blockerCount == 1 ? " schema dependency" : " schema dependencies");
                     needSeparator = true;
                 }
 
@@ -194,8 +245,11 @@ namespace CollationModifier.Models
             int totalSessions = TotalActiveSessionCount;
             int renderedSessions = ActiveSessions != null ? Math.Min(ActiveSessions.Count, MaxDiagnosticItemsPerSection) : 0;
 
-            int totalDependencies = TotalSchemaDependencyCount;
-            int renderedDependencies = SchemaDependencies != null ? Math.Min(SchemaDependencies.Count, MaxDiagnosticItemsPerSection) : 0;
+            int totalBlockers = TotalCollationBlockerCount;
+            int renderedBlockers = CollationBlockers != null ? Math.Min(CollationBlockers.Count, MaxDiagnosticItemsPerSection) : 0;
+
+            int totalInformational = TotalInformationalSchemaObjectCount;
+            int renderedInformational = InformationalSchemaObjects != null ? Math.Min(InformationalSchemaObjects.Count, MaxDiagnosticItemsPerSection) : 0;
 
             int totalPermissions = MissingPermissions?.Count ?? 0;
             int renderedPermissions = Math.Min(totalPermissions, MaxDiagnosticItemsPerSection);
@@ -203,8 +257,8 @@ namespace CollationModifier.Models
             int totalValidationErrors = ValidationErrors?.Count ?? 0;
             int renderedValidationErrors = Math.Min(totalValidationErrors, MaxDiagnosticItemsPerSection);
 
-            int totalRenderedItems = renderedSessions + renderedDependencies + renderedPermissions + renderedValidationErrors;
-            int estimatedCapacity = 512 + (totalRenderedItems * 128);
+            int totalRenderedItems = renderedSessions + renderedBlockers + renderedInformational + renderedPermissions + renderedValidationErrors;
+            int estimatedCapacity = 640 + (totalRenderedItems * 128);
 
             var sb = new StringBuilder(estimatedCapacity);
             sb.AppendLine($"Pre-flight Validation Report for Database '{DatabaseName}':");
@@ -245,20 +299,38 @@ namespace CollationModifier.Models
                 }
             }
 
-            if (HasSchemaDependencies)
+            if (HasCollationBlockers)
             {
-                sb.AppendLine($"\n[Schema Dependencies ({totalDependencies})]");
-                for (int i = 0; i < renderedDependencies; i++)
+                sb.AppendLine($"\n[Blocking Collation Dependencies ({totalBlockers})]");
+                for (int i = 0; i < renderedBlockers; i++)
                 {
-                    var dep = SchemaDependencies![i];
+                    var dep = CollationBlockers![i];
                     var schemaObj = string.IsNullOrWhiteSpace(dep.SchemaName) ? dep.ObjectName : $"{dep.SchemaName}.{dep.ObjectName}";
                     sb.AppendLine($"  - [{dep.ObjectType}] {schemaObj}: {NormalizeSingleLine(dep.Details, MaxRenderedDetailLength)}");
                 }
 
-                int omittedDependencies = totalDependencies - renderedDependencies;
-                if (omittedDependencies > 0)
+                int omittedBlockers = totalBlockers - renderedBlockers;
+                if (omittedBlockers > 0)
                 {
-                    sb.AppendLine($"  ... ({omittedDependencies} additional schema dependency item(s) omitted)");
+                    sb.AppendLine($"  ... ({omittedBlockers} additional blocking collation dependency item(s) omitted)");
+                }
+            }
+
+            if (HasInformationalSchemaObjects)
+            {
+                sb.AppendLine($"\n[Informational Schema Objects ({totalInformational}) - Not blocking database default collation]");
+                sb.AppendLine($"  - Note: {InformationalSchemaObjectsScopeNote}");
+                for (int i = 0; i < renderedInformational; i++)
+                {
+                    var info = InformationalSchemaObjects![i];
+                    var schemaObj = string.IsNullOrWhiteSpace(info.SchemaName) ? info.ObjectName : $"{info.SchemaName}.{info.ObjectName}";
+                    sb.AppendLine($"  - [{info.ObjectType}] {schemaObj}: {NormalizeSingleLine(info.Details, MaxRenderedDetailLength)}");
+                }
+
+                int omittedInformational = totalInformational - renderedInformational;
+                if (omittedInformational > 0)
+                {
+                    sb.AppendLine($"  ... ({omittedInformational} additional informational schema object(s) omitted)");
                 }
             }
 
