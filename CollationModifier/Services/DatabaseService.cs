@@ -1139,7 +1139,8 @@ namespace CollationModifier.Services
                         $"Restore failed for database: {databaseName} from {backupFile}",
                         "restore",
                         "restore database",
-                        cancellationToken);
+                        cancellationToken,
+                        $"Restore cancelled for database: {databaseName}");
                 }
             }
 
@@ -1187,7 +1188,8 @@ namespace CollationModifier.Services
             string newCollation,
             string? backupFile,
             IProgress<int>? restoreProgress = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<Exception, bool>? onRollbackStarting = null)
         {
             ValidateCollationFormat(newCollation);
 
@@ -1236,6 +1238,8 @@ namespace CollationModifier.Services
                             RollbackException = null
                         };
                     }
+
+                    onRollbackStarting?.Invoke(primaryEx, wasCancelled);
 
                     if (!string.IsNullOrWhiteSpace(backupFile))
                     {
@@ -1577,7 +1581,7 @@ namespace CollationModifier.Services
             return identifier.Replace("]", "]]");
         }
 
-        internal Func<SqlCommand, CancellationToken, Task<int>>? NonQueryCommandExecutor { get; set; }
+        protected internal Func<SqlCommand, CancellationToken, Task<int>>? NonQueryCommandExecutor { get; set; }
 
         protected internal virtual bool IsConnectionOpen(SqlConnection connection)
         {
@@ -1646,8 +1650,8 @@ namespace CollationModifier.Services
             string query = isSingleUser
                 ? $"ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"
                 : $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;";
-
             var effectiveToken = isSingleUser ? cancellationToken : CancellationToken.None;
+
             await ExecuteNonQueryAsync(connection, query, 3600, effectiveToken);
         }
 

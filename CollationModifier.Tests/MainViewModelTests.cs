@@ -42,8 +42,8 @@ namespace CollationModifier.Tests
         public int AlterCollationWithRollbackCount { get; private set; }
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
-        public int TrySetMultiUserCount { get; private set; }
         public int PreflightCheckCount { get; private set; }
+        public int TrySetMultiUserCount { get; private set; }
         public string? LastPreflightDatabase { get; private set; }
         public string? LastPreflightBackupDirectory { get; private set; }
         public string? LastPreflightTargetCollation { get; private set; }
@@ -61,6 +61,7 @@ namespace CollationModifier.Tests
         public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnRestoreDatabase { get; set; }
+        public Func<string, string, IProgress<int>?, CancellationToken, Task>? OnRestoreDatabaseWithProgress { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
         public Action<IProgress<int>?>? BackupProgressSimulator { get; set; }
@@ -335,6 +336,10 @@ namespace CollationModifier.Tests
             cancellationToken.ThrowIfCancellationRequested();
             RestoreCount++;
             IsMultiUser = true;
+            if (OnRestoreDatabaseWithProgress != null)
+            {
+                await OnRestoreDatabaseWithProgress(databaseName, backupFile, progress, cancellationToken);
+            }
             RestoreProgressSimulator?.Invoke(progress);
             if (RestoreExceptionToThrow != null)
             {
@@ -386,7 +391,8 @@ namespace CollationModifier.Tests
             string newCollation,
             string? backupFile,
             IProgress<int>? restoreProgress = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<Exception, bool>? onRollbackStarting = null)
         {
             AlterCollationWithRollbackCount++;
             DatabaseService.ValidateCollationFormat(newCollation);
@@ -461,6 +467,8 @@ namespace CollationModifier.Tests
                     };
                 }
 
+                onRollbackStarting?.Invoke(primaryEx, wasCancelled);
+
                 if (!string.IsNullOrWhiteSpace(backupFile))
                 {
                     LastRestoreCancellationToken = CancellationToken.None;
@@ -470,6 +478,18 @@ namespace CollationModifier.Tests
                         try
                         {
                             await OnRestoreDatabase(CancellationToken.None);
+                        }
+                        catch (Exception hookRestoreEx)
+                        {
+                            simulatedRestoreEx = hookRestoreEx;
+                        }
+                    }
+
+                    if (OnRestoreDatabaseWithProgress != null)
+                    {
+                        try
+                        {
+                            await OnRestoreDatabaseWithProgress(databaseName, backupFile!, restoreProgress, CancellationToken.None);
                         }
                         catch (Exception hookRestoreEx)
                         {
@@ -9283,6 +9303,447 @@ namespace CollationModifier.Tests
                     $"PreflightCheckAsync must refresh RetainedColumnCount (17) before confirmation prompt, got {confirmedRetainedCount}.");
                 Assert(confirmedPrompt.Contains("17 existing character columns", StringComparison.Ordinal),
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
+            });
+
+            await RunAsyncTest("WorkflowPhase_ProcessCollationChange_TransitionsAcrossExplicitPhases_AndPausesProgressDuringConfirmation", async () =>
+            {
+                var recordedPhases = new List<WorkflowPhase>();
+                var mockService = new MockDatabaseService();
+                using var vm = new MainViewModel(mockService);
+                vm.IsConnected = true;
+
+                var dbInfo = new DatabaseInfo
+                {
+                    Name = "PhaseAuditDB",
+                    Collation = "SQL_Latin1_General_CP1_CI_AS",
+                    UserCharacterColumnCount = 12,
+                    RetainedColumnCount = 12
+                };
+                mockService.DatabasesToReturn.Add(dbInfo);
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                Assert(vm.CurrentPhase == WorkflowPhase.Idle, $"Initial phase should be Idle, got {vm.CurrentPhase}");
+                Assert(!vm.CanCancelOperation, "CanCancelOperation should be false when Idle.");
+
+                mockService.OnPreflightCheck = _ =>
+                {
+                    recordedPhases.Add(vm.CurrentPhase);
+                    Assert(vm.CurrentPhase == WorkflowPhase.Preflight, $"Expected Preflight phase, got {vm.CurrentPhase}");
+                    Assert(vm.IsBusy, "IsBusy must be true during Preflight.");
+                    Assert(vm.IsIndeterminateProgress, "IsIndeterminateProgress must be true during Preflight.");
+                    Assert(vm.CanCancelOperation, "CanCancelOperation must be true during Preflight.");
+                    Assert(vm.CancelCommand.CanExecute(null), "CancelCommand must be enabled during Preflight.");
+                    return Task.CompletedTask;
+                };
+
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) =>
+                {
+                    recordedPhases.Add(vm.CurrentPhase);
+                    Assert(vm.CurrentPhase == WorkflowPhase.Confirmation, $"Expected Confirmation phase, got {vm.CurrentPhase}");
+                    Assert(vm.IsBusy, "IsBusy must remain true while confirmation dialog blocks.");
+                    Assert(!vm.IsIndeterminateProgress, "IsIndeterminateProgress must pause (false) while confirmation awaits user input.");
+                    Assert(vm.ProgressPercent == 0, $"ProgressPercent must be 0 during Confirmation, got {vm.ProgressPercent}");
+                    Assert(!vm.CanCancelOperation, "CanCancelOperation must be false during Confirmation so btnCancel collapses.");
+                    Assert(!vm.CancelCommand.CanExecute(null), "CancelCommand must be disabled during Confirmation.");
+                    Assert(vm.StatusMessage == "Pre-flight checks passed. Awaiting confirmation to proceed...",
+                        $"Expected confirmation wait StatusMessage, got '{vm.StatusMessage}'");
+
+                    // Attempting Cancel() during Confirmation must be ignored
+                    vm.Cancel();
+                    Assert(!vm.IsCancelling, "Cancel() must not set IsCancelling during Confirmation.");
+                    Assert(vm.StatusMessage == "Pre-flight checks passed. Awaiting confirmation to proceed...",
+                        "Cancel() must not overwrite confirmation wait StatusMessage.");
+                    return true;
+                };
+
+                mockService.OnBackupDatabase = _ =>
+                {
+                    recordedPhases.Add(vm.CurrentPhase);
+                    Assert(vm.CurrentPhase == WorkflowPhase.Backup, $"Expected Backup phase, got {vm.CurrentPhase}");
+                    Assert(vm.CanCancelOperation, "CanCancelOperation must re-enable during Backup.");
+                    Assert(vm.CancelCommand.CanExecute(null), "CancelCommand must be enabled during Backup.");
+                    return Task.CompletedTask;
+                };
+
+                mockService.OnAlterCollation = _ =>
+                {
+                    recordedPhases.Add(vm.CurrentPhase);
+                    Assert(vm.CurrentPhase == WorkflowPhase.Alteration, $"Expected Alteration phase, got {vm.CurrentPhase}");
+                    Assert(vm.CanCancelOperation, "CanCancelOperation must remain true during Alteration.");
+                    Assert(vm.CancelCommand.CanExecute(null), "CancelCommand must be enabled during Alteration.");
+                    return Task.CompletedTask;
+                };
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(recordedPhases.SequenceEqual(new[]
+                {
+                    WorkflowPhase.Preflight,
+                    WorkflowPhase.Confirmation,
+                    WorkflowPhase.Backup,
+                    WorkflowPhase.Alteration
+                }), $"Unexpected phase sequence: {string.Join(" -> ", recordedPhases)}");
+                Assert(vm.CurrentPhase == WorkflowPhase.Idle, $"Expected Idle phase after completion, got {vm.CurrentPhase}");
+                Assert(!vm.IsBusy && !vm.CanCancelOperation, "IsBusy and CanCancelOperation must reset after completion.");
+
+                // Verify declining confirmation sets explicit cancelled message and returns to Idle
+                dbInfo.Collation = "SQL_Latin1_General_CP1_CI_AS";
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) =>
+                {
+                    Assert(vm.CurrentPhase == WorkflowPhase.Confirmation && !vm.IsIndeterminateProgress && !vm.CanCancelOperation,
+                        "Confirmation state invariants must hold before decline.");
+                    return false;
+                };
+
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.CurrentPhase == WorkflowPhase.Idle, $"Expected Idle phase after declining confirmation, got {vm.CurrentPhase}");
+                Assert(vm.StatusMessage == "Collation change operation cancelled.",
+                    $"Expected declined confirmation status 'Collation change operation cancelled.', got '{vm.StatusMessage}'");
+                Assert(!vm.IsBusy && !vm.CanCancelOperation, "ViewModel must unlock cleanly after declining confirmation.");
+            });
+
+            await RunAsyncTest("WorkflowPhase_AlterFailureRollback_AnnouncesInitialRestoreBeforeStatsProgress_AndBlocksMidRollbackCancel", async () =>
+            {
+                var restoreEntered = new TaskCompletionSource<bool>();
+                var releaseRestore = new TaskCompletionSource<bool>();
+                var mockService = new MockDatabaseService
+                {
+                    ShouldAlterCollationThrow = true,
+                    AlterCollationExceptionToThrow = new InvalidOperationException("Schema-bound dependency blocked ALTER DATABASE COLLATE.")
+                };
+
+                using var vm = new MainViewModel(mockService)
+                {
+                    IsConnected = true,
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var dbInfo = new DatabaseInfo { Name = "RollbackGuardDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                string? preStatsStatus = null;
+                string? preStatsToolTip = null;
+                string? preStatsDetailedError = null;
+                string? midProgressStatusAfterCancelAttempt = null;
+
+                mockService.OnRestoreDatabaseWithProgress = async (_, _, progress, ct) =>
+                {
+                    Assert(ct == CancellationToken.None, "Rollback restore must execute with CancellationToken.None.");
+                    preStatsStatus = vm.StatusMessage;
+                    preStatsToolTip = vm.StatusToolTip;
+                    preStatsDetailedError = vm.DetailedError;
+
+                    Assert(vm.CurrentPhase == WorkflowPhase.Rollback, $"Expected Rollback phase during restore, got {vm.CurrentPhase}");
+                    Assert(vm.IsBusy, "IsBusy must remain true during Rollback.");
+                    Assert(!vm.CanCancelOperation, "CanCancelOperation must be false during mandatory Rollback.");
+                    Assert(!vm.CancelCommand.CanExecute(null), "CancelCommand.CanExecute must be false during mandatory Rollback.");
+
+                    // Attempt mid-rollback Cancel() before STATS = 10 progress
+                    vm.Cancel();
+                    Assert(!vm.IsCancelling, "Cancel() must not set IsCancelling during Rollback.");
+                    Assert(vm.StatusMessage == preStatsStatus,
+                        $"Cancel() must not overwrite initial rollback status. Expected '{preStatsStatus}', got '{vm.StatusMessage}'");
+
+                    // Simulate STATS = 10 progress callback (40%)
+                    progress?.Report(40);
+                    Assert(vm.ProgressPercent == 40, $"Expected ProgressPercent 40 during restore, got {vm.ProgressPercent}");
+                    Assert(!vm.IsIndeterminateProgress, "IsIndeterminateProgress must be false once STATS = 10 reports progress.");
+                    Assert(vm.StatusMessage == "Restoring database... 40%",
+                        $"Expected 'Restoring database... 40%', got '{vm.StatusMessage}'");
+
+                    // Attempt mid-rollback Cancel() again while 40% restore progress is displayed
+                    vm.Cancel();
+                    midProgressStatusAfterCancelAttempt = vm.StatusMessage;
+
+                    restoreEntered.TrySetResult(true);
+                    await releaseRestore.Task;
+                };
+
+                var workflowTask = vm.ProcessCollationChangeAsync();
+                await restoreEntered.Task;
+
+                Assert(preStatsStatus != null && preStatsStatus.Contains("Attempting to restore from backup..."),
+                    $"Expected immediate pre-restore announcement containing 'Attempting to restore from backup...', got '{preStatsStatus}'");
+                Assert(!string.IsNullOrEmpty(preStatsToolTip) && preStatsToolTip!.Contains("Attempting to restore from backup..."),
+                    "Expected initial pre-restore tooltip diagnostics before restore progress.");
+                Assert(!string.IsNullOrEmpty(preStatsDetailedError) && preStatsDetailedError!.Contains("Attempting to restore from backup"),
+                    "Expected initial pre-restore DetailedError before restore progress.");
+                Assert(midProgressStatusAfterCancelAttempt == "Restoring database... 40%",
+                    $"Mid-rollback Cancel() must not overwrite progress status, got '{midProgressStatusAfterCancelAttempt}'");
+                Assert(!vm.CanCancelOperation && !vm.CancelCommand.CanExecute(null),
+                    "Cancel must remain disabled while paused mid-rollback.");
+
+                releaseRestore.TrySetResult(true);
+                await workflowTask;
+
+                Assert(vm.CurrentPhase == WorkflowPhase.Faulted, $"Expected Faulted phase after failed alteration rollback, got {vm.CurrentPhase}");
+                Assert(!vm.IsBusy, "IsBusy must reset to false after rollback completes.");
+                Assert(!vm.CanCancelOperation, "CanCancelOperation must be false in Faulted phase.");
+                Assert(vm.StatusMessage.Contains("Database restored to MULTI_USER mode successfully."),
+                    $"Expected final post-restore status message, got '{vm.StatusMessage}'");
+                Assert(vm.HasDetailedError, "HasDetailedError must remain true after rollback completes.");
+            });
+
+            await RunAsyncTest("WorkflowPhase_PostAlterCancellationRollback_DisablesCancelCommand_AndPreventsCancellingStatusOverwrite", async () =>
+            {
+                var alterStarted = new TaskCompletionSource<bool>();
+                var restoreEntered = new TaskCompletionSource<bool>();
+                var releaseRestore = new TaskCompletionSource<bool>();
+
+                var mockService = new MockDatabaseService();
+                using var vm = new MainViewModel(mockService)
+                {
+                    IsConnected = true,
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var dbInfo = new DatabaseInfo { Name = "CancelRollbackDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                mockService.OnAlterCollation = async ct =>
+                {
+                    alterStarted.TrySetResult(true);
+                    await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                };
+
+                mockService.OnRestoreDatabaseWithProgress = async (_, _, progress, ct) =>
+                {
+                    Assert(ct == CancellationToken.None, "Post-cancellation rollback restore must pass CancellationToken.None.");
+                    Assert(vm.CurrentPhase == WorkflowPhase.Rollback, $"Expected Rollback phase during cancellation recovery, got {vm.CurrentPhase}");
+                    Assert(vm.IsCancelling, "IsCancelling remains true during post-cancellation Rollback while CanCancelOperation is false.");
+                    Assert(!vm.CanCancelOperation, "CanCancelOperation must be false during post-cancellation Rollback.");
+                    Assert(!vm.CancelCommand.CanExecute(null), "CancelCommand must be disabled during post-cancellation Rollback.");
+
+                    progress?.Report(60);
+                    vm.Cancel();
+                    Assert(vm.StatusMessage == "Restoring database... 60%",
+                        $"Cancel() must not overwrite post-cancellation restore status, got '{vm.StatusMessage}'");
+
+                    restoreEntered.TrySetResult(true);
+                    await releaseRestore.Task;
+                };
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterStarted.Task;
+
+                Assert(vm.CurrentPhase == WorkflowPhase.Alteration && vm.CanCancelOperation,
+                    "Alteration phase must allow initial cancellation.");
+                vm.Cancel();
+
+                await restoreEntered.Task;
+                releaseRestore.TrySetResult(true);
+                await processTask;
+
+                Assert(vm.CurrentPhase == WorkflowPhase.Idle, $"Expected Idle phase after clean cancellation rollback, got {vm.CurrentPhase}");
+                Assert(!vm.IsCancelling, "IsCancelling must reset to false once post-cancellation rollback completes.");
+                Assert(vm.StatusMessage == "Operation cancelled by user.",
+                    $"Expected 'Operation cancelled by user.', got '{vm.StatusMessage}'");
+                Assert(!vm.HasDetailedError, "Clean post-cancellation rollback must not leave DetailedError set.");
+            });
+
+            RunSyncTest("MainWindowXaml_BtnCancel_BindsVisibilityToCanCancelOperation", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var btnCancel = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && e.Attribute(xName)?.Value == "btnCancel");
+
+                Assert(btnCancel != null, "MainWindow.xaml must define Button x:Name='btnCancel'.");
+                string? visibilityAttr = btnCancel!.Attribute("Visibility")?.Value;
+                Assert(visibilityAttr == "{Binding CanCancelOperation, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    $"btnCancel Visibility must bind to CanCancelOperation with BooleanToVisibilityConverter, got '{visibilityAttr}'");
+            });
+
+            await RunAsyncTest("WorkflowPhase_SymmetricErrorResets_ClearDiagnosticsAtomicallyAcrossAllSevenInputs_AndPreserveNonFaultedStatus", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "DbAlpha", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var db2 = new DatabaseInfo { Name = "DbBeta", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+
+                // 1. Verify all 6 non-auth-mode inputs reset faulted state to Ready + null tooltip/details + Idle phase
+                var inputMutators = new (string InputName, Action<MainViewModel> Mutate)[]
+                {
+                    (nameof(MainViewModel.ServerName), v => v.ServerName = "sql-prod-02"),
+                    (nameof(MainViewModel.Username), v => v.Username = "sa_admin"),
+                    (nameof(MainViewModel.Password), v => v.Password = "S3cret!"),
+                    (nameof(MainViewModel.SelectedDatabase), v => v.SelectedDatabase = db2),
+                    (nameof(MainViewModel.TargetCollation), v => v.TargetCollation = "Latin1_General_100_CI_AS"),
+                    (nameof(MainViewModel.BackupDirectory), v => v.BackupDirectory = "/var/opt/mssql/backups2")
+                };
+
+                foreach (var (inputName, mutate) in inputMutators)
+                {
+                    var failingConnectService = new FailingMockDatabaseService();
+                    using var vm = new MainViewModel(failingConnectService);
+                    vm.Databases.Add(db1);
+                    vm.Databases.Add(db2);
+                    vm.SelectedDatabase = db1;
+
+                    await vm.ConnectAsync();
+                    Assert(vm.CurrentPhase == WorkflowPhase.Faulted, $"Expected Faulted phase before editing {inputName}, got {vm.CurrentPhase}");
+                    Assert(vm.HasDetailedError && !string.IsNullOrEmpty(vm.StatusToolTip),
+                        $"Expected populated error diagnostics before editing {inputName}.");
+
+                    mutate(vm);
+
+                    Assert(vm.CurrentPhase == WorkflowPhase.Idle, $"Editing {inputName} must transition Faulted -> Idle, got {vm.CurrentPhase}");
+                    Assert(vm.StatusMessage == "Ready", $"Editing {inputName} from faulted state must reset StatusMessage to 'Ready', got '{vm.StatusMessage}'");
+                    Assert(vm.StatusToolTip == null, $"Editing {inputName} must clear StatusToolTip, got '{vm.StatusToolTip}'");
+                    Assert(vm.DetailedError == null && !vm.HasDetailedError, $"Editing {inputName} must clear DetailedError.");
+                }
+
+                // 2. Verify SelectedAuthenticationType clears error diagnostics while preserving explicit mode switch announcements
+                {
+                    using var vm = new MainViewModel(new FailingMockDatabaseService());
+                    await vm.ConnectAsync();
+                    Assert(vm.CurrentPhase == WorkflowPhase.Faulted && vm.HasDetailedError, "Expected Faulted state before auth type switch.");
+
+                    vm.SelectedAuthenticationType = "SQL Server Authentication";
+                    Assert(vm.CurrentPhase == WorkflowPhase.Idle, "Switching auth type from Faulted must transition to Idle.");
+                    Assert(vm.StatusMessage == "SQL Server Authentication selected. Username and Password fields enabled.",
+                        $"Expected SQL auth announcement, got '{vm.StatusMessage}'");
+                    Assert(vm.StatusToolTip == null && vm.DetailedError == null && !vm.HasDetailedError,
+                        "Switching auth type from Faulted must clear StatusToolTip and DetailedError.");
+
+                    vm.Username = "sa";
+                    await vm.ConnectAsync();
+                    Assert(vm.CurrentPhase == WorkflowPhase.Faulted && vm.HasDetailedError, "Expected Faulted state before Windows auth switch.");
+
+                    vm.SelectedAuthenticationType = "Windows Authentication";
+                    Assert(vm.CurrentPhase == WorkflowPhase.Idle, "Switching back to Windows Auth from Faulted must transition to Idle.");
+                    Assert(vm.StatusMessage == "Windows Authentication selected. Username and Password fields disabled.",
+                        $"Expected Windows auth announcement, got '{vm.StatusMessage}'");
+                    Assert(vm.StatusToolTip == null && vm.DetailedError == null && !vm.HasDetailedError,
+                        "Switching back to Windows Auth from Faulted must clear StatusToolTip and DetailedError.");
+                }
+
+                // 3. Verify load, standalone pre-flight, and process faults also reset symmetrically on target config edits
+                {
+                    var mockService = new MockDatabaseService
+                    {
+                        DatabasesToReturn = new List<DatabaseInfo> { db1, db2 }
+                    };
+                    using var vm = new MainViewModel(mockService);
+                    await vm.ConnectAsync();
+                    vm.SelectedDatabase = db1;
+
+                    // Pre-flight blocking condition fault -> cleared by TargetCollation edit
+                    mockService.PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = db1.Name,
+                        MissingPermissions = { "User does not have ALTER permission on the database." }
+                    };
+                    await vm.RunPreflightCheckAsync();
+                    Assert(vm.CurrentPhase == WorkflowPhase.Faulted && vm.HasDetailedError, "Standalone blocked pre-flight must enter Faulted phase.");
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+                    Assert(vm.CurrentPhase == WorkflowPhase.Idle && vm.StatusMessage == "Ready" && !vm.HasDetailedError && vm.StatusToolTip == null,
+                        "Editing TargetCollation after blocked pre-flight must clear fault atomically.");
+
+                    // Process error fault -> cleared by BackupDirectory edit
+                    mockService.PreflightReportToReturn = new PreflightReport { DatabaseName = db1.Name };
+                    mockService.ShouldAlterCollationThrow = true;
+                    vm.ConfirmCollationChangeHandler = (_, _) => true;
+                    await vm.ProcessCollationChangeAsync();
+                    Assert(vm.CurrentPhase == WorkflowPhase.Faulted && vm.HasDetailedError, "Failed process must enter Faulted phase.");
+                    vm.BackupDirectory = "/tmp/new_backups";
+                    Assert(vm.CurrentPhase == WorkflowPhase.Idle && vm.StatusMessage == "Ready" && !vm.HasDetailedError && vm.StatusToolTip == null,
+                        "Editing BackupDirectory after process fault must clear fault atomically.");
+
+                    // LoadDatabases error fault -> cleared by SelectedDatabase edit
+                    mockService.ThrowOnGetDatabases = true;
+                    await vm.LoadDatabasesAsync();
+                    Assert(vm.CurrentPhase == WorkflowPhase.Faulted && vm.HasDetailedError, "Failed LoadDatabasesAsync must enter Faulted phase.");
+                    vm.Databases.Add(db2);
+                    vm.SelectedDatabase = db2;
+                    Assert(vm.CurrentPhase == WorkflowPhase.Idle && vm.StatusMessage == "Ready" && !vm.HasDetailedError && vm.StatusToolTip == null,
+                        "Editing SelectedDatabase after load fault must clear fault atomically.");
+                }
+
+                // 4. Verify non-faulted status messages are NOT wiped when editing inputs
+                {
+                    var healthyService = new MockDatabaseService
+                    {
+                        DatabasesToReturn = new List<DatabaseInfo> { db1, db2 }
+                    };
+                    using var vm = new MainViewModel(healthyService);
+                    await vm.ConnectAsync();
+                    string connectedStatus = vm.StatusMessage;
+                    Assert(connectedStatus == "Connected to server. Database operations panel unlocked.",
+                        $"Expected connected status, got '{connectedStatus}'");
+
+                    vm.SelectedDatabase = db1;
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+                    vm.BackupDirectory = "/tmp/preserve_status";
+                    Assert(vm.StatusMessage == connectedStatus,
+                        $"Editing target inputs while non-faulted must preserve '{connectedStatus}', got '{vm.StatusMessage}'");
+                }
+            });
+
+            RunSyncTest("OpenLogCommand_GatesOnExistingLogPaths_AndOpenLogFileAnnouncesFileAndDirectoryFallbackViaSetStatus", () =>
+            {
+                string tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"open_log_test_{Guid.NewGuid():N}");
+                string logDir = System.IO.Path.Combine(tempRoot, "CollationModifier");
+                string logFile = System.IO.Path.Combine(logDir, "log_20261130.txt");
+
+                try
+                {
+                    using var logger = new LoggerService(logFile);
+                    using var vm = new MainViewModel(new MockDatabaseService(), logger);
+                    string? launchedTarget = null;
+                    vm.OpenLogTargetHandler = target => launchedTarget = target;
+
+                    // 1. Neither daily log file nor log directory exists -> OpenLogCommand is disabled
+                    Assert(!System.IO.Directory.Exists(logDir) && !System.IO.File.Exists(logFile),
+                        "Precondition: neither log directory nor log file should exist.");
+                    Assert(!vm.OpenLogCommand.CanExecute(null),
+                        "OpenLogCommand must be disabled when neither today's log file nor the log folder exists.");
+
+                    // 2. Parent folder exists, daily log file does not -> OpenLogCommand enables and falls back to folder with SetStatus
+                    System.IO.Directory.CreateDirectory(logDir);
+                    Assert(vm.OpenLogCommand.CanExecute(null),
+                        "OpenLogCommand must enable when the log directory exists even before today's log file is created.");
+
+                    vm.SetStatus("Prior fault", "Prior tooltip", "Prior stack trace");
+                    Assert(vm.HasDetailedError, "Precondition: fault diagnostics set before OpenLogFile folder fallback.");
+
+                    vm.OpenLogCommand.Execute(null);
+                    Assert(launchedTarget == logDir, $"Expected folder fallback target '{logDir}', got '{launchedTarget}'");
+                    Assert(vm.StatusMessage.Contains("Opened log folder") && vm.StatusMessage.Contains(logDir),
+                        $"Expected folder fallback status announcement, got '{vm.StatusMessage}'");
+                    Assert(vm.StatusToolTip == null && vm.DetailedError == null && !vm.HasDetailedError,
+                        "OpenLogFile folder fallback must update status via SetStatus and clear stale error diagnostics.");
+
+                    // 3. Daily log file exists -> OpenLogFile opens file directly and announces via SetStatus
+                    launchedTarget = null;
+                    logger.LogInfo("Writing initial entry to create daily log file.");
+                    logger.Flush();
+                    Assert(System.IO.File.Exists(logFile), "Daily log file should exist after flushing LoggerService.");
+                    Assert(vm.OpenLogCommand.CanExecute(null), "OpenLogCommand must remain enabled when daily log file exists.");
+
+                    vm.SetStatus("Another fault", "Another tooltip", "Another stack trace");
+                    vm.OpenLogCommand.Execute(null);
+                    Assert(launchedTarget == logFile, $"Expected daily log file target '{logFile}', got '{launchedTarget}'");
+                    Assert(vm.StatusMessage.Contains("Opened log file") && vm.StatusMessage.Contains(System.IO.Path.GetFileName(logFile)),
+                        $"Expected daily log file status announcement, got '{vm.StatusMessage}'");
+                    Assert(vm.StatusToolTip == null && vm.DetailedError == null && !vm.HasDetailedError,
+                        "OpenLogFile daily file open must update status via SetStatus and clear stale error diagnostics.");
+                }
+                finally
+                {
+                    if (System.IO.Directory.Exists(tempRoot))
+                    {
+                        System.IO.Directory.Delete(tempRoot, recursive: true);
+                    }
+                }
             });
 
             RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>

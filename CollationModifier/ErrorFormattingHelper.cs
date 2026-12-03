@@ -213,6 +213,15 @@ namespace CollationModifier
                    msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        public static (string StatusText, string ToolTipText, string DetailedError) FormatPreRestoreProcessError(Exception ex, string backupFile)
+        {
+            string primarySummary = GetSafeErrorMessage(ex);
+            string detailedPrimary = GetDetailedErrorText(ex);
+            string status = $"Process failed: {primarySummary}. Attempting to restore from backup...";
+            string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nAttempting to restore from backup: {backupFile}...";
+            return (status, status, detailed);
+        }
+
         public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null)
         {
             if (ex is PreflightValidationException preflightEx && backupFile == null)
