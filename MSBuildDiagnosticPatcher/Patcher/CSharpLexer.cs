@@ -51,8 +51,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal static class CSharpLexer
+    internal abstract class CSharpLexerBase
     {
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters)
+        {
+            return CSharpLexer.ScanWithQuoteOption(source, preserveQuoteDelimiters);
+        }
+    }
+
+    internal sealed class CSharpLexer : CSharpLexerBase
+    {
+        private CSharpLexer() { }
         private static readonly HashSet<string> TypeModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
             "public", "private", "protected", "internal", "file",
@@ -82,6 +91,26 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             _scanCount++;
+            return ScanCore(source, preserveQuoteDelimiters: true);
+        }
+
+        internal static ScannedSource ScanWithQuoteOption(string source, bool preserveQuoteDelimiters)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
+            }
+
+            _scanCount++;
+            return ScanCore(source, preserveQuoteDelimiters);
+        }
+
+        private static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -123,7 +152,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            if (string.IsNullOrEmpty(source))
+            {
+                return string.Empty;
+            }
+
+            _scanCount++;
+            return ScanCore(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+        }
+
+        internal static string MaskSnippet(string source, bool preserveQuoteDelimiters = false)
+        {
+            return ScanCore(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(

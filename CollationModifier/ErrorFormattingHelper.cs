@@ -197,6 +197,33 @@ namespace CollationModifier
             return ("Failed to load databases.", $"Failed to load databases: {summary}", detailed);
         }
 
+        public const string RestoredUserAccessModeDataKey = "RestoredUserAccessMode";
+
+        public static void SetRestoredUserAccessMode(Exception? ex, string? accessMode)
+        {
+            if (ex?.Data == null || ex.Data.IsReadOnly)
+            {
+                return;
+            }
+
+            ex.Data[RestoredUserAccessModeDataKey] = Models.DatabaseWritabilityInfo.NormalizeRestoreAccessMode(accessMode);
+        }
+
+        private static string ResolveRestoredUserAccessMode(Exception? ex, Exception? restoreEx = null)
+        {
+            if (ex?.Data != null && ex.Data.Contains(RestoredUserAccessModeDataKey) && ex.Data[RestoredUserAccessModeDataKey] is string primaryMode)
+            {
+                return Models.DatabaseWritabilityInfo.NormalizeRestoreAccessMode(primaryMode);
+            }
+
+            if (restoreEx?.Data != null && restoreEx.Data.Contains(RestoredUserAccessModeDataKey) && restoreEx.Data[RestoredUserAccessModeDataKey] is string restoreMode)
+            {
+                return Models.DatabaseWritabilityInfo.NormalizeRestoreAccessMode(restoreMode);
+            }
+
+            return Models.DatabaseWritabilityInfo.MultiUserMode;
+        }
+
         public static bool IsSingleUserLockState(Exception? ex)
         {
             if (ex == null || ex is PreflightValidationException) return false;
@@ -210,7 +237,8 @@ namespace CollationModifier
             string msg = ex.Message ?? string.Empty;
             return msg.IndexOf("SINGLE_USER", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    msg.IndexOf("reset failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
+                   msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   msg.IndexOf("emergency RESTRICTED_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null)
@@ -256,8 +284,9 @@ namespace CollationModifier
                     }
                     else
                     {
-                        string status = $"Process failed: {primarySummary}. Database restored to MULTI_USER mode successfully.";
-                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {backupFile}";
+                        string restoredMode = ResolveRestoredUserAccessMode(ex, restoreEx);
+                        string status = $"Process failed: {primarySummary}. Database restored to {restoredMode} mode successfully.";
+                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to {restoredMode} mode successfully from backup: {backupFile}";
                         return (status, status, detailed);
                     }
                 }
