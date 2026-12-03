@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,8 @@ namespace MSBuildDiagnosticPatcher.Reporting
     {
         private static readonly Regex LineBreakRegex = new Regex(@"\r\n|\r|\n", RegexOptions.Compiled);
 
+        private static readonly char[] InvalidPatchFileNameChars = { '/', '\\', ':', '\0' };
+
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
             WriteIndented = true,
@@ -22,6 +25,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
         public string GenerateMarkdownReport(DiagnosticReport report)
         {
             var (errorCount, warningCount) = report.GetSeverityCounts();
+            int appliedPatchCount = CountAppliedPatches(report.CandidatePatches);
             var sb = new StringBuilder();
             sb.AppendLine("# MSBuild Log Diagnostic Report");
             sb.AppendLine();
@@ -29,9 +33,11 @@ namespace MSBuildDiagnosticPatcher.Reporting
             sb.AppendLine($"- **Generated At**: `{report.GeneratedAt:yyyy-MM-dd HH:mm:ss} UTC`");
             sb.AppendLine($"- **Parse Duration**: `{report.ParseDuration.TotalMilliseconds:F1} ms`");
             sb.AppendLine($"- **Roslyn Errors**: `{errorCount}`");
+            sb.AppendLine($"- **Unresolved Errors**: `{report.UnresolvedErrorCount}`");
             sb.AppendLine($"- **Roslyn Warnings**: `{warningCount}`");
             sb.AppendLine($"- **Failed Tests**: `{report.FailureCount}`");
             sb.AppendLine($"- **Candidate Patches**: `{report.PatchCount}`");
+            sb.AppendLine($"- **Applied Patches**: `{appliedPatchCount}`");
             sb.AppendLine();
 
             // Roslyn Diagnostics Table
@@ -111,11 +117,14 @@ namespace MSBuildDiagnosticPatcher.Reporting
             {
                 foreach (var patch in report.CandidatePatches)
                 {
+                    string patchStatus = patch.IsApplied ? "Applied" : "Not Applied";
                     sb.AppendLine($"### Patch: {FormatInlineCodeSpan(patch.PatchFileName)}");
+                    sb.AppendLine($"- **Status**: `{patchStatus}`");
                     sb.AppendLine($"- **Target File**: {FormatInlineCodeSpan(patch.TargetFilePath)}");
                     sb.AppendLine($"- **Interface**: {FormatInlineCodeSpan(patch.InterfaceName)}");
                     sb.AppendLine($"- **Target Type**: {FormatInlineCodeSpan(patch.TargetTypeName)}");
                     sb.AppendLine($"- **Diagnostic Code**: {FormatInlineCodeSpan(patch.DiagnosticCode)}");
+                    sb.AppendLine($"- **Resolved Errors**: `{patch.ResolvedErrorCount}`");
                     sb.AppendLine($"- **Description**: {FormatMarkdownTableCell(patch.Description)}");
                     sb.AppendLine();
                     AppendFencedCodeBlock(sb, patch.UnifiedDiff, "diff");
@@ -318,6 +327,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
         public void PrintConsoleSummary(DiagnosticReport report)
         {
             var (errorCount, warningCount) = report.GetSeverityCounts();
+            int appliedPatchCount = CountAppliedPatches(report.CandidatePatches);
 
             Console.WriteLine("=================================================");
             Console.WriteLine(" MSBuild Log Diagnostic & Patch Generator Report");
@@ -325,9 +335,11 @@ namespace MSBuildDiagnosticPatcher.Reporting
             Console.WriteLine($" Source Log:       {AnsiCleaner.Clean(report.SourceLogPath)}");
             Console.WriteLine($" Parse Duration:   {report.ParseDuration.TotalMilliseconds:F1} ms");
             Console.WriteLine($" Compiler Errors:  {errorCount}");
+            Console.WriteLine($" Unresolved Errors:{report.UnresolvedErrorCount}");
             Console.WriteLine($" Compiler Warnings:{warningCount}");
             Console.WriteLine($" Test Failures:    {report.FailureCount}");
             Console.WriteLine($" Patches Created:  {report.PatchCount}");
+            Console.WriteLine($" Patches Applied:  {appliedPatchCount}");
             Console.WriteLine("-------------------------------------------------");
 
             if (errorCount > 0)
@@ -365,7 +377,8 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 {
                     string patchFileName = AnsiCleaner.Clean(patch.PatchFileName);
                     string targetFilePath = AnsiCleaner.Clean(patch.TargetFilePath);
-                    Console.WriteLine($"  [PATCH] {patchFileName} -> {targetFilePath}");
+                    string patchStatus = patch.IsApplied ? "Applied" : "Not Applied";
+                    Console.WriteLine($"  [PATCH] {patchFileName} -> {targetFilePath} (Status: {patchStatus}, Resolved Errors: {patch.ResolvedErrorCount})");
                 }
             }
             Console.WriteLine("=================================================");
@@ -373,22 +386,117 @@ namespace MSBuildDiagnosticPatcher.Reporting
 
         public void WriteReportFiles(DiagnosticReport report, string outputDir)
         {
+            ArgumentNullException.ThrowIfNull(report);
             Directory.CreateDirectory(outputDir);
 
+            string fullOutputDir = Path.GetFullPath(outputDir);
+            string outputDirPrefix = fullOutputDir.EndsWith(Path.DirectorySeparatorChar)
+                ? fullOutputDir
+                : fullOutputDir + Path.DirectorySeparatorChar;
+
+            var validatedPatches = new List<(string FilePath, string UnifiedDiff)>(report.CandidatePatches.Count);
+            foreach (var patch in report.CandidatePatches)
+            {
+                if (patch == null)
+                {
+                    throw new ArgumentException("Candidate patch entry cannot be null.", nameof(report));
+                }
+
+                string patchPath = ResolveValidatedPatchFilePath(fullOutputDir, outputDirPrefix, patch.PatchFileName);
+                validatedPatches.Add((patchPath, patch.UnifiedDiff));
+            }
+
+            foreach (string existingPatchFile in Directory.EnumerateFiles(fullOutputDir, "*.patch", SearchOption.TopDirectoryOnly))
+            {
+                if (existingPatchFile.EndsWith(".patch", StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Delete(existingPatchFile);
+                }
+            }
+
             // Write markdown report
-            string mdPath = Path.Combine(outputDir, "diagnostic-report.md");
+            string mdPath = Path.Combine(fullOutputDir, "diagnostic-report.md");
             File.WriteAllText(mdPath, GenerateMarkdownReport(report));
 
             // Write json report
-            string jsonPath = Path.Combine(outputDir, "diagnostic-report.json");
+            string jsonPath = Path.Combine(fullOutputDir, "diagnostic-report.json");
             File.WriteAllText(jsonPath, GenerateJsonReport(report));
 
             // Write each patch file
-            foreach (var patch in report.CandidatePatches)
+            foreach (var (patchPath, unifiedDiff) in validatedPatches)
             {
-                string patchPath = Path.Combine(outputDir, patch.PatchFileName);
-                File.WriteAllText(patchPath, patch.UnifiedDiff);
+                File.WriteAllText(patchPath, unifiedDiff);
             }
+        }
+
+        private static int CountAppliedPatches(IReadOnlyList<PatchCandidate> patches)
+        {
+            int count = 0;
+            foreach (var patch in patches)
+            {
+                if (patch.IsApplied)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        private static string ResolveValidatedPatchFilePath(string fullOutputDir, string outputDirPrefix, string? patchFileName)
+        {
+            if (string.IsNullOrWhiteSpace(patchFileName))
+            {
+                throw new ArgumentException("PatchFileName cannot be null, empty, or whitespace.", nameof(patchFileName));
+            }
+
+            if (patchFileName.IndexOfAny(InvalidPatchFileNameChars) >= 0 || Path.IsPathRooted(patchFileName))
+            {
+                throw new ArgumentException(
+                    $"PatchFileName '{patchFileName}' must be a plain file name without path separators or drive specifiers.",
+                    nameof(patchFileName));
+            }
+
+            string trimmed = patchFileName.Trim();
+            if (trimmed.Length != patchFileName.Length || trimmed == "." || trimmed == ".." || trimmed.Trim('.').Length == 0)
+            {
+                throw new ArgumentException(
+                    $"PatchFileName '{patchFileName}' cannot be a relative dot segment or contain leading/trailing whitespace.",
+                    nameof(patchFileName));
+            }
+
+            string candidatePath = Path.GetFullPath(Path.Combine(fullOutputDir, patchFileName));
+            StringComparison pathComparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (!candidatePath.StartsWith(outputDirPrefix, pathComparison))
+            {
+                throw new ArgumentException(
+                    $"PatchFileName '{patchFileName}' resolves outside output directory '{fullOutputDir}'.",
+                    nameof(patchFileName));
+            }
+
+            string? parentDir = Path.GetDirectoryName(candidatePath);
+            if (parentDir == null ||
+                !string.Equals(
+                    Path.TrimEndingDirectorySeparator(parentDir),
+                    Path.TrimEndingDirectorySeparator(fullOutputDir),
+                    pathComparison))
+            {
+                throw new ArgumentException(
+                    $"PatchFileName '{patchFileName}' must resolve directly inside output directory '{fullOutputDir}'.",
+                    nameof(patchFileName));
+            }
+
+            if (!string.Equals(Path.GetFileName(candidatePath), patchFileName, pathComparison))
+            {
+                throw new ArgumentException(
+                    $"PatchFileName '{patchFileName}' is not a canonical file name.",
+                    nameof(patchFileName));
+            }
+
+            return candidatePath;
         }
     }
 }
