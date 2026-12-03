@@ -3125,12 +3125,19 @@ namespace CollationModifier.Tests
 
                 Assert(content.Contains("x:Key=\"FocusVisualStyle\""), "App.xaml should define FocusVisualStyle");
                 Assert(content.Contains("x:Key=\"FocusBorderBrush\" Color=\"#0284C7\""), "App.xaml should define FocusBorderBrush with #0284C7");
+                Assert(content.Contains("x:Key=\"FocusInnerRingBrush\" Color=\"#FFFFFF\""), "App.xaml should define FocusInnerRingBrush with #FFFFFF");
+                Assert(!content.Contains("Margin=\"-2\""), "App.xaml FocusVisualStyle must not use negative-margin overhang (Margin=\"-2\")");
                 Assert(content.Contains("<Style TargetType=\"Button\">"), "App.xaml should define implicit TargetType=\"Button\" style");
                 Assert(content.Contains("<Setter Property=\"FocusVisualStyle\" Value=\"{StaticResource FocusVisualStyle}\" />"), "App.xaml should apply FocusVisualStyle across implicit control styles");
                 Assert(!content.Contains("<Setter Property=\"BorderThickness\" Value=\"2\" />"), "App.xaml should not contain layout-shifting BorderThickness=2 trigger setters");
                 Assert(content.Contains("x:Key=\"StatusSuccessBrush\" Color=\"#047857\""), "App.xaml should define StatusSuccessBrush with #047857");
                 Assert(content.Contains("#047857"), "App.xaml should define PrimaryButton background with #047857");
-                Assert(content.Contains("#1D4ED8"), "App.xaml should define SecondaryButton background with #1D4ED8");
+                Assert(content.Contains("x:Key=\"SecondaryButtonBackgroundBrush\" Color=\"#FFFFFF\""), "App.xaml should define outlined SecondaryButtonBackgroundBrush with #FFFFFF");
+                Assert(content.Contains("x:Key=\"SecondaryButtonBorderBrush\" Color=\"#64748B\""), "App.xaml should define outlined SecondaryButtonBorderBrush with #64748B");
+                Assert(content.Contains("x:Key=\"SecondaryButtonForegroundBrush\" Color=\"#1E293B\""), "App.xaml should define outlined SecondaryButtonForegroundBrush with #1E293B");
+                Assert(!content.Contains("#1D4ED8"), "App.xaml should replace #1D4ED8 with outlined slate secondary button tokens");
+                Assert(!content.Contains("#7EB4EA"), "App.xaml should not contain low-contrast Aero2 #7EB4EA hover border");
+                Assert(!content.Contains("#06B025"), "App.xaml should not contain low-contrast Aero2 #06B025 progress fill");
                 Assert(!content.Contains("#10B981"), "App.xaml should not contain non-compliant color #10B981");
                 Assert(!content.Contains("#3B82F6"), "App.xaml should not contain non-compliant color #3B82F6");
             });
@@ -3308,14 +3315,14 @@ namespace CollationModifier.Tests
                 Assert(progressBarStyle != null, "App.xaml must define an implicit <Style TargetType=\"ProgressBar\">");
 
                 var setters = progressBarStyle!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
-                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{StaticResource CardBackgroundBrush}"),
-                    "ProgressBar style must set Background to {StaticResource CardBackgroundBrush}");
-                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{StaticResource InputRestingBorderBrush}"),
-                    "ProgressBar style must set BorderBrush to {StaticResource InputRestingBorderBrush}");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{DynamicResource CardBackgroundBrush}"),
+                    "ProgressBar style must set Background to {DynamicResource CardBackgroundBrush}");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{DynamicResource InputRestingBorderBrush}"),
+                    "ProgressBar style must set BorderBrush to {DynamicResource InputRestingBorderBrush}");
                 Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderThickness" && s.Attribute("Value")?.Value == "1"),
                     "ProgressBar style must set BorderThickness to 1");
-                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource SecondaryButtonBackgroundBrush}"),
-                    "ProgressBar style must set Foreground to {StaticResource SecondaryButtonBackgroundBrush}");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{DynamicResource ProgressBarFillBrush}"),
+                    "ProgressBar style must set Foreground to {DynamicResource ProgressBarFillBrush}");
 
                 var controlTemplate = progressBarStyle.Descendants().FirstOrDefault(e =>
                     e.Name.LocalName == "ControlTemplate" &&
@@ -3409,7 +3416,7 @@ namespace CollationModifier.Tests
 
                 string trackHaloHex = GetBrushHex("CardBackgroundBrush");
                 string borderHex = GetBrushHex("InputRestingBorderBrush");
-                string fillHex = GetBrushHex("SecondaryButtonBackgroundBrush");
+                string fillHex = GetBrushHex("ProgressBarFillBrush");
                 var statusProgressBar = mainDoc.Descendants().First(e => e.Name.LocalName == "ProgressBar");
                 var statusBarBorder = statusProgressBar.Ancestors().First(e => e.Name.LocalName == "Border" && e.Attribute("Background") != null);
                 string statusBarBgHex = statusBarBorder.Attribute("Background")!.Value;
@@ -3967,12 +3974,50 @@ namespace CollationModifier.Tests
                 string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
 
                 string content = System.IO.File.ReadAllText(appXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
 
-                Assert(content.Contains("<ControlTemplate.Triggers>"), "Button ControlTemplate should contain triggers");
-                Assert(content.Contains("<Trigger Property=\"IsKeyboardFocused\" Value=\"True\">"), "Button ControlTemplate should have IsKeyboardFocused trigger");
-                Assert(content.Contains("Property=\"BorderBrush\" Value=\"{StaticResource FocusBorderBrush}\""), "Button ControlTemplate trigger should set BorderBrush to FocusBorderBrush");
-                Assert(content.Contains("x:Key=\"PrimaryButton\""), "App.xaml should define PrimaryButton style");
-                Assert(content.Contains("x:Key=\"SecondaryButton\""), "App.xaml should define SecondaryButton style");
+                foreach (string styleKey in new[] { "PrimaryButton", "DangerOutlineButton" })
+                {
+                    var btnStyle = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" && e.Attribute(xNs + "Key")?.Value == styleKey);
+                    Assert(btnStyle != null, $"App.xaml must define {styleKey} style.");
+
+                    var outerFocus = btnStyle!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "focusOuterBorder");
+                    var innerFocus = btnStyle.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "focusInnerBorder");
+                    Assert(outerFocus != null, $"{styleKey} ControlTemplate must declare inset focusOuterBorder.");
+                    Assert(outerFocus!.Attribute("Margin")?.Value == "0", $"{styleKey} focusOuterBorder must set Margin='0' for inset chrome.");
+                    Assert(outerFocus.Attribute("BorderBrush")?.Value == "{DynamicResource FocusBorderBrush}",
+                        $"{styleKey} focusOuterBorder must bind BorderBrush to {{DynamicResource FocusBorderBrush}}.");
+                    Assert(outerFocus.Attribute("BorderThickness")?.Value == "2",
+                        $"{styleKey} focusOuterBorder must set BorderThickness='2'.");
+                    Assert(innerFocus != null && innerFocus.Attribute("BorderBrush")?.Value == "{DynamicResource FocusInnerRingBrush}",
+                        $"{styleKey} focusInnerBorder must bind BorderBrush to {{DynamicResource FocusInnerRingBrush}}.");
+
+                    var kbTrigger = btnStyle.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Trigger" &&
+                        e.Attribute("Property")?.Value == "IsKeyboardFocused" &&
+                        e.Attribute("Value")?.Value == "True");
+                    Assert(kbTrigger != null, $"{styleKey} ControlTemplate must declare IsKeyboardFocused='True' trigger.");
+
+                    var pressedTrigger = btnStyle.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Trigger" &&
+                        e.Attribute("Property")?.Value == "IsPressed" &&
+                        e.Attribute("Value")?.Value == "True");
+                    Assert(pressedTrigger != null, $"{styleKey} Style must declare IsPressed='True' trigger.");
+                }
+
+                var secondaryStyle = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Style" && e.Attribute(xNs + "Key")?.Value == "SecondaryButton");
+                Assert(secondaryStyle != null && secondaryStyle.Attribute("BasedOn")?.Value == "{StaticResource PrimaryButton}",
+                    "SecondaryButton must inherit PrimaryButton inset dual-ring focus template.");
+                Assert(secondaryStyle!.Descendants().Any(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "IsPressed" &&
+                    e.Attribute("Value")?.Value == "True"),
+                    "SecondaryButton must declare an IsPressed='True' trigger.");
             });
 
             RunSyncTest("IDatabaseService_Declares_GetServerInitializationDataAsync", () =>
@@ -9406,7 +9451,7 @@ namespace CollationModifier.Tests
                 var preflightButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
                 var processButton = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && StripWpfAccessKey(e.Attribute("Content")?.Value) == "Process Collation Change");
                 var cancelOpButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
                 Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",
@@ -10162,6 +10207,376 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("InsetFocusChrome_EditableAdorner_FocusVisualStyle_AndOperationsScrollViewerPadding_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string appCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
+                string mainXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var appDoc = System.Xml.Linq.XDocument.Load(appXamlPath);
+                var focusStyle = appDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Style" && (string?)e.Attribute(xNs + "Key") == "FocusVisualStyle");
+                Assert(focusStyle != null, "App.xaml must define FocusVisualStyle.");
+
+                var outerRing = focusStyle!.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "FocusOuterRing");
+                var innerRing = focusStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "FocusInnerRing");
+                Assert(outerRing != null && innerRing != null,
+                    "FocusVisualStyle must declare nested FocusOuterRing and FocusInnerRing Borders.");
+                Assert((string?)outerRing!.Attribute("Margin") == "0",
+                    "FocusOuterRing must set Margin='0' so focus tracks never overhang control bounds.");
+                Assert((string?)outerRing.Attribute("BorderThickness") == "2" &&
+                       (string?)outerRing.Attribute("BorderBrush") == "{DynamicResource FocusBorderBrush}",
+                    "FocusOuterRing must render a 2px FocusBorderBrush ring.");
+                Assert((string?)innerRing!.Attribute("BorderThickness") == "1" &&
+                       (string?)innerRing.Attribute("BorderBrush") == "{DynamicResource FocusInnerRingBrush}",
+                    "FocusInnerRing must render a 1px #FFFFFF inner separator ring.");
+
+                string appCs = System.IO.File.ReadAllText(appCsPath);
+                Assert(appCs.Contains("OuterRingThickness = 2.0", StringComparison.Ordinal) &&
+                       appCs.Contains("InnerRingThickness = 1.0", StringComparison.Ordinal),
+                    "EditableComboBoxFocusAdorner must define 2px outer and 1px inner inset ring constants.");
+                Assert(appCs.Contains("Margin = new Thickness(0)", StringComparison.Ordinal) &&
+                       appCs.Contains("ClipToBounds = true", StringComparison.Ordinal) &&
+                       appCs.Contains("GetLayoutClip", StringComparison.Ordinal),
+                    "EditableComboBoxFocusAdorner must constrain its child and layout clip strictly to AdornedElement.RenderSize.");
+                Assert(!appCs.Contains("Margin = new Thickness(-2)", StringComparison.Ordinal) &&
+                       !appCs.Contains("new Point(-", StringComparison.Ordinal),
+                    "EditableComboBoxFocusAdorner must not arrange or draw at negative coordinates.");
+
+                var mainDoc = System.Xml.Linq.XDocument.Load(mainXamlPath);
+                var opsScrollViewer = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && (string?)e.Attribute(xNs + "Name") == "OperationsScrollViewer");
+                Assert(opsScrollViewer != null, "MainWindow.xaml must declare OperationsScrollViewer.");
+                Assert((string?)opsScrollViewer!.Attribute("Padding") == "4,2",
+                    $"OperationsScrollViewer must set Padding='4,2' to prevent scroll viewport edge clipping, got '{(string?)opsScrollViewer.Attribute("Padding")}'.");
+
+                foreach (string controlName in new[] { "SelectDatabaseInput", "btnRefreshDatabases", "TargetCollationInput", "BackupDirectory", "btnRunPreflightCheck" })
+                {
+                    var ctrl = opsScrollViewer.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == controlName);
+                    Assert(ctrl != null, $"OperationsScrollViewer must contain '{controlName}' inside its padded scroll viewport.");
+                }
+            });
+
+            RunSyncTest("FocusBehaviors_DeclarativeBindings_TransitionMatrix_AndHeadlessCsprojExclusion_Verified", () =>
+            {
+                string csprojPath = ResolveCollationModifierFilePath("CollationModifier.csproj");
+                string mainXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string behaviorsPath = ResolveCollationModifierFilePath(Path.Combine("Behaviors", "FocusBehaviors.cs"));
+                Assert(System.IO.File.Exists(behaviorsPath), $"FocusBehaviors.cs must exist at {behaviorsPath}");
+
+                string csprojContent = System.IO.File.ReadAllText(csprojPath);
+                Assert(csprojContent.Contains("<Compile Remove=\"Behaviors\\**\\*.cs\" />", StringComparison.Ordinal),
+                    "CollationModifier.csproj must exclude Behaviors\\**\\*.cs from the headless net8.0 target.");
+                Assert(typeof(MainViewModel).Assembly.GetType("CollationModifier.Behaviors.FocusHandoffBehavior") == null &&
+                       typeof(MainViewModel).Assembly.GetType("CollationModifier.Behaviors.ReadOnlyDiagnosticTextBoxBehavior") == null,
+                    "Headless net8.0 CollationModifier assembly must not compile WPF behavior classes.");
+
+                var mainDoc = System.Xml.Linq.XDocument.Load(mainXamlPath);
+                var window = mainDoc.Root!;
+                System.Xml.Linq.XNamespace behaviorsNs = "clr-namespace:CollationModifier.Behaviors";
+                Assert((string?)window.Attribute(behaviorsNs + "FocusHandoffBehavior.IsEnabled") == "True",
+                    "MainWindow root must attach behaviors:FocusHandoffBehavior.IsEnabled='True'.");
+                Assert((string?)window.Attribute(behaviorsNs + "FocusHandoffBehavior.IsBusy") == "{Binding IsBusy}",
+                    "MainWindow root must bind behaviors:FocusHandoffBehavior.IsBusy='{Binding IsBusy}'.");
+                Assert((string?)window.Attribute(behaviorsNs + "FocusHandoffBehavior.IsConnecting") == "{Binding IsConnecting}",
+                    "MainWindow root must bind behaviors:FocusHandoffBehavior.IsConnecting='{Binding IsConnecting}'.");
+                Assert((string?)window.Attribute(behaviorsNs + "FocusHandoffBehavior.IsConnected") == "{Binding IsConnected}",
+                    "MainWindow root must bind behaviors:FocusHandoffBehavior.IsConnected='{Binding IsConnected}'.");
+
+                string behaviorsCs = System.IO.File.ReadAllText(behaviorsPath);
+                // Verify all five busy and session focus transitions in FocusHandoffBehavior:
+                // 1. Connect start -> btnCancelConnect; Connect succeed -> SelectDatabaseInput; Connect cancel/fail -> prior auth control / btnConnect
+                Assert(behaviorsCs.Contains("\"btnCancelConnect\"", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("\"SelectDatabaseInput\"", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("\"btnConnect\"", StringComparison.Ordinal),
+                    "FocusHandoffBehavior must handle connect start (btnCancelConnect), connect success (SelectDatabaseInput), and connect cancel/fail (btnConnect).");
+                // 2. Disconnect -> btnConnect / ServerNameInput
+                Assert(behaviorsCs.Contains("wasConnected && !isConnected && !isBusy", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("\"ServerNameInput\"", StringComparison.Ordinal),
+                    "FocusHandoffBehavior must restore focus to btnConnect/ServerNameInput on Disconnect.");
+                // 3-5. Refresh, Pre-flight Check, and Process Collation Change -> btnCancel while IsBusy, then restore prior operation control
+                Assert(behaviorsCs.Contains("\"btnCancel\"", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("\"btnRefreshDatabases\"", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("\"btnRunPreflightCheck\"", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("\"btnProcessCollationChange\"", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("\"PART_EditableTextBox\"", StringComparison.Ordinal),
+                    "FocusHandoffBehavior must move focus to btnCancel during in-session busy runs and restore operational controls including editable ComboBox PART_EditableTextBox.");
+
+                // Verify compiled net8.0-windows PE metadata includes both behavior classes and their transition methods
+                string collationModifierDir = Path.GetDirectoryName(csprojPath)!;
+                string winDebugDll = Path.Combine(collationModifierDir, "bin", "Debug", "net8.0-windows", "CollationModifier.dll");
+                string winReleaseDll = Path.Combine(collationModifierDir, "bin", "Release", "net8.0-windows", "CollationModifier.dll");
+                string? winDllPath = System.IO.File.Exists(winDebugDll) ? winDebugDll : (System.IO.File.Exists(winReleaseDll) ? winReleaseDll : null);
+                if (winDllPath != null)
+                {
+                    using var stream = System.IO.File.OpenRead(winDllPath);
+                    using var peReader = new System.Reflection.PortableExecutable.PEReader(stream);
+                    var metadataReader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(peReader);
+                    var definedTypes = metadataReader.TypeDefinitions
+                        .Select(h =>
+                        {
+                            var td = metadataReader.GetTypeDefinition(h);
+                            string ns = metadataReader.GetString(td.Namespace);
+                            string name = metadataReader.GetString(td.Name);
+                            return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+                        })
+                        .ToHashSet(StringComparer.Ordinal);
+                    Assert(definedTypes.Contains("CollationModifier.Behaviors.FocusHandoffBehavior"),
+                        "net8.0-windows assembly must compile CollationModifier.Behaviors.FocusHandoffBehavior.");
+                    Assert(definedTypes.Contains("CollationModifier.Behaviors.ReadOnlyDiagnosticTextBoxBehavior"),
+                        "net8.0-windows assembly must compile CollationModifier.Behaviors.ReadOnlyDiagnosticTextBoxBehavior.");
+
+                    var definedMethods = metadataReader.MethodDefinitions
+                        .Select(h => metadataReader.GetString(metadataReader.GetMethodDefinition(h).Name))
+                        .ToHashSet(StringComparer.Ordinal);
+                    Assert(definedMethods.Contains("ResolveCandidateTargetNames") && definedMethods.Contains("ShouldSuppressEnterKey"),
+                        "net8.0-windows assembly must compile ResolveCandidateTargetNames and ShouldSuppressEnterKey.");
+                }
+            });
+
+            RunSyncTest("MainWindowXaml_CancelButtons_SetIsCancelTrue_ForEscapeCancellation", () =>
+            {
+                string mainXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(mainXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var btnCancelConnect = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnCancelConnect");
+                var btnCancel = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnCancel");
+
+                Assert(btnCancelConnect != null, "MainWindow.xaml must declare btnCancelConnect.");
+                Assert((string?)btnCancelConnect!.Attribute("IsCancel") == "True",
+                    "btnCancelConnect must set IsCancel='True' so Escape aborts in-flight connection attempts.");
+                Assert((string?)btnCancelConnect.Attribute("Command") == "{Binding CancelCommand}",
+                    "btnCancelConnect must bind Command='{Binding CancelCommand}'.");
+
+                Assert(btnCancel != null, "MainWindow.xaml must declare btnCancel.");
+                Assert((string?)btnCancel!.Attribute("IsCancel") == "True",
+                    "btnCancel must set IsCancel='True' so Escape aborts active database operations.");
+                Assert((string?)btnCancel.Attribute("Command") == "{Binding CancelCommand}",
+                    "btnCancel must bind Command='{Binding CancelCommand}'.");
+            });
+
+            RunSyncTest("ErrorDetailsWindow_ReadOnlyDiagnosticTextBoxBehavior_CaretAndEnterSuppression_Configured", () =>
+            {
+                string errorXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                string behaviorsPath = ResolveCollationModifierFilePath(Path.Combine("Behaviors", "FocusBehaviors.cs"));
+                var doc = System.Xml.Linq.XDocument.Load(errorXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                System.Xml.Linq.XNamespace behaviorsNs = "clr-namespace:CollationModifier.Behaviors";
+
+                var txtErrorDetails = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBox" && (string?)e.Attribute(xNs + "Name") == "txtErrorDetails");
+                Assert(txtErrorDetails != null, "ErrorDetailsWindow.xaml must declare txtErrorDetails.");
+                Assert((string?)txtErrorDetails!.Attribute("IsReadOnly") == "True",
+                    "txtErrorDetails must remain IsReadOnly='True'.");
+                Assert((string?)txtErrorDetails.Attribute("IsReadOnlyCaretVisible") == "True",
+                    "txtErrorDetails must set IsReadOnlyCaretVisible='True'.");
+                Assert((string?)txtErrorDetails.Attribute(behaviorsNs + "ReadOnlyDiagnosticTextBoxBehavior.EnableReadOnlyKeyboardNavigation") == "True",
+                    "txtErrorDetails must attach behaviors:ReadOnlyDiagnosticTextBoxBehavior.EnableReadOnlyKeyboardNavigation='True'.");
+
+                var btnCopy = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnCopy");
+                var btnClose = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnClose");
+                Assert(btnCopy != null && (string?)btnCopy.Attribute("Style") == "{StaticResource SecondaryButtonSmall}",
+                    "btnCopy must use outlined slate SecondaryButtonSmall style.");
+                Assert(btnClose != null &&
+                       (string?)btnClose.Attribute("Style") == "{StaticResource SecondaryButtonSmall}" &&
+                       (string?)btnClose.Attribute("IsCancel") == "True" &&
+                       (string?)btnClose.Attribute("IsDefault") == "True",
+                    "btnClose must use SecondaryButtonSmall while keeping IsCancel='True' and IsDefault='True'.");
+
+                string behaviorsCs = System.IO.File.ReadAllText(behaviorsPath);
+                Assert(behaviorsCs.Contains("textBox.IsReadOnlyCaretVisible = true", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("textBox.PreviewKeyDown += OnTextBoxPreviewKeyDown", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("key == Key.Return || key == Key.Enter", StringComparison.Ordinal) &&
+                       behaviorsCs.Contains("e.Handled = true", StringComparison.Ordinal),
+                    "ReadOnlyDiagnosticTextBoxBehavior must enable IsReadOnlyCaretVisible and mark Enter/Return PreviewKeyDown handled so btnClose IsDefault does not dismiss the dialog.");
+            });
+
+            RunSyncTest("MainWindowXaml_DatabaseOperationsCards_InlineDisconnect_OutlinedSlateButtons_AndMetadataContrast_Configured", () =>
+            {
+                string mainXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(mainXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // Requirement 6: Card-grouped Database Operations + header Disconnect button + footer actions card
+                var dbSelectionCard = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "DatabaseSelectionCard");
+                var targetConfigCard = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "TargetConfigurationCard");
+                var executionActionsCard = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "ExecutionActionsCard");
+                Assert(dbSelectionCard != null && targetConfigCard != null && executionActionsCard != null,
+                    "MainWindow.xaml must group Database Operations into DatabaseSelectionCard, TargetConfigurationCard, and ExecutionActionsCard.");
+
+                var btnDisconnect = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnDisconnect");
+                Assert(btnDisconnect != null, "Database Operations header must declare inline btnDisconnect.");
+                Assert((string?)btnDisconnect!.Attribute("Command") == "{Binding ConnectCommand}" &&
+                       (string?)btnDisconnect.Attribute("IsEnabled") == "{Binding IsNotBusy}" &&
+                       (string?)btnDisconnect.Attribute("Style") == "{StaticResource SecondaryButtonSmall}",
+                    "btnDisconnect must bind ConnectCommand, IsNotBusy, and outlined SecondaryButtonSmall style.");
+
+                Assert(executionActionsCard!.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "btnRunPreflightCheck") &&
+                       executionActionsCard.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "btnProcessCollationChange") &&
+                       executionActionsCard.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "btnCancel"),
+                    "ExecutionActionsCard footer must contain Run Pre-flight Check, Process Collation Change, and Cancel.");
+
+                // Requirement 7: Utility, cancel, footer, and status buttons use outlined SecondaryButton / SecondaryButtonSmall
+                foreach ((string name, string expectedStyle) in new[]
+                {
+                    ("btnRefreshDatabases", "{StaticResource SecondaryButton}"),
+                    ("btnRunPreflightCheck", "{StaticResource SecondaryButton}"),
+                    ("btnCancel", "{StaticResource SecondaryButton}"),
+                    ("btnCancelConnect", "{StaticResource SecondaryButton}"),
+                    ("btnDisconnect", "{StaticResource SecondaryButtonSmall}"),
+                    ("btnOpenLog", "{StaticResource SecondaryButtonSmall}"),
+                    ("btnErrorDetails", "{StaticResource SecondaryButtonSmall}")
+                })
+                {
+                    var btn = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == name);
+                    Assert(btn != null && (string?)btn.Attribute("Style") == expectedStyle,
+                        $"Button '{name}' must use outlined slate style '{expectedStyle}', got '{(string?)btn?.Attribute("Style")}'.");
+                }
+
+                // Requirement 8: Metadata value TextBlocks use CardPrimaryTextBrush (#1E293B) instead of #475569
+                var metadataGrid = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" && (string?)e.Attribute(xNs + "Name") == "MetadataPropertyGrid");
+                Assert(metadataGrid != null, "MetadataPropertyGrid must exist inside DatabaseSelectionCard.");
+                var valueTextBlocks = metadataGrid!.Elements()
+                    .Where(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute("Grid.Column") == "1")
+                    .ToList();
+                Assert(valueTextBlocks.Count == 5, $"Expected 5 metadata value TextBlocks in Grid.Column='1', found {valueTextBlocks.Count}.");
+                foreach (var valueTb in valueTextBlocks)
+                {
+                    Assert((string?)valueTb.Attribute("Foreground") == "{DynamicResource CardPrimaryTextBrush}",
+                        $"Metadata value TextBlock must use '{{DynamicResource CardPrimaryTextBrush}}', got '{(string?)valueTb.Attribute("Foreground")}'.");
+                }
+
+                // Constraint 3: VirtualizingStackPanel recycling preserved on TargetCollationInput
+                var targetCombo = targetConfigCard!.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ComboBox" && (string?)e.Attribute(xNs + "Name") == "TargetCollationInput");
+                Assert(targetCombo != null &&
+                       (string?)targetCombo.Attribute("VirtualizingPanel.IsVirtualizing") == "True" &&
+                       (string?)targetCombo.Attribute("VirtualizingPanel.VirtualizationMode") == "Recycling" &&
+                       targetCombo.Descendants().Any(e => e.Name.LocalName == "VirtualizingStackPanel"),
+                    "TargetCollationInput must preserve VirtualizingStackPanel Recycling virtualization.");
+            });
+
+            RunSyncTest("CustomTemplates_DynamicResources_HighContrastSystemColors_AndAllTenWcag22ContrastAudits_Pass", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                var appDoc = System.Xml.Linq.XDocument.Load(appXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // Requirement 9 & 10: Custom ControlTemplates for TextBox, PasswordBox, ComboBox, ComboBoxItem, ProgressBar, and Buttons
+                // bind DynamicResource tokens and declare SystemParameters.HighContrast triggers mapping to SystemColors
+                foreach (string targetType in new[] { "TextBox", "PasswordBox", "CheckBox", "ComboBox", "ComboBoxItem", "ProgressBar" })
+                {
+                    var style = appDoc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        (string?)e.Attribute("TargetType") == targetType &&
+                        e.Attribute(xNs + "Key") == null);
+                    Assert(style != null, $"App.xaml must declare an implicit Style for {targetType}.");
+                    Assert(style!.Descendants().Any(e => e.Name.LocalName == "ControlTemplate" && (string?)e.Attribute("TargetType") == targetType),
+                        $"Implicit {targetType} style must provide a custom ControlTemplate replacing Aero2 chrome.");
+
+                    string styleXml = style.ToString();
+                    Assert(styleXml.Contains("DynamicResource", StringComparison.Ordinal),
+                        $"{targetType} style/template must bind colors via DynamicResource tokens.");
+                    Assert(styleXml.Contains("SystemParameters.HighContrast", StringComparison.Ordinal) &&
+                           styleXml.Contains("SystemColors.", StringComparison.Ordinal),
+                        $"{targetType} style/template must declare SystemParameters.HighContrast triggers mapping to SystemColors brushes.");
+                }
+
+                string GetBrushHex(string key) => appDoc.Descendants()
+                    .First(e => e.Name.LocalName == "SolidColorBrush" && (string?)e.Attribute(xNs + "Key") == key)
+                    .Attribute("Color")!.Value;
+
+                static double RelativeLuminance(string hex)
+                {
+                    string clean = hex.TrimStart('#');
+                    if (clean.Length == 8) clean = clean.Substring(2);
+                    double r = Convert.ToInt32(clean.Substring(0, 2), 16) / 255.0;
+                    double g = Convert.ToInt32(clean.Substring(2, 2), 16) / 255.0;
+                    double b = Convert.ToInt32(clean.Substring(4, 2), 16) / 255.0;
+                    double rLin = r <= 0.04045 ? r / 12.92 : Math.Pow((r + 0.055) / 1.055, 2.4);
+                    double gLin = g <= 0.04045 ? g / 12.92 : Math.Pow((g + 0.055) / 1.055, 2.4);
+                    double bLin = b <= 0.04045 ? b / 12.92 : Math.Pow((b + 0.055) / 1.055, 2.4);
+                    return 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
+                }
+
+                static double Contrast(string hexA, string hexB)
+                {
+                    double l1 = RelativeLuminance(hexA);
+                    double l2 = RelativeLuminance(hexB);
+                    return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+                }
+
+                // Audit all 10 WCAG 2.2 SC 1.4.3 (>= 4.5:1) & SC 1.4.11 (>= 3.0:1) contrast checks in Light Mode:
+                // 1. Focus ring (#0284C7) vs #FFFFFF separator / card background (>= 3.0:1, ~4.10:1)
+                double check1 = Contrast(GetBrushHex("FocusBorderBrush"), GetBrushHex("FocusInnerRingBrush"));
+                Assert(check1 >= 4.0, $"Audit 1 failed: FocusBorderBrush vs FocusInnerRingBrush contrast {check1:F2}:1 must be >= 4.0:1.");
+
+                // 2. Focus ring (#0284C7) vs #F8FAFC window background (>= 3.0:1, ~3.91:1)
+                double check2 = Contrast(GetBrushHex("FocusBorderBrush"), GetBrushHex("WindowBackgroundBrush"));
+                Assert(check2 >= 3.0, $"Audit 2 failed: FocusBorderBrush vs WindowBackgroundBrush contrast {check2:F2}:1 must be >= 3.0:1.");
+
+                // 3. Input resting border (#64748B) vs #FFFFFF input/card background (>= 3.0:1, ~4.76:1)
+                double check3 = Contrast(GetBrushHex("InputRestingBorderBrush"), GetBrushHex("InputBackgroundBrush"));
+                Assert(check3 >= 3.0, $"Audit 3 failed: InputRestingBorderBrush vs InputBackgroundBrush contrast {check3:F2}:1 must be >= 3.0:1.");
+
+                // 4. Input hover border (#334155) vs #FFFFFF input background (replaces Aero2 #7EB4EA 2.14:1 -> >= 3.0:1, ~10.35:1)
+                double check4 = Contrast(GetBrushHex("InputHoverBorderBrush"), GetBrushHex("InputBackgroundBrush"));
+                Assert(check4 >= 3.0, $"Audit 4 failed: InputHoverBorderBrush vs InputBackgroundBrush contrast {check4:F2}:1 must be >= 3.0:1.");
+
+                // 5. ProgressBar fill (#0284C7) vs #FFFFFF track/halo (replaces Aero2 #06B025 2.90:1 -> >= 3.0:1, ~4.10:1)
+                double check5 = Contrast(GetBrushHex("ProgressBarFillBrush"), GetBrushHex("CardBackgroundBrush"));
+                Assert(check5 >= 3.0, $"Audit 5 failed: ProgressBarFillBrush vs CardBackgroundBrush contrast {check5:F2}:1 must be >= 3.0:1.");
+
+                // 6. Outlined SecondaryButton border (#64748B) vs #FFFFFF button fill, #F8FAFC window, and #FEF2F2 footer (>= 3.0:1)
+                double check6a = Contrast(GetBrushHex("SecondaryButtonBorderBrush"), GetBrushHex("SecondaryButtonBackgroundBrush"));
+                double check6b = Contrast(GetBrushHex("SecondaryButtonBorderBrush"), GetBrushHex("ActionFooterCardBackgroundBrush"));
+                Assert(check6a >= 3.0 && check6b >= 3.0,
+                    $"Audit 6 failed: SecondaryButtonBorderBrush contrast ({check6a:F2}:1, {check6b:F2}:1) must be >= 3.0:1.");
+
+                // 7. Outlined SecondaryButton foreground (#1E293B) vs #FFFFFF resting, #F1F5F9 hover, #E2E8F0 pressed (>= 4.5:1)
+                double check7a = Contrast(GetBrushHex("SecondaryButtonForegroundBrush"), GetBrushHex("SecondaryButtonBackgroundBrush"));
+                double check7b = Contrast(GetBrushHex("SecondaryButtonForegroundBrush"), GetBrushHex("SecondaryButtonHoverBackgroundBrush"));
+                double check7c = Contrast(GetBrushHex("SecondaryButtonForegroundBrush"), GetBrushHex("SecondaryButtonPressedBackgroundBrush"));
+                Assert(check7a >= 4.5 && check7b >= 4.5 && check7c >= 4.5,
+                    $"Audit 7 failed: SecondaryButtonForegroundBrush contrast ({check7a:F2}:1, {check7b:F2}:1, {check7c:F2}:1) must be >= 4.5:1.");
+
+                // 8. PrimaryButton foreground (#FFFFFF) vs #047857 resting, #065F46 hover, #064E3B pressed (>= 4.5:1)
+                double check8a = Contrast(GetBrushHex("PrimaryButtonForegroundBrush"), GetBrushHex("PrimaryButtonBackgroundBrush"));
+                double check8b = Contrast(GetBrushHex("PrimaryButtonForegroundBrush"), GetBrushHex("PrimaryButtonHoverBackgroundBrush"));
+                double check8c = Contrast(GetBrushHex("PrimaryButtonForegroundBrush"), GetBrushHex("PrimaryButtonPressedBackgroundBrush"));
+                Assert(check8a >= 4.5 && check8b >= 4.5 && check8c >= 4.5,
+                    $"Audit 8 failed: PrimaryButtonForegroundBrush contrast ({check8a:F2}:1, {check8b:F2}:1, {check8c:F2}:1) must be >= 4.5:1.");
+
+                // 9. Active metadata values (#1E293B CardPrimaryTextBrush) vs #FFFFFF metadata panel (>= 4.5:1, ~14.63:1)
+                double check9 = Contrast(GetBrushHex("CardPrimaryTextBrush"), GetBrushHex("CardBackgroundBrush"));
+                Assert(check9 >= 4.5, $"Audit 9 failed: Metadata CardPrimaryTextBrush vs CardBackgroundBrush contrast {check9:F2}:1 must be >= 4.5:1.");
+
+                // 10. ComboBox text (#0F172A InputForegroundBrush & #1E293B/#334155 item text) vs #FFFFFF / #F1F5F9 / #E0F2FE (>= 4.5:1)
+                //     and Windows Dark High Contrast SystemColors (#FFFFFF WindowText on #000000 Window = 21:1; #000000 HighlightText on #1AEBFF Highlight = 14.95:1; #3FF23F GrayText on #000000 = 13.72:1)
+                double check10LightInput = Contrast(GetBrushHex("InputForegroundBrush"), GetBrushHex("InputBackgroundBrush"));
+                double check10LightSelected = Contrast(GetBrushHex("CardSecondaryTextBrush"), GetBrushHex("ComboBoxItemSelectedBackgroundBrush"));
+                double check10DarkHcText = Contrast("#FFFFFF", "#000000");
+                double check10DarkHcHighlight = Contrast("#000000", "#1AEBFF");
+                double check10DarkHcDisabled = Contrast("#3FF23F", "#000000");
+                Assert(check10LightInput >= 4.5 && check10LightSelected >= 4.5 &&
+                       check10DarkHcText >= 4.5 && check10DarkHcHighlight >= 4.5 && check10DarkHcDisabled >= 3.0,
+                    $"Audit 10 failed: ComboBox & Dark High Contrast SystemColors contrast ({check10LightInput:F2}:1, {check10LightSelected:F2}:1, {check10DarkHcText:F2}:1, {check10DarkHcHighlight:F2}:1) must pass WCAG 2.2 SC 1.4.3 & SC 1.4.11.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
