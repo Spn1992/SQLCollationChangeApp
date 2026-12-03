@@ -926,7 +926,6 @@ namespace CollationModifier.Services
 
         public virtual async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
-            var safeDbName = EscapeIdentifier(databaseName);
             bool singleUserStarted = false;
 
             using (var connection = new SqlConnection(_connectionString))
@@ -935,12 +934,9 @@ namespace CollationModifier.Services
                 {
                     AttachProgressHandler(connection, progress);
                     await OpenConnectionAsync(connection, cancellationToken);
-                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
                     singleUserStarted = true;
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
-                    var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
-                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    var restoreBatchQuery = BuildRestoreDatabaseBatchSql(databaseName);
+                    await ExecuteNonQueryAsync(connection, restoreBatchQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
                 }
                 catch (Exception ex)
                 {
@@ -952,7 +948,8 @@ namespace CollationModifier.Services
                         $"Restore failed for database: {databaseName} from {backupFile}",
                         "restore",
                         "restore database",
-                        cancellationToken);
+                        cancellationToken,
+                        $"Restore cancelled for database: {databaseName}");
                 }
             }
 
@@ -963,7 +960,6 @@ namespace CollationModifier.Services
         {
             ValidateCollationFormat(newCollation);
 
-            var safeDbName = EscapeIdentifier(databaseName);
             bool singleUserStarted = false;
 
             using (var connection = new SqlConnection(_connectionString))
@@ -972,10 +968,8 @@ namespace CollationModifier.Services
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
                     singleUserStarted = true;
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
-                    var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
-                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    var collationBatchQuery = BuildAlterCollationBatchSql(databaseName, newCollation);
+                    await ExecuteNonQueryAsync(connection, collationBatchQuery, 3600, cancellationToken);
                 }
                 catch (Exception ex)
                 {
@@ -1383,6 +1377,23 @@ namespace CollationModifier.Services
             }
 
             ExceptionDispatchInfo.Capture(primaryEx).Throw();
+        }
+
+        internal static string BuildRestoreDatabaseBatchSql(string databaseName)
+        {
+            var safeDbName = EscapeIdentifier(databaseName);
+            return $"USE [master];\n" +
+                   $"ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\n" +
+                   $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;\n" +
+                   $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;";
+        }
+
+        internal static string BuildAlterCollationBatchSql(string databaseName, string newCollation)
+        {
+            var safeDbName = EscapeIdentifier(databaseName);
+            return $"ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\n" +
+                   $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};\n" +
+                   $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;";
         }
 
         private static string EscapeIdentifier(string identifier)
