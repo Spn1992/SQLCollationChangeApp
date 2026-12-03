@@ -1288,27 +1288,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return ResolveClosingBraceInsertionIndex(source, scope.OpenBraceIndex, scope.CloseBraceIndex);
         }
 
-        internal static int FindMatchingClosingBrace(string maskedSource, int openBrace)
-        {
-            int depth = 1;
-            for (int i = openBrace + 1; i < maskedSource.Length; i++)
-            {
-                if (maskedSource[i] == '{')
-                {
-                    depth++;
-                }
-                else if (maskedSource[i] == '}')
-                {
-                    depth--;
-                    if (depth == 0)
-                    {
-                        return i;
-                    }
-                }
-            }
-            return -1;
-        }
-
         private static int ResolveClosingBraceInsertionIndex(string source, int openBrace, int closingBrace)
         {
             // Scan backwards to find the line break (\r\n, \n, or \r) preceding closingBrace
@@ -1630,7 +1609,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return entries;
             }
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(generatedCode, preserveQuoteDelimiters: false);
+            string masked = CSharpLexer.MaskSnippetCommentsAndLiterals(generatedCode);
             int n = masked.Length;
             int blockStart = 0;
             int braceDepth = 0;
@@ -1695,7 +1674,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 if (!string.IsNullOrWhiteSpace(trimmed))
                 {
                     var fallbackEntry = !string.IsNullOrWhiteSpace(fallbackSignature)
-                        ? BuildEntryFromHeaderAndBlock(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!, preserveQuoteDelimiters: false), trimmed)
+                        ? BuildEntryFromHeaderAndBlock(CSharpLexer.MaskSnippetCommentsAndLiterals(fallbackSignature!), trimmed)
                         : new PatchMemberEntry { GeneratedCode = trimmed };
                     if (!string.IsNullOrWhiteSpace(fallbackSignature))
                     {
@@ -1712,7 +1691,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
                 if (string.IsNullOrWhiteSpace(entries[0].MemberName))
                 {
-                    var parsedSig = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!, preserveQuoteDelimiters: false));
+                    var parsedSig = TryParseMemberHeader(CSharpLexer.MaskSnippetCommentsAndLiterals(fallbackSignature!));
                     if (parsedSig != null)
                     {
                         entries[0].MemberName = parsedSig.Value.MemberName;
@@ -1728,7 +1707,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static PatchMemberEntry? CreateEntryFromSignatureOnly(string signature)
         {
-            var parsed = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(signature, preserveQuoteDelimiters: false));
+            var parsed = TryParseMemberHeader(CSharpLexer.MaskSnippetCommentsAndLiterals(signature));
             return new PatchMemberEntry
             {
                 MemberName = parsed?.MemberName ?? string.Empty,
