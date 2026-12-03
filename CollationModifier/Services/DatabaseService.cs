@@ -151,40 +151,29 @@ namespace CollationModifier.Services
 
         public virtual async Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default)
         {
-            var databases = new List<DatabaseInfo>();
-            try
-            {
-                using (var connection = new SqlConnection(_connectionString))
+            return await ExecuteSqlOperationAsync(
+                async () =>
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
-
-                    using (var command = new SqlCommand(DatabaseCatalogQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    var databases = new List<DatabaseInfo>();
+                    using (var connection = new SqlConnection(_connectionString))
                     {
-                        while (await reader.ReadAsync(cancellationToken))
+                        await OpenConnectionAsync(connection, cancellationToken);
+
+                        using (var command = new SqlCommand(DatabaseCatalogQuery, connection))
+                        using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                         {
-                            databases.Add(MapDatabaseInfo(reader));
+                            while (await reader.ReadAsync(cancellationToken))
+                            {
+                                databases.Add(MapDatabaseInfo(reader));
+                            }
                         }
                     }
-                }
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo("Fetching databases was cancelled.");
-                throw new OperationCanceledException("Fetching databases was cancelled.", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo("Fetching databases was cancelled.");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError("Failed to fetch databases.", ex);
-                throw;
-            }
 
-            return databases;
+                    return databases;
+                },
+                "Fetching databases was cancelled.",
+                "Failed to fetch databases.",
+                cancellationToken);
         }
 
         public static DatabaseInfo MapDatabaseInfo(IDataRecord record)
@@ -245,59 +234,47 @@ namespace CollationModifier.Services
 
         public virtual async Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
-            var collations = new List<string>();
-            try
-            {
-                using (var connection = new SqlConnection(_connectionString))
+            return await ExecuteSqlOperationAsync(
+                async () =>
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
-
-                    using (var command = new SqlCommand(SupportedCollationsQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    var collations = new List<string>();
+                    using (var connection = new SqlConnection(_connectionString))
                     {
-                        while (await reader.ReadAsync(cancellationToken))
+                        await OpenConnectionAsync(connection, cancellationToken);
+
+                        using (var command = new SqlCommand(SupportedCollationsQuery, connection))
+                        using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                         {
-                            var collationInfo = MapCollationInfo(reader);
-                            if (!string.IsNullOrEmpty(collationInfo.Name))
+                            while (await reader.ReadAsync(cancellationToken))
                             {
-                                collations.Add(collationInfo.Name);
+                                var collationInfo = MapCollationInfo(reader);
+                                if (!string.IsNullOrEmpty(collationInfo.Name))
+                                {
+                                    collations.Add(collationInfo.Name);
+                                }
                             }
                         }
                     }
-                }
 
-                CacheSupportedCollations(collations);
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo("Fetching supported collations was cancelled.");
-                throw new OperationCanceledException("Fetching supported collations was cancelled.", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo("Fetching supported collations was cancelled.");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError("Failed to fetch supported collations.", ex);
-                throw;
-            }
-
-            return collations;
+                    CacheSupportedCollations(collations);
+                    return collations;
+                },
+                "Fetching supported collations was cancelled.",
+                "Failed to fetch supported collations.",
+                cancellationToken);
         }
 
         public virtual async Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
         {
-            var initData = new ServerInitializationData();
-
-            try
-            {
-                using (var connection = new SqlConnection(_connectionString))
+            return await ExecuteSqlOperationAsync(
+                async () =>
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    var initData = new ServerInitializationData();
+                    using (var connection = new SqlConnection(_connectionString))
+                    {
+                        await OpenConnectionAsync(connection, cancellationToken);
 
-                    var batchedQuery = $@"
+                        var batchedQuery = $@"
                         -- 1. Default Backup Directory
 {DefaultBackupDirectoryQuery}
 
@@ -307,69 +284,57 @@ namespace CollationModifier.Services
                         -- 3. Supported Collations
                         {SupportedCollationsQuery}";
 
-                    using (var command = new SqlCommand(batchedQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
-                    {
-                        // Result Set 1: Default Backup Directory
-                        if (await reader.ReadAsync(cancellationToken))
+                        using (var command = new SqlCommand(batchedQuery, connection))
+                        using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                         {
-                            if (!reader.IsDBNull(0))
+                            // Result Set 1: Default Backup Directory
+                            if (await reader.ReadAsync(cancellationToken))
                             {
-                                var backupPath = reader.GetString(0).Trim();
-                                if (!string.IsNullOrWhiteSpace(backupPath))
+                                if (!reader.IsDBNull(0))
                                 {
-                                    initData.DefaultBackupDirectory = backupPath;
-                                    _logger.LogInfo($"Retrieved SQL Server default backup path: {backupPath}");
+                                    var backupPath = reader.GetString(0).Trim();
+                                    if (!string.IsNullOrWhiteSpace(backupPath))
+                                    {
+                                        initData.DefaultBackupDirectory = backupPath;
+                                        _logger.LogInfo($"Retrieved SQL Server default backup path: {backupPath}");
+                                    }
                                 }
                             }
-                        }
 
-                        // Result Set 2: Databases Catalog
-                        if (await reader.NextResultAsync(cancellationToken))
-                        {
-                            while (await reader.ReadAsync(cancellationToken))
+                            // Result Set 2: Databases Catalog
+                            if (await reader.NextResultAsync(cancellationToken))
                             {
-                                initData.Databases.Add(MapDatabaseInfo(reader));
-                            }
-                            _logger.LogInfo($"Retrieved {initData.Databases.Count} databases.");
-                        }
-
-                        // Result Set 3: Supported Collations
-                        if (await reader.NextResultAsync(cancellationToken))
-                        {
-                            while (await reader.ReadAsync(cancellationToken))
-                            {
-                                var collationInfo = MapCollationInfo(reader);
-                                if (!string.IsNullOrEmpty(collationInfo.Name))
+                                while (await reader.ReadAsync(cancellationToken))
                                 {
-                                    initData.SupportedCollations.Add(collationInfo.Name);
-                                    initData.CollationCatalog.Add(collationInfo);
-                                    initData.CollationDescriptions[collationInfo.Name] = collationInfo.Description;
+                                    initData.Databases.Add(MapDatabaseInfo(reader));
                                 }
+                                _logger.LogInfo($"Retrieved {initData.Databases.Count} databases.");
                             }
-                            CacheSupportedCollations(initData.SupportedCollations);
-                            _logger.LogInfo($"Retrieved {initData.SupportedCollations.Count} supported collations.");
+
+                            // Result Set 3: Supported Collations
+                            if (await reader.NextResultAsync(cancellationToken))
+                            {
+                                while (await reader.ReadAsync(cancellationToken))
+                                {
+                                    var collationInfo = MapCollationInfo(reader);
+                                    if (!string.IsNullOrEmpty(collationInfo.Name))
+                                    {
+                                        initData.SupportedCollations.Add(collationInfo.Name);
+                                        initData.CollationCatalog.Add(collationInfo);
+                                        initData.CollationDescriptions[collationInfo.Name] = collationInfo.Description;
+                                    }
+                                }
+                                CacheSupportedCollations(initData.SupportedCollations);
+                                _logger.LogInfo($"Retrieved {initData.SupportedCollations.Count} supported collations.");
+                            }
                         }
                     }
-                }
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo("Server initialization query was cancelled.");
-                throw new OperationCanceledException("Server initialization query was cancelled.", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo("Server initialization query was cancelled.");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError("Failed to retrieve server initialization data.", ex);
-                throw;
-            }
 
-            return initData;
+                    return initData;
+                },
+                "Server initialization query was cancelled.",
+                "Failed to retrieve server initialization data.",
+                cancellationToken);
         }
 
 
@@ -557,13 +522,14 @@ namespace CollationModifier.Services
             var safeDbName = EscapeIdentifier(databaseName);
             string normalizedTarget = targetCollation?.Trim() ?? string.Empty;
 
-            try
-            {
-                using (var connection = new SqlConnection(_connectionString))
+            return await ExecuteSqlOperationAsync(
+                async () =>
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    using (var connection = new SqlConnection(_connectionString))
+                    {
+                        await OpenConnectionAsync(connection, cancellationToken);
 
-                    var query = $@"
+                        var query = $@"
                         USE [{safeDbName}];
                         SELECT
                             COUNT(*) AS user_character_column_count,
@@ -574,38 +540,26 @@ namespace CollationModifier.Services
                           AND c.is_computed = 0
                           AND c.collation_name IS NOT NULL;";
 
-                    using (var command = new SqlCommand(query, connection))
-                    {
-                        command.Parameters.AddWithValue("@TargetCollation", normalizedTarget);
-                        using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                        using (var command = new SqlCommand(query, connection))
                         {
-                            if (await reader.ReadAsync(cancellationToken))
+                            command.Parameters.AddWithValue("@TargetCollation", normalizedTarget);
+                            using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                             {
-                                int totalCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
-                                int retainedCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
-                                return (Math.Max(0, totalCount), Math.Max(0, retainedCount));
+                                if (await reader.ReadAsync(cancellationToken))
+                                {
+                                    int totalCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
+                                    int retainedCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
+                                    return (Math.Max(0, totalCount), Math.Max(0, retainedCount));
+                                }
                             }
                         }
                     }
-                }
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo($"Column collation scope inspection cancelled for {databaseName}.");
-                throw new OperationCanceledException($"Column collation scope inspection cancelled for {databaseName}.", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo($"Column collation scope inspection cancelled for {databaseName}.");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError($"Failed to inspect column collation scope for {databaseName}.", ex);
-                throw;
-            }
 
-            return (0, 0);
+                    return (0, 0);
+                },
+                $"Column collation scope inspection cancelled for {databaseName}.",
+                $"Failed to inspect column collation scope for {databaseName}.",
+                cancellationToken);
         }
 
         internal const int MaxPreflightSampleRows = PreflightReport.MaxDiagnosticItemsPerSection;
@@ -1076,39 +1030,28 @@ namespace CollationModifier.Services
         public virtual async Task<string> BackupDatabaseAsync(string databaseName, string backupDirectory, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             ValidateBackupDirectoryPath(backupDirectory);
-            try
-            {
-                // Note: The backupDirectory must exist on the SQL Server machine, not the client running this app.
-                var safeDbName = EscapeIdentifier(databaseName);
-                var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                var safeFileName = string.Join("_", databaseName.Split(Path.GetInvalidFileNameChars()));
-                var backupFile = Path.Combine(backupDirectory, $"{safeFileName}_{timestamp}.bak");
-
-                using (var connection = new SqlConnection(_connectionString))
+            return await ExecuteSqlOperationAsync(
+                async () =>
                 {
-                    AttachProgressHandler(connection, progress);
-                    await OpenConnectionAsync(connection, cancellationToken);
-                    var query = $"BACKUP DATABASE [{safeDbName}] TO DISK = @BackupFile WITH FORMAT, INIT, STATS = 10;";
-                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
-                }
-                _logger.LogInfo($"Successfully backed up {databaseName} to {backupFile}");
-                return backupFile;
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo($"Backup cancelled for database: {databaseName}");
-                throw new OperationCanceledException($"Backup cancelled for database: {databaseName}", ex, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo($"Backup cancelled for database: {databaseName}");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError($"Backup failed for database: {databaseName}", ex);
-                throw;
-            }
+                    // Note: The backupDirectory must exist on the SQL Server machine, not the client running this app.
+                    var safeDbName = EscapeIdentifier(databaseName);
+                    var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                    var safeFileName = string.Join("_", databaseName.Split(Path.GetInvalidFileNameChars()));
+                    var backupFile = Path.Combine(backupDirectory, $"{safeFileName}_{timestamp}.bak");
+
+                    using (var connection = new SqlConnection(_connectionString))
+                    {
+                        AttachProgressHandler(connection, progress);
+                        await OpenConnectionAsync(connection, cancellationToken);
+                        var query = $"BACKUP DATABASE [{safeDbName}] TO DISK = @BackupFile WITH FORMAT, INIT, STATS = 10;";
+                        await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
+                    }
+                    _logger.LogInfo($"Successfully backed up {databaseName} to {backupFile}");
+                    return backupFile;
+                },
+                $"Backup cancelled for database: {databaseName}",
+                $"Backup failed for database: {databaseName}",
+                cancellationToken);
         }
 
         public virtual async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
@@ -1515,6 +1458,33 @@ namespace CollationModifier.Services
                     PrimaryException = primaryEx,
                     RollbackException = wrappedResetEx
                 };
+            }
+        }
+
+        private async Task<T> ExecuteSqlOperationAsync<T>(
+            Func<Task<T>> operation,
+            string cancelMessage,
+            string errorMessage,
+            CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                return await operation();
+            }
+            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInfo(cancelMessage);
+                throw new OperationCanceledException(cancelMessage, ex, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogInfo(cancelMessage);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(errorMessage, ex);
+                throw;
             }
         }
 

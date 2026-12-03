@@ -641,6 +641,7 @@ namespace CollationModifier.Tests
             "Latin1_General_100_CI_AS"
         };
         public bool ThrowOnGetSupportedCollations { get; set; } = false;
+        public bool UseBaseGetSupportedCollations { get; set; } = false;
 
         public bool SimulateConnectionOpen { get; set; } = false;
         public ServerInitializationData? InitializationDataToReturn { get; set; }
@@ -711,6 +712,11 @@ namespace CollationModifier.Tests
 
         public override Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
+            if (UseBaseGetSupportedCollations)
+            {
+                return base.GetSupportedCollationsAsync(cancellationToken);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             GetSupportedCollationsCallCount++;
             if (ThrowOnGetSupportedCollations)
@@ -9233,6 +9239,395 @@ namespace CollationModifier.Tests
                     "GetColumnCollationScopeAsync must translate attention SqlException to OperationCanceledException when token is cancelled.");
                 Assert(dbService.RecordedOpenTokens.Count == 1 && dbService.RecordedOpenTokens[0] == cts.Token,
                     "GetColumnCollationScopeAsync must forward CancellationToken to OpenConnectionAsync.");
+            });
+
+            await RunAsyncTest("DatabaseService_ExecuteSqlOperationAsync_ConsolidatesCancelledSqlExceptionAndOperationCanceledRethrows_AcrossAllFiveMethods", async () =>
+            {
+                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+                static void ThrowSimulatedCancelOrigin(CancellationToken token)
+                {
+                    throw new OperationCanceledException("Origin token cancellation.", token);
+                }
+
+                var operations = new (string MethodName, string CancelMessage, Func<TestableDatabaseService, CancellationToken, Task> Invoke)[]
+                {
+                    (
+                        nameof(DatabaseService.GetDatabasesAsync),
+                        "Fetching databases was cancelled.",
+                        (svc, ct) => svc.GetDatabasesAsync(ct)
+                    ),
+                    (
+                        nameof(DatabaseService.GetSupportedCollationsAsync),
+                        "Fetching supported collations was cancelled.",
+                        (svc, ct) => svc.GetSupportedCollationsAsync(ct)
+                    ),
+                    (
+                        nameof(DatabaseService.GetServerInitializationDataAsync),
+                        "Server initialization query was cancelled.",
+                        (svc, ct) => svc.GetServerInitializationDataAsync(ct)
+                    ),
+                    (
+                        nameof(DatabaseService.GetColumnCollationScopeAsync),
+                        "Column collation scope inspection cancelled for OrderScopeDB.",
+                        (svc, ct) => svc.GetColumnCollationScopeAsync("OrderScopeDB", "Latin1_General_100_CI_AS", ct)
+                    ),
+                    (
+                        nameof(DatabaseService.BackupDatabaseAsync),
+                        "Backup cancelled for database: OrderBackupDB",
+                        (svc, ct) => svc.BackupDatabaseAsync("OrderBackupDB", "/var/opt/mssql/backup", null, ct)
+                    )
+                };
+
+                // 1. Cancelled SqlException wrapping + log order across all 5 methods
+                foreach (var (methodName, expectedCancelMessage, invoke) in operations)
+                {
+                    string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"sql_op_cancel_wrap_{methodName}_{Guid.NewGuid():N}.log");
+                    try
+                    {
+                        using var logger = new LoggerService(logPath);
+                        var attentionSqlEx = TestableDatabaseService.CreateSimulatedSqlException($"Attention cancel in {methodName}.");
+                        using var cts = new CancellationTokenSource();
+
+                        var dbService = new TestableDatabaseService(logger)
+                        {
+                            UseBaseGetSupportedCollations = true,
+                            OnOpenConnection = (_, ct) =>
+                            {
+                                cts.Cancel();
+                                if (ct.IsCancellationRequested)
+                                {
+                                    throw attentionSqlEx;
+                                }
+                                return Task.CompletedTask;
+                            }
+                        };
+                        dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                        OperationCanceledException? caughtOce = null;
+                        try
+                        {
+                            await invoke(dbService, cts.Token);
+                        }
+                        catch (OperationCanceledException oce)
+                        {
+                            caughtOce = oce;
+                            logger.LogInfo($"CallerObservedCancel:{methodName}");
+                        }
+
+                        logger.Flush();
+                        string logContent = System.IO.File.ReadAllText(logPath);
+
+                        Assert(caughtOce != null, $"{methodName} must wrap cancelled SqlException into OperationCanceledException.");
+                        Assert(caughtOce!.Message == expectedCancelMessage,
+                            $"{methodName} OperationCanceledException message mismatch: expected '{expectedCancelMessage}', got '{caughtOce.Message}'.");
+                        Assert(ReferenceEquals(caughtOce.InnerException, attentionSqlEx),
+                            $"{methodName} must attach original SqlException as InnerException.");
+                        Assert(caughtOce.CancellationToken == cts.Token,
+                            $"{methodName} must preserve the cancelled CancellationToken on OperationCanceledException.");
+                        Assert(!string.IsNullOrWhiteSpace(caughtOce.StackTrace) &&
+                               caughtOce.StackTrace!.Contains(methodName, StringComparison.Ordinal) &&
+                               caughtOce.StackTrace.Contains("ExecuteSqlOperationAsync", StringComparison.Ordinal),
+                            $"{methodName} wrapped OperationCanceledException stack trace must include ExecuteSqlOperationAsync and {methodName}, got:\n{caughtOce.StackTrace}");
+
+                        int helperLogIdx = logContent.IndexOf($"[INFO] {expectedCancelMessage}", StringComparison.Ordinal);
+                        int callerLogIdx = logContent.IndexOf($"[INFO] CallerObservedCancel:{methodName}", StringComparison.Ordinal);
+                        Assert(helperLogIdx >= 0, $"{methodName} must log '[INFO] {expectedCancelMessage}', got:\n{logContent}");
+                        Assert(callerLogIdx > helperLogIdx,
+                            $"{methodName} must log cancellation info before caller catch executes, got:\n{logContent}");
+                        Assert(!logContent.Contains("[ERROR]", StringComparison.Ordinal),
+                            $"{methodName} must not write [ERROR] on cancelled SqlException, got:\n{logContent}");
+                    }
+                    finally
+                    {
+                        if (System.IO.File.Exists(logPath))
+                        {
+                            System.IO.File.Delete(logPath);
+                        }
+                    }
+                }
+
+                // 2. Direct OperationCanceledException rethrow preserves reference identity, stack trace frames, and log order across all 5 methods
+                foreach (var (methodName, expectedCancelMessage, invoke) in operations)
+                {
+                    string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"sql_op_oce_rethrow_{methodName}_{Guid.NewGuid():N}.log");
+                    try
+                    {
+                        using var logger = new LoggerService(logPath);
+                        using var cts = new CancellationTokenSource();
+                        OperationCanceledException? thrownOce = null;
+
+                        var dbService = new TestableDatabaseService(logger)
+                        {
+                            UseBaseGetSupportedCollations = true,
+                            OnOpenConnection = (_, ct) =>
+                            {
+                                cts.Cancel();
+                                try
+                                {
+                                    ThrowSimulatedCancelOrigin(ct);
+                                }
+                                catch (OperationCanceledException ex)
+                                {
+                                    thrownOce = ex;
+                                    throw;
+                                }
+                                return Task.CompletedTask;
+                            }
+                        };
+                        dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                        OperationCanceledException? caughtOce = null;
+                        try
+                        {
+                            await invoke(dbService, cts.Token);
+                        }
+                        catch (OperationCanceledException oce)
+                        {
+                            caughtOce = oce;
+                            logger.LogInfo($"CallerObservedDirectOce:{methodName}");
+                        }
+
+                        logger.Flush();
+                        string logContent = System.IO.File.ReadAllText(logPath);
+
+                        Assert(caughtOce != null && ReferenceEquals(caughtOce, thrownOce),
+                            $"{methodName} must rethrow the original OperationCanceledException instance unwrapped.");
+                        string stackTrace = caughtOce!.StackTrace ?? string.Empty;
+                        int originIdx = stackTrace.IndexOf(nameof(ThrowSimulatedCancelOrigin), StringComparison.Ordinal);
+                        int helperIdx = stackTrace.IndexOf("ExecuteSqlOperationAsync", StringComparison.Ordinal);
+                        Assert(originIdx >= 0, $"{methodName} rethrown OperationCanceledException must preserve origin frame, got:\n{stackTrace}");
+                        Assert(stackTrace.Contains(methodName, StringComparison.Ordinal),
+                            $"{methodName} rethrown OperationCanceledException must preserve {methodName} frame, got:\n{stackTrace}");
+                        Assert(helperIdx > originIdx,
+                            $"{methodName} origin frame must precede ExecuteSqlOperationAsync frame in stack trace, got:\n{stackTrace}");
+
+                        int helperLogIdx = logContent.IndexOf($"[INFO] {expectedCancelMessage}", StringComparison.Ordinal);
+                        int callerLogIdx = logContent.IndexOf($"[INFO] CallerObservedDirectOce:{methodName}", StringComparison.Ordinal);
+                        Assert(helperLogIdx >= 0 && callerLogIdx > helperLogIdx,
+                            $"{methodName} must log cancellation info before rethrowing OperationCanceledException, got:\n{logContent}");
+                        Assert(!logContent.Contains("[ERROR]", StringComparison.Ordinal),
+                            $"{methodName} must not log [ERROR] when OperationCanceledException is rethrown, got:\n{logContent}");
+                    }
+                    finally
+                    {
+                        if (System.IO.File.Exists(logPath))
+                        {
+                            System.IO.File.Delete(logPath);
+                        }
+                    }
+                }
+
+                // 3. BackupDatabaseAsync cancelled SqlException inside ExecuteNonQueryAsync wraps once and logs info before rethrowing
+                string backupCmdLogPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"sql_op_backup_cmd_cancel_{Guid.NewGuid():N}.log");
+                try
+                {
+                    using var logger = new LoggerService(backupCmdLogPath);
+                    var cmdSqlEx = TestableDatabaseService.CreateSimulatedSqlException("Backup command interrupted by attention.");
+                    using var cts = new CancellationTokenSource();
+
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        SimulateConnectionOpen = true,
+                        OnExecuteCommand = (_, ct) =>
+                        {
+                            cts.Cancel();
+                            if (ct.IsCancellationRequested)
+                            {
+                                throw cmdSqlEx;
+                            }
+                            return Task.FromResult(0);
+                        }
+                    };
+                    dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    OperationCanceledException? caughtBackupOce = null;
+                    try
+                    {
+                        await dbService.BackupDatabaseAsync("BackupCmdDB", "/var/opt/mssql/backup", null, cts.Token);
+                    }
+                    catch (OperationCanceledException oce)
+                    {
+                        caughtBackupOce = oce;
+                        logger.LogInfo("CallerObservedBackupCmdCancel");
+                    }
+
+                    logger.Flush();
+                    string backupLogContent = System.IO.File.ReadAllText(backupCmdLogPath);
+
+                    Assert(caughtBackupOce != null, "BackupDatabaseAsync must surface OperationCanceledException when ExecuteNonQueryAsync cancels.");
+                    Assert(ReferenceEquals(caughtBackupOce!.InnerException, cmdSqlEx),
+                        "ExecuteNonQueryAsync-wrapped OperationCanceledException must retain original SqlException as InnerException.");
+                    Assert(caughtBackupOce.StackTrace != null &&
+                           caughtBackupOce.StackTrace.Contains(nameof(DatabaseService.ExecuteNonQueryAsync), StringComparison.Ordinal) &&
+                           caughtBackupOce.StackTrace.Contains(nameof(DatabaseService.BackupDatabaseAsync), StringComparison.Ordinal),
+                        $"BackupDatabaseAsync must preserve ExecuteNonQueryAsync and BackupDatabaseAsync frames, got:\n{caughtBackupOce.StackTrace}");
+                    Assert(CountOccurrences(backupLogContent, "[INFO] Backup cancelled for database: BackupCmdDB") == 1,
+                        $"BackupDatabaseAsync must log cancellation info once, got:\n{backupLogContent}");
+                    Assert(!backupLogContent.Contains("[ERROR]", StringComparison.Ordinal),
+                        $"BackupDatabaseAsync must not log [ERROR] on cancelled command, got:\n{backupLogContent}");
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(backupCmdLogPath))
+                    {
+                        System.IO.File.Delete(backupCmdLogPath);
+                    }
+                }
+            });
+
+            await RunAsyncTest("DatabaseService_ExecuteSqlOperationAsync_PreservesNonCancelledExceptionsLogOrderStackTracesAndPreDelegateValidation_AcrossAllFiveMethods", async () =>
+            {
+                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+                static void ThrowSimulatedSqlFailureOrigin(SqlException toThrow)
+                {
+                    throw toThrow;
+                }
+
+                var helperMethod = typeof(DatabaseService).GetMethod(
+                    "ExecuteSqlOperationAsync",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                Assert(helperMethod != null && helperMethod.IsGenericMethodDefinition && helperMethod.IsPrivate,
+                    "DatabaseService must declare private generic helper ExecuteSqlOperationAsync<T>.");
+                Assert(helperMethod!.GetParameters().Length == 4,
+                    $"ExecuteSqlOperationAsync<T> must accept 4 parameters, got {helperMethod.GetParameters().Length}.");
+
+                var operations = new (string MethodName, string ErrorMessage, Func<TestableDatabaseService, CancellationToken, Task> Invoke)[]
+                {
+                    (
+                        nameof(DatabaseService.GetDatabasesAsync),
+                        "Failed to fetch databases.",
+                        (svc, ct) => svc.GetDatabasesAsync(ct)
+                    ),
+                    (
+                        nameof(DatabaseService.GetSupportedCollationsAsync),
+                        "Failed to fetch supported collations.",
+                        (svc, ct) => svc.GetSupportedCollationsAsync(ct)
+                    ),
+                    (
+                        nameof(DatabaseService.GetServerInitializationDataAsync),
+                        "Failed to retrieve server initialization data.",
+                        (svc, ct) => svc.GetServerInitializationDataAsync(ct)
+                    ),
+                    (
+                        nameof(DatabaseService.GetColumnCollationScopeAsync),
+                        "Failed to inspect column collation scope for ScopeErrDB.",
+                        (svc, ct) => svc.GetColumnCollationScopeAsync("ScopeErrDB", "Latin1_General_100_CI_AS", ct)
+                    ),
+                    (
+                        nameof(DatabaseService.BackupDatabaseAsync),
+                        "Backup failed for database: BackupErrDB",
+                        (svc, ct) => svc.BackupDatabaseAsync("BackupErrDB", "/var/opt/mssql/backup", null, ct)
+                    )
+                };
+
+                foreach (var (methodName, expectedErrorMessage, invoke) in operations)
+                {
+                    string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"sql_op_err_{methodName}_{Guid.NewGuid():N}.log");
+                    try
+                    {
+                        using var logger = new LoggerService(logPath);
+                        var simulatedSqlEx = TestableDatabaseService.CreateSimulatedSqlException($"Non-cancelled SQL failure in {methodName}.");
+
+                        var dbService = new TestableDatabaseService(logger)
+                        {
+                            UseBaseGetSupportedCollations = true,
+                            OnOpenConnection = (_, _) =>
+                            {
+                                ThrowSimulatedSqlFailureOrigin(simulatedSqlEx);
+                                return Task.CompletedTask;
+                            }
+                        };
+                        dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                        SqlException? caughtSqlEx = null;
+                        try
+                        {
+                            await invoke(dbService, CancellationToken.None);
+                        }
+                        catch (SqlException ex)
+                        {
+                            caughtSqlEx = ex;
+                            logger.LogInfo($"CallerObservedError:{methodName}");
+                        }
+
+                        logger.Flush();
+                        string logContent = System.IO.File.ReadAllText(logPath);
+
+                        Assert(caughtSqlEx != null && ReferenceEquals(caughtSqlEx, simulatedSqlEx),
+                            $"{methodName} must rethrow non-cancelled SqlException unwrapped.");
+                        string stackTrace = caughtSqlEx!.StackTrace ?? string.Empty;
+                        int originIdx = stackTrace.IndexOf(nameof(ThrowSimulatedSqlFailureOrigin), StringComparison.Ordinal);
+                        int helperIdx = stackTrace.IndexOf("ExecuteSqlOperationAsync", StringComparison.Ordinal);
+                        Assert(originIdx >= 0, $"{methodName} rethrown SqlException must preserve original throw frame, got:\n{stackTrace}");
+                        Assert(stackTrace.Contains(methodName, StringComparison.Ordinal),
+                            $"{methodName} rethrown SqlException must preserve {methodName} frame, got:\n{stackTrace}");
+                        Assert(helperIdx > originIdx,
+                            $"{methodName} original throw frame must precede ExecuteSqlOperationAsync frame, got:\n{stackTrace}");
+
+                        int errorLogIdx = logContent.IndexOf($"[ERROR] {expectedErrorMessage}", StringComparison.Ordinal);
+                        int callerLogIdx = logContent.IndexOf($"[INFO] CallerObservedError:{methodName}", StringComparison.Ordinal);
+                        Assert(errorLogIdx >= 0, $"{methodName} must log '[ERROR] {expectedErrorMessage}', got:\n{logContent}");
+                        Assert(callerLogIdx > errorLogIdx,
+                            $"{methodName} must log error before caller catch executes, got:\n{logContent}");
+                    }
+                    finally
+                    {
+                        if (System.IO.File.Exists(logPath))
+                        {
+                            System.IO.File.Delete(logPath);
+                        }
+                    }
+                }
+
+                // Pre-delegate validation boundaries: ValidateBackupDirectoryPath and EscapeIdentifier stay outside ExecuteSqlOperationAsync
+                string preValidateLogPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"sql_op_prevalidate_{Guid.NewGuid():N}.log");
+                try
+                {
+                    using var logger = new LoggerService(preValidateLogPath);
+                    var dbService = new TestableDatabaseService(logger) { SimulateConnectionOpen = true };
+                    dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    Task<string> invalidBackupTask = dbService.BackupDatabaseAsync("PreValidateDB", "   ");
+                    ArgumentException? caughtArgEx = null;
+                    try
+                    {
+                        await invalidBackupTask;
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        caughtArgEx = ex;
+                    }
+                    Assert(caughtArgEx != null, "BackupDatabaseAsync must fault with ArgumentException on invalid backup directory.");
+
+                    Task<(int, int)> nullDbScopeTask = dbService.GetColumnCollationScopeAsync(null!);
+                    NullReferenceException? caughtNullEx = null;
+                    try
+                    {
+                        await nullDbScopeTask;
+                    }
+                    catch (NullReferenceException ex)
+                    {
+                        caughtNullEx = ex;
+                    }
+                    Assert(caughtNullEx != null, "GetColumnCollationScopeAsync must fault in EscapeIdentifier before entering ExecuteSqlOperationAsync.");
+
+                    logger.Flush();
+                    Assert(dbService.RecordedOpenTokens.Count == 0,
+                        "Pre-delegate validation failures must not open SQL connections.");
+                    string preLogContent = System.IO.File.Exists(preValidateLogPath)
+                        ? System.IO.File.ReadAllText(preValidateLogPath)
+                        : string.Empty;
+                    Assert(!preLogContent.Contains("[ERROR]", StringComparison.Ordinal) &&
+                           !preLogContent.Contains("[INFO]", StringComparison.Ordinal),
+                        $"Pre-delegate validation failures must not invoke ExecuteSqlOperationAsync logging, got:\n{preLogContent}");
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(preValidateLogPath))
+                    {
+                        System.IO.File.Delete(preValidateLogPath);
+                    }
+                }
             });
 
             await RunAsyncTest("PreflightValidation_RefreshesTotalAndRetainedColumnCounts_BeforeConfirmationPrompt", async () =>
