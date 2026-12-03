@@ -177,9 +177,17 @@ namespace CollationModifier.Tests
             return Task.FromResult(CollationsToReturn ?? new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" });
         }
 
-        public Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
+        public CancellationToken LastMultiUserCancellationToken { get; private set; }
+        public Func<CancellationToken, Task>? OnTrySetMultiUser { get; set; }
+
+        public async Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
         {
             TrySetMultiUserCount++;
+            LastMultiUserCancellationToken = cancellationToken;
+            if (OnTrySetMultiUser != null)
+            {
+                await OnTrySetMultiUser(cancellationToken);
+            }
             if (TrySetMultiUserExceptionToThrow != null)
             {
                 IsMultiUser = false;
@@ -191,7 +199,6 @@ namespace CollationModifier.Tests
                 throw new InvalidOperationException("Connection reset failed during emergency MULTI_USER command.");
             }
             IsMultiUser = true;
-            return Task.CompletedTask;
         }
 
         public int GetColumnCollationScopeCount { get; private set; }
@@ -460,6 +467,8 @@ namespace CollationModifier.Tests
                         RollbackException = null
                     };
                 }
+
+                (restoreProgress as IRollbackStateObserver)?.OnRollbackStarted();
 
                 if (!string.IsNullOrWhiteSpace(backupFile))
                 {
@@ -10162,6 +10171,458 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_DeclinedConfirmation_PreservesPassedPreflightReport_WithoutExecutionOutcome", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "DeclineCheckDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "DeclineCheckDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        UserCharacterColumnCount = 6,
+                        RetainedColumnCount = 4
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // 1. Decline via ConfirmCollationChangeWithScopeHandler
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => false;
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid,
+                    "Declining ConfirmCollationChangeWithScopeHandler must preserve CurrentPreflightReport.");
+                Assert(vm.PreflightStatusText == "PASSED",
+                    $"Declining confirmation must leave PreflightStatusText == 'PASSED', got '{vm.PreflightStatusText}'.");
+                Assert(!vm.HasExecutionOutcome && vm.CurrentExecutionOutcome == null && vm.ExecutionOutcomeStatusText == string.Empty,
+                    "Declining confirmation must not populate CurrentExecutionOutcome.");
+                Assert(mockService.BackupCount == 0 && mockService.AlterCollationWithRollbackCount == 0,
+                    "Declining confirmation must skip backup and collation alteration.");
+
+                // 2. Decline via ConfirmCollationChangeHandler
+                vm.ConfirmCollationChangeWithScopeHandler = null;
+                vm.ConfirmCollationChangeHandler = (_, _) => false;
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(vm.HasPreflightReport && vm.PreflightStatusText == "PASSED",
+                    "Declining ConfirmCollationChangeHandler must also leave HasPreflightReport=true and PreflightStatusText='PASSED'.");
+                Assert(!vm.HasExecutionOutcome && vm.CurrentExecutionOutcome == null,
+                    "Declining ConfirmCollationChangeHandler must leave CurrentExecutionOutcome null.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_ConfirmedCompletion_ClearsPreflightReport_AndPopulatesCompletedExecutionOutcome", async () =>
+            {
+                bool preflightClearedDuringBackup = false;
+                MainViewModel? capturedVm = null;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "CompletedOutcomeDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "CompletedOutcomeDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        UserCharacterColumnCount = 10,
+                        RetainedColumnCount = 7
+                    },
+                    OnBackupDatabase = _ =>
+                    {
+                        preflightClearedDuringBackup = capturedVm != null && !capturedVm.HasPreflightReport && capturedVm.CurrentPreflightReport == null;
+                        return Task.CompletedTask;
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                capturedVm = vm;
+                vm.ConfirmCollationChangeHandler = (_, _) => true;
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(preflightClearedDuringBackup,
+                    "CurrentPreflightReport must be cleared immediately once confirmation succeeds (before backup runs).");
+                Assert(!vm.HasPreflightReport && vm.CurrentPreflightReport == null && vm.PreflightStatusText == string.Empty,
+                    "HasPreflightReport must remain false after confirmed migration completes.");
+                Assert(vm.HasExecutionOutcome && vm.CurrentExecutionOutcome != null,
+                    "CurrentExecutionOutcome must be populated on completed migration.");
+                var outcome = vm.CurrentExecutionOutcome!;
+                Assert(vm.ExecutionOutcomeStatusText == "COMPLETED" && outcome.State == ExecutionOutcomeState.Completed,
+                    $"Expected COMPLETED execution outcome, got '{vm.ExecutionOutcomeStatusText}'.");
+                Assert(outcome.IsSuccess && !outcome.IsError && !outcome.CanRestoreMultiUser,
+                    "COMPLETED outcome must be marked IsSuccess without error or multi-user restore action.");
+                Assert(outcome.TargetCollation == "Latin1_General_100_CI_AS",
+                    $"Expected TargetCollation 'Latin1_General_100_CI_AS', got '{outcome.TargetCollation}'.");
+                Assert(outcome.RetainedColumnCount == 7,
+                    $"Expected RetainedColumnCount 7, got {outcome.RetainedColumnCount}.");
+                Assert(outcome.SummaryMessage.Contains("CompletedOutcomeDB", StringComparison.Ordinal) &&
+                       outcome.SummaryMessage.Contains("Latin1_General_100_CI_AS", StringComparison.Ordinal) &&
+                       outcome.SummaryMessage.Contains("7 existing user character columns", StringComparison.Ordinal),
+                    $"COMPLETED SummaryMessage must report database, target collation, and retained column count, got: '{outcome.SummaryMessage}'");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_PostConfirmationCancelledAndFailedStates_HidePreflightCard_AndRenderExecutionOutcome", async () =>
+            {
+                var dbInfo = new DatabaseInfo { Name = "OutcomeStatesDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                string? observedMidRollbackBadge = null;
+                MainViewModel? capturedVm = null;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { dbInfo },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "OutcomeStatesDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        UserCharacterColumnCount = 3,
+                        RetainedColumnCount = 3
+                    }
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                capturedVm = vm;
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // 1. Cancelled during AlterCollation -> ROLLBACK IN PROGRESS -> CANCELLED
+                mockService.OnAlterCollation = token =>
+                {
+                    vm.Cancel();
+                    token.ThrowIfCancellationRequested();
+                    return Task.CompletedTask;
+                };
+                mockService.OnRestoreDatabase = _ =>
+                {
+                    observedMidRollbackBadge = capturedVm?.ExecutionOutcomeStatusText;
+                    return Task.CompletedTask;
+                };
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(observedMidRollbackBadge == "ROLLBACK IN PROGRESS",
+                    $"Expected 'ROLLBACK IN PROGRESS' during rollback restore, got '{observedMidRollbackBadge}'.");
+                Assert(!vm.HasPreflightReport, "HasPreflightReport must be false after cancelled migration.");
+                Assert(vm.HasExecutionOutcome && vm.ExecutionOutcomeStatusText == "CANCELLED",
+                    $"Expected 'CANCELLED' outcome after post-confirmation cancellation, got '{vm.ExecutionOutcomeStatusText}'.");
+                Assert(vm.CurrentExecutionOutcome!.IsNeutral && !vm.CurrentExecutionOutcome.IsSuccess && !vm.CurrentExecutionOutcome.IsError,
+                    "CANCELLED outcome must use neutral badge styling.");
+
+                // 2. Failed during AlterCollation with successful auto-restore -> ROLLBACK IN PROGRESS -> FAILED
+                observedMidRollbackBadge = null;
+                mockService.OnAlterCollation = null;
+                mockService.ShouldAlterCollationThrow = true;
+                mockService.AlterCollationExceptionToThrow = new InvalidOperationException("Index dependency blocked collation change");
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(observedMidRollbackBadge == "ROLLBACK IN PROGRESS",
+                    $"Expected 'ROLLBACK IN PROGRESS' during failure rollback, got '{observedMidRollbackBadge}'.");
+                Assert(!vm.HasPreflightReport, "HasPreflightReport must be false after failed migration.");
+                Assert(vm.HasExecutionOutcome && vm.ExecutionOutcomeStatusText == "FAILED",
+                    $"Expected 'FAILED' outcome after failed migration with restored MULTI_USER, got '{vm.ExecutionOutcomeStatusText}'.");
+                Assert(vm.CurrentExecutionOutcome!.IsError && !vm.CurrentExecutionOutcome.CanRestoreMultiUser,
+                    "FAILED outcome with restored MULTI_USER must be marked IsError with CanRestoreMultiUser=false.");
+                Assert(vm.CurrentExecutionOutcome.SummaryMessage.Contains("Index dependency blocked collation change", StringComparison.Ordinal),
+                    $"FAILED SummaryMessage must include primary failure reason, got '{vm.CurrentExecutionOutcome.SummaryMessage}'.");
+            });
+
+            await RunAsyncTest("RestoreDatabaseRollbackAsync_AndRollbackPhases_SetIsRestoringRollback_DisableCancelCommand_KeepIsCancellingFalse_AndBlockCancellingStatus", async () =>
+            {
+                var restoreStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseRestore = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "RollbackGuardDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    OnRestoreDatabase = async _ =>
+                    {
+                        restoreStarted.TrySetResult(true);
+                        await releaseRestore.Task;
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // 1. Direct RestoreDatabaseRollbackAsync execution
+                var rollbackTask = vm.RestoreDatabaseRollbackAsync("/tmp/RollbackGuardDB.bak");
+                await restoreStarted.Task;
+
+                Assert(vm.IsRestoringRollback, "RestoreDatabaseRollbackAsync must set IsRestoringRollback to true.");
+                Assert(vm.IsBusy, "RestoreDatabaseRollbackAsync must keep IsBusy true while running.");
+                Assert(!vm.IsCancelling, "IsCancelling must remain false during error-triggered RestoreDatabaseRollbackAsync.");
+                Assert(!vm.CancelCommand.CanExecute(null), "CancelCommand.CanExecute(null) must return false while IsRestoringRollback is true.");
+                Assert(vm.ExecutionOutcomeStatusText == "ROLLBACK IN PROGRESS",
+                    $"Expected ExecutionOutcomeStatusText 'ROLLBACK IN PROGRESS', got '{vm.ExecutionOutcomeStatusText}'.");
+
+                string statusBeforeCancelAttempt = vm.StatusMessage;
+                vm.Cancel();
+                vm.CancelCommand.Execute(null);
+                Assert(!vm.IsCancelling, "Calling Cancel() during RestoreDatabaseRollbackAsync must keep IsCancelling false.");
+                Assert(vm.StatusMessage == statusBeforeCancelAttempt && !vm.StatusMessage.Contains("Cancelling operation...", StringComparison.Ordinal),
+                    $"Cancel() during RestoreDatabaseRollbackAsync must not overwrite StatusMessage with 'Cancelling operation...', got '{vm.StatusMessage}'.");
+
+                releaseRestore.TrySetResult(true);
+                await rollbackTask;
+
+                Assert(!vm.IsRestoringRollback, "RestoreDatabaseRollbackAsync must reset IsRestoringRollback to false in finally.");
+                Assert(!vm.IsBusy, "RestoreDatabaseRollbackAsync must reset IsBusy to false when standalone rollback completes.");
+
+                // 2. Consolidated rollback inside ProcessCollationChangeAsync on SQL failure
+                var processRestoreStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseProcessRestore = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                mockService.ShouldAlterCollationThrow = true;
+                mockService.OnRestoreDatabase = async _ =>
+                {
+                    processRestoreStarted.TrySetResult(true);
+                    await releaseProcessRestore.Task;
+                };
+                vm.ConfirmCollationChangeHandler = (_, _) => true;
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await processRestoreStarted.Task;
+
+                Assert(vm.IsRestoringRollback, "Error rollback inside ProcessCollationChangeAsync must set IsRestoringRollback to true.");
+                Assert(!vm.IsCancelling, "Error rollback inside ProcessCollationChangeAsync must keep IsCancelling false.");
+                Assert(!vm.CancelCommand.CanExecute(null), "CancelCommand.CanExecute(null) must be false during ProcessCollationChangeAsync rollback.");
+                vm.Cancel();
+                Assert(!vm.IsCancelling && !vm.StatusMessage.Contains("Cancelling operation...", StringComparison.Ordinal),
+                    "Cancel() during ProcessCollationChangeAsync rollback must be ignored.");
+
+                releaseProcessRestore.TrySetResult(true);
+                await processTask;
+                Assert(!vm.IsRestoringRollback && !vm.IsBusy, "Flags must reset after ProcessCollationChangeAsync rollback finishes.");
+            });
+
+            await RunAsyncTest("SingleUserLockout_ShowsUnclippedOutcomeWarning_AndRestoreMultiUserCommand_UnlocksDatabaseViaTrySetMultiUserAsync", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "StrandedProdDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "StrandedProdDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        UserCharacterColumnCount = 8,
+                        RetainedColumnCount = 5
+                    },
+                    ShouldAlterCollationThrow = true,
+                    AlterCollationExceptionToThrow = new InvalidOperationException("Cannot alter database collation due to active lock."),
+                    RestoreExceptionToThrow = new InvalidOperationException("Backup file media header corrupt."),
+                    TrySetMultiUserExceptionToThrow = new InvalidOperationException("Deadlock victim during emergency MULTI_USER reset.")
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                Assert(!vm.RestoreMultiUserCommand.CanExecute(null),
+                    "RestoreMultiUserCommand must be disabled before a SINGLE_USER lockout occurs.");
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(!vm.HasPreflightReport, "PreflightReadinessCard must be hidden after SINGLE_USER lockout.");
+                Assert(vm.HasExecutionOutcome && vm.CurrentExecutionOutcome != null,
+                    "ExecutionOutcomeCard must be visible after SINGLE_USER lockout.");
+                var lockedOutcome = vm.CurrentExecutionOutcome!;
+                Assert(vm.ExecutionOutcomeStatusText == "SINGLE_USER LOCKED" && lockedOutcome.IsSingleUserLocked,
+                    $"Expected 'SINGLE_USER LOCKED', got '{vm.ExecutionOutcomeStatusText}'.");
+                Assert(lockedOutcome.IsError && lockedOutcome.CanRestoreMultiUser,
+                    "SINGLE_USER LOCKED outcome must set IsError=true and CanRestoreMultiUser=true.");
+                Assert(lockedOutcome.SummaryMessage.Contains("SINGLE_USER", StringComparison.Ordinal) &&
+                       lockedOutcome.SummaryMessage.Contains("StrandedProdDB", StringComparison.Ordinal) &&
+                       lockedOutcome.SummaryMessage.Contains("Restore Multi-User Access", StringComparison.Ordinal),
+                    $"SINGLE_USER LOCKED SummaryMessage must provide full unclipped recovery guidance, got: '{lockedOutcome.SummaryMessage}'");
+                Assert(vm.RestoreMultiUserCommand.CanExecute(null),
+                    "RestoreMultiUserCommand must be enabled when database is stranded in SINGLE_USER mode.");
+
+                // Now allow TrySetMultiUserAsync to succeed and verify uncancelable recovery + MULTI_USER RESTORED state
+                int callCountBeforeUnlock = mockService.TrySetMultiUserCount;
+                mockService.TrySetMultiUserExceptionToThrow = null;
+                bool observedRestoringRollbackDuringUnlock = false;
+                bool observedCancelDisabledDuringUnlock = false;
+                mockService.OnTrySetMultiUser = _ =>
+                {
+                    observedRestoringRollbackDuringUnlock = vm.IsRestoringRollback;
+                    observedCancelDisabledDuringUnlock = !vm.CancelCommand.CanExecute(null);
+                    return Task.CompletedTask;
+                };
+
+                await vm.RestoreMultiUserAsync();
+
+                Assert(observedRestoringRollbackDuringUnlock && observedCancelDisabledDuringUnlock,
+                    "RestoreMultiUserAsync must set IsRestoringRollback=true and disable CancelCommand while running.");
+                Assert(mockService.TrySetMultiUserCount == callCountBeforeUnlock + 1,
+                    "RestoreMultiUserCommand must invoke IDatabaseService.TrySetMultiUserAsync once.");
+                Assert(mockService.LastMultiUserCancellationToken == CancellationToken.None,
+                    "RestoreMultiUserCommand must pass CancellationToken.None to TrySetMultiUserAsync.");
+                Assert(mockService.IsMultiUser, "Database must be restored to MULTI_USER mode.");
+                var restoredOutcome = vm.CurrentExecutionOutcome!;
+                Assert(vm.ExecutionOutcomeStatusText == "MULTI_USER RESTORED" && restoredOutcome.State == ExecutionOutcomeState.MultiUserRestored,
+                    $"Expected 'MULTI_USER RESTORED' after inline recovery succeeds, got '{vm.ExecutionOutcomeStatusText}'.");
+                Assert(restoredOutcome.IsSuccess && !restoredOutcome.CanRestoreMultiUser,
+                    "MULTI_USER RESTORED outcome must transition to IsSuccess=true and disable CanRestoreMultiUser.");
+                Assert(!vm.RestoreMultiUserCommand.CanExecute(null),
+                    "RestoreMultiUserCommand must disable once MULTI_USER access has been restored.");
+                Assert(!vm.HasDetailedError,
+                    "Successful inline MULTI_USER recovery must clear stale DetailedError.");
+            });
+
+            await RunAsyncTest("CurrentExecutionOutcome_ResetsImmediately_WhenInputsConnectionOrPreflightCheckChange", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "ResetDB_A", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var db2 = new DatabaseInfo { Name = "ResetDB_B", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1, db2 },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "Latin1_General_100_CI_AS",
+                        "Japanese_CI_AS",
+                        "French_CI_AS"
+                    }
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"D:\Backups1";
+
+                // 1. SelectedDatabase change clears CurrentExecutionOutcome
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.HasExecutionOutcome && vm.ExecutionOutcomeStatusText == "COMPLETED", "Precondition: outcome populated.");
+                vm.SelectedDatabase = vm.Databases[1];
+                Assert(!vm.HasExecutionOutcome && vm.CurrentExecutionOutcome == null && vm.ExecutionOutcomeStatusText == string.Empty,
+                    "Changing SelectedDatabase must reset CurrentExecutionOutcome.");
+
+                // 2. TargetCollation change clears CurrentExecutionOutcome
+                vm.TargetCollation = "Japanese_CI_AS";
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.HasExecutionOutcome, "Precondition: outcome populated before TargetCollation change.");
+                vm.TargetCollation = "French_CI_AS";
+                Assert(!vm.HasExecutionOutcome && vm.CurrentExecutionOutcome == null,
+                    "Changing TargetCollation must reset CurrentExecutionOutcome.");
+
+                // 3. BackupDirectory change clears CurrentExecutionOutcome
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.HasExecutionOutcome, "Precondition: outcome populated before BackupDirectory change.");
+                vm.BackupDirectory = @"D:\Backups2";
+                Assert(!vm.HasExecutionOutcome && vm.CurrentExecutionOutcome == null,
+                    "Changing BackupDirectory must reset CurrentExecutionOutcome.");
+
+                // 4. RunPreflightCheckAsync clears CurrentExecutionOutcome and shows PreflightReadinessCard
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.HasExecutionOutcome && !vm.HasPreflightReport, "Precondition: outcome populated before RunPreflightCheckAsync.");
+                await vm.RunPreflightCheckAsync();
+                Assert(!vm.HasExecutionOutcome && vm.CurrentExecutionOutcome == null,
+                    "Running RunPreflightCheckAsync must reset CurrentExecutionOutcome.");
+                Assert(vm.HasPreflightReport, "RunPreflightCheckAsync must populate CurrentPreflightReport.");
+
+                // 5. IsConnected change clears CurrentExecutionOutcome
+                mockService.PreflightReportToReturn = new PreflightReport();
+                vm.TargetCollation = "Japanese_CI_AS";
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.HasExecutionOutcome, "Precondition: outcome populated before disconnect.");
+                vm.IsConnected = false;
+                Assert(!vm.HasExecutionOutcome && vm.CurrentExecutionOutcome == null,
+                    "Changing IsConnected must reset CurrentExecutionOutcome.");
+            });
+
+            RunSyncTest("MainWindowXaml_ExecutionOutcomeCard_AccessibilityContrastHeadingLevelAndButtons_Configured", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var allElements = doc.Descendants().ToList();
+                int warningIndex = allElements.FindIndex(e => (string?)e.Attribute(xNs + "Name") == "lblWarning");
+                int outcomeIndex = allElements.FindIndex(e => (string?)e.Attribute(xNs + "Name") == "ExecutionOutcomeCard");
+                Assert(warningIndex >= 0 && outcomeIndex > warningIndex,
+                    "ExecutionOutcomeCard must be rendered below lblWarning in MainWindow.xaml.");
+
+                var outcomeCard = allElements[outcomeIndex];
+                Assert(outcomeCard.Name.LocalName == "Border",
+                    $"ExecutionOutcomeCard must be a Border element, got '{outcomeCard.Name.LocalName}'.");
+                Assert((string?)outcomeCard.Attribute("AutomationProperties.HeadingLevel") == "Level2",
+                    "ExecutionOutcomeCard Border must set AutomationProperties.HeadingLevel='Level2'.");
+                Assert((string?)outcomeCard.Attribute("AutomationProperties.LiveSetting") == "Polite",
+                    "ExecutionOutcomeCard must set AutomationProperties.LiveSetting='Polite'.");
+                Assert((string?)outcomeCard.Attribute("Background") == "{StaticResource CardBackgroundBrush}",
+                    "ExecutionOutcomeCard must use CardBackgroundBrush.");
+                Assert((string?)outcomeCard.Attribute("BorderBrush") == "{StaticResource InputRestingBorderBrush}",
+                    "ExecutionOutcomeCard must use InputRestingBorderBrush.");
+                Assert((string?)outcomeCard.Attribute("Visibility") == "{Binding HasExecutionOutcome, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "ExecutionOutcomeCard Visibility must bind to HasExecutionOutcome.");
+
+                var titleBlock = outcomeCard.Descendants()
+                    .FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "ExecutionOutcomeCardTitle");
+                Assert(titleBlock != null && titleBlock.Name.LocalName == "TextBlock",
+                    "ExecutionOutcomeCard must use a TextBlock title to preserve the 5 section heading Labels invariant.");
+
+                string cardXml = outcomeCard.ToString();
+                Assert(cardXml.Contains("StatusSuccessBrush", StringComparison.Ordinal) &&
+                       cardXml.Contains("StatusErrorBrush", StringComparison.Ordinal) &&
+                       cardXml.Contains("InputRestingBorderBrush", StringComparison.Ordinal),
+                    "ExecutionOutcomeCard must use theme brushes StatusSuccessBrush, StatusErrorBrush, and InputRestingBorderBrush.");
+
+                var summaryBlock = outcomeCard.Descendants()
+                    .FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "ExecutionOutcomeSummaryText");
+                Assert(summaryBlock != null &&
+                       (string?)summaryBlock.Attribute("TextWrapping") == "Wrap" &&
+                       summaryBlock.Attribute("TextTrimming") == null,
+                    "ExecutionOutcomeSummaryText must wrap unclipped without TextTrimming.");
+
+                var restoreButton = outcomeCard.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnRestoreMultiUserAccess");
+                Assert(restoreButton != null, "ExecutionOutcomeCard must declare btnRestoreMultiUserAccess.");
+                Assert((string?)restoreButton!.Attribute("Command") == "{Binding RestoreMultiUserCommand}",
+                    "btnRestoreMultiUserAccess must bind Command to RestoreMultiUserCommand.");
+                Assert((string?)restoreButton.Attribute("MinHeight") == "36",
+                    "btnRestoreMultiUserAccess must set MinHeight='36'.");
+                Assert((string?)restoreButton.Attribute("AutomationProperties.Name") == "Restore Multi-User Access",
+                    "btnRestoreMultiUserAccess AutomationProperties.Name must match visible label.");
+
+                var detailsButton = outcomeCard.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnOutcomeErrorDetails");
+                Assert(detailsButton != null && (string?)detailsButton.Attribute("MinHeight") == "36",
+                    "btnOutcomeErrorDetails must exist and set MinHeight='36'.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

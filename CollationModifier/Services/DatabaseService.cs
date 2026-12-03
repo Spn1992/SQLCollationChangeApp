@@ -1237,6 +1237,8 @@ namespace CollationModifier.Services
                         };
                     }
 
+                    (restoreProgress as IRollbackStateObserver)?.OnRollbackStarted();
+
                     if (!string.IsNullOrWhiteSpace(backupFile))
                     {
                         return await RollbackFromBackupInSessionAsync(
