@@ -2,26 +2,26 @@
 setlocal
 for %%I in ("%~dp0..") do set "REPO_ROOT=%%~fI"
 if "%REPO_ROOT:~-1%"=="\" set "REPO_ROOT=%REPO_ROOT%."
-set "DEBUG_DLL=%REPO_ROOT%\MSBuildDiagnosticPatcher\bin\Debug\net8.0\MSBuildDiagnosticPatcher.dll"
-set "RELEASE_DLL=%REPO_ROOT%\MSBuildDiagnosticPatcher\bin\Release\net8.0\MSBuildDiagnosticPatcher.dll"
+set "PATCHER_DIR=%REPO_ROOT%\MSBuildDiagnosticPatcher"
+set "PATCHER_PROJECT=%PATCHER_DIR%\MSBuildDiagnosticPatcher.csproj"
+set "PATCHER_DLL=%PATCHER_DIR%\bin\Debug\net8.0\MSBuildDiagnosticPatcher.dll"
+set "PATCHER_RUNTIMECONFIG=%PATCHER_DIR%\bin\Debug\net8.0\MSBuildDiagnosticPatcher.runtimeconfig.json"
 
-if exist "%DEBUG_DLL%" (
-  if "%~1"=="" (
-    dotnet "%DEBUG_DLL%"
-  ) else (
-    dotnet "%DEBUG_DLL%" --project-root "%REPO_ROOT%" %*
-  )
-) else if exist "%RELEASE_DLL%" (
-  if "%~1"=="" (
-    dotnet "%RELEASE_DLL%"
-  ) else (
-    dotnet "%RELEASE_DLL%" --project-root "%REPO_ROOT%" %*
-  )
+if not exist "%PATCHER_DLL%" goto :build_patcher
+if not exist "%PATCHER_RUNTIMECONFIG%" goto :build_patcher
+
+powershell -NoProfile -NonInteractive -Command "$dll = [IO.File]::GetLastWriteTimeUtc($env:PATCHER_DLL); $sep = [IO.Path]::DirectorySeparatorChar; $b = $env:PATCHER_DIR + $sep + 'bin' + $sep; $o = $env:PATCHER_DIR + $sep + 'obj' + $sep; foreach ($f in [IO.Directory]::EnumerateFiles($env:PATCHER_DIR, '*', [IO.SearchOption]::AllDirectories)) { if (-not $f.StartsWith($b, [StringComparison]::OrdinalIgnoreCase) -and -not $f.StartsWith($o, [StringComparison]::OrdinalIgnoreCase) -and ($f.EndsWith('.cs', [StringComparison]::OrdinalIgnoreCase) -or $f.EndsWith('.csproj', [StringComparison]::OrdinalIgnoreCase)) -and [IO.File]::GetLastWriteTimeUtc($f) -gt $dll) { exit 1 } }; exit 0" >nul 2>nul
+if not errorlevel 1 goto :run_patcher
+
+:build_patcher
+dotnet build "%PATCHER_PROJECT%" -c Debug -p:UseSharedCompilation=false --nologo -v quiet 1>&2
+if errorlevel 1 exit /b %ERRORLEVEL%
+powershell -NoProfile -NonInteractive -Command "if ([IO.File]::Exists($env:PATCHER_DLL)) { [IO.File]::SetLastWriteTimeUtc($env:PATCHER_DLL, [DateTime]::UtcNow) }" >nul 2>nul
+
+:run_patcher
+if "%~1"=="" (
+    dotnet "%PATCHER_DLL%"
 ) else (
-  if "%~1"=="" (
-    dotnet run --project "%REPO_ROOT%\MSBuildDiagnosticPatcher\MSBuildDiagnosticPatcher.csproj" -p:UseSharedCompilation=false --
-  ) else (
-    dotnet run --project "%REPO_ROOT%\MSBuildDiagnosticPatcher\MSBuildDiagnosticPatcher.csproj" -p:UseSharedCompilation=false -- --project-root "%REPO_ROOT%" %*
-  )
+    dotnet "%PATCHER_DLL%" --project-root "%REPO_ROOT%" %*
 )
 exit /b %ERRORLEVEL%
