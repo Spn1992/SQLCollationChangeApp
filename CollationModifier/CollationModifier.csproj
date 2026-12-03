@@ -8,7 +8,6 @@
     <OutputType Condition="'$(TargetFramework)' == 'net8.0-windows' or '$(_WpfTempProject)' == 'true'">WinExe</OutputType>
     <OutputType Condition="'$(TargetFramework)' != 'net8.0-windows' and '$(_WpfTempProject)' != 'true'">Library</OutputType>
     <UseWPF Condition="'$(TargetFramework)' == 'net8.0-windows' or '$(_WpfTempProject)' == 'true'">true</UseWPF>
-    <LangVersion>10.0</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>CollationModifier</RootNamespace>

@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using CollationModifier.Services;
 using CollationModifier.ViewModels;
@@ -40,14 +41,12 @@ namespace CollationModifier
 
         private void MainWindow_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
         {
-            AttachViewModel(e.NewValue as MainViewModel);
-        }
+            if (e.OldValue is MainViewModel oldViewModel && !ReferenceEquals(oldViewModel, _attachedViewModel))
+            {
+                DetachViewModelHandlers(oldViewModel);
+            }
 
-        private void MainWindow_Closed(object? sender, EventArgs e)
-        {
-            DetachEditableCollationTextBox();
-            AttachViewModel(null);
-            (DataContext as IDisposable)?.Dispose();
+            AttachViewModel(e.NewValue as MainViewModel);
         }
 
         private void AttachViewModel(MainViewModel? viewModel)
@@ -59,9 +58,7 @@ namespace CollationModifier
 
             if (_attachedViewModel != null)
             {
-                _attachedViewModel.UpdatingFilteredCollations -= OnViewModelUpdatingFilteredCollations;
-                _attachedViewModel.UpdatedFilteredCollations -= OnViewModelUpdatedFilteredCollations;
-                _attachedViewModel.PropertyChanged -= ViewModel_PropertyChanged;
+                DetachViewModelHandlers(_attachedViewModel);
             }
 
             if (_subscribedErrorInfo != null)
@@ -74,9 +71,7 @@ namespace CollationModifier
 
             if (_attachedViewModel != null)
             {
-                _attachedViewModel.UpdatingFilteredCollations += OnViewModelUpdatingFilteredCollations;
-                _attachedViewModel.UpdatedFilteredCollations += OnViewModelUpdatedFilteredCollations;
-                _attachedViewModel.PropertyChanged += ViewModel_PropertyChanged;
+                AttachViewModelHandlers(_attachedViewModel);
                 _subscribedErrorInfo = _attachedViewModel;
                 _subscribedErrorInfo.ErrorsChanged += ViewModel_ErrorsChanged;
                 SyncPasswordBoxFromViewModel(_attachedViewModel);
@@ -85,6 +80,25 @@ namespace CollationModifier
                     QueuePreflightLiveRegionAnnouncement(_attachedViewModel);
                 }
             }
+        }
+
+        private void AttachViewModelHandlers(MainViewModel viewModel)
+        {
+            DetachViewModelHandlers(viewModel);
+            viewModel.UpdatingFilteredCollations += OnViewModelUpdatingFilteredCollations;
+            viewModel.UpdatedFilteredCollations += OnViewModelUpdatedFilteredCollations;
+            viewModel.CloseBannerFocusRequested += ViewModel_CloseBannerFocusRequested;
+            viewModel.RequestCloseWindow += ViewModel_RequestCloseWindow;
+            viewModel.PropertyChanged += ViewModel_PropertyChanged;
+        }
+
+        private void DetachViewModelHandlers(MainViewModel viewModel)
+        {
+            viewModel.UpdatingFilteredCollations -= OnViewModelUpdatingFilteredCollations;
+            viewModel.UpdatedFilteredCollations -= OnViewModelUpdatedFilteredCollations;
+            viewModel.CloseBannerFocusRequested -= ViewModel_CloseBannerFocusRequested;
+            viewModel.RequestCloseWindow -= ViewModel_RequestCloseWindow;
+            viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         }
 
         private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
@@ -131,12 +145,18 @@ namespace CollationModifier
                     AutomationProperties.GetHelpText(TargetCollationInput));
             }
 
-            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            if ((string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport)) &&
+                viewModel.CurrentPreflightReport != null)
             {
-                if (viewModel.CurrentPreflightReport != null)
-                {
-                    QueuePreflightLiveRegionAnnouncement(viewModel);
-                }
+                QueuePreflightLiveRegionAnnouncement(viewModel);
+            }
+
+            if (viewModel.IsCloseConfirmationVisible &&
+                (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
+                 e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
+                 e.PropertyName == nameof(MainViewModel.CloseBannerMessage)))
+            {
+                RaiseCloseBannerLiveRegionChanged();
             }
         }
 
@@ -200,10 +220,109 @@ namespace CollationModifier
 
         private void MainWindow_Closing(object? sender, CancelEventArgs e)
         {
-            if (DataContext is MainViewModel viewModel && viewModel.IsBusy && !viewModel.CanCloseWindow())
+            if (DataContext is not MainViewModel viewModel)
+            {
+                return;
+            }
+
+            if (viewModel.ConfirmCloseWhileBusyHandler != null)
+            {
+                if (viewModel.IsBusy && !viewModel.CanCloseWindow())
+                {
+                    e.Cancel = true;
+                }
+                return;
+            }
+
+            if (!viewModel.TryRequestClose())
             {
                 e.Cancel = true;
+                RaiseCloseBannerLiveRegionChanged();
+                if (!viewModel.IsPendingSafeExit)
+                {
+                    FocusKeepRunningButton();
+                }
             }
+        }
+
+        private void ViewModel_CloseBannerFocusRequested(object? sender, EventArgs e)
+        {
+            RaiseCloseBannerLiveRegionChanged();
+            FocusKeepRunningButton();
+        }
+
+        private void RaiseCloseBannerLiveRegionChanged()
+        {
+            if (CloseProtectionBanner != null)
+            {
+                var bannerPeer = UIElementAutomationPeer.FromElement(CloseProtectionBanner)
+                    ?? UIElementAutomationPeer.CreatePeerForElement(CloseProtectionBanner);
+                bannerPeer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
+
+            if (CloseBannerMessageTextBlock != null)
+            {
+                var messagePeer = UIElementAutomationPeer.FromElement(CloseBannerMessageTextBlock)
+                    ?? UIElementAutomationPeer.CreatePeerForElement(CloseBannerMessageTextBlock);
+                messagePeer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
+        }
+
+        private void ViewModel_RequestCloseWindow(object? sender, EventArgs e)
+        {
+            if (Dispatcher.CheckAccess())
+            {
+                Close();
+            }
+            else
+            {
+                Dispatcher.Invoke(Close);
+            }
+        }
+
+        private void FocusKeepRunningButton()
+        {
+            if (btnKeepRunning == null)
+            {
+                return;
+            }
+
+            UpdateLayout();
+            if (!btnKeepRunning.Focus())
+            {
+                Dispatcher.BeginInvoke(
+                    DispatcherPriority.Input,
+                    new Action(() =>
+                    {
+                        btnKeepRunning.Focus();
+                        Keyboard.Focus(btnKeepRunning);
+                    }));
+            }
+            else
+            {
+                Keyboard.Focus(btnKeepRunning);
+            }
+        }
+
+        private async void MainWindow_Closed(object? sender, EventArgs e)
+        {
+            DetachEditableCollationTextBox();
+            AttachViewModel(null);
+
+            if (DataContext is MainViewModel viewModel)
+            {
+                DetachViewModelHandlers(viewModel);
+                try
+                {
+                    await viewModel.WaitForActiveOperationAsync();
+                }
+                catch
+                {
+                    // Rollback errors are already captured by MainViewModel
+                }
+            }
+
+            (DataContext as IDisposable)?.Dispose();
         }
 
         private void PasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
