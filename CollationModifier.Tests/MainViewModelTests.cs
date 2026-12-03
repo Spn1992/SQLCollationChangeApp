@@ -1855,7 +1855,7 @@ namespace CollationModifier.Tests
 
                 Assert(refreshContent == "Refresh", $"btnRefreshDatabases Content must be 'Refresh', got '{refreshContent}'");
                 Assert(refreshCommand == "{Binding RefreshDatabasesCommand}", $"btnRefreshDatabases Command must bind to RefreshDatabasesCommand, got '{refreshCommand}'");
-                Assert(refreshStyle == "{StaticResource SecondaryButton}", $"btnRefreshDatabases Style must use SecondaryButton, got '{refreshStyle}'");
+                Assert(refreshStyle == "{StaticResource OutlineButton}", $"btnRefreshDatabases Style must use OutlineButton, got '{refreshStyle}'");
                 Assert(refreshMinHeight == "24", $"btnRefreshDatabases MinHeight must be '24', got '{refreshMinHeight}'");
                 Assert(refreshAutomationName == "Refresh", $"btnRefreshDatabases AutomationProperties.Name must match visible Content 'Refresh' per WCAG 2.2 SC 2.5.3, got '{refreshAutomationName}'");
                 Assert(refreshAutomationName == refreshContent, "btnRefreshDatabases AutomationProperties.Name must equal Content");
@@ -3971,8 +3971,13 @@ namespace CollationModifier.Tests
                 Assert(content.Contains("<ControlTemplate.Triggers>"), "Button ControlTemplate should contain triggers");
                 Assert(content.Contains("<Trigger Property=\"IsKeyboardFocused\" Value=\"True\">"), "Button ControlTemplate should have IsKeyboardFocused trigger");
                 Assert(content.Contains("Property=\"BorderBrush\" Value=\"{StaticResource FocusBorderBrush}\""), "Button ControlTemplate trigger should set BorderBrush to FocusBorderBrush");
+                Assert(content.Contains("x:Name=\"focusGapBorder\""), "Button ControlTemplate should separate outer FocusBorderBrush ring from button fills with focusGapBorder");
+                Assert(content.Contains("<Trigger Property=\"IsPressed\" Value=\"True\">"), "Button styles should define IsPressed='True' triggers");
                 Assert(content.Contains("x:Key=\"PrimaryButton\""), "App.xaml should define PrimaryButton style");
                 Assert(content.Contains("x:Key=\"SecondaryButton\""), "App.xaml should define SecondaryButton style");
+                Assert(content.Contains("x:Key=\"OutlineButton\""), "App.xaml should define neutral outlined slate OutlineButton style");
+                Assert(content.Contains("x:Key=\"OutlineButtonSmall\""), "App.xaml should define compact OutlineButtonSmall style");
+                Assert(content.Contains("x:Key=\"ConnectDisconnectButton\""), "App.xaml should define adaptive ConnectDisconnectButton style");
             });
 
             RunSyncTest("IDatabaseService_Declares_GetServerInitializationDataAsync", () =>
@@ -6505,8 +6510,8 @@ namespace CollationModifier.Tests
                 Assert(preflightButtons.Count == 1, $"Expected exactly 1 'Run Pre-flight Check' button, found {preflightButtons.Count}");
                 Assert(preflightButtons[0].Attribute("Command")?.Value == "{Binding RunPreflightCheckCommand}",
                     "btnRunPreflightCheck must bind Command to RunPreflightCheckCommand.");
-                Assert(preflightButtons[0].Attribute("Style")?.Value == "{StaticResource SecondaryButton}",
-                    "btnRunPreflightCheck must use SecondaryButton style.");
+                Assert(preflightButtons[0].Attribute("Style")?.Value == "{StaticResource OutlineButton}",
+                    "btnRunPreflightCheck must use OutlineButton style.");
 
                 var processButtons = buttons.Where(b => b.Attribute("Content")?.Value == "Process Collation Change" || b.Attribute("Command")?.Value == "{Binding ProcessCommand}").ToList();
                 Assert(processButtons.Count == 1, $"Expected exactly 1 'Process Collation Change' button (no duplicate action row), found {processButtons.Count}");
@@ -8155,7 +8160,7 @@ namespace CollationModifier.Tests
                 Assert(btnPreflight != null, "MainWindow.xaml must declare btnRunPreflightCheck Button.");
                 Assert(btnPreflight!.Attribute("Content")?.Value == "Run Pre-flight Check", "Button Content must be 'Run Pre-flight Check'.");
                 Assert(btnPreflight.Attribute("Command")?.Value == "{Binding RunPreflightCheckCommand}", "Button must bind Command to RunPreflightCheckCommand.");
-                Assert(btnPreflight.Attribute("Style")?.Value == "{StaticResource SecondaryButton}", "Button must use SecondaryButton style.");
+                Assert(btnPreflight.Attribute("Style")?.Value == "{StaticResource OutlineButton}", "Button must use OutlineButton style.");
                 Assert(btnPreflight.Attribute("AutomationProperties.Name")?.Value == "Run Pre-flight Check", "Button must set AutomationProperties.Name='Run Pre-flight Check'.");
                 double minHeight = double.TryParse(btnPreflight.Attribute("MinHeight")?.Value, out var mh) ? mh : 0;
                 Assert(minHeight >= 36.0, $"btnRunPreflightCheck MinHeight ({minHeight}) must be at least 36 DIP.");
@@ -10162,6 +10167,237 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("MainWindowXaml_ScrollViewerFocusPadding_IsCancelButtons_And_MetadataPrimaryText_Configured", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. OperationsScrollViewer sets Padding="4,2" so -2px/-4px focus rings stay unclipped
+                var opsScroll = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && (string?)e.Attribute(xNs + "Name") == "OperationsScrollViewer");
+                Assert(opsScroll != null, "MainWindow.xaml must declare OperationsScrollViewer.");
+                Assert((string?)opsScroll!.Attribute("Padding") == "4,2",
+                    $"OperationsScrollViewer must set Padding='4,2' so focus rings remain unclipped, got '{opsScroll.Attribute("Padding")?.Value}'.");
+
+                var authScroll = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && (string?)e.Attribute(xNs + "Name") == "AuthenticationScrollViewer");
+                Assert(authScroll != null && (string?)authScroll.Attribute("Padding") == "4,2",
+                    "AuthenticationScrollViewer must also set Padding='4,2' so left-pane focus rings remain unclipped.");
+
+                // Required named controls inside OperationsScrollViewer
+                foreach (string requiredName in new[] { "SelectDatabaseInput", "btnRefreshDatabases", "TargetCollationInput", "BackupDirectory", "btnRunPreflightCheck" })
+                {
+                    var match = opsScroll.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == requiredName);
+                    Assert(match != null, $"OperationsScrollViewer must contain named control x:Name='{requiredName}'.");
+                }
+
+                // 2. btnCancelConnect and btnCancel set IsCancel="True" and neutral outlined slate style
+                var btnCancelConnect = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnCancelConnect");
+                var btnCancel = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnCancel");
+                Assert(btnCancelConnect != null && (string?)btnCancelConnect.Attribute("IsCancel") == "True",
+                    "btnCancelConnect must set IsCancel='True' so Escape cancels active connection attempts.");
+                Assert((string?)btnCancelConnect!.Attribute("Style") == "{StaticResource OutlineButton}",
+                    "btnCancelConnect must use neutral outlined slate OutlineButton style.");
+                Assert(btnCancel != null && (string?)btnCancel.Attribute("IsCancel") == "True",
+                    "btnCancel must set IsCancel='True' so Escape cancels active dashboard operations.");
+                Assert((string?)btnCancel!.Attribute("Style") == "{StaticResource OutlineButton}",
+                    "btnCancel must use neutral outlined slate OutlineButton style.");
+
+                // 3. Log and Connect/Disconnect button styles
+                var btnConnect = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnConnect");
+                Assert(btnConnect != null && (string?)btnConnect.Attribute("Style") == "{StaticResource ConnectDisconnectButton}",
+                    "btnConnect must use ConnectDisconnectButton style so Disconnect renders with neutral outlined slate styling.");
+
+                foreach (string logBtnName in new[] { "btnOpenLog", "btnErrorDetails" })
+                {
+                    var logBtn = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == logBtnName);
+                    Assert(logBtn != null && (string?)logBtn.Attribute("Style") == "{StaticResource OutlineButtonSmall}",
+                        $"{logBtnName} must use OutlineButtonSmall style.");
+                }
+
+                // 4. Active value TextBlocks in MetadataPropertyGrid bind Foreground to CardPrimaryTextBrush (#1E293B) instead of #475569
+                var metadataGrid = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" && (string?)e.Attribute(xNs + "Name") == "MetadataPropertyGrid");
+                Assert(metadataGrid != null, "MainWindow.xaml must declare MetadataPropertyGrid.");
+                var valueTextBlocks = metadataGrid!.Elements()
+                    .Where(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute("Grid.Column") == "1")
+                    .ToList();
+                Assert(valueTextBlocks.Count == 5, $"Expected 5 metadata value TextBlocks in MetadataPropertyGrid, found {valueTextBlocks.Count}.");
+                foreach (var tb in valueTextBlocks)
+                {
+                    string? fg = (string?)tb.Attribute("Foreground");
+                    Assert(fg == "{DynamicResource CardPrimaryTextBrush}" || fg == "{StaticResource CardPrimaryTextBrush}",
+                        $"Metadata value TextBlock must bind Foreground to CardPrimaryTextBrush (#1E293B), got '{fg}'.");
+                }
+            });
+
+            RunSyncTest("AppXaml_TokenizedControlTemplates_ButtonFocusGap_ComboBoxForeground_And_ContrastRatios_Configured", () =>
+            {
+                static double RelativeLuminance(int r, int g, int b)
+                {
+                    static double Linearize(int c)
+                    {
+                        double s = c / 255.0;
+                        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                    }
+                    return 0.2126 * Linearize(r) + 0.7152 * Linearize(g) + 0.0722 * Linearize(b);
+                }
+
+                static double ContrastRatio((int R, int G, int B) a, (int R, int G, int B) b)
+                {
+                    double l1 = RelativeLuminance(a.R, a.G, a.B);
+                    double l2 = RelativeLuminance(b.R, b.G, b.B);
+                    return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+                }
+
+                // Verify WCAG 2.2 SC 1.4.3 & SC 1.4.11 contrast pairs across tokenized palette
+                var white = (255, 255, 255);
+                var slate50 = (248, 250, 252);
+                var slate900 = (15, 23, 42);
+                var slate800 = (30, 41, 59);
+                var slate700 = (51, 65, 85);
+                var slate500 = (100, 116, 139);
+                var sky600 = (2, 132, 199);
+                var emerald700 = (4, 120, 87);
+                var emerald800 = (6, 95, 70);
+                var emerald900 = (6, 78, 59);
+                var blue700 = (29, 78, 216);
+                var blue800 = (30, 64, 175);
+                var blue900 = (30, 58, 138);
+
+                Assert(ContrastRatio(slate900, white) >= 17.5, "Input foreground #0F172A vs #FFFFFF must exceed 17.5:1.");
+                Assert(ContrastRatio(slate800, white) >= 14.5, "Metadata/Outline foreground #1E293B vs #FFFFFF must exceed 14.5:1.");
+                Assert(ContrastRatio(slate500, white) >= 3.0 && ContrastRatio(slate500, slate50) >= 3.0,
+                    "Resting input/outline border #64748B must exceed 3.0:1 against #FFFFFF and #F8FAFC.");
+                Assert(ContrastRatio(slate700, white) >= 10.0, "Input hover border #334155 vs #FFFFFF must exceed 10:1.");
+                Assert(ContrastRatio(sky600, white) >= 4.0, "Focus ring #0284C7 vs 2px #FFFFFF gap must exceed 4.0:1.");
+                Assert(ContrastRatio(white, emerald700) >= 4.5 && ContrastRatio(white, emerald800) >= 4.5 && ContrastRatio(white, emerald900) >= 4.5,
+                    "PrimaryButton resting/hover/pressed emerald fills must maintain >= 4.5:1 with #FFFFFF text.");
+                Assert(ContrastRatio(white, blue700) >= 4.5 && ContrastRatio(white, blue800) >= 4.5 && ContrastRatio(white, blue900) >= 4.5,
+                    "SecondaryButton resting/hover/pressed blue fills must maintain >= 4.5:1 with #FFFFFF text.");
+
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(appXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // Verify OutlineButton brush tokens (#FFFFFF fill, #64748B border, #1E293B text)
+                var brushes = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xNs + "Key") != null)
+                    .ToDictionary(e => e.Attribute(xNs + "Key")!.Value, e => e.Attribute("Color")?.Value);
+
+                Assert(brushes.TryGetValue("OutlineButtonBackgroundBrush", out var outBg) && outBg == "#FFFFFF",
+                    $"OutlineButtonBackgroundBrush must be #FFFFFF, got '{outBg}'.");
+                Assert(brushes.TryGetValue("OutlineButtonBorderBrush", out var outBorder) && outBorder == "#64748B",
+                    $"OutlineButtonBorderBrush must be #64748B, got '{outBorder}'.");
+                Assert(brushes.TryGetValue("OutlineButtonForegroundBrush", out var outFg) && outFg == "#1E293B",
+                    $"OutlineButtonForegroundBrush must be #1E293B, got '{outFg}'.");
+                Assert(brushes.TryGetValue("FocusGapBrush", out var gapColor) && gapColor == "#FFFFFF",
+                    $"FocusGapBrush must be #FFFFFF, got '{gapColor}'.");
+                Assert(brushes.TryGetValue("InputHoverBorderBrush", out var hoverColor) && hoverColor == "#334155",
+                    $"InputHoverBorderBrush must be #334155, got '{hoverColor}'.");
+
+                // Verify custom TextBox, PasswordBox, ComboBox, and ProgressBar ControlTemplates exist in App.xaml
+                foreach (string controlType in new[] { "TextBox", "PasswordBox", "ComboBox", "ProgressBar" })
+                {
+                    var implicitStyle = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        (string?)e.Attribute("TargetType") == controlType &&
+                        e.Attribute(xNs + "Key") == null);
+                    Assert(implicitStyle != null, $"App.xaml must declare an implicit Style for {controlType}.");
+
+                    var controlTemplate = implicitStyle!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "ControlTemplate" && (string?)e.Attribute("TargetType") == controlType);
+                    Assert(controlTemplate != null, $"Implicit {controlType} Style must define a custom ControlTemplate replacing Aero2 chrome.");
+                }
+
+                // Verify ComboBox sets default Foreground to #0F172A and preserves PART_EditableTextBox + PART_Popup
+                var comboStyle = doc.Descendants().First(e =>
+                    e.Name.LocalName == "Style" && (string?)e.Attribute("TargetType") == "ComboBox" && e.Attribute(xNs + "Key") == null);
+                var comboFgSetter = comboStyle.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Setter" && (string?)e.Attribute("Property") == "Foreground");
+                Assert(comboFgSetter != null && (string?)comboFgSetter.Attribute("Value") == "#0F172A",
+                    $"ComboBox default Foreground must be '#0F172A', got '{comboFgSetter?.Attribute("Value")?.Value}'.");
+                Assert(comboStyle.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "PART_EditableTextBox"),
+                    "Custom ComboBox ControlTemplate must declare PART_EditableTextBox.");
+                Assert(comboStyle.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "PART_Popup"),
+                    "Custom ComboBox ControlTemplate must declare PART_Popup.");
+            });
+
+            RunSyncTest("AppCs_HighContrast_DynamicResourceSwapping_Configured", () =>
+            {
+                string appCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
+                string appCsContent = System.IO.File.ReadAllText(appCsPath);
+
+                Assert(appCsContent.Contains("public static void ApplyThemeBrushes(ResourceDictionary resources, bool isHighContrast)", StringComparison.Ordinal),
+                    "App.xaml.cs must declare ApplyThemeBrushes(ResourceDictionary, bool).");
+                Assert(appCsContent.Contains("ApplyThemeBrushes(Resources, SystemParameters.HighContrast);", StringComparison.Ordinal),
+                    "App.OnStartup must invoke ApplyThemeBrushes with SystemParameters.HighContrast.");
+                Assert(appCsContent.Contains("SystemParameters.StaticPropertyChanged", StringComparison.Ordinal),
+                    "App.xaml.cs must listen to SystemParameters.StaticPropertyChanged for live HighContrast changes.");
+                Assert(appCsContent.Contains("SystemColors.WindowBrush", StringComparison.Ordinal) &&
+                       appCsContent.Contains("SystemColors.WindowTextBrush", StringComparison.Ordinal) &&
+                       appCsContent.Contains("SystemColors.HighlightBrush", StringComparison.Ordinal) &&
+                       appCsContent.Contains("SystemColors.GrayTextBrush", StringComparison.Ordinal),
+                    "ApplyThemeBrushes must swap DynamicResource brushes to SystemColors when HighContrast is active.");
+            });
+
+            RunSyncTest("ErrorDetailsWindow_ReadOnlyCaretVisible_OutlineButtons_And_CloseIsDefaultGuard_Configured", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var txtErrorDetails = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBox" && (string?)e.Attribute(xNs + "Name") == "txtErrorDetails");
+                Assert(txtErrorDetails != null, "ErrorDetailsWindow.xaml must declare txtErrorDetails.");
+                Assert((string?)txtErrorDetails!.Attribute("IsReadOnly") == "True" &&
+                       (string?)txtErrorDetails.Attribute("IsReadOnlyCaretVisible") == "True",
+                    "txtErrorDetails must set both IsReadOnly='True' and IsReadOnlyCaretVisible='True'.");
+                Assert((string?)txtErrorDetails.Attribute("Background") == "{DynamicResource WindowBackgroundBrush}",
+                    "txtErrorDetails must bind Background to DynamicResource WindowBackgroundBrush so High Contrast swaps cleanly.");
+
+                foreach (string dialogBtnName in new[] { "btnCopy", "btnClose" })
+                {
+                    var btn = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == dialogBtnName);
+                    Assert(btn != null && (string?)btn.Attribute("Style") == "{StaticResource OutlineButtonSmall}",
+                        $"{dialogBtnName} in ErrorDetailsWindow.xaml must use neutral outlined slate OutlineButtonSmall style.");
+                }
+
+                string csPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+                string csContent = System.IO.File.ReadAllText(csPath);
+                Assert(csContent.Contains("txtErrorDetails.GotKeyboardFocus", StringComparison.Ordinal) &&
+                       csContent.Contains("txtErrorDetails.LostKeyboardFocus", StringComparison.Ordinal) &&
+                       csContent.Contains("btnClose.IsDefault = !isErrorDetailsFocused;", StringComparison.Ordinal),
+                    "ErrorDetailsWindow.xaml.cs must disable btnClose.IsDefault while txtErrorDetails holds keyboard focus and restore it on blur.");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_FocusCoordination_AcrossConnectDisconnectAndDashboardTasks_Configured", () =>
+            {
+                string csPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csContent = System.IO.File.ReadAllText(csPath);
+
+                Assert(csContent.Contains("CoordinateFocusTransitions(viewModel, e.PropertyName);", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must coordinate focus transitions from ViewModel_PropertyChanged.");
+                Assert(csContent.Contains("FocusControl(btnCancelConnect);", StringComparison.Ordinal),
+                    "MainWindow must focus btnCancelConnect during connection.");
+                Assert(csContent.Contains("FocusControl(btnCancel);", StringComparison.Ordinal),
+                    "MainWindow must focus btnCancel during busy dashboard tasks.");
+                Assert(csContent.Contains("FocusControl(SelectDatabaseInput);", StringComparison.Ordinal),
+                    "MainWindow must focus SelectDatabaseInput after connecting.");
+                Assert(csContent.Contains("FocusControl(btnConnect);", StringComparison.Ordinal),
+                    "MainWindow must focus btnConnect after disconnecting.");
+                Assert(csContent.Contains("FocusControl(restoreTarget);", StringComparison.Ordinal),
+                    "MainWindow must restore focus to the initiating control after dashboard task completion.");
+                Assert(csContent.Contains("PART_EditableTextBox", StringComparison.Ordinal),
+                    "MainWindow must preserve PART_EditableTextBox focus and automation forwarding.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

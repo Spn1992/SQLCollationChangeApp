@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Automation.Peers;
+using System.Windows.Input;
 using CollationModifier.Services;
 
 namespace CollationModifier
@@ -10,11 +11,33 @@ namespace CollationModifier
         public ErrorDetailsWindow()
         {
             InitializeComponent();
+            txtErrorDetails.GotKeyboardFocus += TxtErrorDetails_KeyboardFocusChanged;
+            txtErrorDetails.LostKeyboardFocus += TxtErrorDetails_KeyboardFocusChanged;
+            txtErrorDetails.IsKeyboardFocusWithinChanged += TxtErrorDetails_IsKeyboardFocusWithinChanged;
+            UpdateCloseButtonDefaultState(txtErrorDetails.IsKeyboardFocused || txtErrorDetails.IsKeyboardFocusWithin);
         }
 
         public ErrorDetailsWindow(string errorDetails) : this()
         {
             txtErrorDetails.Text = GlobalExceptionHandler.SanitizeExceptionMessage(errorDetails);
+        }
+
+        private void TxtErrorDetails_KeyboardFocusChanged(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            UpdateCloseButtonDefaultState(txtErrorDetails.IsKeyboardFocused || txtErrorDetails.IsKeyboardFocusWithin);
+        }
+
+        private void TxtErrorDetails_IsKeyboardFocusWithinChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            UpdateCloseButtonDefaultState(txtErrorDetails.IsKeyboardFocused || txtErrorDetails.IsKeyboardFocusWithin);
+        }
+
+        internal void UpdateCloseButtonDefaultState(bool isErrorDetailsFocused)
+        {
+            if (btnClose != null)
+            {
+                btnClose.IsDefault = !isErrorDetailsFocused;
+            }
         }
 
         private void BtnCopy_Click(object sender, RoutedEventArgs e)

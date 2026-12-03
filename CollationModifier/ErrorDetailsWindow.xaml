@@ -17,16 +17,17 @@
         <TextBlock Grid.Row="0" Text="An error occurred during operation. Details below:"
                    AutomationProperties.HeadingLevel="Level1"
                    TextWrapping="Wrap"
-                   FontWeight="SemiBold" Margin="0,0,0,8" Foreground="#334155" />
+                   FontWeight="SemiBold" Margin="0,0,0,8" Foreground="{DynamicResource CardSecondaryTextBrush}" />
 
-        <TextBox x:Name="txtErrorDetails" Grid.Row="1" IsReadOnly="True" VerticalScrollBarVisibility="Auto"
+        <TextBox x:Name="txtErrorDetails" Grid.Row="1" IsReadOnly="True" IsReadOnlyCaretVisible="True"
+                 VerticalScrollBarVisibility="Auto"
                  HorizontalScrollBarVisibility="Auto" TextWrapping="Wrap" FontFamily="Consolas, Monospace"
-                 Margin="0,0,0,12" Padding="8" Background="#F8FAFC"
+                 Margin="0,0,0,12" Padding="8" Background="{DynamicResource WindowBackgroundBrush}"
                  AutomationProperties.Name="Error Details Text" />
 
         <WrapPanel Grid.Row="2" Orientation="Horizontal">
             <Button x:Name="btnCopy" Content="Copy Details" Click="BtnCopy_Click"
-                    Style="{StaticResource SecondaryButtonSmall}"
+                    Style="{StaticResource OutlineButtonSmall}"
                     MinWidth="80" Padding="12,4" Margin="0,4,12,0"
                     AutomationProperties.Name="Copy Details"
                     AutomationProperties.HelpText="Copy error details to clipboard"
@@ -36,7 +37,7 @@
                        AutomationProperties.LiveSetting="Polite"
                        AutomationProperties.Name="Copied to clipboard!" />
             <Button x:Name="btnClose" Content="Close" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
-                    Style="{StaticResource SecondaryButtonSmall}"
+                    Style="{StaticResource OutlineButtonSmall}"
                     MinWidth="72" Padding="12,4" Margin="0,4,0,0"
                     AutomationProperties.Name="Close"
                     AutomationProperties.HelpText="Close error details dialog" />
