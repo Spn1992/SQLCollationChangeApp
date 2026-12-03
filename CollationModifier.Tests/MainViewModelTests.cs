@@ -3474,16 +3474,28 @@ namespace CollationModifier.Tests
                 var doc = System.Xml.Linq.XDocument.Parse(content);
                 var textBlocks = doc.Descendants().Where(e => e.Name.LocalName == "TextBlock").ToList();
 
-                // 1. Database Default Collation
-                var collationValueTb = textBlocks.FirstOrDefault(tb =>
-                    tb.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.Collation") == true);
-                Assert(collationValueTb != null, "Collation value TextBlock should have AutomationProperties.Name bound to SelectedDatabase.Collation");
-                string collationNameAttr = collationValueTb!.Attribute("AutomationProperties.Name")!.Value;
-                Assert(collationNameAttr.Contains("StringFormat='Database Default Collation: {0}'"), "Collation value TextBlock should format with 'Database Default Collation: {0}'");
-                Assert(collationNameAttr.Contains("FallbackValue='Database Default Collation: -'"), "Collation value TextBlock should have FallbackValue='Database Default Collation: -'");
-                Assert(collationNameAttr.Contains("TargetNullValue='Database Default Collation: -'"), "Collation value TextBlock should have TargetNullValue='Database Default Collation: -'");
-                string collationLabeledBy = collationValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(collationLabeledBy.Contains("ElementName=DatabaseDefaultCollationLabel"), "Collation value TextBlock should bind LabeledBy to DatabaseDefaultCollationLabel");
+                // 1. Database Default Collation (selectable read-only TextBox + Copy button)
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+                var collationValueBox = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBox" &&
+                    e.Attribute(xName)?.Value == "DatabaseDefaultCollationTextBox");
+                Assert(collationValueBox != null, "DatabaseDefaultCollationTextBox selectable read-only TextBox should exist in MainWindow.xaml");
+                Assert(collationValueBox!.Attribute("IsReadOnly")?.Value == "True", "DatabaseDefaultCollationTextBox must set IsReadOnly='True'");
+                Assert(collationValueBox.Attribute("IsReadOnlyCaretVisible")?.Value == "True", "DatabaseDefaultCollationTextBox must set IsReadOnlyCaretVisible='True'");
+                string collationNameAttr = collationValueBox.Attribute("AutomationProperties.Name")?.Value ?? "";
+                Assert(collationNameAttr.Contains("SelectedDatabase.Collation"), "DatabaseDefaultCollationTextBox should have AutomationProperties.Name bound to SelectedDatabase.Collation");
+                Assert(collationNameAttr.Contains("StringFormat='Database Default Collation: {0}'"), "DatabaseDefaultCollationTextBox should format with 'Database Default Collation: {0}'");
+                Assert(collationNameAttr.Contains("FallbackValue='Database Default Collation: -'"), "DatabaseDefaultCollationTextBox should have FallbackValue='Database Default Collation: -'");
+                Assert(collationNameAttr.Contains("TargetNullValue='Database Default Collation: -'"), "DatabaseDefaultCollationTextBox should have TargetNullValue='Database Default Collation: -'");
+                string collationLabeledBy = collationValueBox.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
+                Assert(collationLabeledBy.Contains("ElementName=DatabaseDefaultCollationLabel"), "DatabaseDefaultCollationTextBox should bind LabeledBy to DatabaseDefaultCollationLabel");
+
+                var copyCollationBtn = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" &&
+                    e.Attribute(xName)?.Value == "btnCopyDatabaseCollation");
+                Assert(copyCollationBtn != null, "btnCopyDatabaseCollation button should exist next to DatabaseDefaultCollationTextBox");
+                Assert(copyCollationBtn!.Attribute("Command")?.Value == "{Binding CopyDatabaseCollationCommand}", "btnCopyDatabaseCollation must bind to CopyDatabaseCollationCommand");
+                Assert(copyCollationBtn.Attribute("Style")?.Value == "{StaticResource SecondaryButtonSmall}", "btnCopyDatabaseCollation must use SecondaryButtonSmall style");
 
                 // 1b. User Character Columns
                 var userColumnsValueTb = textBlocks.FirstOrDefault(tb =>
@@ -3565,7 +3577,9 @@ namespace CollationModifier.Tests
                     "MetadataPropertyGrid DataTrigger must set Visibility to Visible when HasSelectedDatabase is True");
 
                 var propGridTextBlocks = metadataPropertyGrid.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
-                Assert(propGridTextBlocks.Count == 10, $"MetadataPropertyGrid should contain all 10 label and value TextBlocks, got {propGridTextBlocks.Count}");
+                Assert(propGridTextBlocks.Count == 9, $"MetadataPropertyGrid should contain 9 label/value TextBlocks alongside the selectable collation row Grid, got {propGridTextBlocks.Count}");
+                var collationRowBox = metadataPropertyGrid.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBox" && e.Attribute(xName)?.Value == "DatabaseDefaultCollationTextBox");
+                Assert(collationRowBox != null, "MetadataPropertyGrid should contain DatabaseDefaultCollationTextBox in row 0");
 
                 // 2. MetadataEmptyStateContainer sits beside MetadataPropertyGrid inside the metadata Border Grid
                 var metadataEmptyStateContainer = mainDoc.Descendants().FirstOrDefault(e =>
@@ -3661,7 +3675,9 @@ namespace CollationModifier.Tests
                 var doc = System.Xml.Linq.XDocument.Parse(content);
                 var textBlocks = doc.Descendants().Where(e => e.Name.LocalName == "TextBlock").ToList();
 
-                var collationTb = textBlocks.First(tb => tb.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.Collation") == true);
+                var collationTb = doc.Descendants().First(e =>
+                    (e.Name.LocalName == "TextBox" || e.Name.LocalName == "TextBlock") &&
+                    e.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.Collation") == true);
                 var userColumnsTb = textBlocks.First(tb => tb.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.UserCharacterColumns") == true);
                 var compatTb = textBlocks.First(tb => tb.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.CompatibilityLevel") == true);
                 var ownerTb = textBlocks.First(tb => tb.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.Owner") == true);
@@ -4681,13 +4697,14 @@ namespace CollationModifier.Tests
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
 
-                Assert(content.Contains("x:Name=\"TargetCollationInput\""), "MainWindow.xaml should define TargetCollationInput ComboBox");
-                Assert(content.Contains("VirtualizingPanel.IsVirtualizing=\"True\""), "TargetCollationInput must have VirtualizingPanel.IsVirtualizing='True'");
-                Assert(content.Contains("VirtualizingPanel.VirtualizationMode=\"Recycling\""), "TargetCollationInput must have VirtualizingPanel.VirtualizationMode='Recycling'");
-                Assert(content.Contains("ScrollViewer.CanContentScroll=\"True\""), "TargetCollationInput must have ScrollViewer.CanContentScroll='True'");
-                Assert(content.Contains("<ComboBox.ItemsPanel>"), "TargetCollationInput must specify ComboBox.ItemsPanel");
-                Assert(content.Contains("<ItemsPanelTemplate>"), "TargetCollationInput must include ItemsPanelTemplate");
-                Assert(content.Contains("<VirtualizingStackPanel />"), "TargetCollationInput ItemsPanel must contain VirtualizingStackPanel");
+                Assert(content.Contains("x:Name=\"TargetCollationInput\""), "MainWindow.xaml should define TargetCollationInput search TextBox");
+                Assert(content.Contains("x:Name=\"CollationResultsList\""), "MainWindow.xaml should define inline CollationResultsList ListBox");
+                Assert(content.Contains("VirtualizingPanel.IsVirtualizing=\"True\""), "CollationResultsList must have VirtualizingPanel.IsVirtualizing='True'");
+                Assert(content.Contains("VirtualizingPanel.VirtualizationMode=\"Recycling\""), "CollationResultsList must have VirtualizingPanel.VirtualizationMode='Recycling'");
+                Assert(content.Contains("ScrollViewer.CanContentScroll=\"True\""), "CollationResultsList must have ScrollViewer.CanContentScroll='True'");
+                Assert(content.Contains("<ListBox.ItemsPanel>"), "CollationResultsList must specify ListBox.ItemsPanel");
+                Assert(content.Contains("<ItemsPanelTemplate>"), "CollationResultsList must include ItemsPanelTemplate");
+                Assert(content.Contains("<VirtualizingStackPanel />"), "CollationResultsList ItemsPanel must contain VirtualizingStackPanel");
             });
 
             RunSyncTest("MainWindowXaml_TargetCollationInput_Virtualization_Configured", () =>
@@ -4707,25 +4724,30 @@ namespace CollationModifier.Tests
                 string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
 
                 string xamlContent = System.IO.File.ReadAllText(mainWindowXamlPath);
-                Assert(xamlContent.Contains("x:Name=\"TargetCollationInput\""), "MainWindow.xaml should define TargetCollationInput ComboBox");
-                Assert(xamlContent.Contains("Loaded=\"TargetCollationInput_Loaded\""), "TargetCollationInput must declare Loaded=\"TargetCollationInput_Loaded\"");
+                Assert(xamlContent.Contains("x:Name=\"TargetCollationInput\""), "MainWindow.xaml should define TargetCollationInput TextBox");
 
                 var doc = System.Xml.Linq.XDocument.Parse(xamlContent);
-                var comboBox = doc.Descendants().FirstOrDefault(e =>
-                    e.Attribute(System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == "TargetCollationInput" ||
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+                var searchBox = doc.Descendants().FirstOrDefault(e =>
+                    e.Attribute(xName)?.Value == "TargetCollationInput" ||
                     e.Attribute("Name")?.Value == "TargetCollationInput");
-                Assert(comboBox != null, "TargetCollationInput ComboBox element should exist in MainWindow.xaml");
-                Assert(comboBox!.Attribute("Loaded")?.Value == "TargetCollationInput_Loaded", "TargetCollationInput must declare Loaded='TargetCollationInput_Loaded'");
+                Assert(searchBox != null && searchBox.Name.LocalName == "TextBox",
+                    "TargetCollationInput must be a native TextBox rather than an editable popup ComboBox");
+                Assert(searchBox!.Attribute("AutomationProperties.Name")?.Value == "New Collation Name",
+                    "TargetCollationInput must directly expose AutomationProperties.Name='New Collation Name'");
+                Assert(searchBox.Attribute("AutomationProperties.LabeledBy")?.Value == "{Binding ElementName=TargetCollationLabel}",
+                    "TargetCollationInput must directly bind AutomationProperties.LabeledBy to TargetCollationLabel");
+                Assert(!string.IsNullOrWhiteSpace(searchBox.Attribute("AutomationProperties.HelpText")?.Value),
+                    "TargetCollationInput must directly expose AutomationProperties.HelpText");
+                Assert(searchBox.Attribute("Text")?.Value?.Contains("ValidatesOnNotifyDataErrors=True") == true,
+                    "TargetCollationInput Text binding must enable ValidatesOnNotifyDataErrors=True");
 
                 string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
-
                 string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
-                Assert(csContent.Contains("TargetCollationInput_Loaded"), "MainWindow.xaml.cs should implement TargetCollationInput_Loaded method");
-                Assert(csContent.Contains("PART_EditableTextBox"), "TargetCollationInput_Loaded should locate PART_EditableTextBox");
-                Assert(csContent.Contains("Template.FindName") || csContent.Contains("Template?.FindName"), "TargetCollationInput_Loaded should use Template.FindName");
-                Assert(csContent.Contains("AutomationProperties.SetName"), "TargetCollationInput_Loaded should forward AutomationProperties.Name");
-                Assert(csContent.Contains("AutomationProperties.SetLabeledBy"), "TargetCollationInput_Loaded should forward AutomationProperties.LabeledBy");
-                Assert(csContent.Contains("AutomationProperties.SetHelpText"), "TargetCollationInput_Loaded should forward AutomationProperties.HelpText");
+                Assert(!csContent.Contains("PART_EditableTextBox"),
+                    "MainWindow.xaml.cs must not rely on ComboBox PART_EditableTextBox template hacks");
+                Assert(csContent.Contains("ViewModel_ErrorsChanged"),
+                    "MainWindow.xaml.cs must announce validation errors via ViewModel_ErrorsChanged");
             });
 
             RunSyncTest("DatabaseService_IsValidCollationName_AcceptsValidCollations", () =>
@@ -5380,29 +5402,14 @@ namespace CollationModifier.Tests
                 Assert(opsVisibility == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
                     $"Database Operations StackPanel must bind Visibility to IsConnected via BooleanToVisibilityConverter, got '{opsVisibility}'");
 
-                // Verify TargetCollationInput_Loaded calls ApplyTemplate before checking Template and calling Template.FindName
+                // Verify MainWindow.xaml.cs wires ViewModel_ErrorsChanged for polite LiveRegionChanged announcements on inline field errors
                 string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
 
                 string csContent = System.IO.File.ReadAllText(mainWindowCsPath);
-                int loadedMethodIndex = csContent.IndexOf("TargetCollationInput_Loaded");
-                Assert(loadedMethodIndex >= 0, "MainWindow.xaml.cs must define TargetCollationInput_Loaded");
-                string loadedMethodBody = csContent.Substring(loadedMethodIndex);
-                int applyTemplateIndex = loadedMethodBody.IndexOf("TargetCollationInput?.ApplyTemplate()");
-                if (applyTemplateIndex < 0)
-                {
-                    applyTemplateIndex = loadedMethodBody.IndexOf(".ApplyTemplate()");
-                }
-                int templateCheckIndex = loadedMethodBody.IndexOf("Template != null");
-                int findNameIndex = loadedMethodBody.IndexOf("Template.FindName");
-                if (findNameIndex < 0)
-                {
-                    findNameIndex = loadedMethodBody.IndexOf("Template?.FindName");
-                }
-                Assert(applyTemplateIndex >= 0, "TargetCollationInput_Loaded must call ApplyTemplate() on TargetCollationInput");
-                Assert(templateCheckIndex >= 0 && applyTemplateIndex < templateCheckIndex,
-                    "TargetCollationInput_Loaded must call ApplyTemplate() before checking Template");
-                Assert(findNameIndex >= 0 && applyTemplateIndex < findNameIndex,
-                    "TargetCollationInput_Loaded must call ApplyTemplate() before calling Template.FindName");
+                Assert(csContent.Contains("ErrorsChanged += ViewModel_ErrorsChanged"),
+                    "MainWindow.xaml.cs must attach ViewModel_ErrorsChanged in AttachViewModelHandlers");
+                Assert(csContent.Contains("nameof(MainViewModel.TargetCollation)"),
+                    "ViewModel_ErrorsChanged must map TargetCollation errors to TargetCollationErrorText live region");
             });
 
             RunSyncTest("MainWindowXaml_DashboardOperationsPanel_WrappedInScrollViewer", () =>
@@ -9414,14 +9421,20 @@ namespace CollationModifier.Tests
                 Assert(preflightButton?.Parent == processButton.Parent && cancelOpButton?.Parent == processButton.Parent,
                     "Run Pre-flight Check, Process Collation Change, and btnCancel must share the same action WrapPanel.");
 
-                // Requirement 8: Metadata label and value TextBlocks set TextWrapping="Wrap"
+                // Requirement 8: Metadata label and value TextBlocks + selectable DatabaseDefaultCollationTextBox set TextWrapping="Wrap"
                 var metadataGrid = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Grid" && e.Attribute(xNs + "Name")?.Value == "MetadataPropertyGrid");
                 Assert(metadataGrid != null, "MetadataPropertyGrid must exist in MainWindow.xaml.");
                 var metadataTextBlocks = metadataGrid!.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
-                Assert(metadataTextBlocks.Count == 10, $"Expected 10 metadata TextBlocks, found {metadataTextBlocks.Count}.");
+                Assert(metadataTextBlocks.Count == 9, $"Expected 9 metadata label/value TextBlocks, found {metadataTextBlocks.Count}.");
                 Assert(metadataTextBlocks.All(tb => tb.Attribute("TextWrapping")?.Value == "Wrap"),
                     "Every metadata label and value TextBlock in MetadataPropertyGrid must set TextWrapping=\"Wrap\".");
+                var collationReadOnlyBox = metadataGrid.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBox" && e.Attribute(xNs + "Name")?.Value == "DatabaseDefaultCollationTextBox");
+                Assert(collationReadOnlyBox != null &&
+                       collationReadOnlyBox.Attribute("IsReadOnly")?.Value == "True" &&
+                       collationReadOnlyBox.Attribute("TextWrapping")?.Value == "Wrap",
+                    "DatabaseDefaultCollationTextBox in MetadataPropertyGrid must be read-only and set TextWrapping=\"Wrap\".");
             });
 
             RunSyncTest("ErrorDetailsWindowXaml_MinBounds_WrappingHeader_AndFluidFooterButtons_Configured", () =>
@@ -10162,6 +10175,340 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            await RunAsyncTest("CollationSearchPanel_3885Catalog_SubstringAndQuickFilterChips_FilterWithoutOverwritingTargetCollation", async () =>
+            {
+                var catalog = new List<CollationInfo>(3885)
+                {
+                    new CollationInfo { Name = "SQL_Latin1_General_CP1_CI_AS", Description = "Latin1-General, case-insensitive, accent-sensitive" },
+                    new CollationInfo { Name = "Latin1_General_100_BIN2_UTF8", Description = "Latin1-General-100, binary code point comparison sort, UTF-8" },
+                    new CollationInfo { Name = "Latin1_General_100_BIN_UTF8", Description = "Latin1-General-100, binary sort, UTF-8" },
+                    new CollationInfo { Name = "Latin1_General_100_CI_AS_SC_UTF8", Description = "Latin1-General-100, case-insensitive, accent-sensitive, UTF-8" },
+                    new CollationInfo { Name = "Latin1_General_100_CS_AS_SC_UTF8", Description = "Latin1-General-100, case-sensitive, accent-sensitive, UTF-8" },
+                    new CollationInfo { Name = "Latin1_General_100_CI_AI_SC_UTF8", Description = "Latin1-General-100, case-insensitive, accent-insensitive, UTF-8" },
+                    new CollationInfo { Name = "ASCII_8_BIN", Description = "ASCII-8 binary sort (must not false-match CI chip)" }
+                };
+
+                string[] families = { "Albanian", "Arabic", "Chinese_PRC", "Croatian", "Cyrillic_General", "Czech", "Danish_Norwegian", "Estonian", "Finnish_Swedish", "French", "Greek", "Hebrew", "Hungarian", "Icelandic", "Japanese", "Korean_Wansung", "Modern_Spanish", "Polish", "Romanian", "Thai", "Turkish", "Ukrainian", "Vietnamese" };
+                string[] versions = { "", "_90", "_100" };
+                string[] sensitivities = { "_CI_AS", "_CS_AS", "_CI_AI", "_CS_AI", "_BIN", "_BIN2" };
+                string[] suffixes = { "", "_KS", "_WS", "_KS_WS", "_SC", "_UTF8", "_SC_UTF8" };
+
+                int idx = 0;
+                while (catalog.Count < 3885)
+                {
+                    string f = families[idx % families.Length];
+                    string v = versions[(idx / families.Length) % versions.Length];
+                    string s = sensitivities[(idx / (families.Length * versions.Length)) % sensitivities.Length];
+                    string sx = suffixes[(idx / (families.Length * versions.Length * sensitivities.Length)) % suffixes.Length];
+                    string candidate = $"{f}{v}{s}{sx}_{idx}";
+                    catalog.Add(new CollationInfo { Name = candidate, Description = $"Generated collation {idx}" });
+                    idx++;
+                }
+
+                Assert(catalog.Count == 3885, $"Expected 3,885 collations, built {catalog.Count}.");
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "SalesProductionDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = catalog.Select(c => c.Name).ToList(),
+                    CollationCatalogToReturn = catalog
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"D:\SQLServer\Backups";
+
+                Assert(vm.SupportedCollations.Count == 3885, $"Expected 3,885 SupportedCollations, got {vm.SupportedCollations.Count}");
+                Assert(vm.FilteredCollations.Count == 3885, $"Expected 3,885 FilteredCollations initially, got {vm.FilteredCollations.Count}");
+
+                // Substring search does not overwrite user-typed prefix
+                vm.TargetCollation = "Latin1_General_100";
+                Assert(vm.TargetCollation == "Latin1_General_100", "Typing substring must not overwrite TargetCollation.");
+                Assert(vm.FilteredCollations.Count == 5, $"Expected 5 Latin1_General_100 matches, got {vm.FilteredCollations.Count}");
+
+                // Combine UTF8 and BIN2 chips -> exact underscore token match excludes _BIN_UTF8 without overwriting TargetCollation
+                vm.FilterUtf8 = true;
+                vm.FilterBin2 = true;
+                Assert(vm.TargetCollation == "Latin1_General_100", "Toggling UTF8 and BIN2 chips must preserve TargetCollation search text.");
+                Assert(vm.FilteredCollations.Count == 1 && vm.FilteredCollations[0].Name == "Latin1_General_100_BIN2_UTF8",
+                    $"Expected single match 'Latin1_General_100_BIN2_UTF8', got {vm.FilteredCollations.Count}");
+                Assert(vm.CollationMatchCountText == "1 of 3,885 collations",
+                    $"Expected match count '1 of 3,885 collations', got '{vm.CollationMatchCountText}'");
+
+                // Selecting from the inline list updates TargetCollation while preserving active search query when BIN2 is untoggled
+                vm.FilterBin2 = false;
+                Assert(vm.FilteredCollations.Count == 5, $"Expected 5 UTF8 matches in Latin1_General_100 family, got {vm.FilteredCollations.Count}");
+                vm.SelectedCollationItem = vm.FilteredCollations[0]; // Latin1_General_100_BIN2_UTF8
+                Assert(vm.TargetCollation == "Latin1_General_100_BIN2_UTF8",
+                    $"Selecting item from list must set TargetCollation, got '{vm.TargetCollation}'");
+                Assert(vm.FilteredCollations.Count == 5,
+                    $"Selecting from inline list must keep the 5 filtered siblings visible for keyboard browsing, got {vm.FilteredCollations.Count}");
+                Assert(vm.ProcessCommand.CanExecute(null), "ProcessCommand must enable when a valid, distinct catalog collation is selected.");
+
+                // Verify CI chip does not false-match 'ASCII_8_BIN'
+                vm.ClearTargetCollationCommand.Execute(null);
+                Assert(vm.TargetCollation == string.Empty && !vm.HasActiveCollationFilters && vm.FilteredCollations.Count == 3885,
+                    "ClearTargetCollationCommand must clear search text and all quick-filter chips.");
+                vm.FilterCi = true;
+                Assert(!vm.FilteredCollations.Any(c => c.Name == "ASCII_8_BIN"),
+                    "CI quick-filter chip must match underscore token 'CI' rather than substring 'CI' inside 'ASCII'.");
+            });
+
+            await RunAsyncTest("MetadataCopyAndStartFromCurrentCommands_CopyActiveCollationAndSeedSearchField", async () =>
+            {
+                string? copiedText = null;
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "ProdDb", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "SQL_Latin1_General_CP1_CS_AS"
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService)
+                {
+                    CopyToClipboardHandler = text => copiedText = text
+                };
+
+                Assert(!vm.CopyDatabaseCollationCommand.CanExecute(null), "CopyDatabaseCollationCommand must be disabled before selecting a database.");
+                Assert(!vm.StartFromCurrentCollationCommand.CanExecute(null), "StartFromCurrentCollationCommand must be disabled before selecting a database.");
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"D:\SQLBackups";
+
+                Assert(vm.CopyDatabaseCollationCommand.CanExecute(null), "CopyDatabaseCollationCommand must enable when SelectedDatabase has a collation.");
+                vm.CopyDatabaseCollationCommand.Execute(null);
+                Assert(copiedText == "SQL_Latin1_General_CP1_CI_AS", $"Expected copied collation 'SQL_Latin1_General_CP1_CI_AS', got '{copiedText}'.");
+
+                Assert(vm.StartFromCurrentCollationCommand.CanExecute(null), "StartFromCurrentCollationCommand must enable when SelectedDatabase has a collation.");
+                vm.StartFromCurrentCollationCommand.Execute(null);
+                Assert(vm.TargetCollation == "SQL_Latin1_General_CP1_CI_AS",
+                    $"StartFromCurrentCollationCommand must seed TargetCollation with active collation, got '{vm.TargetCollation}'.");
+                Assert(vm.HasTargetCollationError && !vm.ProcessCommand.CanExecute(null),
+                    "Seeding with the active collation must show matching-collation guidance and keep ProcessCommand disabled until modified.");
+
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CS_AS";
+                Assert(!vm.HasTargetCollationError && vm.ProcessCommand.CanExecute(null),
+                    "Editing seeded collation to a distinct valid catalog collation must clear the error and enable ProcessCommand.");
+            });
+
+            await RunAsyncTest("WorkflowTrimmingAndCanonicalCatalogCasing_TrimsServerUsernameCollation_PreservesPassword_AndStoresCanonicalCasing", async () =>
+            {
+                string? confirmedCollation = null;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "TrimmingDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "Latin1_General_100_BIN2_UTF8"
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (db, col) =>
+                    {
+                        confirmedCollation = col;
+                        return true;
+                    }
+                };
+
+                vm.ServerName = "  sql-prod-01.corp.local  ";
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                vm.Username = "  db_admin  ";
+                vm.Password = "  KeepOuterSpacesInPassword!  ";
+
+                await vm.ConnectAsync();
+
+                Assert(mockService.LastServer == "sql-prod-01.corp.local", $"Expected trimmed ServerName 'sql-prod-01.corp.local', got '{mockService.LastServer}'.");
+                Assert(mockService.LastUsername == "db_admin", $"Expected trimmed Username 'db_admin', got '{mockService.LastUsername}'.");
+                Assert(mockService.LastPassword == "  KeepOuterSpacesInPassword!  ", $"Password must NOT be trimmed, got '{mockService.LastPassword}'.");
+                Assert(vm.ServerName == "sql-prod-01.corp.local", $"ServerName property should normalize to trimmed value, got '{vm.ServerName}'.");
+                Assert(vm.Username == "db_admin", $"Username property should normalize to trimmed value, got '{vm.Username}'.");
+
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"D:\SQLBackups";
+                vm.TargetCollation = "  latin1_general_100_bin2_utf8  ";
+
+                Assert(!vm.HasTargetCollationError, $"Outer spaces around valid catalog collation must not trigger format error: '{vm.TargetCollationError}'");
+                Assert(vm.ProcessCommand.CanExecute(null), "ProcessCommand must enable when trimmed collation is valid, distinct, and supported.");
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(mockService.AlterCollationCount == 1, $"Expected 1 AlterCollation call, got {mockService.AlterCollationCount}.");
+                Assert(confirmedCollation == "Latin1_General_100_BIN2_UTF8",
+                    $"Confirmation prompt should receive canonical trimmed collation 'Latin1_General_100_BIN2_UTF8', got '{confirmedCollation}'.");
+                Assert(mockService.LastPreflightTargetCollation == "Latin1_General_100_BIN2_UTF8",
+                    $"PreflightCheckAsync should receive canonical trimmed collation 'Latin1_General_100_BIN2_UTF8', got '{mockService.LastPreflightTargetCollation}'.");
+                Assert(mockService.LastTargetCollation == "Latin1_General_100_BIN2_UTF8",
+                    $"AlterCollationWithRollbackAsync should receive canonical trimmed collation 'Latin1_General_100_BIN2_UTF8', got '{mockService.LastTargetCollation}'.");
+                Assert(vm.SelectedDatabase!.Collation == "Latin1_General_100_BIN2_UTF8",
+                    $"SelectedDatabase.Collation must store canonical catalog casing 'Latin1_General_100_BIN2_UTF8', got '{vm.SelectedDatabase.Collation}'.");
+                Assert(vm.TargetCollation == "Latin1_General_100_BIN2_UTF8",
+                    $"TargetCollation must normalize to canonical catalog casing 'Latin1_General_100_BIN2_UTF8', got '{vm.TargetCollation}'.");
+            });
+
+            await RunAsyncTest("TargetCollation_INotifyDataErrorInfo_SurfacesMatchingMalformedAndUnknownErrors_AndClearsWhenValid", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "ValidationDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "Latin1_General_100_CI_AS",
+                        "Latin1_General_100_BIN2_UTF8"
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                Assert(vm is System.ComponentModel.INotifyDataErrorInfo, "MainViewModel must implement INotifyDataErrorInfo via ViewModelBase.");
+                var errorChangedProps = new List<string?>();
+                vm.ErrorsChanged += (_, e) => errorChangedProps.Add(e.PropertyName);
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"D:\SQLBackups";
+
+                // 1. Malformed characters / interior whitespace
+                vm.TargetCollation = "Latin1 General; DROP TABLE";
+                Assert(vm.HasErrors && vm.HasTargetCollationError, "Malformed collation must raise INotifyDataErrorInfo error.");
+                var malformedErrors = vm.GetErrors(nameof(MainViewModel.TargetCollation)).Cast<string>().ToList();
+                Assert(malformedErrors.Count == 1 && malformedErrors[0].Contains("only letters, numbers, and underscores", StringComparison.OrdinalIgnoreCase),
+                    $"Expected format guidance error, got '{string.Join("; ", malformedErrors)}'");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must remain disabled for malformed collation.");
+
+                // 2. Matching active database collation (case-insensitive + outer whitespace)
+                vm.TargetCollation = "  sql_latin1_general_cp1_ci_as  ";
+                Assert(vm.HasErrors && vm.HasTargetCollationError, "Matching collation must raise INotifyDataErrorInfo error.");
+                var matchingErrors = vm.GetErrors(nameof(MainViewModel.TargetCollation)).Cast<string>().ToList();
+                Assert(matchingErrors.Count == 1 && matchingErrors[0].Contains("matches the current database collation", StringComparison.OrdinalIgnoreCase),
+                    $"Expected matching-collation error, got '{string.Join("; ", matchingErrors)}'");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must remain disabled when target matches active collation.");
+
+                // 3a. Incomplete collation prefix when server catalog is loaded
+                vm.TargetCollation = "Latin1_General_100";
+                Assert(vm.HasErrors && vm.HasTargetCollationError, "Incomplete collation prefix must raise INotifyDataErrorInfo error when catalog is loaded.");
+                var incompleteErrors = vm.GetErrors(nameof(MainViewModel.TargetCollation)).Cast<string>().ToList();
+                Assert(incompleteErrors.Count == 1 && incompleteErrors[0].Contains("incomplete or not an exact collation name", StringComparison.OrdinalIgnoreCase),
+                    $"Expected incomplete catalog entry error, got '{string.Join("; ", incompleteErrors)}'");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must remain disabled for incomplete catalog collation.");
+
+                // 3b. Completely unknown collation when server catalog is loaded
+                vm.TargetCollation = "NonExistent_Collation_XYZ";
+                Assert(vm.HasErrors && vm.HasTargetCollationError, "Unknown collation must raise INotifyDataErrorInfo error when catalog is loaded.");
+                var unknownErrors = vm.GetErrors(nameof(MainViewModel.TargetCollation)).Cast<string>().ToList();
+                Assert(unknownErrors.Count == 1 && unknownErrors[0].Contains("not recognized in the server's supported collation catalog", StringComparison.OrdinalIgnoreCase),
+                    $"Expected unknown catalog entry error, got '{string.Join("; ", unknownErrors)}'");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must remain disabled for unknown catalog collation.");
+
+                // 4. Valid distinct supported collation clears error immediately
+                vm.TargetCollation = "  Latin1_General_100_BIN2_UTF8  ";
+                Assert(!vm.HasTargetCollationError && !vm.GetErrors(nameof(MainViewModel.TargetCollation)).Cast<string>().Any(),
+                    "Entering a valid distinct supported collation must clear TargetCollation errors immediately.");
+                Assert(vm.ShowTargetCollationValidConfirmation, "ShowTargetCollationValidConfirmation must become true for valid distinct supported collation.");
+                Assert(vm.ProcessCommand.CanExecute(null), "ProcessCommand must enable for valid distinct supported collation.");
+                Assert(errorChangedProps.Contains(nameof(MainViewModel.TargetCollation)),
+                    "ErrorsChanged must fire for TargetCollation transitions.");
+            });
+
+            RunSyncTest("AppXaml_And_MainWindowXaml_CollationFinderPanel_InlineValidationTemplate_AndWcagAccessibility_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. App.xaml InlineValidationErrorTemplate & input Validation.ErrorTemplate bindings
+                var errorTemplate = appDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ControlTemplate" &&
+                    e.Attribute(xNs + "Key")?.Value == "InlineValidationErrorTemplate");
+                Assert(errorTemplate != null, "App.xaml must declare ControlTemplate x:Key='InlineValidationErrorTemplate'.");
+                Assert(errorTemplate!.Descendants().Any(e => e.Name.LocalName == "AdornedElementPlaceholder"),
+                    "InlineValidationErrorTemplate must contain AdornedElementPlaceholder.");
+
+                foreach (string targetType in new[] { "TextBox", "ComboBox" })
+                {
+                    var inputStyle = appDoc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        e.Attribute("TargetType")?.Value == targetType &&
+                        e.Attribute(xNs + "Key") == null);
+                    Assert(inputStyle != null, $"App.xaml must declare implicit Style for {targetType}.");
+                    Assert(inputStyle!.Elements().Any(s =>
+                        s.Name.LocalName == "Setter" &&
+                        s.Attribute("Property")?.Value == "Validation.ErrorTemplate" &&
+                        s.Attribute("Value")?.Value == "{StaticResource InlineValidationErrorTemplate}"),
+                        $"Implicit {targetType} style must bind Validation.ErrorTemplate to InlineValidationErrorTemplate.");
+                }
+
+                // 2. App.xaml CollationFilterChipToggleButton style meets WCAG 2.2 SC 2.5.8 target size (>= 24 DIP)
+                var chipStyle = appDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute(xNs + "Key")?.Value == "CollationFilterChipToggleButton");
+                Assert(chipStyle != null && chipStyle.Attribute("TargetType")?.Value == "ToggleButton",
+                    "App.xaml must declare CollationFilterChipToggleButton style targeting ToggleButton.");
+                var chipMinHeight = chipStyle!.Elements().FirstOrDefault(s =>
+                    s.Name.LocalName == "Setter" && s.Attribute("Property")?.Value == "MinHeight")?.Attribute("Value")?.Value;
+                Assert(double.TryParse(chipMinHeight, out double minH) && minH >= 24,
+                    $"CollationFilterChipToggleButton MinHeight must be >= 24 DIP, got '{chipMinHeight}'.");
+
+                // 3. MainWindow.xaml CollationFinderCard structure & 6 quick-filter ToggleButtons
+                var expectedChips = new[]
+                {
+                    ("ChipFilterUtf8", "UTF8", "{Binding FilterUtf8, Mode=TwoWay}"),
+                    ("ChipFilterCi", "CI", "{Binding FilterCi, Mode=TwoWay}"),
+                    ("ChipFilterCs", "CS", "{Binding FilterCs, Mode=TwoWay}"),
+                    ("ChipFilterAs", "AS", "{Binding FilterAs, Mode=TwoWay}"),
+                    ("ChipFilterAi", "AI", "{Binding FilterAi, Mode=TwoWay}"),
+                    ("ChipFilterBin2", "BIN2", "{Binding FilterBin2, Mode=TwoWay}")
+                };
+
+                foreach (var (chipName, chipContent, chipBinding) in expectedChips)
+                {
+                    var chip = mainDoc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "ToggleButton" && e.Attribute(xNs + "Name")?.Value == chipName);
+                    Assert(chip != null, $"MainWindow.xaml must declare quick-filter ToggleButton '{chipName}'.");
+                    Assert(chip!.Attribute("Content")?.Value == chipContent,
+                        $"ToggleButton '{chipName}' must have Content='{chipContent}'.");
+                    Assert(chip.Attribute("IsChecked")?.Value == chipBinding,
+                        $"ToggleButton '{chipName}' must bind IsChecked='{chipBinding}'.");
+                }
+
+                var startFromCurrentBtn = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnStartFromCurrentCollation");
+                Assert(startFromCurrentBtn != null &&
+                       startFromCurrentBtn.Attribute("Command")?.Value == "{Binding StartFromCurrentCollationCommand}" &&
+                       startFromCurrentBtn.Attribute("Style")?.Value == "{StaticResource SecondaryButtonSmall}",
+                    "MainWindow.xaml must declare btnStartFromCurrentCollation using SecondaryButtonSmall style.");
+
+                var inlineList = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ListBox" && e.Attribute(xNs + "Name")?.Value == "CollationResultsList");
+                Assert(inlineList != null &&
+                       inlineList.Attribute("ItemsSource")?.Value == "{Binding FilteredCollations}" &&
+                       inlineList.Attribute("SelectedItem")?.Value == "{Binding SelectedCollationItem, Mode=TwoWay}",
+                    "CollationResultsList must bind ItemsSource to FilteredCollations and SelectedItem TwoWay to SelectedCollationItem.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
