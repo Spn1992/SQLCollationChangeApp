@@ -67,15 +67,29 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "readonly", "ref", "unsafe", "partial", "void", "return", "in", "out"
         };
 
-        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters = true)
+        [ThreadStatic]
+        private static int _scanCount;
+
+        internal static int ScanCount => _scanCount;
+
+        internal static void ResetScanCount() => _scanCount = 0;
+
+        public static ScannedSource Scan(string source)
         {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
+            _scanCount++;
+
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
+            if (source[0] == '\uFEFF')
+            {
+                stripped[0] = ' ';
+                masked[0] = ' ';
+            }
             bool[] literalMask = new bool[source.Length];
 
             ScanRange(source, stripped, masked, literalMask, 0, source.Length, closingBraceRunRequired: 0, out _, preserveQuoteDelimiters);
@@ -1063,7 +1077,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static int SkipWhitespace(string text, int pos, int end)
         {
-            while (pos < end && char.IsWhiteSpace(text[pos]))
+            while (pos < end && (char.IsWhiteSpace(text[pos]) || text[pos] == '\uFEFF'))
             {
                 pos++;
             }
