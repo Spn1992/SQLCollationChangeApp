@@ -658,8 +658,9 @@ namespace CollationModifier.Tests
 
             var (statusText, toolTipText, detailedError) = CollationModifier.ErrorFormattingHelper.FormatConnectionError(connectionEx);
 
-            Assert(statusText == "Connection error occurred.", $"Unexpected status text: {statusText}");
-            foreach (string surface in new[] { toolTipText, detailedError })
+            Assert(statusText.StartsWith("Connection error occurred: ", StringComparison.Ordinal) && statusText == toolTipText,
+                $"Unexpected status text: {statusText}");
+            foreach (string surface in new[] { statusText, toolTipText, detailedError })
             {
                 Assert(!surface.Contains(outerPass, StringComparison.Ordinal), $"Surface leaked outer password: {surface}");
                 Assert(!surface.Contains(innerPass, StringComparison.Ordinal), $"Surface leaked inner password: {surface}");
