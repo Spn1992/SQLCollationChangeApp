@@ -272,7 +272,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string header = masked.Substring(headerStart, i - headerStart);
                     RecordParsedHeader(header, result);
 
-                    int closeBrace = PatchGenerator.FindMatchingClosingBrace(masked, i);
+                    int closeBrace = CSharpLexer.FindMatchingBrace(masked, i);
                     if (closeBrace < 0 || closeBrace >= bodyEnd)
                     {
                         break;

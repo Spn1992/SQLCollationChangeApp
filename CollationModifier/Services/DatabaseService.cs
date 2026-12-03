@@ -414,38 +414,6 @@ namespace CollationModifier.Services
             report.RetainedColumnCount = normalizedRetained;
         }
 
-        public static void EvaluateColumnCollations(IEnumerable<string?> userColumnCollations, string? targetCollation, PreflightReport report)
-        {
-            if (report == null)
-            {
-                throw new ArgumentNullException(nameof(report));
-            }
-
-            string normalizedTarget = targetCollation?.Trim() ?? string.Empty;
-            int totalCharacterColumns = 0;
-            int retainedColumns = 0;
-
-            if (userColumnCollations != null)
-            {
-                foreach (var colCollation in userColumnCollations)
-                {
-                    if (string.IsNullOrWhiteSpace(colCollation))
-                    {
-                        continue;
-                    }
-
-                    totalCharacterColumns++;
-                    if (!string.IsNullOrEmpty(normalizedTarget) &&
-                        !string.Equals(colCollation.Trim(), normalizedTarget, StringComparison.OrdinalIgnoreCase))
-                    {
-                        retainedColumns++;
-                    }
-                }
-            }
-
-            EvaluateColumnCollationCounts(totalCharacterColumns, retainedColumns, normalizedTarget, report);
-        }
-
         public virtual async Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(
             string databaseName,
             string targetCollation = "",
@@ -503,6 +471,297 @@ namespace CollationModifier.Services
             }
 
             return (0, 0);
+        }
+
+        internal const int MaxPreflightSampleRows = PreflightReport.MaxDiagnosticItemsPerSection;
+        internal const int MaxPreflightDefinitionLength = 200;
+
+        internal static string BuildPreflightBatchedQuery(string safeDbName)
+        {
+            int topLimit = MaxPreflightSampleRows;
+            int maxDefLen = MaxPreflightDefinitionLength;
+            int probeDefLen = maxDefLen + 1;
+
+            return $@"
+                        USE [{safeDbName}];
+
+                        -- 1. Check permissions in target database context
+                        SELECT permission_name FROM fn_my_permissions(NULL, 'DATABASE')
+                        WHERE permission_name IN ('BACKUP DATABASE', 'BACKUP LOG', 'ALTER');
+
+                        -- 2. Check active user sessions
+                        SELECT TOP ({topLimit})
+                            s.session_id,
+                            ISNULL(s.login_name, N'') AS login_name,
+                            ISNULL(s.host_name, N'') AS host_name,
+                            ISNULL(s.program_name, N'') AS program_name,
+                            ISNULL(s.status, N'') AS status,
+                            COUNT(*) OVER () AS total_count
+                        FROM sys.dm_exec_sessions s
+                        WHERE s.database_id = DB_ID(@DbName)
+                          AND s.session_id <> @@SPID
+                          AND s.is_user_process = 1
+                        ORDER BY s.session_id;
+
+                        -- 3a. Schema-bound views / modules
+                        SELECT TOP ({topLimit})
+                            s.name AS schema_name,
+                            o.name AS object_name,
+                            o.type_desc AS object_type,
+                            COUNT(*) OVER () AS total_count
+                        FROM sys.sql_modules m
+                        JOIN sys.objects o ON m.object_id = o.object_id
+                        JOIN sys.schemas s ON o.schema_id = s.schema_id
+                        WHERE m.is_schema_bound = 1
+                        ORDER BY s.name, o.name;
+
+                        -- 3b. Computed columns
+                        SELECT TOP ({topLimit})
+                            s.name AS schema_name,
+                            t.name AS table_name,
+                            c.name AS column_name,
+                            CASE
+                                WHEN LEN(LEFT(ISNULL(c.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
+                                    THEN LEFT(ISNULL(c.definition, N''), {maxDefLen}) + N'...'
+                                ELSE LEFT(ISNULL(c.definition, N''), {maxDefLen})
+                            END AS expression,
+                            COUNT(*) OVER () AS total_count
+                        FROM sys.computed_columns c
+                        JOIN sys.tables t ON c.object_id = t.object_id
+                        JOIN sys.schemas s ON t.schema_id = s.schema_id
+                        ORDER BY s.name, t.name, c.name;
+
+                        -- 3c. Foreign Keys
+                        SELECT TOP ({topLimit})
+                            s.name AS schema_name,
+                            fk.name AS constraint_name,
+                            t.name AS parent_table,
+                            rt.name AS referenced_table,
+                            COUNT(*) OVER () AS total_count
+                        FROM sys.foreign_keys fk
+                        JOIN sys.tables t ON fk.parent_object_id = t.object_id
+                        JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
+                        JOIN sys.schemas s ON fk.schema_id = s.schema_id
+                        ORDER BY s.name, fk.name;
+
+                        -- 3d. Check Constraints
+                        SELECT TOP ({topLimit})
+                            s.name AS schema_name,
+                            chk.name AS constraint_name,
+                            t.name AS table_name,
+                            CASE
+                                WHEN LEN(LEFT(ISNULL(chk.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
+                                    THEN LEFT(ISNULL(chk.definition, N''), {maxDefLen}) + N'...'
+                                ELSE LEFT(ISNULL(chk.definition, N''), {maxDefLen})
+                            END AS expression,
+                            COUNT(*) OVER () AS total_count
+                        FROM sys.check_constraints chk
+                        JOIN sys.tables t ON chk.parent_object_id = t.object_id
+                        JOIN sys.schemas s ON chk.schema_id = s.schema_id
+                        ORDER BY s.name, chk.name;
+
+                        -- 4. Target database collation
+                        SELECT ISNULL(CONVERT(NVARCHAR(128), DATABASEPROPERTYEX(@DbName, 'Collation')), ISNULL((SELECT collation_name FROM sys.databases WHERE name = @DbName), ''));
+
+                        -- 5. User table character column collation audit
+                        SELECT
+                            COUNT(*) AS user_character_column_count,
+                            ISNULL(SUM(CASE WHEN @TargetCollation <> N'' AND c.collation_name COLLATE Latin1_General_CI_AS <> @TargetCollation COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END), 0) AS retained_column_count
+                        FROM sys.columns c
+                        JOIN sys.tables t ON c.object_id = t.object_id
+                        WHERE t.is_ms_shipped = 0
+                          AND c.is_computed = 0
+                          AND c.collation_name IS NOT NULL;";
+        }
+
+        internal static async Task PopulatePreflightReportFromReaderAsync(
+            System.Data.Common.DbDataReader reader,
+            string databaseName,
+            string? targetCollation,
+            PreflightReport report,
+            CancellationToken cancellationToken = default)
+        {
+            if (reader == null) throw new ArgumentNullException(nameof(reader));
+            if (report == null) throw new ArgumentNullException(nameof(report));
+
+            // 1. Database Permissions
+            var permissions = new List<string>(4);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                if (!reader.IsDBNull(0))
+                {
+                    permissions.Add(reader.GetString(0));
+                }
+            }
+            EvaluatePermissions(permissions, report);
+
+            // 2. Active User Sessions
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                int totalSessions = 0;
+                int observedSessions = 0;
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    observedSessions++;
+                    if (reader.FieldCount > 5 && !reader.IsDBNull(5))
+                    {
+                        totalSessions = Math.Max(totalSessions, Convert.ToInt32(reader.GetValue(5)));
+                    }
+
+                    if (report.ActiveSessions.Count < MaxPreflightSampleRows)
+                    {
+                        report.ActiveSessions.Add(new ActiveSessionInfo
+                        {
+                            SessionId = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0,
+                            LoginName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
+                            HostName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty,
+                            ProgramName = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty,
+                            Status = !reader.IsDBNull(4) ? reader.GetString(4) : string.Empty
+                        });
+                    }
+                }
+                report.TotalActiveSessionCount = Math.Max(totalSessions, observedSessions);
+            }
+
+            int totalSchemaDependencies = 0;
+
+            // 3a. Schema-bound views / modules
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                int sectionTotal = 0;
+                int sectionObserved = 0;
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    sectionObserved++;
+                    if (reader.FieldCount > 3 && !reader.IsDBNull(3))
+                    {
+                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(3)));
+                    }
+
+                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    {
+                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        {
+                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
+                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
+                            ObjectType = "Schema-Bound Object",
+                            Details = $"Definition is schema-bound ({(!reader.IsDBNull(2) ? reader.GetString(2) : string.Empty)})."
+                        });
+                    }
+                }
+                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+            }
+
+            // 3b. Computed columns
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                int sectionTotal = 0;
+                int sectionObserved = 0;
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    sectionObserved++;
+                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
+                    {
+                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
+                    }
+
+                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    {
+                        string tableName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
+                        string columnName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        {
+                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
+                            ObjectName = $"{tableName}.{columnName}",
+                            ObjectType = "Computed Column",
+                            Details = $"Computed column expression: {expression}"
+                        });
+                    }
+                }
+                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+            }
+
+            // 3c. Foreign Keys
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                int sectionTotal = 0;
+                int sectionObserved = 0;
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    sectionObserved++;
+                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
+                    {
+                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
+                    }
+
+                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    {
+                        string parentTable = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                        string referencedTable = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        {
+                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
+                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
+                            ObjectType = "Foreign Key Constraint",
+                            Details = $"Table '{parentTable}' references '{referencedTable}'."
+                        });
+                    }
+                }
+                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+            }
+
+            // 3d. Check Constraints
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                int sectionTotal = 0;
+                int sectionObserved = 0;
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    sectionObserved++;
+                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
+                    {
+                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
+                    }
+
+                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    {
+                        string tableName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        {
+                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
+                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
+                            ObjectType = "Check Constraint",
+                            Details = $"Check constraint on table '{tableName}': {expression}"
+                        });
+                    }
+                }
+                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+            }
+
+            report.TotalSchemaDependencyCount = Math.Max(totalSchemaDependencies, report.SchemaDependencies.Count);
+
+            // 4. Target database collation
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    string currentCollation = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty;
+                    EvaluateCollation(databaseName, currentCollation, targetCollation, report);
+                }
+            }
+
+            // 5. User table character column collation audit
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    int userColumnCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
+                    int retainedColumnCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
+                    EvaluateColumnCollationCounts(userColumnCount, retainedColumnCount, targetCollation, report);
+                }
+            }
         }
 
         public virtual async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
@@ -594,78 +853,7 @@ namespace CollationModifier.Services
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
 
-                    var batchedQuery = $@"
-                        USE [{safeDbName}];
-
-                        -- 1. Check permissions in target database context
-                        SELECT permission_name FROM fn_my_permissions(NULL, 'DATABASE')
-                        WHERE permission_name IN ('BACKUP DATABASE', 'BACKUP LOG', 'ALTER');
-
-                        -- 2. Check active user sessions
-                        SELECT 
-                            s.session_id,
-                            ISNULL(s.login_name, '') as login_name,
-                            ISNULL(s.host_name, '') as host_name,
-                            ISNULL(s.program_name, '') as program_name,
-                            ISNULL(s.status, '') as status
-                        FROM sys.dm_exec_sessions s
-                        WHERE s.database_id = DB_ID(@DbName)
-                          AND s.session_id <> @@SPID
-                          AND s.is_user_process = 1;
-
-                        -- 3a. Schema-bound views / modules
-                        SELECT 
-                            s.name AS schema_name,
-                            o.name AS object_name,
-                            o.type_desc AS object_type
-                        FROM sys.sql_modules m
-                        JOIN sys.objects o ON m.object_id = o.object_id
-                        JOIN sys.schemas s ON o.schema_id = s.schema_id
-                        WHERE m.is_schema_bound = 1;
-
-                        -- 3b. Computed columns
-                        SELECT 
-                            s.name AS schema_name,
-                            t.name AS table_name,
-                            c.name AS column_name,
-                            ISNULL(c.definition, '') AS expression
-                        FROM sys.computed_columns c
-                        JOIN sys.tables t ON c.object_id = t.object_id
-                        JOIN sys.schemas s ON t.schema_id = s.schema_id;
-
-                        -- 3c. Foreign Keys
-                        SELECT 
-                            s.name AS schema_name,
-                            fk.name AS constraint_name,
-                            t.name AS parent_table,
-                            rt.name AS referenced_table
-                        FROM sys.foreign_keys fk
-                        JOIN sys.tables t ON fk.parent_object_id = t.object_id
-                        JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
-                        JOIN sys.schemas s ON fk.schema_id = s.schema_id;
-
-                        -- 3d. Check Constraints
-                        SELECT 
-                            s.name AS schema_name,
-                            chk.name AS constraint_name,
-                            t.name AS table_name,
-                            ISNULL(chk.definition, '') AS expression
-                        FROM sys.check_constraints chk
-                        JOIN sys.tables t ON chk.parent_object_id = t.object_id
-                        JOIN sys.schemas s ON chk.schema_id = s.schema_id;
-
-                        -- 4. Target database collation
-                        SELECT ISNULL(CONVERT(NVARCHAR(128), DATABASEPROPERTYEX(@DbName, 'Collation')), ISNULL((SELECT collation_name FROM sys.databases WHERE name = @DbName), ''));
-
-                        -- 5. User table character column collation audit
-                        SELECT
-                            COUNT(*) AS user_character_column_count,
-                            ISNULL(SUM(CASE WHEN @TargetCollation <> N'' AND c.collation_name COLLATE Latin1_General_CI_AS <> @TargetCollation COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END), 0) AS retained_column_count
-                        FROM sys.columns c
-                        JOIN sys.tables t ON c.object_id = t.object_id
-                        WHERE t.is_ms_shipped = 0
-                          AND c.is_computed = 0
-                          AND c.collation_name IS NOT NULL;";
+                    var batchedQuery = BuildPreflightBatchedQuery(safeDbName);
 
                     using (var command = new SqlCommand(batchedQuery, connection))
                     {
@@ -673,110 +861,7 @@ namespace CollationModifier.Services
                         command.Parameters.AddWithValue("@TargetCollation", targetCollation?.Trim() ?? string.Empty);
                         using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                         {
-                            // 1. Database Permissions
-                            var permissions = new List<string>();
-                            while (await reader.ReadAsync(cancellationToken))
-                            {
-                                permissions.Add(reader.GetString(0));
-                            }
-                            EvaluatePermissions(permissions, report);
-
-                            // 2. Active User Sessions
-                            if (await reader.NextResultAsync(cancellationToken))
-                            {
-                                while (await reader.ReadAsync(cancellationToken))
-                                {
-                                    report.ActiveSessions.Add(new ActiveSessionInfo
-                                    {
-                                        SessionId = reader.GetInt16(0),
-                                        LoginName = reader.GetString(1),
-                                        HostName = reader.GetString(2),
-                                        ProgramName = reader.GetString(3),
-                                        Status = reader.GetString(4)
-                                    });
-                                }
-                            }
-
-                            // 3a. Schema-bound views / modules
-                            if (await reader.NextResultAsync(cancellationToken))
-                            {
-                                while (await reader.ReadAsync(cancellationToken))
-                                {
-                                    report.SchemaDependencies.Add(new SchemaDependencyInfo
-                                    {
-                                        SchemaName = reader.GetString(0),
-                                        ObjectName = reader.GetString(1),
-                                        ObjectType = "Schema-Bound Object",
-                                        Details = $"Definition is schema-bound ({reader.GetString(2)})."
-                                    });
-                                }
-                            }
-
-                            // 3b. Computed columns
-                            if (await reader.NextResultAsync(cancellationToken))
-                            {
-                                while (await reader.ReadAsync(cancellationToken))
-                                {
-                                    report.SchemaDependencies.Add(new SchemaDependencyInfo
-                                    {
-                                        SchemaName = reader.GetString(0),
-                                        ObjectName = $"{reader.GetString(1)}.{reader.GetString(2)}",
-                                        ObjectType = "Computed Column",
-                                        Details = $"Computed column expression: {reader.GetString(3)}"
-                                    });
-                                }
-                            }
-
-                            // 3c. Foreign Keys
-                            if (await reader.NextResultAsync(cancellationToken))
-                            {
-                                while (await reader.ReadAsync(cancellationToken))
-                                {
-                                    report.SchemaDependencies.Add(new SchemaDependencyInfo
-                                    {
-                                        SchemaName = reader.GetString(0),
-                                        ObjectName = reader.GetString(1),
-                                        ObjectType = "Foreign Key Constraint",
-                                        Details = $"Table '{reader.GetString(2)}' references '{reader.GetString(3)}'."
-                                    });
-                                }
-                            }
-
-                            // 3d. Check Constraints
-                            if (await reader.NextResultAsync(cancellationToken))
-                            {
-                                while (await reader.ReadAsync(cancellationToken))
-                                {
-                                    report.SchemaDependencies.Add(new SchemaDependencyInfo
-                                    {
-                                        SchemaName = reader.GetString(0),
-                                        ObjectName = reader.GetString(1),
-                                        ObjectType = "Check Constraint",
-                                        Details = $"Check constraint on table '{reader.GetString(2)}': {reader.GetString(3)}"
-                                    });
-                                }
-                            }
-
-                            // 4. Target database collation
-                            if (await reader.NextResultAsync(cancellationToken))
-                            {
-                                if (await reader.ReadAsync(cancellationToken))
-                                {
-                                    string currentCollation = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty;
-                                    EvaluateCollation(databaseName, currentCollation, targetCollation, report);
-                                }
-                            }
-
-                            // 5. User table character column collation audit
-                            if (await reader.NextResultAsync(cancellationToken))
-                            {
-                                if (await reader.ReadAsync(cancellationToken))
-                                {
-                                    int userColumnCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
-                                    int retainedColumnCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
-                                    EvaluateColumnCollationCounts(userColumnCount, retainedColumnCount, targetCollation, report);
-                                }
-                            }
+                            await PopulatePreflightReportFromReaderAsync(reader, databaseName, targetCollation, report, cancellationToken);
                         }
                     }
                 }
@@ -842,55 +927,36 @@ namespace CollationModifier.Services
         public virtual async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             var safeDbName = EscapeIdentifier(databaseName);
-            try
+            bool singleUserStarted = false;
+
+            using (var connection = new SqlConnection(_connectionString))
             {
-                using (var connection = new SqlConnection(_connectionString))
+                try
                 {
                     AttachProgressHandler(connection, progress);
                     await OpenConnectionAsync(connection, cancellationToken);
                     await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
+                    singleUserStarted = true;
                     await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
                     await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
                     await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
                 }
-                _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
-            }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogInfo($"Restore cancelled for database: {databaseName}");
-                try
+                catch (Exception ex)
                 {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                    await ExecuteEmergencyMultiUserResetAsync(
+                        connection,
+                        singleUserStarted,
+                        databaseName,
+                        ex,
+                        $"Restore failed for database: {databaseName} from {backupFile}",
+                        "restore",
+                        "restore database",
+                        cancellationToken);
                 }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following restore cancellation on {databaseName}", resetEx);
-                }
-                throw new OperationCanceledException($"Restore cancelled for database: {databaseName}", ex, cancellationToken);
             }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInfo($"Restore cancelled for database: {databaseName}");
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following restore cancellation on {databaseName}", resetEx);
-                }
-                throw;
-            }
-            catch (Exception ex)
-            {
-                await ExecuteEmergencyMultiUserResetAsync(
-                    databaseName,
-                    ex,
-                    $"Restore failed for database: {databaseName} from {backupFile}",
-                    "restore",
-                    "restore database");
-            }
+
+            _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
         }
 
         public virtual async Task AlterCollationAsync(string databaseName, string newCollation, CancellationToken cancellationToken = default)
@@ -898,55 +964,124 @@ namespace CollationModifier.Services
             ValidateCollationFormat(newCollation);
 
             var safeDbName = EscapeIdentifier(databaseName);
+            bool singleUserStarted = false;
 
-            try
+            using (var connection = new SqlConnection(_connectionString))
             {
-                using (var connection = new SqlConnection(_connectionString))
+                try
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
+                    singleUserStarted = true;
                     await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
                     var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
                     await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
                     await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
                 }
-                _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
+                catch (Exception ex)
+                {
+                    await ExecuteEmergencyMultiUserResetAsync(
+                        connection,
+                        singleUserStarted,
+                        databaseName,
+                        ex,
+                        $"Failed to alter collation for database: {databaseName}",
+                        "collation",
+                        "alter collation for database",
+                        cancellationToken,
+                        $"Collation alteration cancelled for database: {databaseName}");
+                }
             }
-            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+
+            _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
+        }
+
+        public virtual async Task<CollationAlterationResult> AlterCollationWithRollbackAsync(
+            string databaseName,
+            string newCollation,
+            string? backupFile,
+            IProgress<int>? restoreProgress = null,
+            CancellationToken cancellationToken = default)
+        {
+            ValidateCollationFormat(newCollation);
+
+            var safeDbName = EscapeIdentifier(databaseName);
+            bool singleUserStarted = false;
+
+            using (var connection = new SqlConnection(_connectionString))
             {
-                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
                 try
                 {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                    await OpenConnectionAsync(connection, cancellationToken);
+                    singleUserStarted = true;
+                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
+                    var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
+                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
                 }
-                catch (Exception resetEx)
+                catch (Exception ex)
                 {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following collation cancellation on {databaseName}", resetEx);
+                    bool wasCancelled = ex is OperationCanceledException ||
+                                        (ex is SqlException && cancellationToken.IsCancellationRequested);
+                    Exception primaryEx = (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
+                        ? new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", sqlEx, cancellationToken)
+                        : ex;
+
+                    if (wasCancelled)
+                    {
+                        _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
+                    }
+                    else
+                    {
+                        _logger.LogError($"Failed to alter collation for database: {databaseName}", primaryEx);
+                    }
+
+                    if (!singleUserStarted)
+                    {
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = false,
+                            RollbackAttempted = false,
+                            RollbackSucceeded = false,
+                            MultiUserRestored = true,
+                            PrimaryException = primaryEx,
+                            RollbackException = null
+                        };
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(backupFile))
+                    {
+                        return await RollbackFromBackupInSessionAsync(
+                            connection,
+                            databaseName,
+                            safeDbName,
+                            backupFile!,
+                            restoreProgress,
+                            wasCancelled,
+                            primaryEx);
+                    }
+
+                    return await ResetMultiUserWithoutBackupInSessionAsync(
+                        connection,
+                        databaseName,
+                        wasCancelled,
+                        primaryEx);
                 }
-                throw new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", ex, cancellationToken);
             }
-            catch (OperationCanceledException)
+
+            _logger.LogInfo($"Successfully changed collation of {databaseName} to {newCollation}");
+            return new CollationAlterationResult
             {
-                _logger.LogInfo($"Collation alteration cancelled for database: {databaseName}");
-                try
-                {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
-                }
-                catch (Exception resetEx)
-                {
-                    _logger.LogError($"Emergency MULTI_USER reset failed following collation cancellation on {databaseName}", resetEx);
-                }
-                throw;
-            }
-            catch (Exception ex)
-            {
-                await ExecuteEmergencyMultiUserResetAsync(
-                    databaseName,
-                    ex,
-                    $"Failed to alter collation for database: {databaseName}",
-                    "collation",
-                    "alter collation for database",
-                    $"Collation alteration cancelled for database: {databaseName}");
-            }
+                Succeeded = true,
+                WasCancelled = false,
+                SingleUserStarted = true,
+                RollbackAttempted = false,
+                RollbackSucceeded = false,
+                MultiUserRestored = true,
+                PrimaryException = null,
+                RollbackException = null
+            };
         }
 
         public virtual async Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
@@ -961,41 +1096,293 @@ namespace CollationModifier.Services
             }
             catch (Exception ex)
             {
-                 _logger.LogError($"Failed emergency MULTI_USER reset for database: {databaseName}", ex);
-                 throw;
+                _logger.LogError($"Failed emergency MULTI_USER reset for database: {databaseName}", ex);
+                throw;
+            }
+        }
+
+        private async Task<CollationAlterationResult> RollbackFromBackupInSessionAsync(
+            SqlConnection primaryConnection,
+            string databaseName,
+            string safeDbName,
+            string backupFile,
+            IProgress<int>? restoreProgress,
+            bool wasCancelled,
+            Exception primaryEx)
+        {
+            SqlConnection? recoveryConnection = null;
+            try
+            {
+                SqlConnection activeConnection;
+                if (IsConnectionOpen(primaryConnection))
+                {
+                    AttachProgressHandler(primaryConnection, restoreProgress);
+                    activeConnection = primaryConnection;
+                }
+                else
+                {
+                    recoveryConnection = new SqlConnection(_connectionString);
+                    AttachProgressHandler(recoveryConnection, restoreProgress);
+                    try
+                    {
+                        await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
+                    }
+                    catch (Exception openEx)
+                    {
+                        _logger.LogError($"Failed to open recovery connection to restore database: {databaseName} from {backupFile}", openEx);
+                        var wrappedOpenEx = ErrorFormattingHelper.IsSingleUserLockState(openEx)
+                            ? openEx
+                            : new InvalidOperationException(
+                                $"Failed to open recovery connection to restore database '{databaseName}' from SINGLE_USER mode ({openEx.Message}); emergency MULTI_USER reset failed because the server is unreachable.",
+                                openEx);
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = false,
+                            MultiUserRestored = false,
+                            PrimaryException = primaryEx,
+                            RollbackException = wrappedOpenEx
+                        };
+                    }
+                    activeConnection = recoveryConnection;
+                }
+
+                try
+                {
+                    await ExecuteNonQueryAsync(activeConnection, "USE [master];", 3600, CancellationToken.None);
+                    await SetDatabaseUserModeAsync(activeConnection, databaseName, "SINGLE_USER", CancellationToken.None);
+                    var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
+                    await ExecuteNonQueryAsync(activeConnection, restoreQuery, 3600, CancellationToken.None, new SqlParameter("@BackupFile", backupFile));
+                }
+                catch (Exception restoreEx)
+                {
+                    _logger.LogError($"Restore failed for database: {databaseName} from {backupFile}", restoreEx);
+
+                    try
+                    {
+                        if (IsConnectionOpen(activeConnection))
+                        {
+                            await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                        }
+                        else if (recoveryConnection == null)
+                        {
+                            recoveryConnection = new SqlConnection(_connectionString);
+                            await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
+                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                        }
+                        else
+                        {
+                            throw new InvalidOperationException("Recovery connection closed before emergency MULTI_USER reset could execute.");
+                        }
+
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = false,
+                            MultiUserRestored = true,
+                            PrimaryException = primaryEx,
+                            RollbackException = restoreEx
+                        };
+                    }
+                    catch (Exception resetEx)
+                    {
+                        _logger.LogError($"Emergency MULTI_USER reset failed following restore error on {databaseName}", resetEx);
+                        var aggEx = new AggregateException(
+                            $"Failed to restore database '{databaseName}' ({restoreEx.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                            restoreEx,
+                            resetEx);
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = false,
+                            MultiUserRestored = false,
+                            PrimaryException = primaryEx,
+                            RollbackException = aggEx
+                        };
+                    }
+                }
+
+                try
+                {
+                    await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                    _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = true,
+                        RollbackAttempted = true,
+                        RollbackSucceeded = true,
+                        MultiUserRestored = true,
+                        PrimaryException = primaryEx,
+                        RollbackException = null
+                    };
+                }
+                catch (Exception multiUserEx)
+                {
+                    if (!IsConnectionOpen(activeConnection) && recoveryConnection == null)
+                    {
+                        try
+                        {
+                            recoveryConnection = new SqlConnection(_connectionString);
+                            await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
+                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                            _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
+                            return new CollationAlterationResult
+                            {
+                                Succeeded = false,
+                                WasCancelled = wasCancelled,
+                                SingleUserStarted = true,
+                                RollbackAttempted = true,
+                                RollbackSucceeded = true,
+                                MultiUserRestored = true,
+                                PrimaryException = primaryEx,
+                                RollbackException = null
+                            };
+                        }
+                        catch (Exception recoveryResetEx)
+                        {
+                            multiUserEx = recoveryResetEx;
+                        }
+                    }
+
+                    _logger.LogError($"Failed emergency MULTI_USER reset for database: {databaseName}", multiUserEx);
+                    var wrappedMultiUserEx = ErrorFormattingHelper.IsSingleUserLockState(multiUserEx)
+                        ? multiUserEx
+                        : new InvalidOperationException(
+                            $"Emergency MULTI_USER reset failed after restoring database '{databaseName}': {multiUserEx.Message}",
+                            multiUserEx);
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = true,
+                        RollbackAttempted = true,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = false,
+                        PrimaryException = primaryEx,
+                        RollbackException = wrappedMultiUserEx
+                    };
+                }
+            }
+            finally
+            {
+                recoveryConnection?.Dispose();
+            }
+        }
+
+        private async Task<CollationAlterationResult> ResetMultiUserWithoutBackupInSessionAsync(
+            SqlConnection primaryConnection,
+            string databaseName,
+            bool wasCancelled,
+            Exception primaryEx)
+        {
+            try
+            {
+                if (IsConnectionOpen(primaryConnection))
+                {
+                    await SetDatabaseUserModeAsync(primaryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                }
+                else
+                {
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                }
+
+                return new CollationAlterationResult
+                {
+                    Succeeded = false,
+                    WasCancelled = wasCancelled,
+                    SingleUserStarted = true,
+                    RollbackAttempted = false,
+                    RollbackSucceeded = false,
+                    MultiUserRestored = true,
+                    PrimaryException = primaryEx,
+                    RollbackException = null
+                };
+            }
+            catch (Exception resetEx)
+            {
+                _logger.LogError($"Emergency MULTI_USER reset failed following collation error on {databaseName}", resetEx);
+                var wrappedResetEx = ErrorFormattingHelper.IsSingleUserLockState(resetEx)
+                    ? resetEx
+                    : new InvalidOperationException(
+                        $"Emergency MULTI_USER reset failed for database '{databaseName}': {resetEx.Message}",
+                        resetEx);
+                return new CollationAlterationResult
+                {
+                    Succeeded = false,
+                    WasCancelled = wasCancelled,
+                    SingleUserStarted = true,
+                    RollbackAttempted = false,
+                    RollbackSucceeded = false,
+                    MultiUserRestored = false,
+                    PrimaryException = primaryEx,
+                    RollbackException = wrappedResetEx
+                };
             }
         }
 
         private async Task ExecuteEmergencyMultiUserResetAsync(
+            SqlConnection connection,
+            bool singleUserStarted,
             string databaseName,
             Exception ex,
             string primaryMessage,
             string operationContext,
             string actionDescription,
+            CancellationToken cancellationToken = default,
             string? cancellationMessage = null)
         {
-            if (ex is OperationCanceledException && cancellationMessage != null)
+            Exception primaryEx = (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
+                ? new OperationCanceledException(
+                    cancellationMessage ?? $"SQL operation cancelled for database: {databaseName}",
+                    sqlEx,
+                    cancellationToken)
+                : ex;
+
+            if (primaryEx is OperationCanceledException && cancellationMessage != null)
             {
                 _logger.LogInfo(cancellationMessage);
             }
             else
             {
-                _logger.LogError(primaryMessage, ex);
+                _logger.LogError(primaryMessage, primaryEx);
+            }
+
+            if (!singleUserStarted)
+            {
+                ExceptionDispatchInfo.Capture(primaryEx).Throw();
             }
 
             try
             {
-                await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                if (IsConnectionOpen(connection))
+                {
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                }
+                else
+                {
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                }
             }
             catch (Exception resetEx)
             {
                 _logger.LogError($"Emergency MULTI_USER reset failed following {operationContext} error on {databaseName}", resetEx);
                 throw new AggregateException(
-                    $"Failed to {actionDescription} '{databaseName}' ({ex.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                    ex, resetEx);
+                    $"Failed to {actionDescription} '{databaseName}' ({primaryEx.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                    primaryEx, resetEx);
             }
 
-            ExceptionDispatchInfo.Capture(ex).Throw();
+            ExceptionDispatchInfo.Capture(primaryEx).Throw();
         }
 
         private static string EscapeIdentifier(string identifier)
@@ -1004,6 +1391,11 @@ namespace CollationModifier.Services
         }
 
         internal Func<SqlCommand, CancellationToken, Task<int>>? NonQueryCommandExecutor { get; set; }
+
+        protected internal virtual bool IsConnectionOpen(SqlConnection connection)
+        {
+            return connection != null && connection.State == ConnectionState.Open;
+        }
 
         protected internal virtual Task OpenConnectionAsync(
             SqlConnection connection,
