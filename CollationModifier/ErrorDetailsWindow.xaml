@@ -25,7 +25,7 @@
                  AutomationProperties.Name="Error Details Text" />
 
         <WrapPanel Grid.Row="2" Orientation="Horizontal">
-            <Button x:Name="btnCopy" Content="Copy Details" Click="BtnCopy_Click"
+            <Button x:Name="btnCopy" Content="_Copy Details" Click="BtnCopy_Click"
                     Style="{StaticResource SecondaryButtonSmall}"
                     MinWidth="80" Padding="12,4" Margin="0,4,12,0"
                     AutomationProperties.Name="Copy Details"
@@ -35,7 +35,7 @@
                        FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,4,12,0" Visibility="Collapsed"
                        AutomationProperties.LiveSetting="Polite"
                        AutomationProperties.Name="Copied to clipboard!" />
-            <Button x:Name="btnClose" Content="Close" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
+            <Button x:Name="btnClose" Content="C_lose" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
                     Style="{StaticResource SecondaryButtonSmall}"
                     MinWidth="72" Padding="12,4" Margin="0,4,0,0"
                     AutomationProperties.Name="Close"
