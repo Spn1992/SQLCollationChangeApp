@@ -68,15 +68,37 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "readonly", "ref", "unsafe", "partial", "void", "return", "in", "out"
         };
 
-        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters = true)
+        [ThreadStatic]
+        private static int _scanCount;
+
+        internal static int ScanCount => _scanCount;
+
+        internal static void ResetScanCount() => _scanCount = 0;
+
+        public static ScannedSource Scan(string source)
+        {
+            return ScanCore(source, preserveQuoteDelimiters: true, recordScanCount: true);
+        }
+
+        private static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters, bool recordScanCount)
         {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
+            if (recordScanCount)
+            {
+                _scanCount++;
+            }
+
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
+            if (source[0] == '\uFEFF')
+            {
+                stripped[0] = ' ';
+                masked[0] = ' ';
+            }
             bool[] literalMask = new bool[source.Length];
 
             ScanRange(source, stripped, masked, literalMask, 0, source.Length, closingBraceRunRequired: 0, out _, preserveQuoteDelimiters);
@@ -91,7 +113,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanCore(source, preserveQuoteDelimiters, recordScanCount: false).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -638,6 +660,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
+            _scanCount++;
             char[] rentedMasked = ArrayPool<char>.Shared.Rent(source.Length);
             try
             {
@@ -649,7 +672,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 ScanMaskedOnlyRange(source, rentedMasked, 0, source.Length, closingBraceRunRequired: 0, out _);
                 ReadOnlySpan<char> maskedSpan = rentedMasked.AsSpan(0, source.Length);
                 lastMaskedCloseBrace = maskedSpan.LastIndexOf('}');
-                return TryFindTypeScopeFromMasked(maskedSpan, targetTypeName, out scopeInfo);
+                return TryFindTypeScopeFromMaskedSpan(maskedSpan, targetTypeName, out scopeInfo);
             }
             finally
             {
@@ -968,10 +991,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            return TryFindTypeScopeFromMasked(masked.AsSpan(), targetTypeName, out scopeInfo);
+            return TryFindTypeScopeFromMaskedSpan(masked.AsSpan(), targetTypeName, out scopeInfo);
         }
 
-        public static bool TryFindTypeScopeFromMasked(ReadOnlySpan<char> masked, string? targetTypeName, out TypeScopeInfo scopeInfo)
+        internal static bool TryFindTypeScopeFromMaskedSpan(ReadOnlySpan<char> masked, string? targetTypeName, out TypeScopeInfo scopeInfo)
         {
             scopeInfo = default;
 
@@ -1489,7 +1512,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static int SkipWhitespace(ReadOnlySpan<char> text, int pos, int end)
         {
-            while (pos < end && char.IsWhiteSpace(text[pos]))
+            while (pos < end && (char.IsWhiteSpace(text[pos]) || text[pos] == '\uFEFF'))
             {
                 pos++;
             }
