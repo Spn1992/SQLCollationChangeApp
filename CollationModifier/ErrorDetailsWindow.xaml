@@ -3,7 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xml:lang="en"
         Language="en-US"
-        Title="Error Details" Height="520" Width="640" MinHeight="400" MinWidth="520"
+        Title="Error Details" Height="520" Width="640"
+        MinWidth="420" MinHeight="260"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip"
         FocusManager.FocusedElement="{Binding ElementName=expTechnicalTrace}">
     <Grid Margin="18">
@@ -16,6 +17,7 @@
         <!-- Header Section -->
         <StackPanel Grid.Row="0" Margin="0,0,0,12">
             <TextBlock x:Name="lblDialogHeader"
+                       Grid.Row="0"
                        Text="An error occurred during operation. Details below:"
                        AutomationProperties.HeadingLevel="Level1"
                        FontSize="15" FontWeight="SemiBold" Foreground="#0F172A"
@@ -23,6 +25,7 @@
             <TextBlock x:Name="txtErrorMetadata"
                        Text="Severity: Error • Provider: CollationModifier"
                        FontSize="12" Foreground="#475569" Margin="0,2,0,0"
+                       TextWrapping="Wrap"
                        AutomationProperties.LiveSetting="Polite" />
         </StackPanel>
 
@@ -200,26 +203,24 @@
         </ScrollViewer>
 
         <!-- Action Footer -->
-        <DockPanel Grid.Row="2">
-            <Button x:Name="btnCopy" Content="_Copy Details" Click="BtnCopy_Click" DockPanel.Dock="Left"
+        <WrapPanel Grid.Row="2" Orientation="Horizontal">
+            <Button x:Name="btnCopy" Content="_Copy Details" Click="BtnCopy_Click"
                     Style="{StaticResource SecondaryButtonSmall}"
                     TabIndex="1"
-                    Width="110" Height="30" Padding="8,4"
+                    MinWidth="80" Padding="12,4" Margin="0,4,12,0"
                     AutomationProperties.Name="Copy Details"
                     AutomationProperties.HelpText="Copy error details to clipboard"
                     ToolTip="Copy error details to clipboard" />
-            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
-                <TextBlock x:Name="lblCopiedStatus" Text="Copied to clipboard!" Foreground="{StaticResource StatusSuccessBrush}"
-                           FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0" Visibility="Collapsed"
-                           AutomationProperties.LiveSetting="Polite"
-                           AutomationProperties.Name="Copied to clipboard!" />
-                <Button x:Name="btnClose" Content="C_lose" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
-                        Style="{StaticResource SecondaryButtonSmall}"
-                        TabIndex="2"
-                        Width="80" Height="30" Padding="8,4"
-                        AutomationProperties.Name="Close"
-                        AutomationProperties.HelpText="Close error details dialog" />
-            </StackPanel>
-        </DockPanel>
+            <TextBlock x:Name="lblCopiedStatus" Text="Copied to clipboard!" Foreground="{StaticResource StatusSuccessBrush}"
+                       FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,4,12,0" Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite"
+                       AutomationProperties.Name="Copied to clipboard!" />
+            <Button x:Name="btnClose" Content="C_lose" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
+                    Style="{StaticResource SecondaryButtonSmall}"
+                    TabIndex="2"
+                    MinWidth="72" Padding="12,4" Margin="0,4,0,0"
+                    AutomationProperties.Name="Close"
+                    AutomationProperties.HelpText="Close error details dialog" />
+        </WrapPanel>
     </Grid>
 </Window>

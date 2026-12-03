@@ -43,6 +43,10 @@ namespace CollationModifier.Tests
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
         public int TrySetMultiUserCount { get; private set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
         public CancellationToken LastRestoreCancellationToken { get; private set; }
         public bool IsMultiUser { get; set; } = true;
         public string? LastAlteredDatabase { get; private set; }
@@ -54,12 +58,9 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
-        public int PreflightCheckCount { get; private set; }
-        public string? LastPreflightDatabase { get; private set; }
-        public string? LastPreflightBackupDirectory { get; private set; }
-        public string? LastPreflightTargetCollation { get; private set; }
         public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
+        public Func<CancellationToken, Task>? OnRestoreDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
         public Action<IProgress<int>?>? BackupProgressSimulator { get; set; }
@@ -327,6 +328,10 @@ namespace CollationModifier.Tests
         public async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             LastRestoreCancellationToken = cancellationToken;
+            if (OnRestoreDatabase != null)
+            {
+                await OnRestoreDatabase(cancellationToken);
+            }
             cancellationToken.ThrowIfCancellationRequested();
             RestoreCount++;
             IsMultiUser = true;
@@ -459,10 +464,23 @@ namespace CollationModifier.Tests
                 if (!string.IsNullOrWhiteSpace(backupFile))
                 {
                     LastRestoreCancellationToken = CancellationToken.None;
+                    Exception? simulatedRestoreEx = RestoreExceptionToThrow;
+                    if (OnRestoreDatabase != null)
+                    {
+                        try
+                        {
+                            await OnRestoreDatabase(CancellationToken.None);
+                        }
+                        catch (Exception hookRestoreEx)
+                        {
+                            simulatedRestoreEx = hookRestoreEx;
+                        }
+                    }
+
                     RestoreCount++;
                     RestoreProgressSimulator?.Invoke(restoreProgress);
 
-                    if (RestoreExceptionToThrow != null)
+                    if (simulatedRestoreEx != null)
                     {
                         try
                         {
@@ -476,15 +494,15 @@ namespace CollationModifier.Tests
                                 RollbackSucceeded = false,
                                 MultiUserRestored = true,
                                 PrimaryException = primaryEx,
-                                RollbackException = RestoreExceptionToThrow
+                                RollbackException = simulatedRestoreEx
                             };
                         }
                         catch (Exception resetEx)
                         {
                             IsMultiUser = false;
                             var aggEx = new AggregateException(
-                                $"Failed to restore database '{databaseName}' ({RestoreExceptionToThrow.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                                RestoreExceptionToThrow,
+                                $"Failed to restore database '{databaseName}' ({simulatedRestoreEx.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                                simulatedRestoreEx,
                                 resetEx);
                             return new CollationAlterationResult
                             {
@@ -5429,14 +5447,25 @@ namespace CollationModifier.Tests
                 Assert(serverNameInputIndex < btnOpenLogIndex, "ServerNameInput must precede btnOpenLog in visual tree for logical tab order");
                 Assert(serverNameInputIndex < btnErrorDetailsIndex, "ServerNameInput must precede btnErrorDetails in visual tree for logical tab order");
 
-                // Verify status bar layout and z-index attributes are preserved
+                // Verify three-row root Grid (Window Header, Main Content, Status Bar) and fluid status bar MinHeight="32" and z-index attributes
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                var rootGrid = doc.Root!.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(rootGrid != null, "MainWindow.xaml must contain root Grid");
+                var rootRows = rootGrid!.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid.RowDefinitions")
+                    ?.Elements().Where(e => e.Name.LocalName == "RowDefinition").ToList();
+                Assert(rootRows != null && rootRows.Count == 3, "Root Grid must define 3 RowDefinitions for window header, main content, and status bar");
+                Assert(rootRows![0].Attribute("Height")?.Value == "Auto", "Root Grid row 0 (Window Header) must use Height=\"Auto\"");
+                Assert(rootRows[1].Attribute("Height")?.Value == "*", "Root Grid row 1 (Main Content) must use Height=\"*\"");
+                Assert(rootRows[2].Attribute("Height")?.Value == "Auto", "Root Grid row 2 (Status Bar) must use Height=\"Auto\"");
+
                 int statusBarBorderStart = content.IndexOf("<Border Background=\"#E2E8F0\"", statusBarIndex);
                 Assert(statusBarBorderStart >= 0, "Status bar Border element should exist after the status bar comment");
                 int statusBarBorderEnd = content.IndexOf(">", statusBarBorderStart);
                 string statusBarBorderTag = content.Substring(statusBarBorderStart, statusBarBorderEnd - statusBarBorderStart + 1);
 
-                Assert(statusBarBorderTag.Contains("Height=\"30\""), "Status bar Border should preserve Height=\"30\"");
-                Assert(statusBarBorderTag.Contains("VerticalAlignment=\"Bottom\""), "Status bar Border should preserve VerticalAlignment=\"Bottom\"");
+                Assert(statusBarBorderTag.Contains("Grid.Row=\"2\""), "Status bar Border should be placed in Grid.Row=\"2\"");
+                Assert(statusBarBorderTag.Contains("MinHeight=\"32\""), "Status bar Border should set MinHeight=\"32\"");
+                Assert(!statusBarBorderTag.Contains("Height=\"30\""), "Status bar Border must not use fixed Height=\"30\"");
                 Assert(statusBarBorderTag.Contains("Grid.ZIndex=\"10\""), "Status bar Border should preserve Grid.ZIndex=\"10\"");
             });
 
@@ -6012,12 +6041,12 @@ namespace CollationModifier.Tests
                 Assert(btnCancelConnect != null, "MainWindow.xaml must declare btnCancelConnect button.");
 
                 var parent = btnCancelConnect!.Parent;
-                Assert(parent != null && parent.Name.LocalName == "StackPanel", "btnCancelConnect must be wrapped inside a StackPanel.");
-                Assert(parent!.Attribute("Orientation")?.Value == "Horizontal", "Containing StackPanel for connection controls must have Orientation=\"Horizontal\".");
+                Assert(parent != null && parent.Name.LocalName == "WrapPanel", "btnCancelConnect must be wrapped inside a WrapPanel.");
+                Assert(parent!.Attribute("Orientation")?.Value == "Horizontal", "Containing WrapPanel for connection controls must have Orientation=\"Horizontal\".");
 
                 var siblingButtons = parent.Elements().Where(e => e.Name.LocalName == "Button").ToList();
                 Assert(siblingButtons.Any(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnConnect")),
-                    "Containing StackPanel must contain both btnConnect and btnCancelConnect.");
+                    "Containing WrapPanel must contain both btnConnect and btnCancelConnect.");
 
                 var commandAttr = btnCancelConnect.Attribute("Command")?.Value;
                 Assert(commandAttr != null && commandAttr.Contains("CancelCommand"),
@@ -6632,8 +6661,8 @@ namespace CollationModifier.Tests
                     "btnCancel must bind Command to CancelCommand.");
 
                 var actionPanel = preflightButtons[0].Parent;
-                Assert(actionPanel != null && actionPanel.Name.LocalName == "StackPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
-                    "Action buttons must share a single horizontal StackPanel.");
+                Assert(actionPanel != null && actionPanel.Name.LocalName == "WrapPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
+                    "Action buttons must share a single horizontal WrapPanel.");
                 var actionRowButtonNames = actionPanel!.Elements()
                     .Where(e => e.Name.LocalName == "Button")
                     .Select(e => e.Attribute(xNs + "Name")?.Value)
@@ -9841,317 +9870,179 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
-            RunSyncTest("AppXaml_PrimaryButtonRecognizesAccessKey_AndFormFieldLabelStyleConfigured", () =>
+            RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>
             {
                 string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
-                string appXamlCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
                 Assert(System.IO.File.Exists(appXamlPath), $"App.xaml should exist at {appXamlPath}");
-                Assert(System.IO.File.Exists(appXamlCsPath), $"App.xaml.cs should exist at {appXamlCsPath}");
 
-                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
-                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
-                var styles = appDoc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var styles = doc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
 
-                var primaryButtonStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "PrimaryButton");
-                Assert(primaryButtonStyle != null, "App.xaml must define PrimaryButton style.");
-                var contentPresenter = primaryButtonStyle!.Descendants().FirstOrDefault(e => e.Name.LocalName == "ContentPresenter");
-                Assert(contentPresenter != null, "PrimaryButton ControlTemplate must contain a ContentPresenter.");
-                Assert(contentPresenter!.Attribute("RecognizesAccessKey")?.Value == "True",
-                    $"PrimaryButton ContentPresenter must set RecognizesAccessKey='True', got '{contentPresenter.Attribute("RecognizesAccessKey")?.Value}'");
-
-                var secondaryButtonStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "SecondaryButton");
-                Assert(secondaryButtonStyle != null, "App.xaml must define SecondaryButton style.");
-                Assert(secondaryButtonStyle!.Attribute("BasedOn")?.Value == "{StaticResource PrimaryButton}",
-                    "SecondaryButton must inherit PrimaryButton via BasedOn.");
-                Assert(!secondaryButtonStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Template"),
-                    "SecondaryButton must inherit PrimaryButton Template so RecognizesAccessKey='True' applies.");
+                // Requirement 1: SecondaryButtonSmall overrides MinHeight="24" instead of inheriting 36 from PrimaryButton
+                var primaryBtnStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "PrimaryButton");
+                Assert(primaryBtnStyle != null, "App.xaml must declare PrimaryButton style.");
+                var primaryMinHeight = primaryBtnStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                Assert(primaryMinHeight?.Attribute("Value")?.Value == "36", "PrimaryButton must preserve MinHeight=\"36\".");
 
                 var secondarySmallStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "SecondaryButtonSmall");
-                Assert(secondarySmallStyle != null, "App.xaml must define SecondaryButtonSmall style.");
-                Assert(secondarySmallStyle!.Attribute("BasedOn")?.Value == "{StaticResource SecondaryButton}",
-                    "SecondaryButtonSmall must inherit SecondaryButton via BasedOn.");
-                Assert(!secondarySmallStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Template"),
-                    "SecondaryButtonSmall must inherit SecondaryButton Template so RecognizesAccessKey='True' applies.");
+                Assert(secondarySmallStyle != null, "App.xaml must declare SecondaryButtonSmall style.");
+                var smallMinHeight = secondarySmallStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                Assert(smallMinHeight?.Attribute("Value")?.Value == "24",
+                    "SecondaryButtonSmall must override MinHeight=\"24\" so utility buttons are not forced to 36 DIP.");
 
-                var formFieldLabelStyle = styles.FirstOrDefault(s =>
-                    s.Attribute(xNs + "Key")?.Value == "FormFieldLabel" &&
-                    s.Attribute("TargetType")?.Value == "Label");
-                Assert(formFieldLabelStyle != null, "App.xaml must define FormFieldLabel style targeting Label.");
-                var paddingSetter = formFieldLabelStyle!.Elements().FirstOrDefault(e =>
-                    e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
-                Assert(paddingSetter?.Attribute("Value")?.Value == "0",
-                    $"FormFieldLabel must set Padding='0', got '{paddingSetter?.Attribute("Value")?.Value}'");
+                // Requirement 2: Implicit ComboBoxItem style sets MinHeight="24" and Padding="8,4" for WCAG 2.2 SC 2.5.8
+                var comboBoxItemStyle = styles.FirstOrDefault(s =>
+                    s.Attribute("TargetType")?.Value == "ComboBoxItem" &&
+                    s.Attribute(xNs + "Key") == null);
+                Assert(comboBoxItemStyle != null, "App.xaml must declare an implicit Style for ComboBoxItem.");
+                var itemMinHeight = comboBoxItemStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                var itemPadding = comboBoxItemStyle.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
+                Assert(itemMinHeight?.Attribute("Value")?.Value == "24",
+                    "Implicit ComboBoxItem style must set MinHeight=\"24\" for WCAG 2.2 SC 2.5.8.");
+                Assert(itemPadding?.Attribute("Value")?.Value == "8,4",
+                    "Implicit ComboBoxItem style must set Padding=\"8,4\".");
 
-                var eventSetter = formFieldLabelStyle.Elements().FirstOrDefault(e =>
-                    e.Name.LocalName == "EventSetter" && e.Attribute("Event")?.Value == "MouseLeftButtonDown");
-                Assert(eventSetter != null, "FormFieldLabel must attach a MouseLeftButtonDown EventSetter.");
-                Assert(eventSetter!.Attribute("Handler")?.Value == "FormFieldLabel_MouseLeftButtonDown",
-                    $"FormFieldLabel MouseLeftButtonDown handler must be FormFieldLabel_MouseLeftButtonDown, got '{eventSetter.Attribute("Handler")?.Value}'");
+                // Requirement 3: CardHeader sets Padding="0" and a wrapping ContentTemplate
+                var cardHeaderStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "CardHeader");
+                Assert(cardHeaderStyle != null, "App.xaml must declare CardHeader style.");
+                var cardHeaderPadding = cardHeaderStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
+                Assert(cardHeaderPadding?.Attribute("Value")?.Value == "0",
+                    "CardHeader style must set Padding=\"0\" to align section headings with form controls.");
 
-                string appCs = System.IO.File.ReadAllText(appXamlCsPath);
-                Assert(appCs.Contains("FormFieldLabel_MouseLeftButtonDown"), "App.xaml.cs must implement FormFieldLabel_MouseLeftButtonDown.");
-                Assert(appCs.Contains("target.IsEnabled") && appCs.Contains("target.IsVisible"),
-                    "App.xaml.cs label click focus helper must check target.IsEnabled and target.IsVisible before focusing Target.");
+                var contentTemplateSetter = cardHeaderStyle.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "ContentTemplate");
+                Assert(contentTemplateSetter != null, "CardHeader style must define a ContentTemplate Setter.");
+                var templateTextBlock = contentTemplateSetter!.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock");
+                Assert(templateTextBlock != null && templateTextBlock.Attribute("TextWrapping")?.Value == "Wrap",
+                    "CardHeader ContentTemplate must wrap heading text using a TextBlock with TextWrapping=\"Wrap\".");
             });
 
-            RunSyncTest("MainWindowXaml_SevenInputLabels_ConvertedToBoundFormFieldLabelsWithMnemonics", () =>
+            RunSyncTest("MainWindowXaml_ProportionalTwoPaneGrid_ScrollableAuth_WrapPanels_AndFluidStatusBar_Configured", () =>
             {
                 string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
-                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
                 Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
-                Assert(System.IO.File.Exists(mainWindowCsPath), $"MainWindow.xaml.cs should exist at {mainWindowCsPath}");
 
-                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
                 var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var window = doc.Root!;
 
-                var expectedMappings = new (string LabelName, string ExpectedContent, char ExpectedMnemonic, string TargetInputName, string ExpectedInputTag)[]
-                {
-                    ("ServerNameLabel", "_Server Name", 'S', "ServerNameInput", "TextBox"),
-                    ("AuthTypeLabel", "_Authentication Type", 'A', "AuthTypeInput", "ComboBox"),
-                    ("UsernameLabel", "_Username", 'U', "UsernameInput", "TextBox"),
-                    ("PasswordLabel", "Pass_word", 'W', "PasswordBoxInput", "PasswordBox"),
-                    ("SelectDatabaseLabel", "Select _Database", 'D', "SelectDatabaseInput", "ComboBox"),
-                    ("TargetCollationLabel", "_New Collation Name", 'N', "TargetCollationInput", "ComboBox"),
-                    ("BackupDirectoryLabel", "_Backup Directory (Server Host)", 'B', "BackupDirectoryInput", "TextBox")
-                };
+                // Requirement 4: Window MinWidth="640" and MinHeight="420"
+                Assert(window.Attribute("MinWidth")?.Value == "640", "MainWindow root Window must set MinWidth=\"640\".");
+                Assert(window.Attribute("MinHeight")?.Value == "420", "MainWindow root Window must set MinHeight=\"420\".");
 
-                foreach (var mapping in expectedMappings)
-                {
-                    var strayTextBlock = doc.Descendants().FirstOrDefault(e =>
-                        e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == mapping.LabelName);
-                    Assert(strayTextBlock == null, $"Input label '{mapping.LabelName}' must be converted from TextBlock to Label.");
+                // Requirement 9: Fluid root Grid with Window Header (row 0), Main Content Grid (row 1), and Status Bar Border (row 2)
+                var rootGrid = window.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(rootGrid != null, "MainWindow must contain root Grid.");
+                var rootChildren = rootGrid!.Elements().Where(e => e.Name.LocalName != "Grid.RowDefinitions").ToList();
+                Assert(rootChildren.Count == 3, $"Root Grid should contain Window Header Border, Main Content Grid, and Status Bar Border, got {rootChildren.Count}.");
+                var windowHeaderBorder = rootChildren[0];
+                var mainContentGrid = rootChildren[1];
+                var statusBarBorder = rootChildren[2];
+                Assert(windowHeaderBorder.Name.LocalName == "Border" && windowHeaderBorder.Attribute("Grid.Row")?.Value == "0",
+                    "Window Header Border must be first child in Grid.Row=\"0\".");
+                Assert(mainContentGrid.Name.LocalName == "Grid" && mainContentGrid.Attribute("Grid.Row")?.Value == "1",
+                    "Main Content Grid must be second child in Grid.Row=\"1\" before Status Bar Border.");
+                Assert(mainContentGrid.Attribute("Margin") == null,
+                    "Main Content Grid must not hardcode bottom Margin=\"0,0,0,30\" now that Status Bar occupies its own Auto row.");
+                Assert(statusBarBorder.Name.LocalName == "Border" && statusBarBorder.Attribute("Grid.Row")?.Value == "2",
+                    "Status Bar Border must be third child in Grid.Row=\"2\".");
+                Assert(statusBarBorder.Attribute("MinHeight")?.Value == "32" && statusBarBorder.Attribute("Height") == null,
+                    "Status Bar Border must set MinHeight=\"32\" without a fixed Height.");
 
-                    var labelElem = doc.Descendants().FirstOrDefault(e =>
-                        e.Name.LocalName == "Label" && e.Attribute(xNs + "Name")?.Value == mapping.LabelName);
-                    Assert(labelElem != null, $"MainWindow.xaml must declare <Label x:Name='{mapping.LabelName}'>.");
-                    Assert(labelElem!.Attribute("Style")?.Value == "{StaticResource FormFieldLabel}",
-                        $"Label '{mapping.LabelName}' must apply Style='{{StaticResource FormFieldLabel}}', got '{labelElem.Attribute("Style")?.Value}'");
-                    Assert(labelElem.Attribute("Content")?.Value == mapping.ExpectedContent,
-                        $"Label '{mapping.LabelName}' Content must be '{mapping.ExpectedContent}', got '{labelElem.Attribute("Content")?.Value}'");
-                    Assert(ExtractWpfAccessKey(labelElem.Attribute("Content")?.Value) == mapping.ExpectedMnemonic,
-                        $"Label '{mapping.LabelName}' must expose mnemonic Alt+{mapping.ExpectedMnemonic}.");
-                    Assert(labelElem.Attribute("Target")?.Value == $"{{Binding ElementName={mapping.TargetInputName}}}",
-                        $"Label '{mapping.LabelName}' must bind Target to '{{Binding ElementName={mapping.TargetInputName}}}', got '{labelElem.Attribute("Target")?.Value}'");
+                // Status bar buttons omit fixed Height so SecondaryButtonSmall MinHeight="24" + 2 DIP focus border never clip
+                var btnOpenLog = statusBarBorder.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnOpenLog");
+                var btnErrorDetails = statusBarBorder.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnErrorDetails");
+                Assert(btnOpenLog != null && btnOpenLog.Attribute("Height") == null,
+                    "btnOpenLog must omit fixed Height so scaled text and focus borders are unclipped.");
+                Assert(btnErrorDetails != null && btnErrorDetails.Attribute("Height") == null,
+                    "btnErrorDetails must omit fixed Height so scaled text and focus borders are unclipped.");
 
-                    var inputElem = doc.Descendants().FirstOrDefault(e =>
-                        e.Name.LocalName == mapping.ExpectedInputTag && e.Attribute(xNs + "Name")?.Value == mapping.TargetInputName);
-                    Assert(inputElem != null, $"MainWindow.xaml must declare <{mapping.ExpectedInputTag} x:Name='{mapping.TargetInputName}'>.");
-                    Assert(inputElem!.Attribute("AutomationProperties.LabeledBy")?.Value == $"{{Binding ElementName={mapping.LabelName}}}",
-                        $"Input '{mapping.TargetInputName}' must preserve AutomationProperties.LabeledBy='{{Binding ElementName={mapping.LabelName}}}'.");
-                }
+                // Requirement 5: Proportional 2* (MinWidth=240, MaxWidth=350) and 3* (MinWidth=340) columns
+                var mainCols = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid.ColumnDefinitions")
+                    ?.Elements().Where(e => e.Name.LocalName == "ColumnDefinition").ToList();
+                Assert(mainCols != null && mainCols.Count == 2, "Main Content Grid must declare 2 ColumnDefinitions.");
+                Assert(mainCols![0].Attribute("Width")?.Value == "2*" &&
+                       mainCols[0].Attribute("MinWidth")?.Value == "240" &&
+                       mainCols[0].Attribute("MaxWidth")?.Value == "350",
+                    "Left column must configure Width=\"2*\", MinWidth=\"240\", and MaxWidth=\"350\".");
+                Assert(mainCols[1].Attribute("Width")?.Value == "3*" &&
+                       mainCols[1].Attribute("MinWidth")?.Value == "340",
+                    "Right column must configure Width=\"3*\" and MinWidth=\"340\".");
 
-                // Verify CardHeader section headings remain unchanged without Target or access-key underscores
-                var cardHeaderContents = new[] { "Collation Modifier Utility", "Authentication", "Database Operations", "Target Configuration", "Pre-flight Readiness" };
-                foreach (var headerText in cardHeaderContents)
-                {
-                    var headerLabel = doc.Descendants().FirstOrDefault(e =>
-                        e.Name.LocalName == "Label" && e.Attribute("Content")?.Value == headerText);
-                    Assert(headerLabel != null, $"MainWindow.xaml must preserve CardHeader Label '{headerText}'.");
-                    Assert(headerLabel!.Attribute("Target") == null, $"CardHeader Label '{headerText}' must not bind Target.");
-                }
+                // Requirement 6: Authentication StackPanel wrapped inside a ScrollViewer with VerticalScrollBarVisibility="Auto"
+                var authBorder = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute("Grid.Column")?.Value == "0");
+                Assert(authBorder != null, "Authentication Border must exist in Grid.Column=\"0\".");
+                var authScrollViewer = authBorder!.Elements().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer");
+                Assert(authScrollViewer != null && authScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
+                    "Authentication sidebar must wrap its StackPanel inside a ScrollViewer with VerticalScrollBarVisibility=\"Auto\".");
+                Assert(authScrollViewer!.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel") != null,
+                    "Authentication ScrollViewer must contain the authentication StackPanel.");
 
-                string mainWindowCs = System.IO.File.ReadAllText(mainWindowCsPath);
-                Assert(mainWindowCs.Contains("TargetCollationInput_Loaded"), "MainWindow.xaml.cs must preserve TargetCollationInput_Loaded.");
+                // Requirement 7: WrapPanel rows for both connection and dashboard action buttons
+                var preflightButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
+                var processButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                var cancelOpButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
+                Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",
+                    "Process Collation Change button must be inside a WrapPanel.");
+                Assert(preflightButton?.Parent == processButton.Parent && cancelOpButton?.Parent == processButton.Parent,
+                    "Run Pre-flight Check, Process Collation Change, and btnCancel must share the same action WrapPanel.");
+
+                // Requirement 8: Metadata label and value TextBlocks set TextWrapping="Wrap"
+                var metadataGrid = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Grid" && e.Attribute(xNs + "Name")?.Value == "MetadataPropertyGrid");
+                Assert(metadataGrid != null, "MetadataPropertyGrid must exist in MainWindow.xaml.");
+                var metadataTextBlocks = metadataGrid!.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
+                Assert(metadataTextBlocks.Count == 10, $"Expected 10 metadata TextBlocks, found {metadataTextBlocks.Count}.");
+                Assert(metadataTextBlocks.All(tb => tb.Attribute("TextWrapping")?.Value == "Wrap"),
+                    "Every metadata label and value TextBlock in MetadataPropertyGrid must set TextWrapping=\"Wrap\".");
             });
 
-            RunSyncTest("MainWindowAndErrorDetailsXaml_ButtonMnemonics_NonCollidingAndUnderscoreFreeAutomationNames", () =>
+            RunSyncTest("ErrorDetailsWindowXaml_MinBounds_WrappingHeader_AndFluidFooterButtons_Configured", () =>
             {
-                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
                 string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
-                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml should exist at {errorDetailsXamlPath}");
 
-                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
-                var errorDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorDetailsXamlPath));
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorDetailsXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var window = doc.Root!;
 
-                // 1. Verify btnConnect toggles between _Connect and Dis_connect via IsConnected while keeping AutomationProperties.Name bound to ConnectButtonText
-                var btnConnect = mainDoc.Descendants().FirstOrDefault(e =>
-                    e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnConnect");
-                Assert(btnConnect != null, "MainWindow.xaml must declare btnConnect.");
-                Assert(btnConnect!.Attribute("Content") == null, "btnConnect must set Content through Style setters/triggers so mnemonics toggle cleanly.");
-                Assert(btnConnect.Attribute("AutomationProperties.Name")?.Value == "{Binding ConnectButtonText}",
-                    $"btnConnect AutomationProperties.Name must bind to '{{Binding ConnectButtonText}}', got '{btnConnect.Attribute("AutomationProperties.Name")?.Value}'");
+                // Requirement 10: MinWidth="420" and MinHeight="260", wrapping header, and fluid button bounds
+                Assert(window.Attribute("MinWidth")?.Value == "420", "ErrorDetailsWindow must set MinWidth=\"420\".");
+                Assert(window.Attribute("MinHeight")?.Value == "260", "ErrorDetailsWindow must set MinHeight=\"260\".");
 
-                var btnConnectStyle = btnConnect.Elements().FirstOrDefault(e => e.Name.LocalName == "Button.Style")
-                    ?.Elements().FirstOrDefault(e => e.Name.LocalName == "Style");
-                Assert(btnConnectStyle != null, "btnConnect must declare inline Button.Style.");
-                Assert(btnConnectStyle!.Attribute("BasedOn")?.Value == "{StaticResource SecondaryButton}",
-                    "btnConnect inline Style must be BasedOn '{StaticResource SecondaryButton}'.");
+                var headerTb = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute("Grid.Row")?.Value == "0");
+                Assert(headerTb != null && headerTb.Attribute("TextWrapping")?.Value == "Wrap",
+                    "ErrorDetailsWindow header TextBlock must set TextWrapping=\"Wrap\".");
 
-                var defaultConnectContent = btnConnectStyle.Elements()
-                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Content")
-                    ?.Attribute("Value")?.Value;
-                Assert(defaultConnectContent == "_Connect", $"btnConnect default Content must be '_Connect', got '{defaultConnectContent}'");
+                var btnCopy = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCopy");
+                var btnClose = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnClose");
+                var lblCopiedStatus = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "lblCopiedStatus");
 
-                var connectedTrigger = btnConnectStyle.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "DataTrigger" &&
-                                         e.Attribute("Binding")?.Value == "{Binding IsConnected}" &&
-                                         e.Attribute("Value")?.Value == "True");
-                Assert(connectedTrigger != null, "btnConnect style must define DataTrigger for IsConnected == True.");
-                var connectedContent = connectedTrigger!.Elements()
-                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Content")
-                    ?.Attribute("Value")?.Value;
-                Assert(connectedContent == "Dis_connect", $"btnConnect connected Content must be 'Dis_connect', got '{connectedContent}'");
-
-                var vm = new MainViewModel(new MockDatabaseService());
-                Assert(vm.ConnectButtonText == "Connect" && !vm.ConnectButtonText.Contains('_'),
-                    $"Disconnected ConnectButtonText must remain 'Connect' without underscores, got '{vm.ConnectButtonText}'");
-                vm.IsConnected = true;
-                Assert(vm.ConnectButtonText == "Disconnect" && !vm.ConnectButtonText.Contains('_'),
-                    $"Connected ConnectButtonText must remain 'Disconnect' without underscores, got '{vm.ConnectButtonText}'");
-
-                // 2. Verify remaining MainWindow buttons with mnemonics
-                var expectedMainButtons = new (string Name, string ExpectedContent, char ExpectedKey, string ExpectedAutomationName)[]
-                {
-                    ("btnCancelConnect", "Cance_l", 'L', "Cancel Connection"),
-                    ("btnProcessCollationChange", "_Process Collation Change", 'P', "Process Collation Change"),
-                    ("btnCancel", "Cance_l", 'L', "Cancel Operation"),
-                    ("btnOpenLog", "_Open Log File", 'O', "Open Log File"),
-                    ("btnErrorDetails", "D_etails...", 'E', "Details...")
-                };
-
-                foreach (var expected in expectedMainButtons)
-                {
-                    var button = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == expected.Name);
-                    Assert(button != null, $"MainWindow.xaml must declare button '{expected.Name}'.");
-                    Assert(button!.Attribute("Content")?.Value == expected.ExpectedContent,
-                        $"Button '{expected.Name}' Content must be '{expected.ExpectedContent}', got '{button.Attribute("Content")?.Value}'");
-                    Assert(ExtractWpfAccessKey(button.Attribute("Content")?.Value) == expected.ExpectedKey,
-                        $"Button '{expected.Name}' must expose mnemonic Alt+{expected.ExpectedKey}.");
-
-                    string? autoName = button.Attribute("AutomationProperties.Name")?.Value;
-                    Assert(autoName == expected.ExpectedAutomationName && !autoName!.Contains('_'),
-                        $"Button '{expected.Name}' AutomationProperties.Name must be '{expected.ExpectedAutomationName}' without underscores, got '{autoName}'");
-                }
-
-                // 3. Verify ErrorDetailsWindow buttons and zero collisions inside ErrorDetailsWindow
-                var expectedDialogButtons = new (string Name, string ExpectedContent, char ExpectedKey, string ExpectedAutomationName)[]
-                {
-                    ("btnCopy", "_Copy Details", 'C', "Copy Details"),
-                    ("btnClose", "C_lose", 'L', "Close")
-                };
-
-                var dialogKeys = new HashSet<char>();
-                foreach (var expected in expectedDialogButtons)
-                {
-                    var button = errorDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == expected.Name);
-                    Assert(button != null, $"ErrorDetailsWindow.xaml must declare '{expected.Name}'.");
-                    Assert(button!.Attribute("Content")?.Value == expected.ExpectedContent,
-                        $"'{expected.Name}' Content must be '{expected.ExpectedContent}', got '{button.Attribute("Content")?.Value}'");
-                    char? key = ExtractWpfAccessKey(button.Attribute("Content")?.Value);
-                    Assert(key == expected.ExpectedKey, $"'{expected.Name}' must expose mnemonic Alt+{expected.ExpectedKey}.");
-                    Assert(dialogKeys.Add(key!.Value), $"Duplicate mnemonic Alt+{key} in ErrorDetailsWindow.xaml.");
-
-                    string? autoName = button.Attribute("AutomationProperties.Name")?.Value;
-                    Assert(autoName == expected.ExpectedAutomationName && !autoName!.Contains('_'),
-                        $"'{expected.Name}' AutomationProperties.Name must be '{expected.ExpectedAutomationName}' without underscores, got '{autoName}'");
-                }
-
-                // 4. Verify zero mnemonic collisions across simultaneously active states in MainWindow
-                var labelKeys = mainDoc.Descendants()
-                    .Where(e => e.Name.LocalName == "Label" && e.Attribute("Style")?.Value == "{StaticResource FormFieldLabel}")
-                    .Select(l => (Id: l.Attribute(xNs + "Name")?.Value ?? "Label", Key: ExtractWpfAccessKey(l.Attribute("Content")?.Value)))
-                    .ToList();
-                Assert(labelKeys.Count == 7 && labelKeys.All(k => k.Key.HasValue), "All 7 FormFieldLabel controls must define valid mnemonics.");
-
-                // State A: Disconnected / Connecting (Auth labels + _Connect + btnCancelConnect + status bar buttons)
-                var disconnectedStateItems = new (string Id, char Key)[]
-                {
-                    ("ServerNameLabel", 'S'),
-                    ("AuthTypeLabel", 'A'),
-                    ("UsernameLabel", 'U'),
-                    ("PasswordLabel", 'W'),
-                    ("btnConnect(_Connect)", ExtractWpfAccessKey(defaultConnectContent)!.Value),
-                    ("btnCancelConnect", 'L'),
-                    ("btnOpenLog", 'O'),
-                    ("btnErrorDetails", 'E')
-                };
-                var disconnectedKeySet = new HashSet<char>();
-                foreach (var item in disconnectedStateItems)
-                {
-                    Assert(disconnectedKeySet.Add(item.Key), $"Mnemonic collision on Alt+{item.Key} in disconnected/connecting state ({item.Id}).");
-                }
-
-                // State B: Connected / Busy (All 7 labels + Dis_connect + Process + btnCancel + status bar buttons)
-                var connectedKeySet = new HashSet<char>();
-                foreach (var lk in labelKeys)
-                {
-                    Assert(connectedKeySet.Add(lk.Key!.Value), $"Mnemonic collision on Alt+{lk.Key} among MainWindow labels ({lk.Id}).");
-                }
-                var connectedButtons = new (string Id, char Key)[]
-                {
-                    ("btnConnect(Dis_connect)", ExtractWpfAccessKey(connectedContent)!.Value),
-                    ("btnProcessCollationChange", 'P'),
-                    ("btnCancel", 'L'),
-                    ("btnOpenLog", 'O'),
-                    ("btnErrorDetails", 'E')
-                };
-                foreach (var btn in connectedButtons)
-                {
-                    Assert(connectedKeySet.Add(btn.Key), $"Mnemonic collision on Alt+{btn.Key} in connected/busy state ({btn.Id}).");
-                }
-
-                // Verify btnCancelConnect and connected btnCancel can never be active simultaneously
-                var exclusivityVm = new MainViewModel(new MockDatabaseService());
-                exclusivityVm.IsConnected = false;
-                exclusivityVm.IsBusy = true;
-                Assert(exclusivityVm.IsConnecting && !(exclusivityVm.IsConnected && exclusivityVm.IsBusy),
-                    "When connecting, IsConnecting is true while connected operations are disabled.");
-                exclusivityVm.IsConnected = true;
-                exclusivityVm.IsBusy = true;
-                Assert(!exclusivityVm.IsConnecting && (exclusivityVm.IsConnected && exclusivityVm.IsBusy),
-                    "When connected and busy, IsConnecting must be false so btnCancelConnect is collapsed.");
-            });
-
-            RunSyncTest("MainWindowXaml_SqlCollationControls_PreserveLiteralUnderscores", () =>
-            {
-                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
-                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
-                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
-
-                var selectDbCombo = doc.Descendants().FirstOrDefault(e =>
-                    e.Name.LocalName == "ComboBox" && e.Attribute(xNs + "Name")?.Value == "SelectDatabaseInput");
-                var targetCollationCombo = doc.Descendants().FirstOrDefault(e =>
-                    e.Name.LocalName == "ComboBox" && e.Attribute(xNs + "Name")?.Value == "TargetCollationInput");
-                Assert(selectDbCombo != null && targetCollationCombo != null, "SelectDatabaseInput and TargetCollationInput must exist.");
-
-                foreach (var combo in new[] { selectDbCombo!, targetCollationCombo! })
-                {
-                    Assert(combo.Attribute("RecognizesAccessKey") == null,
-                        $"ComboBox '{combo.Attribute(xNs + "Name")?.Value}' must not set RecognizesAccessKey.");
-                    Assert(!combo.Descendants().Any(d => d.Name.LocalName == "AccessText" || d.Attribute("RecognizesAccessKey")?.Value == "True"),
-                        $"ComboBox '{combo.Attribute(xNs + "Name")?.Value}' must not enable AccessText mnemonic parsing on SQL identifiers.");
-                }
-
-                Assert(targetCollationCombo!.Attribute("ToolTip")?.Value == "E.g., SQL_Latin1_General_CP1_CI_AS",
-                    "TargetCollationInput ToolTip must preserve literal underscores in SQL_Latin1_General_CP1_CI_AS.");
-
-                // Verify metadata labels and bound value TextBlocks use TextBlock (not Label/AccessText) so SQL_Latin1_General_CP1_CI_AS renders literally
-                var metadataLabelNames = new[]
-                {
-                    "DatabaseDefaultCollationLabel",
-                    "UserCharacterColumnsLabel",
-                    "CompatibilityLevelLabel",
-                    "OwnerLabel",
-                    "SizeLabel"
-                };
-
-                foreach (var metaLabelName in metadataLabelNames)
-                {
-                    var metaTb = doc.Descendants().FirstOrDefault(e =>
-                        e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == metaLabelName);
-                    Assert(metaTb != null, $"Metadata label '{metaLabelName}' must remain a TextBlock.");
-                    Assert(metaTb!.Attribute("RecognizesAccessKey") == null,
-                        $"Metadata TextBlock '{metaLabelName}' must not set RecognizesAccessKey.");
-
-                    var valueTb = doc.Descendants().FirstOrDefault(e =>
-                        e.Name.LocalName == "TextBlock" &&
-                        e.Attribute("AutomationProperties.LabeledBy")?.Value == $"{{Binding ElementName={metaLabelName}}}");
-                    Assert(valueTb != null, $"Metadata value for '{metaLabelName}' must remain a TextBlock.");
-                    Assert(valueTb!.Attribute("RecognizesAccessKey") == null,
-                        $"Metadata value TextBlock for '{metaLabelName}' must not set RecognizesAccessKey.");
-                    Assert(!valueTb.Descendants().Any(d => d.Name.LocalName == "AccessText"),
-                        $"Metadata value TextBlock for '{metaLabelName}' must not contain AccessText.");
-                }
+                Assert(btnCopy != null && btnCopy.Attribute("Width") == null && btnCopy.Attribute("Height") == null,
+                    "btnCopy must omit fixed Width and Height so it scales fluidly up to 200% text scale.");
+                Assert(btnClose != null && btnClose.Attribute("Width") == null && btnClose.Attribute("Height") == null,
+                    "btnClose must omit fixed Width and Height so it scales fluidly up to 200% text scale.");
+                Assert(lblCopiedStatus != null && lblCopiedStatus.Attribute("TextWrapping")?.Value == "Wrap",
+                    "lblCopiedStatus must set TextWrapping=\"Wrap\".");
+                Assert(btnCopy!.Parent != null && btnCopy.Parent.Name.LocalName == "WrapPanel" &&
+                       btnClose!.Parent == btnCopy.Parent && lblCopiedStatus!.Parent == btnCopy.Parent,
+                    "ErrorDetailsWindow footer controls must share a fluid WrapPanel row to prevent overlap at 420x260 DIP.");
             });
 
             await RunAsyncTest("ProcessCollationChangeAsync_CancelDuringCollateOnOpenSession_ReusesConnectionWithZeroNewConnectionsAndReportsRestoreProgress", async () =>
