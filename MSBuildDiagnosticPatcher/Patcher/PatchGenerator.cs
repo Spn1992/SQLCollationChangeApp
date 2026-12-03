@@ -250,10 +250,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
                 string patchFileName = BuildUniquePatchFileName(verifiedTargetPath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
+                var patchCandidate = CreatePatchForFileCore(
                     verifiedTargetPath,
                     diffSourceContent,
-                    hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
+                    hasUtf8Bom ? " " + scannedClass.CommentsAndLiteralsMasked : scannedClass.CommentsAndLiteralsMasked,
                     checkDiskBom: false,
                     stubsCode,
                     targetClassName,
@@ -1146,20 +1146,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-            for (int i = 0; i < masked.Length; i++)
-            {
-                char c = masked[i];
-                if (c == '<') angle++;
-                else if (c == '>' && angle > 0) angle--;
-                else if (c == '[') bracket++;
-                else if (c == ']' && bracket > 0) bracket--;
-                else if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '=' && angle == 0 && bracket == 0 && paren == 0)
+                var tokens = clean.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length >= 2)
                 {
-                    hasDefault = true;
-                    defaultValue = paramText.Substring(i + 1).Trim();
-                    return paramText.Substring(0, i).Trim();
+                    string name = tokens[tokens.Length - 1];
+                    string type = string.Join(" ", tokens.Take(tokens.Length - 1));
+                    result.Add((type, name, hasDefault, defVal));
                 }
             }
 
@@ -1206,9 +1198,53 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            string effectiveOriginal = !originalContent.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath)
-                ? "\uFEFF" + originalContent
-                : originalContent;
+            return CreatePatchForFileCore(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride)
+        {
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
+            string effectiveOriginal = originalContent;
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
+            }
 
             // Find insertion point before class closing brace
             int insertPos = effectiveMasked != null
@@ -1300,7 +1336,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
+            {
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
                 return -1;
             }

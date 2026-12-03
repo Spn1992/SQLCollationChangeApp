@@ -329,7 +329,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
             var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
             if (!ifaceMatch.Success)
             {

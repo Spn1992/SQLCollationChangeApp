@@ -9285,6 +9285,1006 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
+            RunSyncTest("MainWindowXaml_OperationsScrollViewer_PaddingAndUnclippedClearance_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+
+                var scrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "OperationsScrollViewer"));
+                Assert(scrollViewer != null, "MainWindow.xaml must declare ScrollViewer x:Name=\"OperationsScrollViewer\".");
+                Assert(scrollViewer!.Attribute("Padding")?.Value == "4,2",
+                    $"OperationsScrollViewer must set Padding=\"4,2\" so EditableComboBoxFocusAdorner never clips, got '{scrollViewer.Attribute("Padding")?.Value}'.");
+
+                var operationsPanel = scrollViewer.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
+                Assert(operationsPanel != null, "OperationsScrollViewer must directly host the Database Operations StackPanel.");
+                Assert(operationsPanel!.Attribute("Margin") != null,
+                    "Database Operations StackPanel inside OperationsScrollViewer should provide inner margin clearance for outer focus rings.");
+            });
+
+            await RunAsyncTest("FocusCoordination_ConnectCancelFailAndDisconnect_TransitionsFocusTargets", async () =>
+            {
+                // 1. Connect start -> CancelConnectButton; Connect success -> SelectDatabaseInput; Disconnect -> ConnectButton
+                var connectGate = new TaskCompletionSource<bool>();
+                var connectStarted = new TaskCompletionSource<bool>();
+                var mockService = new MockDatabaseService
+                {
+                    OnGetServerInitializationData = async _ =>
+                    {
+                        connectStarted.TrySetResult(true);
+                        await connectGate.Task;
+                    },
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "FocusDB", Collation = "SQL_Latin1_General_CP1_CI_AS" } }
+                };
+
+                var vm = new MainViewModel(mockService);
+                var requestedTargets = new List<(FocusTarget Target, bool IsBusy, bool IsConnecting, bool IsConnected)>();
+                vm.FocusRequested += target =>
+                {
+                    requestedTargets.Add((target, vm.IsBusy, vm.IsConnecting, vm.IsConnected));
+                };
+
+                var connectTask = vm.ConnectAsync();
+                await connectStarted.Task;
+
+                Assert(requestedTargets.Count == 1, $"Expected 1 focus request upon starting ConnectAsync, got {requestedTargets.Count}.");
+                Assert(requestedTargets[0].Target == FocusTarget.CancelConnectButton,
+                    $"Expected CancelConnectButton focus on ConnectAsync start, got {requestedTargets[0].Target}.");
+                Assert(requestedTargets[0].IsConnecting && vm.CancelCommand.CanExecute(null),
+                    "btnCancelConnect must be visible (IsConnecting=true) and enabled (CancelCommand.CanExecute=true) when focused.");
+
+                connectGate.SetResult(true);
+                await connectTask;
+
+                Assert(requestedTargets.Count == 2, $"Expected 2 focus requests after successful ConnectAsync, got {requestedTargets.Count}.");
+                Assert(requestedTargets[1].Target == FocusTarget.SelectDatabaseInput,
+                    $"Expected SelectDatabaseInput focus on ConnectAsync completion, got {requestedTargets[1].Target}.");
+                Assert(requestedTargets[1].IsConnected && !requestedTargets[1].IsBusy,
+                    "SelectDatabaseInput must be unlocked and enabled when focused after connection.");
+
+                // Disconnect -> ConnectButton
+                await vm.ConnectAsync();
+                Assert(!vm.IsConnected, "Expected Disconnect branch of ConnectAsync to set IsConnected=false.");
+                Assert(vm.LastRequestedFocusTarget == FocusTarget.ConnectButton,
+                    $"Expected ConnectButton focus after Disconnect, got {vm.LastRequestedFocusTarget}.");
+                Assert(vm.ConnectCommand.CanExecute(null), "btnConnect must be enabled when focused after Disconnect.");
+
+                // 2. Cancelled connection -> CancelConnectButton then ConnectButton
+                var cancelStarted = new TaskCompletionSource<bool>();
+                var cancelService = new MockDatabaseService
+                {
+                    OnGetServerInitializationData = async ct =>
+                    {
+                        cancelStarted.TrySetResult(true);
+                        var tcs = new TaskCompletionSource<bool>();
+                        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+                        await tcs.Task;
+                    }
+                };
+
+                var cancelVm = new MainViewModel(cancelService);
+                var cancelTargets = new List<FocusTarget>();
+                cancelVm.FocusRequested += t => cancelTargets.Add(t);
+
+                var cancelConnectTask = cancelVm.ConnectAsync();
+                await cancelStarted.Task;
+                Assert(cancelTargets.SequenceEqual(new[] { FocusTarget.CancelConnectButton }),
+                    "Expected CancelConnectButton focus while slow connection is in progress.");
+
+                cancelVm.CancelCommand.Execute(null);
+                await cancelConnectTask;
+                Assert(cancelTargets.SequenceEqual(new[] { FocusTarget.CancelConnectButton, FocusTarget.ConnectButton }),
+                    $"Expected CancelConnectButton -> ConnectButton focus transitions on cancelled connection, got [{string.Join(", ", cancelTargets)}].");
+
+                // 3. Failed connection -> CancelConnectButton then ConnectButton
+                var failService = new MockDatabaseService
+                {
+                    GetServerInitializationDataExceptionToThrow = new InvalidOperationException("Simulated login failure")
+                };
+                var failVm = new MainViewModel(failService);
+                var failTargets = new List<FocusTarget>();
+                failVm.FocusRequested += t => failTargets.Add(t);
+
+                await failVm.ConnectAsync();
+                Assert(failTargets.SequenceEqual(new[] { FocusTarget.CancelConnectButton, FocusTarget.ConnectButton }),
+                    $"Expected CancelConnectButton -> ConnectButton focus transitions on failed connection, got [{string.Join(", ", failTargets)}].");
+
+                // 4. Verify MainWindow.xaml.cs wires FocusRequested to btnCancelConnect, SelectDatabaseInput, and btnConnect
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string mainWindowCs = System.IO.File.ReadAllText(mainWindowCsPath);
+                Assert(mainWindowCs.Contains("FocusRequested +="), "MainWindow.xaml.cs must subscribe to MainViewModel.FocusRequested.");
+                Assert(mainWindowCs.Contains("FocusRequested -="), "MainWindow.xaml.cs must unsubscribe from MainViewModel.FocusRequested.");
+                Assert(mainWindowCs.Contains("FocusTarget.CancelConnectButton => btnCancelConnect"), "MainWindow.xaml.cs must route CancelConnectButton to btnCancelConnect.");
+                Assert(mainWindowCs.Contains("FocusTarget.SelectDatabaseInput => SelectDatabaseInput"), "MainWindow.xaml.cs must route SelectDatabaseInput to SelectDatabaseInput.");
+                Assert(mainWindowCs.Contains("Keyboard.Focus"), "MainWindow.xaml.cs must transfer Keyboard.Focus to target controls.");
+            });
+
+            RunSyncTest("MainWindowXaml_CancelAndUtilityButtons_IsCancelAndOutlinedStyles_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+
+                System.Xml.Linq.XElement? FindButton(string name) =>
+                    buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == name));
+
+                var btnCancelConnect = FindButton("btnCancelConnect");
+                var btnCancel = FindButton("btnCancel");
+                var btnOpenLog = FindButton("btnOpenLog");
+                var btnErrorDetails = FindButton("btnErrorDetails");
+
+                Assert(btnCancelConnect != null && btnCancelConnect.Attribute("IsCancel")?.Value == "True",
+                    "btnCancelConnect must set IsCancel=\"True\" for Escape cancellation.");
+                Assert(btnCancel != null && btnCancel.Attribute("IsCancel")?.Value == "True",
+                    "btnCancel must set IsCancel=\"True\" for Escape cancellation.");
+                Assert(btnCancelConnect!.Attribute("Style")?.Value == "{StaticResource OutlinedButton}",
+                    "btnCancelConnect must use neutral OutlinedButton style.");
+                Assert(btnCancel!.Attribute("Style")?.Value == "{StaticResource OutlinedButton}",
+                    "btnCancel must use neutral OutlinedButton style.");
+                Assert(btnOpenLog != null && btnOpenLog.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnOpenLog must use neutral OutlinedButtonSmall style.");
+                Assert(btnErrorDetails != null && btnErrorDetails.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnErrorDetails must use neutral OutlinedButtonSmall style.");
+            });
+
+            RunSyncTest("ErrorDetailsWindow_ReadOnlyCaret_DefaultSuspension_AndOutlinedButtons_Configured", () =>
+            {
+                string errorXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                string errorCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorXamlPath));
+                var txtErrorDetails = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBox" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "txtErrorDetails"));
+                Assert(txtErrorDetails != null, "ErrorDetailsWindow.xaml must declare txtErrorDetails TextBox.");
+                Assert(txtErrorDetails!.Attribute("IsReadOnly")?.Value == "True", "txtErrorDetails must remain IsReadOnly=\"True\".");
+                Assert(txtErrorDetails.Attribute("IsReadOnlyCaretVisible")?.Value == "True",
+                    "txtErrorDetails must set IsReadOnlyCaretVisible=\"True\" so keyboard users see a caret while navigating lines.");
+                Assert(txtErrorDetails.Attribute("GotKeyboardFocus") != null && txtErrorDetails.Attribute("LostKeyboardFocus") != null,
+                    "txtErrorDetails must hook GotKeyboardFocus and LostKeyboardFocus to suspend IsDefault on btnClose.");
+
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+                var btnCopy = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnCopy"));
+                var btnClose = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnClose"));
+                Assert(btnCopy != null && btnCopy.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnCopy in ErrorDetailsWindow.xaml must use OutlinedButtonSmall.");
+                Assert(btnClose != null && btnClose.Attribute("Style")?.Value == "{StaticResource OutlinedButtonSmall}",
+                    "btnClose in ErrorDetailsWindow.xaml must use OutlinedButtonSmall.");
+                Assert(btnClose!.Attribute("IsCancel")?.Value == "True",
+                    "btnClose must preserve IsCancel=\"True\" so Escape closes ErrorDetailsWindow.");
+                Assert(btnClose.Attribute("IsDefault")?.Value == "True",
+                    "btnClose must start with IsDefault=\"True\" when initially focused.");
+
+                string errorCs = System.IO.File.ReadAllText(errorCsPath);
+                Assert(errorCs.Contains("btnClose.IsDefault = !isTextFocused"),
+                    "ErrorDetailsWindow.xaml.cs must suspend btnClose.IsDefault while txtErrorDetails is focused and restore it on blur.");
+            });
+
+            RunSyncTest("MainWindowXaml_MetadataRows_UseCardPrimaryTextBrush_WithHighContrast", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var propGrid = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "MetadataPropertyGrid"));
+                Assert(propGrid != null, "MainWindow.xaml must contain MetadataPropertyGrid.");
+
+                var valueTextBlocks = propGrid!.Descendants()
+                    .Where(e => e.Name.LocalName == "TextBlock" &&
+                                (e.Attribute("Text")?.Value.Contains("SelectedDatabase.") ?? false))
+                    .ToList();
+                Assert(valueTextBlocks.Count == 5, $"Expected 5 metadata value TextBlocks in MetadataPropertyGrid, got {valueTextBlocks.Count}.");
+                foreach (var tb in valueTextBlocks)
+                {
+                    Assert(tb.Attribute("Foreground")?.Value == "{StaticResource CardPrimaryTextBrush}",
+                        $"Metadata value TextBlock '{tb.Attribute("Text")?.Value}' must bind Foreground to {{StaticResource CardPrimaryTextBrush}}, not hardcoded #475569.");
+                }
+                Assert(!propGrid.ToString().Contains("#475569"), "MetadataPropertyGrid must not use dimmed #475569 foreground.");
+
+                string appContent = System.IO.File.ReadAllText(appXamlPath);
+                Assert(appContent.Contains("x:Key=\"CardPrimaryTextBrush\" Color=\"#1E293B\""),
+                    "CardPrimaryTextBrush must resolve to #1E293B (14.68:1 contrast on #FFFFFF).");
+            });
+
+            RunSyncTest("AppXaml_TokenizedTemplates_Buttons_ProgressBar_ContrastAndHighContrastSystemColors", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string appCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                string appContent = System.IO.File.ReadAllText(appXamlPath);
+                string mainContent = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(appContent);
+
+                // 1. Ensure Aero2 low-contrast colors (#7EB4EA hover, #06B025 progress) are completely absent
+                Assert(!appContent.Contains("#7EB4EA", StringComparison.OrdinalIgnoreCase) &&
+                       !mainContent.Contains("#7EB4EA", StringComparison.OrdinalIgnoreCase),
+                    "XAML must not contain Aero2 #7EB4EA low-contrast hover color.");
+                Assert(!appContent.Contains("#06B025", StringComparison.OrdinalIgnoreCase) &&
+                       !mainContent.Contains("#06B025", StringComparison.OrdinalIgnoreCase),
+                    "XAML must not contain Aero2 #06B025 low-contrast progress color.");
+
+                // 2. Verify custom templates on TextBox, PasswordBox, ComboBox, and ProgressBar
+                foreach (string targetType in new[] { "TextBox", "PasswordBox", "ComboBox", "ProgressBar" })
+                {
+                    var style = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        e.Attribute("TargetType")?.Value == targetType &&
+                        e.Attributes().All(a => a.Name.LocalName != "Key"));
+                    Assert(style != null, $"App.xaml must declare implicit <Style TargetType=\"{targetType}\">.");
+                    Assert(style!.Descendants().Any(e => e.Name.LocalName == "ControlTemplate" && e.Attribute("TargetType")?.Value == targetType),
+                        $"Implicit {targetType} style must provide a custom tokenized ControlTemplate.");
+                }
+
+                // 3. Verify ComboBox Foreground="#0F172A" and PART_EditableTextBox template part
+                var comboStyle = doc.Descendants().First(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "ComboBox" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                Assert(comboStyle.Elements().Any(s =>
+                    s.Name.LocalName == "Setter" &&
+                    s.Attribute("Property")?.Value == "Foreground" &&
+                    s.Attribute("Value")?.Value == "#0F172A"),
+                    "ComboBox style must explicitly set Foreground=\"#0F172A\".");
+                Assert(comboStyle.Descendants().Any(e =>
+                    e.Name.LocalName == "TextBox" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "PART_EditableTextBox")),
+                    "ComboBox ControlTemplate must declare PART_EditableTextBox.");
+
+                // 4. Verify Button IsPressed triggers, 2px #FFFFFF ring gap, and OutlinedButton styles
+                foreach (string buttonKey in new[] { "PrimaryButton", "SecondaryButton", "OutlinedButton" })
+                {
+                    var btnStyle = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        e.Attributes().Any(a => a.Name.LocalName == "Key" && a.Value == buttonKey));
+                    Assert(btnStyle != null, $"App.xaml must define button style '{buttonKey}'.");
+                    Assert(btnStyle!.Descendants().Any(t =>
+                        t.Name.LocalName == "Trigger" &&
+                        t.Attribute("Property")?.Value == "IsPressed" &&
+                        t.Attribute("Value")?.Value == "True"),
+                        $"Button style '{buttonKey}' must define an IsPressed=\"True\" trigger.");
+                }
+
+                var primaryBtnStyle = doc.Descendants().First(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Key" && a.Value == "PrimaryButton"));
+                var gapBorder = primaryBtnStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "focusGapBorder"));
+                var ringBorder = primaryBtnStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" &&
+                    e.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "focusRingBorder"));
+                Assert(gapBorder != null && gapBorder.Attribute("Margin")?.Value == "-2" && gapBorder.Attribute("BorderThickness")?.Value == "2",
+                    "Button template must include a 2px #FFFFFF focusGapBorder at Margin=\"-2\".");
+                Assert(ringBorder != null && ringBorder.Attribute("Margin")?.Value == "-4" && ringBorder.Attribute("BorderThickness")?.Value == "2",
+                    "Button template must include a 2px #0284C7 focusRingBorder at Margin=\"-4\".");
+
+                Assert(appContent.Contains("x:Key=\"OutlinedButtonBackgroundBrush\" Color=\"#FFFFFF\""), "OutlinedButton fill must be #FFFFFF.");
+                Assert(appContent.Contains("x:Key=\"OutlinedButtonBorderBrush\" Color=\"#64748B\""), "OutlinedButton border must be #64748B.");
+                Assert(appContent.Contains("x:Key=\"OutlinedButtonForegroundBrush\" Color=\"#1E293B\""), "OutlinedButton text must be #1E293B.");
+
+                // 5. Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) & SC 1.4.3 (>= 4.5:1) contrast ratios across all audited tokens
+                static double RelLum(byte r, byte g, byte b)
+                {
+                    static double Chan(byte c)
+                    {
+                        double s = c / 255.0;
+                        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                    }
+                    return 0.2126 * Chan(r) + 0.7152 * Chan(g) + 0.0722 * Chan(b);
+                }
+
+                static double Contrast((byte R, byte G, byte B) a, (byte R, byte G, byte B) b)
+                {
+                    double l1 = RelLum(a.R, a.G, a.B);
+                    double l2 = RelLum(b.R, b.G, b.B);
+                    return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+                }
+
+                var white = (R: (byte)0xFF, G: (byte)0xFF, B: (byte)0xFF);
+                var slateCanvas = (R: (byte)0xF8, G: (byte)0xFA, B: (byte)0xFC);
+                var statusBarBg = (R: (byte)0xE2, G: (byte)0xE8, B: (byte)0xF0);
+                var focusRing = (R: (byte)0x02, G: (byte)0x84, B: (byte)0xC7);
+                var restingBorder = (R: (byte)0x64, G: (byte)0x74, B: (byte)0x8B);
+                var hoverBorder = (R: (byte)0x33, G: (byte)0x41, B: (byte)0x55);
+                var primaryText = (R: (byte)0x1E, G: (byte)0x29, B: (byte)0x3B);
+                var comboText = (R: (byte)0x0F, G: (byte)0x17, B: (byte)0x2A);
+                var primaryFill = (R: (byte)0x04, G: (byte)0x78, B: (byte)0x57);
+                var secondaryFill = (R: (byte)0x1D, G: (byte)0x4E, B: (byte)0xD8);
+
+                Assert(Contrast(focusRing, white) >= 3.0, "Focus ring #0284C7 against #FFFFFF gap/surface must be >= 3.0:1.");
+                Assert(Contrast(focusRing, slateCanvas) >= 3.0, "Focus ring #0284C7 against #F8FAFC dashboard must be >= 3.0:1.");
+                Assert(Contrast(focusRing, statusBarBg) >= 3.0, "Focus ring #0284C7 against #E2E8F0 status bar must be >= 3.0:1.");
+                Assert(Contrast(white, primaryFill) >= 3.0, "2px #FFFFFF ring gap against #047857 PrimaryButton must be >= 3.0:1.");
+                Assert(Contrast(white, secondaryFill) >= 3.0, "2px #FFFFFF ring gap against #1D4ED8 SecondaryButton must be >= 3.0:1.");
+                Assert(Contrast(restingBorder, white) >= 3.0, "Outlined/resting border #64748B against #FFFFFF must be >= 3.0:1.");
+                Assert(Contrast(restingBorder, statusBarBg) >= 3.0, "ProgressBar/button border #64748B against #E2E8F0 status bar must be >= 3.0:1.");
+                Assert(Contrast(hoverBorder, white) >= 3.0, "Input/button hover border #334155 against #FFFFFF must be >= 3.0:1.");
+                Assert(Contrast(focusRing, white) >= 3.0, "ProgressBar indicator #0284C7 against #FFFFFF track must be >= 3.0:1.");
+                Assert(Contrast(primaryText, white) >= 4.5, "OutlinedButton/metadata text #1E293B against #FFFFFF must be >= 4.5:1.");
+                Assert(Contrast(comboText, white) >= 4.5, "ComboBox text #0F172A against #FFFFFF must be >= 4.5:1.");
+
+                // 6. Verify High Contrast SystemColors brush swapping in App.xaml.cs
+                string appCs = System.IO.File.ReadAllText(appCsPath);
+                Assert(appCs.Contains("SystemParameters.HighContrast"), "App.xaml.cs must check SystemParameters.HighContrast.");
+                Assert(appCs.Contains("ApplyThemeBrushes"), "App.xaml.cs must define ApplyThemeBrushes for High Contrast swapping.");
+                Assert(appCs.Contains("SystemColors.WindowBrush") && appCs.Contains("SystemColors.WindowTextBrush") && appCs.Contains("SystemColors.HighlightBrush"),
+                    "App.xaml.cs must swap application tokens to SystemColors brushes when HighContrast is active.");
+                Assert(appCs.Contains("SystemParameters.StaticPropertyChanged +=") && appCs.Contains("SystemParameters.StaticPropertyChanged -="),
+                    "App.xaml.cs must subscribe and unsubscribe SystemParameters.StaticPropertyChanged for live High Contrast theme switches.");
+            });
+
+            RunSyncTest("RelayCommand_Execute_ChecksPredicateBeforeRunning_AndRaisesImmediateCanExecuteChanged", () =>
+            {
+                bool allowExecute = false;
+                int runCount = 0;
+                var command = new RelayCommand(_ => runCount++, _ => allowExecute);
+
+                int canExecuteChangedCount = 0;
+                EventHandler handler = (_, _) => canExecuteChangedCount++;
+                command.CanExecuteChanged += handler;
+
+                Assert(!command.CanExecute(null), "Disabled RelayCommand must report CanExecute == false.");
+                command.Execute(null);
+                Assert(runCount == 0, "Calling Execute on a disabled RelayCommand must do nothing.");
+
+                allowExecute = true;
+                command.RaiseCanExecuteChanged();
+                Assert(canExecuteChangedCount == 1, $"RaiseCanExecuteChanged must fire synchronously on net8.0, got {canExecuteChangedCount}.");
+                Assert(command.CanExecute(null), "Enabled RelayCommand must report CanExecute == true.");
+
+                command.Execute(null);
+                Assert(runCount == 1, "Enabled RelayCommand must invoke execute delegate once.");
+
+                command.CanExecuteChanged -= handler;
+                command.RaiseCanExecuteChanged();
+                Assert(canExecuteChangedCount == 1, "Unsubscribed CanExecuteChanged handler must not fire.");
+            });
+
+            await RunAsyncTest("AsyncRelayCommand_BlocksConcurrentReentrancy_TracksExecutionTask_AndFiresImmediateCanExecuteChanged", async () =>
+            {
+                bool allowExecute = false;
+                int runCount = 0;
+                var gate = new TaskCompletionSource<bool>();
+
+                var asyncCommand = new AsyncRelayCommand(async _ =>
+                {
+                    runCount++;
+                    await gate.Task;
+                }, _ => allowExecute);
+
+                int changedEvents = 0;
+                bool sawActiveTaskDuringStartNotification = false;
+                asyncCommand.CanExecuteChanged += (_, _) =>
+                {
+                    changedEvents++;
+                    if (asyncCommand.IsExecuting && !asyncCommand.ExecutionTask.IsCompleted)
+                    {
+                        sawActiveTaskDuringStartNotification = true;
+                    }
+                };
+
+                Assert(!asyncCommand.CanExecute(null), "Disabled AsyncRelayCommand must report CanExecute == false.");
+                asyncCommand.Execute(null);
+                await asyncCommand.ExecuteAsync(null);
+                Assert(runCount == 0, "Calling Execute or ExecuteAsync when predicate is false must do nothing.");
+
+                allowExecute = true;
+                asyncCommand.RaiseCanExecuteChanged();
+                Assert(changedEvents == 1, "RaiseCanExecuteChanged must fire synchronously.");
+                Assert(asyncCommand.CanExecute(null), "Enabled idle AsyncRelayCommand must report CanExecute == true.");
+
+                asyncCommand.Execute(null);
+                Assert(asyncCommand.IsExecuting, "AsyncRelayCommand must mark IsExecuting == true while active.");
+                Assert(sawActiveTaskDuringStartNotification, "AsyncRelayCommand must assign incomplete ExecutionTask before firing initial CanExecuteChanged.");
+                Assert(asyncCommand.ExecutionTask != null && !asyncCommand.ExecutionTask.IsCompleted, "AsyncRelayCommand must expose active ExecutionTask.");
+                Assert(!asyncCommand.CanExecute(null), "Active AsyncRelayCommand must report CanExecute == false.");
+                Assert(changedEvents == 2, $"Starting AsyncRelayCommand must fire CanExecuteChanged immediately, got {changedEvents}.");
+
+                // Concurrent re-entry attempts via Execute and ExecuteAsync must be ignored
+                asyncCommand.Execute(null);
+                await asyncCommand.ExecuteAsync(null);
+                Assert(runCount == 1, $"Concurrent re-entry while active must be blocked, got runCount={runCount}.");
+
+                gate.TrySetResult(true);
+                await asyncCommand.ExecutionTask!;
+
+                Assert(!asyncCommand.IsExecuting, "AsyncRelayCommand must clear IsExecuting on completion.");
+                Assert(asyncCommand.CanExecute(null), "Completed AsyncRelayCommand must re-enable CanExecute.");
+                Assert(changedEvents == 3, $"Completing AsyncRelayCommand must fire CanExecuteChanged immediately, got {changedEvents}.");
+
+                // Verify faulted async execution resets IsExecuting and observes exception safely via ICommand.Execute
+                bool shouldThrow = true;
+                int faultableRuns = 0;
+                var faultableCommand = new AsyncRelayCommand(async () =>
+                {
+                    faultableRuns++;
+                    await Task.Yield();
+                    if (shouldThrow)
+                    {
+                        throw new InvalidOperationException("Simulated command failure.");
+                    }
+                });
+
+                faultableCommand.Execute(null);
+                if (faultableCommand.ExecutionTask != null)
+                {
+                    try
+                    {
+                        await faultableCommand.ExecutionTask;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+                // Give fault continuation a turn to run
+                await Task.Yield();
+                Assert(!faultableCommand.IsExecuting, "Faulted AsyncRelayCommand must reset IsExecuting to false.");
+                Assert(faultableCommand.CanExecute(null), "Faulted AsyncRelayCommand must allow retry after completion.");
+
+                shouldThrow = false;
+                await faultableCommand.ExecuteAsync();
+                Assert(faultableRuns == 2, "AsyncRelayCommand must execute cleanly after recovering from prior fault.");
+            });
+
+            RunSyncTest("MainViewModel_StateTransitions_FireImmediateCanExecuteChanged_OnHeadlessNet80", () =>
+            {
+                var vm = new MainViewModel(new MockDatabaseService());
+                var db = new DatabaseInfo { Name = "ImmediateNotifyDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(db);
+
+                int connectEvents = 0;
+                int refreshEvents = 0;
+                int preflightEvents = 0;
+                int processEvents = 0;
+                int cancelEvents = 0;
+                int errorDetailsEvents = 0;
+                int keepRunningEvents = 0;
+                int safeExitEvents = 0;
+
+                vm.ConnectCommand.CanExecuteChanged += (_, _) => connectEvents++;
+                vm.RefreshDatabasesCommand.CanExecuteChanged += (_, _) => refreshEvents++;
+                vm.RunPreflightCheckCommand.CanExecuteChanged += (_, _) => preflightEvents++;
+                vm.ProcessCommand.CanExecuteChanged += (_, _) => processEvents++;
+                vm.CancelCommand.CanExecuteChanged += (_, _) => cancelEvents++;
+                vm.ShowErrorDetailsCommand.CanExecuteChanged += (_, _) => errorDetailsEvents++;
+                vm.KeepRunningCommand.CanExecuteChanged += (_, _) => keepRunningEvents++;
+                vm.CancelAndExitSafelyCommand.CanExecuteChanged += (_, _) => safeExitEvents++;
+
+                void ResetCounts()
+                {
+                    connectEvents = 0;
+                    refreshEvents = 0;
+                    preflightEvents = 0;
+                    processEvents = 0;
+                    cancelEvents = 0;
+                    errorDetailsEvents = 0;
+                    keepRunningEvents = 0;
+                    safeExitEvents = 0;
+                }
+
+                ResetCounts();
+                vm.IsConnected = true;
+                Assert(refreshEvents > 0 && preflightEvents > 0 && processEvents > 0,
+                    "Updating IsConnected must fire CanExecuteChanged immediately on dependent commands.");
+
+                ResetCounts();
+                vm.SelectedDatabase = db;
+                Assert(preflightEvents > 0 && processEvents > 0,
+                    "Updating SelectedDatabase must fire CanExecuteChanged immediately.");
+
+                ResetCounts();
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                Assert(processEvents > 0,
+                    "Updating TargetCollation must fire CanExecuteChanged immediately.");
+
+                ResetCounts();
+                vm.IsBusy = true;
+                Assert(connectEvents > 0 && refreshEvents > 0 && preflightEvents > 0 && processEvents > 0 && cancelEvents > 0,
+                    "Updating IsBusy must fire CanExecuteChanged immediately.");
+
+                ResetCounts();
+                vm.IsCancelling = true;
+                Assert(cancelEvents > 0,
+                    "Updating IsCancelling must fire CanExecuteChanged immediately.");
+
+                ResetCounts();
+                vm.DetailedError = "Diagnostic stack trace";
+                Assert(errorDetailsEvents > 0 && vm.ShowErrorDetailsCommand.CanExecute(null),
+                    "Updating DetailedError/HasDetailedError must fire CanExecuteChanged immediately.");
+
+                ResetCounts();
+                vm.IsCloseConfirmationVisible = true;
+                Assert(keepRunningEvents > 0 && safeExitEvents > 0 && vm.KeepRunningCommand.CanExecute(null) && vm.CancelAndExitSafelyCommand.CanExecute(null),
+                    "Updating IsCloseConfirmationVisible must fire CanExecuteChanged immediately on banner commands.");
+            });
+
+            await RunAsyncTest("MainViewModel_AsyncEntryGuards_RejectDuplicateCallsWhileBusy_AndDisposeReplacedTokenSources", async () =>
+            {
+                var connectStarted = new TaskCompletionSource<bool>();
+                var releaseConnect = new TaskCompletionSource<bool>();
+                var dbInfo = new DatabaseInfo { Name = "GuardDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { dbInfo },
+                    OnGetServerInitializationData = async ct =>
+                    {
+                        connectStarted.TrySetResult(true);
+                        await releaseConnect.Task;
+                        ct.ThrowIfCancellationRequested();
+                    }
+                };
+
+                var vm = new MainViewModel(mockService);
+
+                // Seed an earlier CancellationTokenSource into _cts to verify disposal before replacement
+                var staleCts = new CancellationTokenSource();
+                var ctsField = typeof(MainViewModel).GetField("_cts", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                ctsField.SetValue(vm, staleCts);
+
+                var connectTask = vm.ConnectAsync();
+                await connectStarted.Task;
+
+                bool staleCtsDisposed = false;
+                try
+                {
+                    _ = staleCts.Token.WaitHandle;
+                }
+                catch (ObjectDisposedException)
+                {
+                    staleCtsDisposed = true;
+                }
+                Assert(staleCtsDisposed, "Earlier CancellationTokenSource must be disposed before replacement.");
+
+                var activeCts = (CancellationTokenSource?)ctsField.GetValue(vm);
+                Assert(activeCts != null, "Active operation must hold a non-null CancellationTokenSource.");
+
+                // Attempt duplicate programmatic and command calls while IsBusy == true
+                vm.ConnectCommand.Execute(null);
+                await vm.ConnectAsync();
+                await vm.RefreshDatabasesAsync();
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                await vm.RunPreflightCheckAsync();
+                await vm.ProcessCollationChangeAsync();
+                vm.Disconnect();
+
+                Assert(ReferenceEquals(ctsField.GetValue(vm), activeCts),
+                    "Duplicate calls while IsBusy must not overwrite or dispose the active CancellationTokenSource.");
+                Assert(mockService.GetServerInitializationDataCount == 1,
+                    $"Expected exactly 1 connection initialization call, got {mockService.GetServerInitializationDataCount}.");
+                Assert(mockService.GetDatabasesCount == 0 && mockService.PreflightCheckCount == 0 && mockService.BackupCount == 0,
+                    "Busy entry guards must reject RefreshDatabasesAsync, RunPreflightCheckAsync, and ProcessCollationChangeAsync.");
+
+                releaseConnect.TrySetResult(true);
+                await connectTask;
+                Assert(vm.IsConnected && !vm.IsBusy, "Primary ConnectAsync must complete cleanly after duplicate calls were rejected.");
+            });
+
+            await RunAsyncTest("MainViewModel_TryRequestClose_InterceptsAllBusyWorkflows_AndKeepRunningDismissesBannerWithoutInterruption", async () =>
+            {
+                var dbInfo = new DatabaseInfo { Name = "CloseGuardDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                TaskCompletionSource<bool>? phaseEntered = null;
+                TaskCompletionSource<bool>? phaseRelease = null;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { dbInfo }
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+
+                int focusRequestCount = 0;
+                vm.CloseBannerFocusRequested += (_, _) => focusRequestCount++;
+
+                Assert(vm.TryRequestClose(), "Idle MainViewModel must allow immediate window close.");
+                Assert(!vm.IsCloseConfirmationVisible, "Idle close must keep banner hidden.");
+
+                async Task VerifyCloseInterceptAndKeepRunningAsync(Func<Task> startWorkflow, string workflowName)
+                {
+                    int beforeFocus = focusRequestCount;
+                    var task = startWorkflow();
+                    await phaseEntered!.Task;
+
+                    Assert(vm.IsBusy, $"{workflowName}: IsBusy must be true while workflow runs.");
+                    Assert(!vm.TryRequestClose(), $"{workflowName}: TryRequestClose must return false and cancel closure.");
+                    Assert(vm.IsCloseConfirmationVisible, $"{workflowName}: IsCloseConfirmationVisible must become true.");
+                    Assert(focusRequestCount == beforeFocus + 1, $"{workflowName}: CloseBannerFocusRequested must fire for Keep Running default focus.");
+                    Assert(vm.KeepRunningCommand.CanExecute(null) && vm.CancelAndExitSafelyCommand.CanExecute(null),
+                        $"{workflowName}: Banner action commands must be enabled.");
+
+                    vm.KeepRunningCommand.Execute(null);
+                    Assert(!vm.IsCloseConfirmationVisible, $"{workflowName}: KeepRunningCommand must dismiss the inline banner.");
+                    Assert(vm.IsBusy, $"{workflowName}: KeepRunningCommand must keep the active operation running.");
+
+                    phaseRelease!.TrySetResult(true);
+                    await task;
+                    Assert(!vm.IsBusy, $"{workflowName}: Operation must finish cleanly after Keep Running.");
+                }
+
+                // 1. Connection workflow
+                phaseEntered = new TaskCompletionSource<bool>();
+                phaseRelease = new TaskCompletionSource<bool>();
+                mockService.OnGetServerInitializationData = async _ => { phaseEntered.TrySetResult(true); await phaseRelease.Task; };
+                await VerifyCloseInterceptAndKeepRunningAsync(() => vm.ConnectAsync(), "ConnectAsync");
+                mockService.OnGetServerInitializationData = null;
+
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // 2. Refresh workflow
+                phaseEntered = new TaskCompletionSource<bool>();
+                phaseRelease = new TaskCompletionSource<bool>();
+                mockService.OnGetDatabases = async _ => { phaseEntered.TrySetResult(true); await phaseRelease.Task; };
+                await VerifyCloseInterceptAndKeepRunningAsync(() => vm.RefreshDatabasesAsync(), "RefreshDatabasesAsync");
+                mockService.OnGetDatabases = null;
+
+                // 3. Standalone Pre-flight workflow
+                phaseEntered = new TaskCompletionSource<bool>();
+                phaseRelease = new TaskCompletionSource<bool>();
+                mockService.OnPreflightCheck = async _ => { phaseEntered.TrySetResult(true); await phaseRelease.Task; };
+                await VerifyCloseInterceptAndKeepRunningAsync(() => vm.RunPreflightCheckAsync(), "RunPreflightCheckAsync");
+                mockService.OnPreflightCheck = null;
+
+                // 4. Backup phase
+                phaseEntered = new TaskCompletionSource<bool>();
+                phaseRelease = new TaskCompletionSource<bool>();
+                mockService.OnBackupDatabase = async _ => { phaseEntered.TrySetResult(true); await phaseRelease.Task; };
+                await VerifyCloseInterceptAndKeepRunningAsync(() => vm.ProcessCollationChangeAsync(), "BackupDatabaseAsync");
+                mockService.OnBackupDatabase = null;
+
+                // Reset target collation to a distinct value for next run
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CI_AS";
+
+                // 5. Alteration phase
+                phaseEntered = new TaskCompletionSource<bool>();
+                phaseRelease = new TaskCompletionSource<bool>();
+                mockService.OnAlterCollation = async _ => { phaseEntered.TrySetResult(true); await phaseRelease.Task; };
+                await VerifyCloseInterceptAndKeepRunningAsync(() => vm.ProcessCollationChangeAsync(), "AlterCollationAsync");
+                mockService.OnAlterCollation = null;
+
+                // 6. Recovery (Restore) phase after alteration failure
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                mockService.ShouldAlterCollationThrow = true;
+                phaseEntered = new TaskCompletionSource<bool>();
+                phaseRelease = new TaskCompletionSource<bool>();
+                mockService.OnRestoreDatabase = async _ => { phaseEntered.TrySetResult(true); await phaseRelease.Task; };
+                await VerifyCloseInterceptAndKeepRunningAsync(() => vm.ProcessCollationChangeAsync(), "RestoreDatabaseAsync");
+            });
+
+            await RunAsyncTest("MainViewModel_CancelAndExitSafely_CancelsCts_LocksBanner_AwaitsRestoreAndMultiUser_AndClosesAfterIsBusyClears", async () =>
+            {
+                var dbInfo = new DatabaseInfo { Name = "SafeExitDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var alterEntered = new TaskCompletionSource<CancellationToken>();
+                var restoreEntered = new TaskCompletionSource<bool>();
+                var allowRestoreFinish = new TaskCompletionSource<bool>();
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { dbInfo },
+                    OnAlterCollation = async ct =>
+                    {
+                        alterEntered.TrySetResult(ct);
+                        var waitCancel = new TaskCompletionSource<bool>();
+                        using var reg = ct.Register(() => waitCancel.TrySetCanceled(ct));
+                        await waitCancel.Task;
+                    },
+                    OnRestoreDatabase = async _ =>
+                    {
+                        restoreEntered.TrySetResult(true);
+                        await allowRestoreFinish.Task;
+                    }
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                bool closeRequested = false;
+                bool busyWhenCloseRequested = true;
+                int restoreCountWhenCloseRequested = 0;
+                int multiUserCountWhenCloseRequested = 0;
+                vm.RequestCloseWindow += (_, _) =>
+                {
+                    closeRequested = true;
+                    busyWhenCloseRequested = vm.IsBusy;
+                    restoreCountWhenCloseRequested = mockService.RestoreCount;
+                    multiUserCountWhenCloseRequested = mockService.TrySetMultiUserCount;
+                };
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                CancellationToken capturedAlterToken = await alterEntered.Task;
+
+                // 1. User attempts to close window during active alteration
+                Assert(!vm.TryRequestClose(), "Close attempt during active alteration must be intercepted.");
+                Assert(vm.IsCloseConfirmationVisible, "Inline close banner must be visible.");
+                Assert(vm.CloseBannerMessage.Contains("SafeExitDB") && vm.CloseBannerMessage.Contains("SINGLE_USER"),
+                    $"CloseBannerMessage must mention active database and SINGLE_USER risk, got '{vm.CloseBannerMessage}'.");
+
+                // 2. User selects Cancel & Exit Safely
+                var safeExitCommand = (AsyncRelayCommand)vm.CancelAndExitSafelyCommand;
+                var safeExitTask = safeExitCommand.ExecuteAsync();
+                await restoreEntered.Task;
+
+                Assert(capturedAlterToken.IsCancellationRequested, "Cancel & Exit Safely must cancel _cts.");
+                Assert(vm.IsPendingSafeExit, "IsPendingSafeExit must be true while awaiting rollback.");
+                Assert(!vm.CanInteractWithCloseBanner, "Banner actions must be locked during pending safe exit.");
+                Assert(!vm.KeepRunningCommand.CanExecute(null) && !vm.CancelAndExitSafelyCommand.CanExecute(null) && !vm.CancelCommand.CanExecute(null),
+                    "KeepRunning, CancelAndExitSafely, and Cancel commands must all be disabled during pending safe exit.");
+                Assert(vm.CloseBannerBadgeText == "ROLLING BACK", $"Expected badge 'ROLLING BACK', got '{vm.CloseBannerBadgeText}'.");
+                Assert(!closeRequested, "MainWindow must NOT close before RestoreDatabaseAsync and TrySetMultiUserAsync finish.");
+
+                // 3. Allow rollback and MULTI_USER recovery to finish
+                allowRestoreFinish.TrySetResult(true);
+                await Task.WhenAll(processTask, safeExitTask);
+
+                Assert(closeRequested, "RequestCloseWindow must fire once rollback and MULTI_USER recovery complete.");
+                Assert(!busyWhenCloseRequested, "RequestCloseWindow must fire only AFTER IsBusy clears.");
+                Assert(restoreCountWhenCloseRequested == 1, "RestoreDatabaseAsync must complete before window closes.");
+                Assert(multiUserCountWhenCloseRequested == 1, "TrySetMultiUserAsync must complete before window closes.");
+                Assert(!vm.IsPendingSafeExit && !vm.IsCloseConfirmationVisible, "Banner and pending-exit state must reset on completion.");
+                Assert(vm.TryRequestClose(), "Follow-up Closing callback triggered by RequestCloseWindow must permit closure.");
+            });
+
+            await RunAsyncTest("MainViewModel_CancelAndExitSafely_WhenRecoveryFails_CancelsClosure_ResetsPendingExit_AndShowsDiagnostics", async () =>
+            {
+                // Case 1: RestoreDatabaseAsync fails during pending exit
+                {
+                    var dbInfo = new DatabaseInfo { Name = "FailedRestoreExitDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    var alterEntered = new TaskCompletionSource<bool>();
+                    var mockService = new MockDatabaseService
+                    {
+                        DatabasesToReturn = new List<DatabaseInfo> { dbInfo },
+                        RestoreExceptionToThrow = new InvalidOperationException("Disk I/O error reading backup media."),
+                        OnAlterCollation = async ct =>
+                        {
+                            alterEntered.TrySetResult(true);
+                            var waitCancel = new TaskCompletionSource<bool>();
+                            using var reg = ct.Register(() => waitCancel.TrySetCanceled(ct));
+                            await waitCancel.Task;
+                        }
+                    };
+
+                    string? shownDiagnostics = null;
+                    bool closeRequested = false;
+                    var vm = new MainViewModel(mockService)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        ShowErrorDetailsHandler = details => shownDiagnostics = details
+                    };
+                    vm.RequestCloseWindow += (_, _) => closeRequested = true;
+
+                    await vm.ConnectAsync();
+                    vm.SelectedDatabase = vm.Databases[0];
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    var processTask = vm.ProcessCollationChangeAsync();
+                    await alterEntered.Task;
+
+                    Assert(!vm.TryRequestClose(), "Close request must be intercepted.");
+                    await vm.CancelAndExitSafelyAsync();
+                    await processTask;
+
+                    Assert(!closeRequested, "Window must cancel closure and remain open when RestoreDatabaseAsync fails.");
+                    Assert(!vm.IsPendingSafeExit && !vm.IsCloseConfirmationVisible, "Pending exit and banner visibility must reset on recovery failure.");
+                    Assert(vm.HasDetailedError, "HasDetailedError must be true when recovery fails.");
+                    Assert(!string.IsNullOrWhiteSpace(shownDiagnostics) && shownDiagnostics!.Contains("Disk I/O error"),
+                        $"ShowErrorDetails must display restore failure diagnostics, got '{shownDiagnostics}'.");
+                }
+
+                // Case 2: TrySetMultiUserAsync fails during pending exit
+                {
+                    var dbInfo = new DatabaseInfo { Name = "FailedMultiUserExitDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    var alterEntered = new TaskCompletionSource<bool>();
+                    var mockService = new MockDatabaseService
+                    {
+                        DatabasesToReturn = new List<DatabaseInfo> { dbInfo },
+                        ShouldTrySetMultiUserFail = true,
+                        OnAlterCollation = async ct =>
+                        {
+                            alterEntered.TrySetResult(true);
+                            var waitCancel = new TaskCompletionSource<bool>();
+                            using var reg = ct.Register(() => waitCancel.TrySetCanceled(ct));
+                            await waitCancel.Task;
+                        }
+                    };
+
+                    string? shownDiagnostics = null;
+                    bool closeRequested = false;
+                    var vm = new MainViewModel(mockService)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        ShowErrorDetailsHandler = details => shownDiagnostics = details
+                    };
+                    vm.RequestCloseWindow += (_, _) => closeRequested = true;
+
+                    await vm.ConnectAsync();
+                    vm.SelectedDatabase = vm.Databases[0];
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    var processTask = vm.ProcessCollationChangeAsync();
+                    await alterEntered.Task;
+
+                    Assert(!vm.TryRequestClose(), "Close request must be intercepted.");
+                    await vm.CancelAndExitSafelyAsync();
+                    await processTask;
+
+                    Assert(!closeRequested, "Window must cancel closure and remain open when TrySetMultiUserAsync fails.");
+                    Assert(vm.HasDetailedError, "HasDetailedError must be true when TrySetMultiUserAsync fails.");
+                    Assert(!string.IsNullOrWhiteSpace(shownDiagnostics) && shownDiagnostics!.Contains("MULTI_USER"),
+                        $"ShowErrorDetails must display MULTI_USER lock recovery diagnostics, got '{shownDiagnostics}'.");
+                }
+            });
+
+            await RunAsyncTest("MainViewModel_Dispose_DuringActiveAlteration_FinishesRollbackBeforeLoggerDisposes", async () =>
+            {
+                var dbInfo = new DatabaseInfo { Name = "DisposeRollbackDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var alterEntered = new TaskCompletionSource<bool>();
+                var restoreEntered = new TaskCompletionSource<bool>();
+                var releaseRestore = new TaskCompletionSource<bool>();
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { dbInfo },
+                    OnAlterCollation = async ct =>
+                    {
+                        alterEntered.TrySetResult(true);
+                        var waitCancel = new TaskCompletionSource<bool>();
+                        using var reg = ct.Register(() => waitCancel.TrySetCanceled(ct));
+                        await waitCancel.Task;
+                    },
+                    OnRestoreDatabase = async _ =>
+                    {
+                        restoreEntered.TrySetResult(true);
+                        await releaseRestore.Task;
+                    }
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterEntered.Task;
+
+                // Calling Dispose while active must trigger cancellation and defer logger disposal until rollback finishes
+                vm.Dispose();
+                await restoreEntered.Task;
+
+                Assert(!MainViewModel.WaitForAllActiveOperations(TimeSpan.FromMilliseconds(10)),
+                    "WaitForAllActiveOperations must report false while rollback is still in flight.");
+
+                releaseRestore.TrySetResult(true);
+                await vm.WaitForActiveOperationAsync();
+                await processTask;
+
+                Assert(mockService.RestoreCount == 1 && mockService.TrySetMultiUserCount == 1,
+                    "Rollback RestoreDatabaseAsync and TrySetMultiUserAsync must complete before ViewModel teardown finishes.");
+                Assert(MainViewModel.WaitForAllActiveOperations(TimeSpan.FromSeconds(1)),
+                    "WaitForAllActiveOperations must report true once active rollback completes.");
+            });
+
+            RunSyncTest("MainWindowXaml_CloseProtectionBanner_LifecycleFocusAndWcagCompliance", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string appCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
+
+                string xamlContent = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var xNs = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+                var mainDoc = System.Xml.Linq.XDocument.Parse(xamlContent);
+
+                // 1. Verify Window omits XAML Closing attribute and wires Closing += MainWindow_Closing in code-behind before Closed +=
+                Assert(mainDoc.Root != null && mainDoc.Root.Attribute("Closing") == null,
+                    "MainWindow.xaml <Window> must omit XAML Closing attribute so Closing += MainWindow_Closing is wired in code-behind.");
+
+                // 2. Verify CloseProtectionBanner is placed ahead of Database Operations and ahead of Status Bar
+                int bannerIndex = xamlContent.IndexOf("x:Name=\"CloseProtectionBanner\"", StringComparison.Ordinal);
+                int opsIndex = xamlContent.IndexOf("AutomationProperties.Name=\"Database Operations\"", StringComparison.Ordinal);
+                int statusBarIndex = xamlContent.IndexOf("<!-- Status Bar at the bottom -->", StringComparison.Ordinal);
+                Assert(bannerIndex > 0, "MainWindow.xaml must declare CloseProtectionBanner.");
+                Assert(bannerIndex < opsIndex, "CloseProtectionBanner must appear ahead of Database Operations.");
+                Assert(bannerIndex < statusBarIndex, "CloseProtectionBanner must appear ahead of the bottom Status Bar.");
+
+                var banner = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "CloseProtectionBanner");
+                Assert(banner != null, "CloseProtectionBanner Border element must exist.");
+                Assert(banner!.Attribute("Visibility")?.Value == "{Binding IsCloseConfirmationVisible, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "CloseProtectionBanner Visibility must bind to IsCloseConfirmationVisible.");
+                Assert(banner.Attribute("AutomationProperties.LiveSetting")?.Value == "Assertive",
+                    "CloseProtectionBanner must expose AutomationProperties.LiveSetting='Assertive' for WCAG 2.2 SC 3.3.4 / 4.1.3.");
+
+                var btnKeepRunning = banner.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnKeepRunning");
+                Assert(btnKeepRunning != null, "CloseProtectionBanner must declare btnKeepRunning Button.");
+                Assert(btnKeepRunning!.Attribute("Content")?.Value == "Keep Running", "btnKeepRunning Content must equal 'Keep Running'.");
+                Assert(btnKeepRunning.Attribute("AutomationProperties.Name")?.Value == "Keep Running",
+                    "btnKeepRunning AutomationProperties.Name must match visible Content 'Keep Running' (WCAG 2.2 SC 2.5.3 / 4.1.2).");
+                Assert(btnKeepRunning.Attribute("Command")?.Value == "{Binding KeepRunningCommand}",
+                    "btnKeepRunning must bind to KeepRunningCommand.");
+
+                var btnCancelAndExit = banner.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancelAndExitSafely");
+                Assert(btnCancelAndExit != null, "CloseProtectionBanner must declare btnCancelAndExitSafely Button.");
+                Assert(btnCancelAndExit!.Attribute("Content")?.Value == "Cancel & Exit Safely",
+                    $"btnCancelAndExitSafely Content must equal 'Cancel & Exit Safely', got '{btnCancelAndExit.Attribute("Content")?.Value}'.");
+                Assert(btnCancelAndExit.Attribute("AutomationProperties.Name")?.Value == "Cancel & Exit Safely",
+                    "btnCancelAndExitSafely AutomationProperties.Name must match visible Content 'Cancel & Exit Safely' (WCAG 2.2 SC 2.5.3 / 4.1.2).");
+                Assert(btnCancelAndExit.Attribute("Command")?.Value == "{Binding CancelAndExitSafelyCommand}",
+                    "btnCancelAndExitSafely must bind to CancelAndExitSafelyCommand.");
+
+                // 3. Verify WCAG 2.2 SC 1.4.3 (>= 4.5:1) and SC 1.4.11 (>= 3.0:1) contrast on banner & danger button brushes
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                string GetBrushHex(string key) =>
+                    appDoc.Descendants().First(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xNs + "Key")?.Value == key)
+                        .Attribute("Color")!.Value;
+
+                static double Lum(string hex)
+                {
+                    string clean = hex.TrimStart('#');
+                    if (clean.Length == 8) clean = clean.Substring(2);
+                    double r = Convert.ToInt32(clean.Substring(0, 2), 16) / 255.0;
+                    double g = Convert.ToInt32(clean.Substring(2, 2), 16) / 255.0;
+                    double b = Convert.ToInt32(clean.Substring(4, 2), 16) / 255.0;
+                    static double Lin(double c) => c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+                    return 0.2126 * Lin(r) + 0.7152 * Lin(g) + 0.0722 * Lin(b);
+                }
+
+                static double Contrast(string hex1, string hex2)
+                {
+                    double l1 = Lum(hex1), l2 = Lum(hex2);
+                    return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+                }
+
+                double bannerTitleContrast = Contrast(GetBrushHex("CloseBannerTitleBrush"), GetBrushHex("CloseBannerBackgroundBrush"));
+                double bannerBodyContrast = Contrast(GetBrushHex("CloseBannerBodyBrush"), GetBrushHex("CloseBannerBackgroundBrush"));
+                double badgeTextContrast = Contrast(GetBrushHex("CloseBannerTitleBrush"), GetBrushHex("CloseBannerBadgeBackgroundBrush"));
+                double bannerBorderContrast = Contrast(GetBrushHex("CloseBannerBorderBrush"), "#F8FAFC");
+                double dangerBtnContrast = Contrast(GetBrushHex("DangerOutlineButtonForegroundBrush"), GetBrushHex("DangerOutlineButtonBackgroundBrush"));
+                double dangerHoverContrast = Contrast(GetBrushHex("DangerOutlineButtonForegroundBrush"), GetBrushHex("DangerOutlineButtonHoverBackgroundBrush"));
+
+                Assert(bannerTitleContrast >= 4.5, $"Banner title contrast {bannerTitleContrast:F2}:1 must be >= 4.5:1.");
+                Assert(bannerBodyContrast >= 4.5, $"Banner body contrast {bannerBodyContrast:F2}:1 must be >= 4.5:1.");
+                Assert(badgeTextContrast >= 4.5, $"Banner badge contrast {badgeTextContrast:F2}:1 must be >= 4.5:1.");
+                Assert(bannerBorderContrast >= 3.0, $"Banner border contrast {bannerBorderContrast:F2}:1 must be >= 3.0:1.");
+                Assert(dangerBtnContrast >= 4.5, $"DangerOutlineButton resting contrast {dangerBtnContrast:F2}:1 must be >= 4.5:1.");
+                Assert(dangerHoverContrast >= 4.5, $"DangerOutlineButton hover contrast {dangerHoverContrast:F2}:1 must be >= 4.5:1.");
+
+                // 4. Verify MainWindow.xaml.cs and App.xaml.cs lifecycle coordination
+                string mainWindowCs = System.IO.File.ReadAllText(mainWindowCsPath);
+                int closingSubIdx = mainWindowCs.IndexOf("Closing += MainWindow_Closing;", StringComparison.Ordinal);
+                int closedSubIdx = mainWindowCs.IndexOf("Closed += MainWindow_Closed;", StringComparison.Ordinal);
+                Assert(closingSubIdx > 0 && closedSubIdx > closingSubIdx,
+                    "MainWindow.xaml.cs must wire Closing += MainWindow_Closing before Closed += MainWindow_Closed.");
+                Assert(mainWindowCs.Contains("MainWindow_Closing") && mainWindowCs.Contains("TryRequestClose()"),
+                    "MainWindow.xaml.cs must intercept Closing via MainViewModel.TryRequestClose().");
+                Assert(mainWindowCs.Contains("e.Cancel = true") && mainWindowCs.Contains("btnKeepRunning.Focus()"),
+                    "MainWindow.xaml.cs must cancel closure and focus btnKeepRunning when busy.");
+                Assert(mainWindowCs.Contains("WaitForActiveOperationAsync()"),
+                    "MainWindow.xaml.cs must await WaitForActiveOperationAsync() before disposing MainViewModel.");
+
+                string appCs = System.IO.File.ReadAllText(appCsPath);
+                Assert(appCs.Contains("WaitForAllActiveOperations"),
+                    "App.xaml.cs OnExit must wait for active operations before disposing LoggerService.");
+            });
+
             RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>
             {
                 string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
@@ -9406,7 +10406,10 @@ namespace CollationModifier.Tests
                 var preflightButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
                 var processButton = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" &&
+                        (e.Attribute(xNs + "Name")?.Value == "btnProcessCollationChange" ||
+                         e.Attribute("Content")?.Value == "Process Collation Change" ||
+                         e.Attribute("Content")?.Value == "_Process Collation Change"));
                 var cancelOpButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
                 Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",

@@ -102,7 +102,101 @@ namespace CollationModifier
             FrameworkElement.LanguageProperty.OverrideMetadata(
                 typeof(FrameworkElement),
                 new FrameworkPropertyMetadata(XmlLanguage.GetLanguage("en-US")));
+            ApplyThemeBrushes(Resources, SystemParameters.HighContrast);
+            SystemParameters.StaticPropertyChanged -= OnSystemParametersStaticPropertyChanged;
+            SystemParameters.StaticPropertyChanged += OnSystemParametersStaticPropertyChanged;
             RegisterExceptionHandlers();
+        }
+
+        private void OnSystemParametersStaticPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(SystemParameters.HighContrast))
+            {
+                if (Dispatcher.CheckAccess())
+                {
+                    ApplyThemeBrushes(Resources, SystemParameters.HighContrast);
+                }
+                else
+                {
+                    Dispatcher.Invoke(() => ApplyThemeBrushes(Resources, SystemParameters.HighContrast));
+                }
+            }
+        }
+
+        public static void ApplyThemeBrushes(ResourceDictionary resources, bool isHighContrast)
+        {
+            if (resources == null)
+            {
+                throw new ArgumentNullException(nameof(resources));
+            }
+
+            if (isHighContrast)
+            {
+                resources["InputBackgroundBrush"] = SystemColors.WindowBrush;
+                resources["InputForegroundBrush"] = SystemColors.WindowTextBrush;
+                resources["InputRestingBorderBrush"] = SystemColors.WindowTextBrush;
+                resources["InputHoverBorderBrush"] = SystemColors.HighlightBrush;
+                resources["FocusBorderBrush"] = SystemColors.HighlightBrush;
+                resources["FocusRingGapBrush"] = SystemColors.WindowBrush;
+                resources["DisabledBackgroundBrush"] = SystemColors.ControlBrush;
+                resources["DisabledForegroundBrush"] = SystemColors.GrayTextBrush;
+                resources["CardBackgroundBrush"] = SystemColors.WindowBrush;
+                resources["CardPrimaryTextBrush"] = SystemColors.WindowTextBrush;
+                resources["CardSecondaryTextBrush"] = SystemColors.WindowTextBrush;
+                resources["OverlayBackgroundBrush"] = SystemColors.WindowBrush;
+                resources["OverlayForegroundBrush"] = SystemColors.WindowTextBrush;
+                resources["OutlinedButtonBackgroundBrush"] = SystemColors.ControlBrush;
+                resources["OutlinedButtonForegroundBrush"] = SystemColors.ControlTextBrush;
+                resources["OutlinedButtonBorderBrush"] = SystemColors.ControlTextBrush;
+                resources["OutlinedButtonHoverBackgroundBrush"] = SystemColors.HighlightBrush;
+                resources["OutlinedButtonHoverBorderBrush"] = SystemColors.HighlightBrush;
+                resources["OutlinedButtonPressedBackgroundBrush"] = SystemColors.HighlightBrush;
+                resources["ProgressBarTrackBackgroundBrush"] = SystemColors.WindowBrush;
+                resources["ProgressBarBorderBrush"] = SystemColors.WindowTextBrush;
+                resources["ProgressBarIndicatorBrush"] = SystemColors.HighlightBrush;
+                resources["ComboBoxPopupBackgroundBrush"] = SystemColors.WindowBrush;
+                resources["ComboBoxItemHoverBackgroundBrush"] = SystemColors.HighlightBrush;
+                resources["ComboBoxItemHoverForegroundBrush"] = SystemColors.HighlightTextBrush;
+                resources["ComboBoxItemSelectedBackgroundBrush"] = SystemColors.HighlightBrush;
+                resources["ComboBoxItemSelectedForegroundBrush"] = SystemColors.HighlightTextBrush;
+            }
+            else
+            {
+                resources["InputBackgroundBrush"] = CreateBrush(0xFF, 0xFF, 0xFF);
+                resources["InputForegroundBrush"] = CreateBrush(0x0F, 0x17, 0x2A);
+                resources["InputRestingBorderBrush"] = CreateBrush(0x64, 0x74, 0x8B);
+                resources["InputHoverBorderBrush"] = CreateBrush(0x33, 0x41, 0x55);
+                resources["FocusBorderBrush"] = CreateBrush(0x02, 0x84, 0xC7);
+                resources["FocusRingGapBrush"] = CreateBrush(0xFF, 0xFF, 0xFF);
+                resources["DisabledBackgroundBrush"] = CreateBrush(0xE2, 0xE8, 0xF0);
+                resources["DisabledForegroundBrush"] = CreateBrush(0x47, 0x55, 0x69);
+                resources["CardBackgroundBrush"] = CreateBrush(0xFF, 0xFF, 0xFF);
+                resources["CardPrimaryTextBrush"] = CreateBrush(0x1E, 0x29, 0x3B);
+                resources["CardSecondaryTextBrush"] = CreateBrush(0x33, 0x41, 0x55);
+                resources["OverlayBackgroundBrush"] = new SolidColorBrush(Color.FromArgb(0xE6, 0xF8, 0xFA, 0xFC));
+                resources["OverlayForegroundBrush"] = CreateBrush(0x33, 0x41, 0x55);
+                resources["OutlinedButtonBackgroundBrush"] = CreateBrush(0xFF, 0xFF, 0xFF);
+                resources["OutlinedButtonForegroundBrush"] = CreateBrush(0x1E, 0x29, 0x3B);
+                resources["OutlinedButtonBorderBrush"] = CreateBrush(0x64, 0x74, 0x8B);
+                resources["OutlinedButtonHoverBackgroundBrush"] = CreateBrush(0xF1, 0xF5, 0xF9);
+                resources["OutlinedButtonHoverBorderBrush"] = CreateBrush(0x33, 0x41, 0x55);
+                resources["OutlinedButtonPressedBackgroundBrush"] = CreateBrush(0xE2, 0xE8, 0xF0);
+                resources["ProgressBarTrackBackgroundBrush"] = CreateBrush(0xFF, 0xFF, 0xFF);
+                resources["ProgressBarBorderBrush"] = CreateBrush(0x64, 0x74, 0x8B);
+                resources["ProgressBarIndicatorBrush"] = CreateBrush(0x02, 0x84, 0xC7);
+                resources["ComboBoxPopupBackgroundBrush"] = CreateBrush(0xFF, 0xFF, 0xFF);
+                resources["ComboBoxItemHoverBackgroundBrush"] = CreateBrush(0xE0, 0xF2, 0xFE);
+                resources["ComboBoxItemHoverForegroundBrush"] = CreateBrush(0x0F, 0x17, 0x2A);
+                resources["ComboBoxItemSelectedBackgroundBrush"] = CreateBrush(0x02, 0x84, 0xC7);
+                resources["ComboBoxItemSelectedForegroundBrush"] = CreateBrush(0xFF, 0xFF, 0xFF);
+            }
+        }
+
+        private static SolidColorBrush CreateBrush(byte r, byte g, byte b)
+        {
+            var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+            brush.Freeze();
+            return brush;
         }
 
         private static void OnTrackEditableFocusChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -324,6 +418,7 @@ namespace CollationModifier
 
         protected override void OnExit(ExitEventArgs e)
         {
+            SystemParameters.StaticPropertyChanged -= OnSystemParametersStaticPropertyChanged;
             try
             {
                 CollationModifier.ViewModels.MainViewModel.WaitForAllActiveOperations(TimeSpan.FromSeconds(30));

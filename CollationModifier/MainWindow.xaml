@@ -8,7 +8,8 @@
         Language="en-US"
         Title="Collation Modifier Utility" Height="700" Width="900"
         MinWidth="640" MinHeight="420"
-        WindowStartupLocation="CenterScreen">
+        WindowStartupLocation="CenterScreen"
+        FocusManager.FocusedElement="{Binding ElementName=ServerNameInput}">
 
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
@@ -41,40 +42,137 @@
             <!-- Authentication Panel (Left) -->
             <Border Grid.Column="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,0,1,0" Padding="24">
                 <ScrollViewer x:Name="AuthenticationScrollViewer"
+                              Padding="4,2"
+                              Focusable="False"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel>
-                        <Label Content="Authentication" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" />
+                    <StackPanel Margin="2,2">
+                        <DockPanel LastChildFill="True" Margin="0,0,0,12">
+                            <TextBlock x:Name="AuthRequiredLegend" DockPanel.Dock="Right" FontSize="12" VerticalAlignment="Center" Foreground="{StaticResource CardSecondaryTextBrush}"><Run Foreground="{StaticResource StatusErrorBrush}" FontWeight="SemiBold">*</Run> Required field</TextBlock>
+                            <Label Content="Authentication" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0" VerticalAlignment="Center" />
+                        </DockPanel>
 
-                        <TextBlock x:Name="ServerNameLabel" Text="Server Name" TextWrapping="Wrap" Margin="0,0,0,4" />
-                        <TextBox x:Name="ServerNameInput" Text="{Binding ServerName, UpdateSourceTrigger=PropertyChanged}"
+                        <Label x:Name="ServerNameLabel" Content="_Server Name" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=ServerNameInput}" Margin="0,0,0,4" />
+                        <TextBox x:Name="ServerNameInput" Text="{Binding ServerName, UpdateSourceTrigger=PropertyChanged, ValidatesOnNotifyDataErrors=True}"
                                  AutomationProperties.LabeledBy="{Binding ElementName=ServerNameLabel}"
                                  AutomationProperties.Name="Server Name"
-                                 Margin="0,0,0,16" IsEnabled="{Binding CanEditConnectionParameters}" />
+                                 AutomationProperties.IsRequiredForForm="True"
+                                 IsEnabled="{Binding CanEditConnectionParameters}" />
+                        <TextBlock x:Name="ServerNameErrorText"
+                                   Text="{Binding ServerNameError}"
+                                   Foreground="{StaticResource StatusErrorBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="0,4,0,0"
+                                   Visibility="{Binding HasServerNameError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                   AutomationProperties.Name="{Binding ServerNameError}"
+                                   AutomationProperties.LiveSetting="Polite" />
 
-                        <TextBlock x:Name="AuthTypeLabel" Text="Authentication Type" TextWrapping="Wrap" Margin="0,0,0,4" />
+                        <Label x:Name="AuthTypeLabel" Content="_Authentication Type" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=AuthTypeInput}" Margin="0,12,0,4" />
                         <ComboBox x:Name="AuthTypeInput" ItemsSource="{Binding AuthenticationTypes}"
                                   SelectedItem="{Binding SelectedAuthenticationType}"
                                   AutomationProperties.LabeledBy="{Binding ElementName=AuthTypeLabel}"
                                   AutomationProperties.Name="Authentication Type"
                                   Margin="0,0,0,16" IsEnabled="{Binding CanEditConnectionParameters}" />
 
-                        <TextBlock x:Name="UsernameLabel" Text="Username" TextWrapping="Wrap" Margin="0,0,0,4" />
-                        <TextBox x:Name="UsernameInput" Text="{Binding Username, UpdateSourceTrigger=PropertyChanged}"
+                        <Label x:Name="UsernameLabel" Content="_Username" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=UsernameInput}" Margin="0,0,0,4" />
+                        <TextBox x:Name="UsernameInput" Text="{Binding Username, UpdateSourceTrigger=PropertyChanged, ValidatesOnNotifyDataErrors=True}"
                                  AutomationProperties.LabeledBy="{Binding ElementName=UsernameLabel}"
                                  AutomationProperties.Name="Username"
-                                 Margin="0,0,0,16" IsEnabled="{Binding CanEditSqlCredentials}" />
+                                 AutomationProperties.IsRequiredForForm="{Binding IsSqlServerAuth}"
+                                 IsEnabled="{Binding CanEditSqlCredentials}" />
+                        <TextBlock x:Name="UsernameErrorText"
+                                   Text="{Binding UsernameError}"
+                                   Foreground="{StaticResource StatusErrorBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="0,4,0,0"
+                                   Visibility="{Binding HasUsernameError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                   AutomationProperties.Name="{Binding UsernameError}"
+                                   AutomationProperties.LiveSetting="Polite" />
 
-                        <TextBlock x:Name="PasswordLabel" Text="Password" TextWrapping="Wrap" Margin="0,0,0,4" />
-                        <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,24"
+                        <Label x:Name="PasswordLabel" Content="Pass_word" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=PasswordBoxInput}" Margin="0,12,0,4" />
+                        <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,20"
                                      AutomationProperties.LabeledBy="{Binding ElementName=PasswordLabel}"
                                      AutomationProperties.Name="Password"
                                      IsEnabled="{Binding CanEditSqlCredentials}"
                                      PasswordChanged="PasswordBox_PasswordChanged" />
 
+                        <CheckBox x:Name="TrustServerCertificateCheckBox"
+                                  Content="_Trust server certificate"
+                                  IsChecked="{Binding TrustServerCertificate, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                  IsEnabled="{Binding CanEditConnectionParameters}"
+                                  MinHeight="24"
+                                  FontWeight="SemiBold"
+                                  AutomationProperties.Name="Trust server certificate"
+                                  AutomationProperties.HelpText="Bypasses certificate authority validation while keeping TLS encryption active. Use only for trusted local or internal SQL Server hosts."
+                                  ToolTip="Bypasses certificate authority validation while keeping TLS encryption active. Use only for trusted local or internal SQL Server hosts." />
+                        <TextBlock x:Name="TrustServerCertificateHelpText"
+                                   Text="Bypasses certificate authority validation while keeping TLS encryption active. Use only for trusted local or internal SQL Server hosts."
+                                   Foreground="{StaticResource CardSecondaryTextBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="26,4,0,20" />
+
                         <WrapPanel Orientation="Horizontal">
-                            <Button x:Name="btnConnect" Content="{Binding ConnectButtonText}" Command="{Binding ConnectCommand}" IsDefault="{Binding CanEditConnectionParameters}" Style="{StaticResource SecondaryButton}" Margin="0,0,8,4" />
-                            <Button x:Name="btnCancelConnect" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}" Margin="0,0,0,4"
+                            <Button x:Name="btnConnect"
+                                    Command="{Binding ConnectCommand}"
+                                    IsDefault="{Binding CanEditConnectionParameters}"
+                                    AutomationProperties.Name="{Binding ConnectButtonText}"
+                                    Margin="0,0,8,4">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                        <Setter Property="Content" Value="_Connect" />
+                                        <Style.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource SecondaryButtonHoverBackgroundBrush}" />
+                                            </Trigger>
+                                            <Trigger Property="IsPressed" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource SecondaryButtonPressedBackgroundBrush}" />
+                                            </Trigger>
+                                            <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                                <Setter Property="Content" Value="Dis_connect" />
+                                                <Setter Property="Background" Value="{StaticResource OutlinedButtonBackgroundBrush}" />
+                                                <Setter Property="Foreground" Value="{StaticResource OutlinedButtonForegroundBrush}" />
+                                                <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonBorderBrush}" />
+                                                <Setter Property="BorderThickness" Value="1" />
+                                            </DataTrigger>
+                                            <MultiDataTrigger>
+                                                <MultiDataTrigger.Conditions>
+                                                    <Condition Binding="{Binding IsConnected}" Value="True" />
+                                                    <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True" />
+                                                </MultiDataTrigger.Conditions>
+                                                <Setter Property="Background" Value="{StaticResource OutlinedButtonHoverBackgroundBrush}" />
+                                                <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonHoverBorderBrush}" />
+                                            </MultiDataTrigger>
+                                            <MultiDataTrigger>
+                                                <MultiDataTrigger.Conditions>
+                                                    <Condition Binding="{Binding IsConnected}" Value="True" />
+                                                    <Condition Binding="{Binding IsPressed, RelativeSource={RelativeSource Self}}" Value="True" />
+                                                </MultiDataTrigger.Conditions>
+                                                <Setter Property="Background" Value="{StaticResource OutlinedButtonPressedBackgroundBrush}" />
+                                                <Setter Property="BorderBrush" Value="{StaticResource OutlinedButtonHoverBorderBrush}" />
+                                            </MultiDataTrigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
+                                                <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
+                                                <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
+                                            </Trigger>
+                                            <MultiDataTrigger>
+                                                <MultiDataTrigger.Conditions>
+                                                    <Condition Binding="{Binding IsConnected}" Value="True" />
+                                                    <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="True" />
+                                                </MultiDataTrigger.Conditions>
+                                                <Setter Property="Background" Value="{DynamicResource OutlinedButtonBackgroundBrush}" />
+                                                <Setter Property="Foreground" Value="{DynamicResource OutlinedButtonForegroundBrush}" />
+                                                <Setter Property="BorderBrush" Value="{DynamicResource OutlinedButtonBorderBrush}" />
+                                            </MultiDataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
+                            <Button x:Name="btnCancelConnect" Content="Cance_l" Command="{Binding CancelCommand}" IsCancel="True" Style="{StaticResource OutlinedButton}"
+                                    Margin="0,0,0,4"
                                     Visibility="{Binding IsConnecting, Converter={StaticResource BooleanToVisibilityConverter}}"
                                     AutomationProperties.Name="Cancel Connection" />
                         </WrapPanel>
@@ -206,12 +304,14 @@
 
                     <ScrollViewer x:Name="OperationsScrollViewer"
                                   Grid.Row="1"
+                                  Padding="4,2"
                                   Focusable="False"
                                   IsEnabled="{Binding IsConnected}"
                                   Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel IsEnabled="{Binding IsConnected}"
+                        <StackPanel Margin="4,4"
+                                    IsEnabled="{Binding IsConnected}"
                                     Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                     AutomationProperties.Name="Database Operations">
                             <DockPanel LastChildFill="True" Margin="0,0,0,24">
@@ -220,8 +320,8 @@
                             </DockPanel>
 
                             <!-- Database Selector -->
-                            <TextBlock x:Name="SelectDatabaseLabel" Text="Select Database" TextWrapping="Wrap" Margin="0,0,0,8" FontWeight="SemiBold" />
-                            <Grid Margin="0,0,0,24">
+                            <Label x:Name="SelectDatabaseLabel" Content="Select _Database" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=SelectDatabaseInput}" Margin="0,0,0,8" FontWeight="SemiBold" />
+                            <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -244,6 +344,16 @@
                                         AutomationProperties.HelpText="Reload database catalog from SQL Server"
                                         ToolTip="Reload database catalog from SQL Server" />
                             </Grid>
+                            <TextBlock x:Name="SelectDatabaseErrorText"
+                                       Text="{Binding SelectedDatabaseError}"
+                                       Foreground="{StaticResource StatusErrorBrush}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Margin="0,6,0,0"
+                                       Visibility="{Binding HasSelectedDatabaseError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                       AutomationProperties.Name="{Binding SelectedDatabaseError}"
+                                       AutomationProperties.LiveSetting="Polite" />
+
                             <!-- Metadata Panel -->
                             <Border Background="White" CornerRadius="8" Padding="20" Margin="0,24,0,32"
                                     BorderBrush="#E2E8F0" BorderThickness="1">
@@ -283,19 +393,19 @@
                                         <TextBlock x:Name="SizeLabel" Grid.Row="4" Grid.Column="0" Text="Size:" FontWeight="SemiBold" TextWrapping="Wrap" />
 
                                         <!-- Values -->
-                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding SelectedDatabase.Collation, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
+                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding SelectedDatabase.Collation, FallbackValue='-'}" Foreground="{StaticResource CardPrimaryTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
                                                    AutomationProperties.LabeledBy="{Binding ElementName=DatabaseDefaultCollationLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Collation, StringFormat='Database Default Collation: {0}', FallbackValue='Database Default Collation: -', TargetNullValue='Database Default Collation: -'}" />
-                                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SelectedDatabase.UserCharacterColumns, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
+                                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SelectedDatabase.UserCharacterColumns, FallbackValue='-'}" Foreground="{StaticResource CardPrimaryTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
                                                    AutomationProperties.LabeledBy="{Binding ElementName=UserCharacterColumnsLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.UserCharacterColumns, StringFormat='User Character Columns: {0}', FallbackValue='User Character Columns: -', TargetNullValue='User Character Columns: -'}" />
-                                        <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SelectedDatabase.CompatibilityLevel, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
+                                        <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SelectedDatabase.CompatibilityLevel, FallbackValue='-'}" Foreground="{StaticResource CardPrimaryTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
                                                    AutomationProperties.LabeledBy="{Binding ElementName=CompatibilityLevelLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.CompatibilityLevel, StringFormat='Compatibility Level: {0}', FallbackValue='Compatibility Level: -', TargetNullValue='Compatibility Level: -'}" />
-                                        <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding SelectedDatabase.Owner, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
+                                        <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding SelectedDatabase.Owner, FallbackValue='-'}" Foreground="{StaticResource CardPrimaryTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
                                                    AutomationProperties.LabeledBy="{Binding ElementName=OwnerLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Owner, StringFormat='Owner: {0}', FallbackValue='Owner: -', TargetNullValue='Owner: -'}" />
-                                        <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding SelectedDatabase.Size, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap"
+                                        <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding SelectedDatabase.Size, FallbackValue='-'}" Foreground="{StaticResource CardPrimaryTextBrush}" TextWrapping="Wrap"
                                                    AutomationProperties.LabeledBy="{Binding ElementName=SizeLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Size, StringFormat='Size: {0}', FallbackValue='Size: -', TargetNullValue='Size: -'}" />
                                     </Grid>
@@ -326,7 +436,7 @@
                             <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
                             <StackPanel Margin="0,0,0,24">
                                 <StackPanel Margin="0,0,0,16">
-                                    <TextBlock x:Name="TargetCollationLabel" Text="New Collation Name" TextWrapping="Wrap" Margin="0,0,0,4" />
+                                    <Label x:Name="TargetCollationLabel" Content="_New Collation Name" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=TargetCollationInput}" Margin="0,0,0,4" />
                                     <ComboBox x:Name="TargetCollationInput"
                                               ItemsSource="{Binding FilteredCollations}"
                                               Text="{Binding TargetCollation, UpdateSourceTrigger=PropertyChanged}"
@@ -403,9 +513,9 @@
                                 </StackPanel>
 
                                 <StackPanel>
-                                    <TextBlock x:Name="BackupDirectoryLabel" Text="Backup Directory (Server Host)" TextWrapping="Wrap" Margin="0,0,0,4"
-                                               ToolTip="Path is evaluated on the SQL Server host filesystem, not the local client." />
-                                    <TextBox Text="{Binding BackupDirectory, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotBusy}"
+                                    <Label x:Name="BackupDirectoryLabel" Content="_Backup Directory (Server Host)" Style="{StaticResource FormFieldLabel}" Target="{Binding ElementName=BackupDirectoryInput}" Margin="0,0,0,4"
+                                           ToolTip="Path is evaluated on the SQL Server host filesystem, not the local client." />
+                                    <TextBox x:Name="BackupDirectoryInput" Text="{Binding BackupDirectory, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotBusy}"
                                              AutomationProperties.LabeledBy="{Binding ElementName=BackupDirectoryLabel}"
                                              AutomationProperties.Name="Backup Directory (Server Host)"
                                              AutomationProperties.HelpText="Path is evaluated on the SQL Server host filesystem, not the local client."
@@ -436,8 +546,9 @@
                                         Margin="0,0,12,4"
                                         AutomationProperties.Name="Process Collation Change"
                                         AutomationProperties.HelpText="{Binding ElementName=lblWarning, Path=Text, FallbackValue='Warning: Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections.'}" />
-                                <Button x:Name="btnCancel" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}"
-                                        MinHeight="36" Margin="0,0,0,4"
+                                <Button x:Name="btnCancel" Content="Cance_l" Command="{Binding CancelCommand}" IsCancel="True" Style="{StaticResource OutlinedButton}"
+                                        MinHeight="36"
+                                        Margin="0,0,0,4"
                                         Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}"
                                         AutomationProperties.Name="Cancel Operation" />
                             </WrapPanel>
@@ -669,11 +780,11 @@
         <Border Background="#E2E8F0" Grid.Row="2" MinHeight="32" Padding="0,4" Grid.ZIndex="10">
             <DockPanel Margin="10,0">
                 <Button x:Name="btnOpenLog" Content="_Open Log File" Command="{Binding OpenLogCommand}"
-                        Style="{StaticResource SecondaryButtonSmall}"
+                        Style="{StaticResource OutlinedButtonSmall}"
                         DockPanel.Dock="Right" VerticalAlignment="Center" Padding="8,2"
                         AutomationProperties.Name="Open Log File" ToolTip="Open execution log file or folder" />
                 <Button x:Name="btnErrorDetails" Content="D_etails..." Command="{Binding ShowErrorDetailsCommand}"
-                        Style="{StaticResource SecondaryButtonSmall}"
+                        Style="{StaticResource OutlinedButtonSmall}"
                         DockPanel.Dock="Right" VerticalAlignment="Center" Padding="8,2" Margin="0,0,8,0"
                         AutomationProperties.Name="Details..."
                         AutomationProperties.HelpText="View detailed error information"
@@ -690,7 +801,7 @@
                                ToolTip="{Binding EffectiveStatusToolTip}"
                                AutomationProperties.LiveSetting="Polite"
                                AutomationProperties.Name="Status Message" />
-                    <ProgressBar Grid.Column="1"
+                    <ProgressBar x:Name="OperationProgressBar" Grid.Column="1"
                                  Value="{Binding ProgressPercent}" IsIndeterminate="{Binding IsIndeterminateProgress}" Minimum="0" Maximum="100" Width="100" Height="10" Margin="10,0,0,0"
                                  AutomationProperties.Name="Operation Progress"
                                  Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}" />
