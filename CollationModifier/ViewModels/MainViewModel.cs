@@ -4,6 +4,7 @@ using CollationModifier.Models;
 using CollationModifier.Services;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -31,9 +32,17 @@ namespace CollationModifier.ViewModels
         private readonly RelayCommand _showErrorDetailsCommand;
         private readonly RelayCommand _keepRunningCommand;
         private readonly AsyncRelayCommand _cancelAndExitSafelyCommand;
+        private readonly AsyncRelayCommand _inspectScopeCommand;
 
         private CancellationTokenSource? _cts;
         private CancellationTokenSource? _selectionScopeCts;
+        private readonly List<CollationInfo> _collationCatalog = new List<CollationInfo>();
+        private readonly HashSet<string> _supportedCollationLookup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _collationDescriptionsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private DatabaseInfo? _subscribedDatabase;
+        private bool _selectedDatabaseEvaluated;
+        private bool _targetCollationEvaluated;
+        private bool _suppressDisconnectFieldEvaluation;
         private int _operationGate;
         private Task? _activeOperationTask;
         private TaskCompletionSource<bool>? _activeOperationTcs;
@@ -66,6 +75,7 @@ namespace CollationModifier.ViewModels
             _showErrorDetailsCommand = new RelayCommand(_ => ShowErrorDetails(), _ => HasDetailedError);
             _keepRunningCommand = new RelayCommand(_ => KeepRunning(), _ => CanInteractWithCloseBanner);
             _cancelAndExitSafelyCommand = new AsyncRelayCommand(CancelAndExitSafelyAsync, () => CanInteractWithCloseBanner);
+            _inspectScopeCommand = new AsyncRelayCommand(InspectScopeAsync, CanInspectScope);
 
             ConnectCommand = _connectCommand;
             RefreshDatabasesCommand = _refreshDatabasesCommand;
@@ -76,12 +86,16 @@ namespace CollationModifier.ViewModels
             ShowErrorDetailsCommand = _showErrorDetailsCommand;
             KeepRunningCommand = _keepRunningCommand;
             CancelAndExitSafelyCommand = _cancelAndExitSafelyCommand;
+            InspectScopeCommand = _inspectScopeCommand;
 
             Databases = new ObservableRangeCollection<DatabaseInfo>();
             Databases.CollectionChanged += (s, e) =>
             {
                 OnPropertyChanged(nameof(HasDatabases));
+                OnPropertyChanged(nameof(CanSelectDatabase));
                 OnPropertyChanged(nameof(MetadataEmptyStateText));
+                NotifyScopeStripStateChanged();
+                InvalidateRequerySuggested();
             };
             SupportedCollations = new ObservableRangeCollection<string>();
             FilteredCollations = new ObservableRangeCollection<CollationInfo>();
@@ -141,6 +155,7 @@ namespace CollationModifier.ViewModels
                     OnPropertyChanged(nameof(IsConnecting));
                     OnPropertyChanged(nameof(CanEditConnectionParameters));
                     OnPropertyChanged(nameof(CanEditSqlCredentials));
+                    OnPropertyChanged(nameof(CanSelectDatabase));
                     InvalidateRequerySuggested();
                 }
             }
@@ -447,8 +462,11 @@ namespace CollationModifier.ViewModels
                     OnPropertyChanged(nameof(ConnectButtonText));
                     OnPropertyChanged(nameof(CanEditConnectionParameters));
                     OnPropertyChanged(nameof(CanEditSqlCredentials));
+                    OnPropertyChanged(nameof(CanSelectDatabase));
                     OnPropertyChanged(nameof(IsConnecting));
                     OnPropertyChanged(nameof(ShowTargetCollationValidConfirmation));
+                    ValidateSelectedDatabase();
+                    ValidateTargetCollation();
                     InvalidateRequerySuggested();
                     if (previous != value)
                     {
@@ -480,32 +498,28 @@ namespace CollationModifier.ViewModels
             get => _selectedDatabase;
             set
             {
+                if (!_suppressDisconnectFieldEvaluation)
+                {
+                    _selectedDatabaseEvaluated = true;
+                }
+
                 var previous = _selectedDatabase;
                 if (SetProperty(ref _selectedDatabase, value))
                 {
-                    if (previous != null)
-                    {
-                        previous.PropertyChanged -= SelectedDatabase_PropertyChanged;
-                    }
-                    if (value != null)
-                    {
-                        value.PropertyChanged += SelectedDatabase_PropertyChanged;
-                    }
+                    previous?.CancelScopeInspectionProgress();
+                    UpdateSelectedDatabaseSubscription(value);
 
                     CancelSelectionScopeInspection();
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
+                    ValidateSelectedDatabase();
+                    ValidateTargetCollation();
                     OnPropertyChanged(nameof(HasSelectedDatabase));
                     OnPropertyChanged(nameof(MetadataEmptyStateText));
                     OnPropertyChanged(nameof(CloseBannerMessage));
+                    NotifyTargetCollationStateChanged();
+                    NotifyScopeStripStateChanged();
                     InvalidateRequerySuggested();
-
-                    if (value != null)
-                    {
-                        var scopeCts = new CancellationTokenSource();
-                        _selectionScopeCts = scopeCts;
-                        _ = RunSelectionScopeInspectionAsync(scopeCts);
-                    }
                 }
                 else
                 {
@@ -538,37 +552,26 @@ namespace CollationModifier.ViewModels
             if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
             {
                 ValidateTargetCollation();
-                InvalidateRequerySuggested();
-            }
-        }
-
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
-            {
                 NotifyTargetCollationStateChanged();
                 InvalidateRequerySuggested();
             }
-        }
 
-        private async Task RunSelectionScopeInspectionAsync(CancellationTokenSource scopeCts)
-        {
-            try
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Name))
             {
-                await InspectSelectedDatabaseScopeAsync(scopeCts.Token);
+                OnPropertyChanged(nameof(CloseBannerMessage));
+                InvalidateRequerySuggested();
             }
-            finally
+
+            if (string.IsNullOrEmpty(e.PropertyName) ||
+                e.PropertyName == nameof(DatabaseInfo.UserCharacterColumns) ||
+                e.PropertyName == nameof(DatabaseInfo.RetainedColumns) ||
+                e.PropertyName == nameof(DatabaseInfo.ScopeStatusMessage) ||
+                e.PropertyName == nameof(DatabaseInfo.ScopeErrorMessage) ||
+                e.PropertyName == nameof(DatabaseInfo.HasScopeError) ||
+                e.PropertyName == nameof(DatabaseInfo.IsScopeInspected) ||
+                e.PropertyName == nameof(DatabaseInfo.IsRetainedScopeOutdated))
             {
-                if (Interlocked.CompareExchange(ref _selectionScopeCts, null, scopeCts) == scopeCts)
-                {
-                    try
-                    {
-                        scopeCts.Dispose();
-                    }
-                    catch
-                    {
-                    }
-                }
+                NotifyScopeStripStateChanged();
             }
         }
 
@@ -593,19 +596,105 @@ namespace CollationModifier.ViewModels
                 {
                 }
             }
-        }
 
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (e.PropertyName == nameof(DatabaseInfo.Collation) || e.PropertyName == nameof(DatabaseInfo.Name))
+            _selectedDatabase?.CancelScopeInspectionProgress();
+            if (_isInspectingScope)
             {
-                OnPropertyChanged(nameof(CloseBannerMessage));
-                InvalidateRequerySuggested();
+                IsInspectingScope = false;
             }
         }
 
         public bool HasSelectedDatabase => SelectedDatabase != null;
         public bool HasDatabases => Databases != null && Databases.Count > 0;
+        public bool CanSelectDatabase => IsConnected && IsNotBusy && HasDatabases;
+
+        private bool _isInspectingScope;
+        public bool IsInspectingScope
+        {
+            get => _isInspectingScope;
+            private set
+            {
+                if (SetProperty(ref _isInspectingScope, value))
+                {
+                    OnPropertyChanged(nameof(IsNotInspectingScope));
+                    NotifyScopeStripStateChanged();
+                    InvalidateRequerySuggested();
+                }
+            }
+        }
+
+        public bool IsNotInspectingScope => !IsInspectingScope;
+
+        public string ScopeStripStatusText
+        {
+            get
+            {
+                if (IsInspectingScope)
+                {
+                    return "Checking column scope...";
+                }
+
+                if (SelectedDatabase == null || SelectedDatabase.HasScopeError)
+                {
+                    return string.Empty;
+                }
+
+                return SelectedDatabase.ScopeStatusMessage;
+            }
+        }
+
+        public bool HasScopeStatusText => !string.IsNullOrEmpty(ScopeStripStatusText);
+
+        public string ScopeInlineErrorText => SelectedDatabase?.ScopeErrorMessage ?? string.Empty;
+
+        public bool HasScopeInlineError => !IsInspectingScope && SelectedDatabase?.HasScopeError == true;
+
+        private string _scopeLiveAnnouncementText = string.Empty;
+        public string ScopeLiveAnnouncementText
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(_scopeLiveAnnouncementText))
+                {
+                    return _scopeLiveAnnouncementText;
+                }
+
+                if (SelectedDatabase == null)
+                {
+                    return string.Empty;
+                }
+
+                if (IsInspectingScope)
+                {
+                    return "Checking column scope...";
+                }
+
+                if (SelectedDatabase.HasScopeError)
+                {
+                    return SelectedDatabase.ScopeErrorMessage;
+                }
+
+                return $"User Character Columns: {SelectedDatabase.UserCharacterColumns}. Columns Retaining Prior Collation: {SelectedDatabase.RetainedColumns}. {SelectedDatabase.ScopeStatusMessage}".Trim();
+            }
+        }
+
+        public event EventHandler? ScopeAnnouncementRequested;
+
+        private void RaiseScopeAnnouncement(string announcement)
+        {
+            _scopeLiveAnnouncementText = announcement ?? string.Empty;
+            OnPropertyChanged(nameof(ScopeLiveAnnouncementText));
+            ScopeAnnouncementRequested?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void NotifyScopeStripStateChanged()
+        {
+            OnPropertyChanged(nameof(ScopeStripStatusText));
+            OnPropertyChanged(nameof(HasScopeStatusText));
+            OnPropertyChanged(nameof(ScopeInlineErrorText));
+            OnPropertyChanged(nameof(HasScopeInlineError));
+            OnPropertyChanged(nameof(ScopeLiveAnnouncementText));
+        }
 
         public string MetadataEmptyStateText
         {
@@ -636,10 +725,19 @@ namespace CollationModifier.ViewModels
 
                 if (SetProperty(ref _targetCollation, value))
                 {
+                    CancelSelectionScopeInspection();
+                    if (SelectedDatabase != null && SelectedDatabase.IsScopeInspected)
+                    {
+                        SelectedDatabase.MarkRetainedScopeOutdated();
+                        RaiseScopeAnnouncement($"Columns retaining prior collation marked Outdated for '{SelectedDatabase.Name}'.");
+                    }
+
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
+                    ValidateTargetCollation();
                     UpdateFilteredCollations();
                     NotifyTargetCollationStateChanged();
+                    NotifyScopeStripStateChanged();
                     InvalidateRequerySuggested();
                 }
                 else
@@ -648,6 +746,9 @@ namespace CollationModifier.ViewModels
                 }
             }
         }
+
+        public string TargetCollationError => GetFirstError(nameof(TargetCollation));
+        public bool HasTargetCollationError => !string.IsNullOrEmpty(TargetCollationError);
 
         public bool HasSupportedCollations => SupportedCollations.Count > 0;
 
@@ -1024,6 +1125,7 @@ namespace CollationModifier.ViewModels
             _showErrorDetailsCommand?.RaiseCanExecuteChanged();
             _keepRunningCommand?.RaiseCanExecuteChanged();
             _cancelAndExitSafelyCommand?.RaiseCanExecuteChanged();
+            _inspectScopeCommand?.RaiseCanExecuteChanged();
 #if NETFRAMEWORK || WINDOWS
             try
             {
@@ -1159,6 +1261,7 @@ namespace CollationModifier.ViewModels
         public ICommand ShowErrorDetailsCommand { get; }
         public ICommand KeepRunningCommand { get; }
         public ICommand CancelAndExitSafelyCommand { get; }
+        public ICommand InspectScopeCommand { get; }
 
         public bool TryRequestClose()
         {
@@ -1392,13 +1495,24 @@ namespace CollationModifier.ViewModels
 
             if (IsConnected)
             {
-                IsConnected = false;
-                ClearPassword();
-                TargetCollation = string.Empty;
-                Databases.Clear();
-                _collationDescriptionsByName.Clear();
-                SupportedCollations.Clear();
-                SelectedDatabase = null;
+                _suppressDisconnectFieldEvaluation = true;
+                try
+                {
+                    IsConnected = false;
+                    ClearPassword();
+                    TargetCollation = string.Empty;
+                    Databases.Clear();
+                    _collationDescriptionsByName.Clear();
+                    SupportedCollations.Clear();
+                    SelectedDatabase = null;
+                }
+                finally
+                {
+                    _suppressDisconnectFieldEvaluation = false;
+                }
+
+                ValidateSelectedDatabase();
+                ValidateTargetCollation();
                 SetStatus("Disconnected from server. Database operations panel locked.");
                 _logger.LogInfo("Disconnected from server.");
             }
@@ -1610,6 +1724,45 @@ namespace CollationModifier.ViewModels
             }
         }
 
+        private bool CanInspectScope()
+        {
+            return IsConnected && !IsBusy && !IsInspectingScope && HasDatabases && SelectedDatabase != null;
+        }
+
+        public async Task InspectScopeAsync()
+        {
+            if (IsBusy || IsInspectingScope || SelectedDatabase == null)
+            {
+                return;
+            }
+
+            if (!IsConnected && _databaseService is DatabaseService concreteService && !concreteService.HasConnectionString)
+            {
+                return;
+            }
+
+            CancelSelectionScopeInspection();
+            var scopeCts = new CancellationTokenSource();
+            _selectionScopeCts = scopeCts;
+            try
+            {
+                await InspectSelectedDatabaseScopeAsync(scopeCts.Token);
+            }
+            finally
+            {
+                if (Interlocked.CompareExchange(ref _selectionScopeCts, null, scopeCts) == scopeCts)
+                {
+                    try
+                    {
+                        scopeCts.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
         public async Task InspectSelectedDatabaseScopeAsync(CancellationToken cancellationToken = default)
         {
             var targetDatabase = SelectedDatabase;
@@ -1626,6 +1779,12 @@ namespace CollationModifier.ViewModels
             string databaseName = targetDatabase.Name;
             string targetCollation = TargetCollation;
 
+            ClearErrorDiagnosticsIfPresent();
+            targetDatabase.BeginScopeInspection();
+            IsInspectingScope = true;
+            StatusMessage = "Checking column scope...";
+            RaiseScopeAnnouncement("Checking column scope...");
+
             try
             {
                 var (userColumnCount, retainedCount) = await _databaseService.GetColumnCollationScopeAsync(
@@ -1635,34 +1794,46 @@ namespace CollationModifier.ViewModels
 
                 if (cancellationToken.IsCancellationRequested || !ReferenceEquals(SelectedDatabase, targetDatabase))
                 {
+                    targetDatabase.CancelScopeInspectionProgress();
                     return;
                 }
 
-                targetDatabase.UserCharacterColumnCount = userColumnCount;
-                targetDatabase.RetainedColumnCount = retainedCount;
+                targetDatabase.ApplyScopeInspectionResult(userColumnCount, retainedCount);
+                string colNoun = userColumnCount == 1 ? "column" : "columns";
+                string retainVerb = retainedCount == 1 ? "retains" : "retain";
+                string summary = $"Column scope checked for '{databaseName}': {userColumnCount} user character {colNoun} ({retainedCount} {retainVerb} prior collations).";
+                SetStatus(summary);
+                RaiseScopeAnnouncement(summary);
             }
             catch (OperationCanceledException)
             {
+                targetDatabase.CancelScopeInspectionProgress();
                 _logger.LogInfo($"Column scope inspection cancelled for database: {databaseName}");
             }
             catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
             {
+                targetDatabase.CancelScopeInspectionProgress();
                 _logger.LogInfo($"Column scope inspection cancelled for database: {databaseName}");
             }
             catch (Exception ex)
             {
                 if (cancellationToken.IsCancellationRequested || !ReferenceEquals(SelectedDatabase, targetDatabase))
                 {
+                    targetDatabase.CancelScopeInspectionProgress();
                     return;
                 }
 
-                _logger.LogWarning($"Unable to inspect column scope for database '{databaseName}': {ex.Message}");
-                if (targetDatabase.UserCharacterColumnCount != 0)
-                {
-                    targetDatabase.UserCharacterColumnCount = 0;
-                }
-                targetDatabase.RetainedColumnCount = 0;
-                targetDatabase.UserCharacterColumns = "Unknown";
+                var (inlineErrorText, statusText, toolTipText, detailedError) =
+                    ErrorFormattingHelper.FormatScopeInspectionError(databaseName, ex);
+                _logger.LogWarning($"Unable to inspect column scope for database '{databaseName}': {ErrorFormattingHelper.GetSafeErrorMessage(ex)}");
+                targetDatabase.ResetFailedScopeState(inlineErrorText);
+                SetStatus(statusText, toolTipText, detailedError);
+                RaiseScopeAnnouncement(inlineErrorText);
+            }
+            finally
+            {
+                IsInspectingScope = false;
+                NotifyScopeStripStateChanged();
             }
         }
 
@@ -1803,7 +1974,7 @@ namespace CollationModifier.ViewModels
 
         private bool CanProcessCollationChange()
         {
-            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid)
+            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid || string.IsNullOrWhiteSpace(BackupDirectory))
             {
                 return false;
             }
@@ -1818,6 +1989,7 @@ namespace CollationModifier.ViewModels
                 return Task.CompletedTask;
             }
 
+            CancelSelectionScopeInspection();
             return TrackActiveOperationAsync(RunPreflightCheckCoreAsync);
         }
 
@@ -1825,6 +1997,7 @@ namespace CollationModifier.ViewModels
         {
             if (SelectedDatabase == null) return;
 
+            CancelSelectionScopeInspection();
             IsCancelling = false;
             IsInDestructivePhase = false;
             IsBusy = true;
@@ -1847,8 +2020,8 @@ namespace CollationModifier.ViewModels
 
                 if (!report.HasValidationErrors && SelectedDatabase != null)
                 {
-                    SelectedDatabase.UserCharacterColumnCount = report.UserCharacterColumnCount;
-                    SelectedDatabase.RetainedColumnCount = report.RetainedColumnCount;
+                    SelectedDatabase.ApplyScopeInspectionResult(report.UserCharacterColumnCount, report.RetainedColumnCount);
+                    NotifyScopeStripStateChanged();
                 }
 
                 CurrentPreflightReport = report;
@@ -1896,6 +2069,7 @@ namespace CollationModifier.ViewModels
                 return Task.CompletedTask;
             }
 
+            CancelSelectionScopeInspection();
             return TrackActiveOperationAsync(ProcessCollationChangeCoreAsync);
         }
 
@@ -1903,6 +2077,7 @@ namespace CollationModifier.ViewModels
         {
             if (SelectedDatabase == null) return;
 
+            CancelSelectionScopeInspection();
             IsCancelling = false;
             IsInDestructivePhase = false;
             IsBusy = true;
@@ -1926,8 +2101,8 @@ namespace CollationModifier.ViewModels
                 var preflightReport = await _databaseService.PreflightCheckAsync(SelectedDatabase.Name, BackupDirectory, TargetCollation, token);
                 if (!preflightReport.HasValidationErrors)
                 {
-                    SelectedDatabase.UserCharacterColumnCount = preflightReport.UserCharacterColumnCount;
-                    SelectedDatabase.RetainedColumnCount = preflightReport.RetainedColumnCount;
+                    SelectedDatabase.ApplyScopeInspectionResult(preflightReport.UserCharacterColumnCount, preflightReport.RetainedColumnCount);
+                    NotifyScopeStripStateChanged();
                 }
 
                 CurrentPreflightReport = preflightReport;
@@ -2137,17 +2312,8 @@ namespace CollationModifier.ViewModels
 
         public void Dispose()
         {
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
-
+            UpdateSelectedDatabaseSubscription(null);
             CancelSelectionScopeInspection();
-
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
 
             if (Volatile.Read(ref _operationGate) == 1 || IsBusy)
             {
