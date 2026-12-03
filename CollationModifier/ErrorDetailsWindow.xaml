@@ -201,7 +201,7 @@
 
         <!-- Action Footer -->
         <DockPanel Grid.Row="2">
-            <Button x:Name="btnCopy" Content="Copy Details" Click="BtnCopy_Click" DockPanel.Dock="Left"
+            <Button x:Name="btnCopy" Content="_Copy Details" Click="BtnCopy_Click" DockPanel.Dock="Left"
                     Style="{StaticResource SecondaryButtonSmall}"
                     TabIndex="1"
                     Width="110" Height="30" Padding="8,4"
@@ -213,7 +213,7 @@
                            FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0" Visibility="Collapsed"
                            AutomationProperties.LiveSetting="Polite"
                            AutomationProperties.Name="Copied to clipboard!" />
-                <Button x:Name="btnClose" Content="Close" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
+                <Button x:Name="btnClose" Content="C_lose" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
                         Style="{StaticResource SecondaryButtonSmall}"
                         TabIndex="2"
                         Width="80" Height="30" Padding="8,4"

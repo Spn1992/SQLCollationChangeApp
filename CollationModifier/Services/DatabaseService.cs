@@ -2,6 +2,7 @@ using CollationModifier.Models;
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Data.Common;
 using Microsoft.Data.SqlClient;
 using System.IO;
 using System.Runtime.ExceptionServices;
@@ -30,6 +31,7 @@ namespace CollationModifier.Services
                         ) mf ON d.database_id = mf.database_id
                         WHERE d.database_id > 4";
 
+        internal const string SupportedCollationsQuery = "SELECT name, ISNULL(description, N'') AS description FROM sys.fn_helpcollations() ORDER BY name;";
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
         private const string DefaultBackupDirectoryQuery = @"
                         DECLARE @path NVARCHAR(4000) = NULL;
@@ -78,9 +80,34 @@ namespace CollationModifier.Services
                         SELECT ISNULL(@path, '') AS DefaultBackupPath;";
         private readonly LoggerService _logger;
         private string _connectionString = string.Empty;
+        private string _serverName = string.Empty;
         internal bool HasConnectionString => !string.IsNullOrWhiteSpace(_connectionString);
         private readonly object _collationCacheLock = new object();
         private HashSet<string>? _cachedSupportedCollations;
+
+        internal bool HasCachedSupportedCollations
+        {
+            get
+            {
+                lock (_collationCacheLock)
+                {
+                    return _cachedSupportedCollations != null && _cachedSupportedCollations.Count > 0;
+                }
+            }
+        }
+
+        internal void CacheSupportedCollations(IEnumerable<string>? collations)
+        {
+            if (collations == null)
+            {
+                return;
+            }
+
+            lock (_collationCacheLock)
+            {
+                _cachedSupportedCollations = new HashSet<string>(collations, StringComparer.OrdinalIgnoreCase);
+            }
+        }
 
         public DatabaseService(LoggerService logger)
         {
@@ -119,6 +146,7 @@ namespace CollationModifier.Services
             }
 
             _connectionString = newConnectionString;
+            _serverName = server?.Trim() ?? string.Empty;
         }
 
         public virtual async Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default)
@@ -194,6 +222,27 @@ namespace CollationModifier.Services
             return dbInfo;
         }
 
+        public static CollationInfo MapCollationInfo(IDataRecord record)
+        {
+            if (record == null)
+            {
+                throw new ArgumentNullException(nameof(record));
+            }
+
+            string name = record.FieldCount > 0 && !record.IsDBNull(0)
+                ? record.GetString(0)
+                : string.Empty;
+            string description = record.FieldCount > 1 && !record.IsDBNull(1)
+                ? record.GetString(1)
+                : string.Empty;
+
+            return new CollationInfo
+            {
+                Name = name,
+                Description = description
+            };
+        }
+
         public virtual async Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
             var collations = new List<string>();
@@ -202,25 +251,22 @@ namespace CollationModifier.Services
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
-                    var query = "SELECT name FROM sys.fn_helpcollations() ORDER BY name;";
 
-                    using (var command = new SqlCommand(query, connection))
+                    using (var command = new SqlCommand(SupportedCollationsQuery, connection))
                     using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                     {
                         while (await reader.ReadAsync(cancellationToken))
                         {
-                            if (!reader.IsDBNull(0))
+                            var collationInfo = MapCollationInfo(reader);
+                            if (!string.IsNullOrEmpty(collationInfo.Name))
                             {
-                                collations.Add(reader.GetString(0));
+                                collations.Add(collationInfo.Name);
                             }
                         }
                     }
                 }
 
-                lock (_collationCacheLock)
-                {
-                    _cachedSupportedCollations = new HashSet<string>(collations, StringComparer.OrdinalIgnoreCase);
-                }
+                CacheSupportedCollations(collations);
             }
             catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -259,7 +305,7 @@ namespace CollationModifier.Services
                         {DatabaseCatalogQuery};
 
                         -- 3. Supported Collations
-                        SELECT name FROM sys.fn_helpcollations() ORDER BY name;";
+                        {SupportedCollationsQuery}";
 
                     using (var command = new SqlCommand(batchedQuery, connection))
                     using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -293,11 +339,15 @@ namespace CollationModifier.Services
                         {
                             while (await reader.ReadAsync(cancellationToken))
                             {
-                                if (!reader.IsDBNull(0))
+                                var collationInfo = MapCollationInfo(reader);
+                                if (!string.IsNullOrEmpty(collationInfo.Name))
                                 {
-                                    initData.SupportedCollations.Add(reader.GetString(0));
+                                    initData.SupportedCollations.Add(collationInfo.Name);
+                                    initData.CollationCatalog.Add(collationInfo);
+                                    initData.CollationDescriptions[collationInfo.Name] = collationInfo.Description;
                                 }
                             }
+                            CacheSupportedCollations(initData.SupportedCollations);
                             _logger.LogInfo($"Retrieved {initData.SupportedCollations.Count} supported collations.");
                         }
                     }
@@ -349,6 +399,27 @@ namespace CollationModifier.Services
             }
         }
 
+        public static string NormalizeBackupDirectoryForServerCheck(string? backupDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(backupDirectory))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = backupDirectory.Trim();
+            if (Regex.IsMatch(trimmed, @"^[a-zA-Z]:[\\/]+$"))
+            {
+                return trimmed.Substring(0, 2) + @"\";
+            }
+
+            if (Regex.IsMatch(trimmed, @"^/+$"))
+            {
+                return "/";
+            }
+
+            return trimmed.TrimEnd('\\', '/');
+        }
+
         public static bool IsValidCollationName(string? collation)
         {
             if (string.IsNullOrWhiteSpace(collation))
@@ -378,6 +449,8 @@ namespace CollationModifier.Services
             {
                 report.MissingPermissions.Add("User does not have BACKUP DATABASE permission on the database. User lacks required database backup privileges.");
             }
+
+            report.PermissionsVerified = !report.HasMissingPermissions;
         }
 
         public static void EvaluateCollation(string databaseName, string? currentCollation, string? targetCollation, PreflightReport report)
@@ -387,13 +460,75 @@ namespace CollationModifier.Services
                 return;
             }
 
-            if (string.Equals(targetCollation.Trim(), currentCollation.Trim(), StringComparison.OrdinalIgnoreCase))
+            string trimmedTarget = targetCollation.Trim();
+            report.TargetCollation = trimmedTarget;
+
+            if (string.Equals(trimmedTarget, currentCollation.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 string errorMessage = $"Database '{databaseName}' already uses collation '{currentCollation}'. Target collation '{targetCollation}' is identical to the current database collation.";
                 if (!report.ValidationErrors.Contains(errorMessage))
                 {
                     report.ValidationErrors.Add(errorMessage);
                 }
+                report.CollationVerified = false;
+            }
+            else
+            {
+                report.CollationVerified = !report.HasValidationErrors;
+            }
+        }
+
+        public static void EvaluateBackupDirectoryExistence(
+            string? backupDirectory,
+            bool directoryExists,
+            bool fileExists,
+            PreflightReport report,
+            string? serverHost = null)
+        {
+            if (report == null)
+            {
+                throw new ArgumentNullException(nameof(report));
+            }
+
+            string trimmedPath = backupDirectory?.Trim() ?? string.Empty;
+            report.BackupDirectory = trimmedPath;
+
+            if (string.IsNullOrWhiteSpace(trimmedPath))
+            {
+                const string missingMessage = "Backup Directory (Server Host) is required. Enter an existing absolute path or UNC share on the SQL Server host.";
+                if (!report.ValidationErrors.Contains(missingMessage))
+                {
+                    report.ValidationErrors.Add(missingMessage);
+                }
+                report.BackupDirectoryVerified = false;
+                return;
+            }
+
+            string hostDescription = string.IsNullOrWhiteSpace(serverHost)
+                ? "the SQL Server host"
+                : $"SQL Server host '{serverHost.Trim()}'";
+
+            if (directoryExists)
+            {
+                report.BackupDirectoryVerified = !report.HasValidationErrors;
+            }
+            else if (fileExists)
+            {
+                string fileError = $"Backup directory '{trimmedPath}' points to a file rather than a directory on {hostDescription}.";
+                if (!report.ValidationErrors.Contains(fileError))
+                {
+                    report.ValidationErrors.Add(fileError);
+                }
+                report.BackupDirectoryVerified = false;
+            }
+            else
+            {
+                string missingDirError = $"Backup directory '{trimmedPath}' does not exist on {hostDescription}.";
+                if (!report.ValidationErrors.Contains(missingDirError))
+                {
+                    report.ValidationErrors.Add(missingDirError);
+                }
+                report.BackupDirectoryVerified = false;
             }
         }
 
@@ -571,7 +706,14 @@ namespace CollationModifier.Services
                         JOIN sys.tables t ON c.object_id = t.object_id
                         WHERE t.is_ms_shipped = 0
                           AND c.is_computed = 0
-                          AND c.collation_name IS NOT NULL;";
+                          AND c.collation_name IS NOT NULL;
+
+                        -- 6. Backup directory existence on SQL Server host
+                        SELECT
+                            CAST(file_exists AS INT) AS file_exists,
+                            CAST(file_is_a_directory AS INT) AS file_is_a_directory,
+                            CAST(parent_directory_exists AS INT) AS parent_directory_exists
+                        FROM sys.dm_os_file_exists(@BackupDirectory);";
         }
 
         internal static async Task PopulatePreflightReportFromReaderAsync(
@@ -579,7 +721,9 @@ namespace CollationModifier.Services
             string databaseName,
             string? targetCollation,
             PreflightReport report,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? backupDirectory = null,
+            string? serverHost = null)
         {
             if (reader == null) throw new ArgumentNullException(nameof(reader));
             if (report == null) throw new ArgumentNullException(nameof(report));
@@ -621,6 +765,7 @@ namespace CollationModifier.Services
                     }
                 }
                 report.TotalActiveSessionCount = Math.Max(totalSessions, observedSessions);
+                report.ActiveSessionsVerified = !report.HasActiveSessions;
             }
 
             int totalSchemaDependencies = 0;
@@ -741,6 +886,7 @@ namespace CollationModifier.Services
             }
 
             report.TotalSchemaDependencyCount = Math.Max(totalSchemaDependencies, report.SchemaDependencies.Count);
+            report.SchemaDependenciesVerified = !report.HasSchemaDependencies;
 
             // 4. Target database collation
             if (await reader.NextResultAsync(cancellationToken))
@@ -749,6 +895,10 @@ namespace CollationModifier.Services
                 {
                     string currentCollation = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty;
                     EvaluateCollation(databaseName, currentCollation, targetCollation, report);
+                    if (!string.IsNullOrWhiteSpace(targetCollation) && !report.HasValidationErrors)
+                    {
+                        report.CollationVerified = true;
+                    }
                 }
             }
 
@@ -762,6 +912,25 @@ namespace CollationModifier.Services
                     EvaluateColumnCollationCounts(userColumnCount, retainedColumnCount, targetCollation, report);
                 }
             }
+
+            // 6. Backup directory existence on SQL Server host
+            if (await reader.NextResultAsync(cancellationToken))
+            {
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    bool fileExists = !reader.IsDBNull(0) && Convert.ToInt32(reader.GetValue(0)) != 0;
+                    bool isDirectory = !reader.IsDBNull(1) && Convert.ToInt32(reader.GetValue(1)) != 0;
+                    EvaluateBackupDirectoryExistence(backupDirectory, isDirectory, fileExists, report, serverHost);
+                }
+                else
+                {
+                    EvaluateBackupDirectoryExistence(backupDirectory, directoryExists: false, fileExists: false, report, serverHost);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(backupDirectory))
+            {
+                EvaluateBackupDirectoryExistence(backupDirectory, directoryExists: false, fileExists: false, report, serverHost);
+            }
         }
 
         public virtual async Task<PreflightReport> PreflightCheckAsync(string databaseName, string backupDirectory = "", string targetCollation = "", CancellationToken cancellationToken = default)
@@ -771,10 +940,15 @@ namespace CollationModifier.Services
             var report = new PreflightReport
             {
                 DatabaseName = databaseName,
-                TargetCollation = targetCollation?.Trim() ?? string.Empty
+                TargetCollation = targetCollation?.Trim() ?? string.Empty,
+                BackupDirectory = backupDirectory?.Trim() ?? string.Empty
             };
 
-            if (!string.IsNullOrWhiteSpace(backupDirectory))
+            if (string.IsNullOrWhiteSpace(backupDirectory))
+            {
+                report.ValidationErrors.Add("Backup Directory (Server Host) is required. Enter an existing absolute path or UNC share on the SQL Server host.");
+            }
+            else
             {
                 try
                 {
@@ -786,11 +960,16 @@ namespace CollationModifier.Services
                 }
             }
 
-            if (!string.IsNullOrEmpty(targetCollation))
+            if (string.IsNullOrWhiteSpace(targetCollation))
+            {
+                report.ValidationErrors.Add("New Collation Name is required. Select or enter a supported SQL Server collation.");
+            }
+            else
             {
                 try
                 {
-                    ValidateCollationFormat(targetCollation);
+                    string trimmedCollation = targetCollation.Trim();
+                    ValidateCollationFormat(trimmedCollation);
 
                     HashSet<string>? cachedCollations;
                     lock (_collationCacheLock)
@@ -824,9 +1003,9 @@ namespace CollationModifier.Services
 
                     if (cachedCollations != null && cachedCollations.Count > 0)
                     {
-                        if (!cachedCollations.Contains(targetCollation))
+                        if (!cachedCollations.Contains(trimmedCollation))
                         {
-                            report.ValidationErrors.Add($"Target collation '{targetCollation}' is not supported by SQL Server.");
+                            report.ValidationErrors.Add($"Target collation '{trimmedCollation}' is not supported by SQL Server.");
                         }
                     }
                 }
@@ -859,9 +1038,17 @@ namespace CollationModifier.Services
                     {
                         command.Parameters.AddWithValue("@DbName", databaseName);
                         command.Parameters.AddWithValue("@TargetCollation", targetCollation?.Trim() ?? string.Empty);
-                        using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                        command.Parameters.AddWithValue("@BackupDirectory", NormalizeBackupDirectoryForServerCheck(backupDirectory));
+                        using (var reader = await ExecuteReaderAsync(command, cancellationToken))
                         {
-                            await PopulatePreflightReportFromReaderAsync(reader, databaseName, targetCollation, report, cancellationToken);
+                            await PopulatePreflightReportFromReaderAsync(
+                                reader,
+                                databaseName,
+                                targetCollation,
+                                report,
+                                cancellationToken,
+                                backupDirectory,
+                                _serverName);
                         }
                     }
                 }
@@ -1402,6 +1589,20 @@ namespace CollationModifier.Services
             CancellationToken cancellationToken = default)
         {
             return connection.OpenAsync(cancellationToken);
+        }
+
+        protected internal virtual async Task<DbDataReader> ExecuteReaderAsync(
+            SqlCommand command,
+            CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                return await command.ExecuteReaderAsync(cancellationToken);
+            }
+            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("SQL query execution was cancelled.", ex, cancellationToken);
+            }
         }
 
         protected internal virtual async Task<int> ExecuteNonQueryAsync(

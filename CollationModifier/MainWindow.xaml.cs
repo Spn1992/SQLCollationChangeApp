@@ -13,6 +13,8 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private INotifyPropertyChanged? _subscribedViewModel;
         private INotifyDataErrorInfo? _subscribedErrorInfo;
 
@@ -61,6 +63,12 @@ namespace CollationModifier
 
         private void MainWindow_Closed(object? sender, EventArgs e)
         {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+
             if (_subscribedViewModel != null)
             {
                 _subscribedViewModel.PropertyChanged -= ViewModel_PropertyChanged;
@@ -88,7 +96,7 @@ namespace CollationModifier
                 nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
                 nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
                 nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
-                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
+                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationValidationError ? lblTargetCollationValidation : null,
                 _ => null
             };
 
@@ -222,8 +230,65 @@ namespace CollationModifier
                     AutomationProperties.SetName(textBox, AutomationProperties.GetName(TargetCollationInput));
                     AutomationProperties.SetLabeledBy(textBox, AutomationProperties.GetLabeledBy(TargetCollationInput));
                     AutomationProperties.SetHelpText(textBox, AutomationProperties.GetHelpText(TargetCollationInput));
-                    AutomationProperties.SetIsRequiredForForm(textBox, AutomationProperties.GetIsRequiredForForm(TargetCollationInput));
+
+                    if (!ReferenceEquals(_editableCollationTextBox, textBox))
+                    {
+                        if (_editableCollationTextBox != null)
+                        {
+                            _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                        }
+
+                        _editableCollationTextBox = textBox;
+                        _editableCollationTextBox.TextChanged += EditableCollationTextBox_TextChanged;
+                    }
                 }
+            }
+        }
+
+        private void EditableCollationTextBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (_isSyncingCollationInput || TargetCollationInput == null || sender is not TextBox textBox || !textBox.IsKeyboardFocused)
+            {
+                return;
+            }
+
+            try
+            {
+                _isSyncingCollationInput = true;
+                int caretIndex = textBox.CaretIndex;
+                int selectionLength = textBox.SelectionLength;
+                string currentText = textBox.Text ?? string.Empty;
+
+                if (TargetCollationInput.SelectedItem is Models.CollationInfo selectedItem &&
+                    !string.Equals(selectedItem.Name, currentText, StringComparison.OrdinalIgnoreCase))
+                {
+                    TargetCollationInput.SelectedIndex = -1;
+                    if (!string.Equals(textBox.Text, currentText, StringComparison.Ordinal))
+                    {
+                        textBox.Text = currentText;
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(currentText) &&
+                    DataContext is MainViewModel viewModel &&
+                    viewModel.FilteredCollations.Count > 0 &&
+                    !TargetCollationInput.IsDropDownOpen)
+                {
+                    bool isExactSingleSelection = viewModel.FilteredCollations.Count == 1 &&
+                        string.Equals(viewModel.FilteredCollations[0].Name, currentText.Trim(), StringComparison.OrdinalIgnoreCase);
+                    if (!isExactSingleSelection)
+                    {
+                        TargetCollationInput.IsDropDownOpen = true;
+                        string updatedText = textBox.Text ?? string.Empty;
+                        textBox.Select(
+                            Math.Min(caretIndex, updatedText.Length),
+                            Math.Min(selectionLength, Math.Max(0, updatedText.Length - caretIndex)));
+                    }
+                }
+            }
+            finally
+            {
+                _isSyncingCollationInput = false;
             }
         }
     }
