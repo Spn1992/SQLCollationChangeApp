@@ -141,15 +141,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string normalizedSeparators = projectFilePath
                 .Replace('\\', Path.DirectorySeparatorChar)
                 .Replace('/', Path.DirectorySeparatorChar);
-            return Path.GetFullPath(normalizedSeparators);
+            string fullPath = Path.GetFullPath(normalizedSeparators);
+            return PathBoundary.ResolveSymlinksAlongExistingSegments(fullPath, out string resolved)
+                ? resolved
+                : fullPath;
         }
 
         public static bool CanBuildWithoutRestore(string projectFilePath)
         {
-            return CanBuildWithoutRestore(projectFilePath, targetFramework: null);
+            return CanBuildWithoutRestore(projectFilePath, targetFramework: null, canonicalRoot: null);
         }
 
         public static bool CanBuildWithoutRestore(string projectFilePath, string? targetFramework)
+        {
+            return CanBuildWithoutRestore(projectFilePath, targetFramework, canonicalRoot: null);
+        }
+
+        internal static bool CanBuildWithoutRestore(string projectFilePath, string? targetFramework, string? canonicalRoot)
         {
             if (string.IsNullOrWhiteSpace(projectFilePath))
             {
@@ -159,7 +167,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string rootPath;
             try
             {
-                rootPath = NormalizeProjectPath(projectFilePath);
+                if (!string.IsNullOrEmpty(canonicalRoot))
+                {
+                    if (!PathBoundary.HasExtension(projectFilePath, ".csproj") ||
+                        !PathBoundary.TryResolveConfinedPath(projectFilePath, canonicalRoot, out rootPath) ||
+                        !PathBoundary.HasExtension(rootPath, ".csproj"))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    rootPath = NormalizeProjectPath(projectFilePath);
+                }
             }
             catch
             {
@@ -182,6 +202,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string current = queue.Dequeue();
                 ProjectMetadata meta = GetOrLoadMetadata(current, metadataCache);
                 if (!meta.Exists || !meta.ParseSucceeded || meta.HasUnresolvedIntermediateMacros)
+                {
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(canonicalRoot) &&
+                    !PathBoundary.TryResolveConfinedPath(meta.IntermediateOutputDirectory, canonicalRoot, out _))
                 {
                     return false;
                 }
@@ -220,14 +246,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
 
-                    if (string.IsNullOrEmpty(edge.TargetProjectPath) || !File.Exists(edge.TargetProjectPath))
+                    string targetRef = edge.TargetProjectPath;
+                    if (!string.IsNullOrEmpty(canonicalRoot))
+                    {
+                        if (!PathBoundary.HasExtension(targetRef, ".csproj") ||
+                            !PathBoundary.TryResolveConfinedPath(targetRef, canonicalRoot, out targetRef) ||
+                            !PathBoundary.HasExtension(targetRef, ".csproj"))
+                        {
+                            return false;
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(targetRef) || !File.Exists(targetRef))
                     {
                         return false;
                     }
 
-                    if (visited.Add(edge.TargetProjectPath))
+                    if (visited.Add(targetRef))
                     {
-                        queue.Enqueue(edge.TargetProjectPath);
+                        queue.Enqueue(targetRef);
                     }
                 }
             }
@@ -1248,8 +1285,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             .Replace('/', Path.DirectorySeparatorChar);
 
                         string resolvedRefPath = Path.IsPathRooted(normalizedInclude)
-                            ? Path.GetFullPath(normalizedInclude)
-                            : Path.GetFullPath(Path.Combine(projectDir, normalizedInclude));
+                            ? NormalizeProjectPath(normalizedInclude)
+                            : NormalizeProjectPath(Path.Combine(projectDir, normalizedInclude));
 
                         bool buildRef = ReadBoolMetadata(elem, "BuildReference", defaultValue: true);
                         bool refOutput = ReadBoolMetadata(elem, "ReferenceOutputAssembly", defaultValue: true);
