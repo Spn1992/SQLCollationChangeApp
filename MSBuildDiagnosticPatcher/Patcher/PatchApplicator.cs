@@ -372,12 +372,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            // Fallback checks scoped to the target type body (or full file when target type name is omitted and no scope found)
-            string collapsedRegion = cachedScope.GetOrComputeCollapsedRegion(rawSource);
-            if (string.IsNullOrEmpty(collapsedRegion))
-            {
-                return false;
-            }
+            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegion);
 
             if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
             {
