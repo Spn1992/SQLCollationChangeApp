@@ -376,7 +376,7 @@
                                         <StackPanel x:Name="ActiveSessionsGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasActiveSessions, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.ActiveSessions.Count, StringFormat='Active User Sessions ({0})'}"
+                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalActiveSessionCount, StringFormat='Active User Sessions ({0})'}"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
@@ -395,7 +395,7 @@
                                         <StackPanel x:Name="SchemaDependenciesGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasSchemaDependencies, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.SchemaDependencies.Count, StringFormat='Schema Dependencies ({0})'}"
+                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalSchemaDependencyCount, StringFormat='Schema Dependencies ({0})'}"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
