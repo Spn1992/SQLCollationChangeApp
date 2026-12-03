@@ -11,9 +11,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
         private readonly MSBuildLogParser? _msbuildParser;
         private readonly List<CompilerDiagnostic>? _diagnostics;
         private readonly HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>? _seenDiagnosticKeys;
-        private bool _hasPeeked;
-        private string _peekRaw;
-        private string _peekClean;
 
         public PeekableLineReader(
             TextReader reader,
@@ -26,50 +23,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
             _seenDiagnosticKeys = (msbuildParser != null && diagnostics != null)
                 ? new HashSet<(string FilePath, int LineNumber, int ColumnNumber, DiagnosticSeverity Severity, string Code, string Message, string ProjectPath)>()
                 : null;
-            _hasPeeked = false;
-            _peekRaw = string.Empty;
-            _peekClean = string.Empty;
         }
 
         public bool TryRead(out string rawLine, out string cleanLine)
         {
-            if (_hasPeeked)
-            {
-                rawLine = _peekRaw;
-                cleanLine = _peekClean;
-                _hasPeeked = false;
-                _peekRaw = string.Empty;
-                _peekClean = string.Empty;
-                return true;
-            }
-
             return ReadNextFromUnderlying(out rawLine, out cleanLine);
-        }
-
-        public bool TryPeek(out string rawLine, out string cleanLine)
-        {
-            if (!_hasPeeked)
-            {
-                if (!ReadNextFromUnderlying(out _peekRaw, out _peekClean))
-                {
-                    rawLine = string.Empty;
-                    cleanLine = string.Empty;
-                    return false;
-                }
-
-                _hasPeeked = true;
-            }
-
-            rawLine = _peekRaw;
-            cleanLine = _peekClean;
-            return true;
-        }
-
-        public void ConsumePeeked()
-        {
-            _hasPeeked = false;
-            _peekRaw = string.Empty;
-            _peekClean = string.Empty;
         }
 
         private bool ReadNextFromUnderlying(out string rawLine, out string cleanLine)
