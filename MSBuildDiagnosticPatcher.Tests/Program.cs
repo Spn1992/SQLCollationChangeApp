@@ -73,6 +73,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
             RunTest("TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds", Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds);
             RunTest("TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases", Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases);
+            RunTest("LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures", Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures);
+            RunTest("LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader", Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader);
 
             // 3. InterfaceDefinitionResolver Tests
             RunTest("InterfaceDefinitionResolver_ParseCs0535Message_ExtractsComponents", Test_InterfaceDefinitionResolver_ParseCs0535Message);
@@ -1484,6 +1486,176 @@ Inner continuation detail
 
                 return null;
             }
+        }
+
+        private sealed class SinglePassTrackingReader : TextReader
+        {
+            private readonly StringReader _inner;
+            public int ReadLineCalls { get; private set; }
+            public bool ReachedEof { get; private set; }
+
+            public SinglePassTrackingReader(string content)
+            {
+                _inner = new StringReader(content);
+            }
+
+            public override string? ReadLine()
+            {
+                ReadLineCalls++;
+                string? line = _inner.ReadLine();
+                if (line == null)
+                {
+                    ReachedEof = true;
+                }
+                return line;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _inner.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        static void Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures()
+        {
+            var msbuildParser = new MSBuildLogParser();
+            var testParser = new TestExecutionLogParser();
+
+            string inlineAnsiWarning = "  ViewModels\\MainViewModel.cs(45,9): \u001b[33mwarning CS0219\u001b[0m: The variable 'flag' is assigned but its value is never used [C:\\Repo\\CollationModifier\\CollationModifier.csproj]";
+            string summaryPlainWarning = "    ViewModels/MainViewModel.cs(45,9): warning CS0219: The variable 'flag' is assigned but its value is never used [C:/Repo/CollationModifier/CollationModifier.csproj]";
+            string inlineAnsiError = "  Services\\DatabaseService.cs(11,36): \u001b[31;1merror CS0535\u001b[0m: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [C:\\Repo\\CollationModifier\\CollationModifier.csproj]";
+            string summaryAnsiError = "    \u001b[31;1mServices/DatabaseService.cs(11,36): error cs0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [C:/Repo/CollationModifier/CollationModifier.csproj]\u001b[0m";
+            string runnerError = "/app/SQLCollationChangeApp/Directory.ConsoleTestRunner.targets(22,5): error MSB3073: Console test runner 'CollationModifier.Tests' failed with exit code 1. [/app/SQLCollationChangeApp/CollationModifier.Tests/CollationModifier.Tests.csproj]";
+
+            string[] logLines =
+            {
+                "   \u001b[36m\u001b[0m   ",
+                inlineAnsiWarning,
+                inlineAnsiError,
+                "Starting test execution, please wait...",
+                "  \u001b[31mFailed\u001b[0m MainViewModelTests.ProcessCollationChangeAsync [45 ms]",
+                "  Error Message:",
+                "   Assertion Failed: Expected status ready",
+                "   Expected: Ready",
+                "   Actual:   Busy",
+                "  Stack Trace:",
+                "     at CollationModifier.Tests.MainViewModelTests.ProcessCollationChangeAsync() in /app/Tests.cs:line 80",
+                "     at CollationModifier.Tests.MainViewModelTests.RunAsync() in /app/Tests.cs:line 120",
+                "  [FAIL] DatabaseServiceTests.ConnectAsync - System.InvalidOperationException: Connection workflow failed",
+                " ---> System.Data.Common.DbException: Login failed for user 'sa'.",
+                "   at CollationModifier.Services.DatabaseService.OpenAsync() in /app/DatabaseService.cs:line 42",
+                "   --- End of inner exception stack trace ---",
+                "   at CollationModifier.Tests.DatabaseServiceTests.ConnectAsync() in /app/DatabaseServiceTests.cs:line 99",
+                runnerError,
+                "Build FAILED.",
+                summaryPlainWarning,
+                summaryAnsiError,
+                "  " + runnerError
+            };
+
+            string combinedLog = string.Join("\n", logLines);
+            using var trackingReader = new SinglePassTrackingReader(combinedLog);
+
+            var (diagnostics, testFailures) = LogStreamParser.Parse(trackingReader, msbuildParser, testParser);
+
+            Assert(trackingReader.ReachedEof, "Expected LogStreamParser.Parse to read through end of stream.");
+            Assert(trackingReader.ReadLineCalls == logLines.Length + 1,
+                $"Expected single-pass ReadLine call count {logLines.Length + 1}, got {trackingReader.ReadLineCalls}.");
+
+            Assert(diagnostics.Count == 3, $"Expected 3 deduplicated diagnostics, got {diagnostics.Count}.");
+            Assert(diagnostics[0].Code == "CS0219" && diagnostics[0].Severity == DiagnosticSeverity.Warning && diagnostics[0].RawLine == inlineAnsiWarning,
+                "Expected first warning occurrence and RawLine to be preserved.");
+            Assert(diagnostics[1].Code == "CS0535" && diagnostics[1].Severity == DiagnosticSeverity.Error && diagnostics[1].RawLine == inlineAnsiError,
+                "Expected first CS0535 error occurrence and RawLine to be preserved.");
+            Assert(diagnostics[2].Code == "MSB3073" && diagnostics[2].Severity == DiagnosticSeverity.Error && diagnostics[2].RawLine == runnerError,
+                "Expected first MSB3073 occurrence to terminate preceding failure block and deduplicate summary copy.");
+
+            Assert(testFailures.Count == 2, $"Expected 2 multi-line test failures, got {testFailures.Count}.");
+            Assert(testFailures[0].TestClass == "MainViewModelTests" && testFailures[0].TestMethod == "ProcessCollationChangeAsync",
+                $"Unexpected first failure target: {testFailures[0].TestClass}.{testFailures[0].TestMethod}");
+            Assert(testFailures[0].AssertionFailureMessage.Contains("Expected: Ready") && testFailures[0].AssertionFailureMessage.Contains("Actual:   Busy"),
+                "Expected full multi-line VSTest Error Message.");
+            Assert(testFailures[0].StackTrace.Contains("ProcessCollationChangeAsync") && testFailures[0].StackTrace.Contains("RunAsync"),
+                "Expected full multi-line VSTest Stack Trace.");
+
+            Assert(testFailures[1].TestClass == "DatabaseServiceTests" && testFailures[1].TestMethod == "ConnectAsync",
+                $"Unexpected second failure target: {testFailures[1].TestClass}.{testFailures[1].TestMethod}");
+            Assert(testFailures[1].AssertionFailureMessage.Contains("Connection workflow failed") &&
+                   testFailures[1].AssertionFailureMessage.Contains("---> System.Data.Common.DbException: Login failed for user 'sa'."),
+                "Expected custom runner failure message and inner exception chain.");
+            Assert(testFailures[1].StackTrace.Contains("OpenAsync") && testFailures[1].StackTrace.Contains("DatabaseServiceTests.ConnectAsync"),
+                "Expected custom runner inner and outer stack frames.");
+        }
+
+        static void Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader()
+        {
+            var msbuildParser = new MSBuildLogParser();
+            var testParser = new TestExecutionLogParser();
+
+            string diag1 = "Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [CollationModifier.csproj]";
+            string diag2 = "Program.cs(10,5): warning CS0168: The variable 'ex' is declared but never used [CollationModifier.csproj]";
+            string sampleLog = string.Join("\n", new[]
+            {
+                "",
+                "   ",
+                "\u001b[31m\u001b[0m",
+                diag1,
+                "  [FAIL] SuiteTests.SampleCheck: Expected true",
+                "   at CollationModifier.Tests.SuiteTests.SampleCheck() in /app/SuiteTests.cs:line 15",
+                diag2,
+                "  " + diag1
+            });
+
+            // testParser == null still drains the entire stream and collects deduplicated diagnostics
+            using (var diagOnlyReader = new SinglePassTrackingReader(sampleLog))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(diagOnlyReader, msbuildParser, testParser: null);
+                Assert(diagOnlyReader.ReachedEof, "Expected null testParser drain loop to consume stream to EOF.");
+                Assert(diagnostics.Count == 2, $"Expected 2 deduplicated diagnostics when testParser is null, got {diagnostics.Count}.");
+                Assert(testFailures.Count == 0, $"Expected 0 test failures when testParser is null, got {testFailures.Count}.");
+            }
+
+            // msbuildParser == null collects test failures while leaving diagnostics empty
+            using (var testOnlyReader = new SinglePassTrackingReader(sampleLog))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(testOnlyReader, msbuildParser: null, testParser);
+                Assert(testOnlyReader.ReachedEof, "Expected testParser to consume stream to EOF when msbuildParser is null.");
+                Assert(diagnostics.Count == 0, $"Expected 0 diagnostics when msbuildParser is null, got {diagnostics.Count}.");
+                Assert(testFailures.Count == 1 && testFailures[0].TestClass == "SuiteTests" && testFailures[0].TestMethod == "SampleCheck",
+                    "Expected test failure to be parsed when msbuildParser is null.");
+            }
+
+            // Both parsers null still drains stream cleanly to EOF
+            using (var drainOnlyReader = new SinglePassTrackingReader("\u001b[0m\n   \n"))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(drainOnlyReader, msbuildParser: null, testParser: null);
+                Assert(drainOnlyReader.ReachedEof, "Expected stream to reach EOF when both parsers are null.");
+                Assert(diagnostics.Count == 0 && testFailures.Count == 0, "Expected empty results for ANSI/whitespace stream.");
+            }
+
+            // Empty stream immediately hits ReadLine() == null at EOF
+            using (var emptyReader = new SinglePassTrackingReader(string.Empty))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(emptyReader, msbuildParser, testParser);
+                Assert(emptyReader.ReachedEof && emptyReader.ReadLineCalls == 1, "Expected single EOF ReadLine call on empty stream.");
+                Assert(diagnostics.Count == 0 && testFailures.Count == 0, "Expected empty results on empty stream.");
+            }
+
+            // Null reader throws ArgumentNullException
+            bool threwArgNull = false;
+            try
+            {
+                LogStreamParser.Parse(null!, msbuildParser, testParser);
+            }
+            catch (ArgumentNullException ex) when (ex.ParamName == "reader")
+            {
+                threwArgNull = true;
+            }
+            Assert(threwArgNull, "Expected LogStreamParser.Parse(null, ...) to throw ArgumentNullException for 'reader'.");
         }
 
         // 3. InterfaceDefinitionResolver Tests
