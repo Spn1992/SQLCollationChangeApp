@@ -76,6 +76,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static ScannedSource Scan(string source)
         {
+            return ScanWithOptions(source, preserveQuoteDelimiters: true);
+        }
+
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters)
+        {
+            return ScanWithOptions(source, preserveQuoteDelimiters);
+        }
+
+        private static ScannedSource ScanWithOptions(string source, bool preserveQuoteDelimiters)
+        {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
@@ -123,7 +133,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanWithOptions(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(

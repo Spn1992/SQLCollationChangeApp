@@ -99,42 +99,42 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return ApplyPatches(new[] { candidate }, requireConfirmation) > 0;
         }
 
+        public int ApplyPatches(
+            IEnumerable<PatchCandidate> candidates,
+            bool requireConfirmation = true,
+            IDictionary<string, (string Content, Encoding Encoding)>? originalFileSnapshots = null)
+        {
+            if (candidates == null) throw new ArgumentNullException(nameof(candidates));
+
             if (!_hasValidRoot || string.IsNullOrEmpty(_projectRoot))
             {
                 Console.WriteLine("[ERROR] Invalid project root configured for PatchApplicator.");
-                return false;
+                return 0;
             }
 
-            if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
-                !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs") ||
-                !PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot, out string confinedTargetPath) ||
-                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
-            {
-                Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
-                return false;
-            }
-
-            if (!File.Exists(confinedTargetPath))
-            {
-                Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
-                return false;
-            }
-
+            var pathComparer = PathBoundary.PathComparer;
             var groupedIndices = new Dictionary<string, int>(pathComparer);
             var fileGroups = new List<(string FullPath, List<PatchCandidate> Candidates)>();
 
             foreach (var candidate in candidates)
             {
-                Console.Write($"Apply patch to '{confinedTargetPath}'? [y/N]: ");
-                string? response = Console.ReadLine()?.Trim().ToLowerInvariant();
-                if (response != "y" && response != "yes")
+                if (candidate == null)
                 {
                     throw new ArgumentNullException(nameof(candidates), "Patch candidate cannot be null.");
                 }
 
-                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) || !File.Exists(candidate.TargetFilePath))
+                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
+                    !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs") ||
+                    !PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot, out string confinedTargetPath) ||
+                    !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
                 {
-                    Console.WriteLine($"[ERROR] Target file not found: {candidate.TargetFilePath}");
+                    Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
+                    continue;
+                }
+
+                if (!File.Exists(confinedTargetPath))
+                {
+                    Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
                     continue;
                 }
 
@@ -149,12 +149,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-                string fullPath = Path.GetFullPath(candidate.TargetFilePath);
-                if (!groupedIndices.TryGetValue(fullPath, out int groupIdx))
+                if (!groupedIndices.TryGetValue(confinedTargetPath, out int groupIdx))
                 {
                     groupIdx = fileGroups.Count;
-                    groupedIndices[fullPath] = groupIdx;
-                    fileGroups.Add((fullPath, new List<PatchCandidate>()));
+                    groupedIndices[confinedTargetPath] = groupIdx;
+                    fileGroups.Add((confinedTargetPath, new List<PatchCandidate>()));
                 }
 
                 fileGroups[groupIdx].Candidates.Add(candidate);
@@ -180,10 +179,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 originalFileSnapshots[fullPath] = (source, encoding);
             }
 
-            var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(confinedTargetPath);
             string newline = PatchGenerator.DetectNewline(source);
             var scanned = CSharpLexer.Scan(source);
             string masked = scanned.CommentsAndLiteralsMasked;
+
+            bool hasPreprocessorHazard = HasPreprocessorHazard(source);
+            List<PatchGenerator.DiscoveredTypeDeclaration>? lazyWalkedTypes = null;
 
             var scopeCache = new Dictionary<string, CachedTypeScope>(StringComparer.Ordinal);
             var spliceGroupByOffset = new Dictionary<int, SpliceOffsetGroup>();
@@ -195,16 +196,63 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string typeKey = candidate.TargetTypeName?.Trim() ?? string.Empty;
                 if (!scopeCache.TryGetValue(typeKey, out var cachedScope))
                 {
-                    bool foundScope = CSharpLexer.TryFindTypeScopeFromMasked(masked, typeKey, out var scopeInfo);
+                    bool foundScope = false;
+                    bool allowFullFileFallback = false;
+                    TypeScopeInfo scopeInfo = default;
+                    HashSet<string>? synthesizedProperties = null;
+                    int insertPos = -1;
+
+                    if (string.IsNullOrWhiteSpace(typeKey))
+                    {
+                        if (CSharpLexer.TryFindTypeScopeFromMasked(masked, string.Empty, out scopeInfo))
+                        {
+                            foundScope = true;
+                            insertPos = PatchGenerator.ResolveScopeInsertionPoint(source, scopeInfo);
+                        }
+                        else
+                        {
+                            int lastBrace = masked.LastIndexOf('}');
+                            insertPos = lastBrace >= 0
+                                ? PatchGenerator.ResolveScopeInsertionPoint(source, new TypeScopeInfo(string.Empty, "class", false, false, -1, lastBrace))
+                                : source.LastIndexOf('}');
+                            allowFullFileFallback = insertPos >= 0;
+                        }
+                    }
+                    else if (typeKey.IndexOf('<') < 0 &&
+                             typeKey.IndexOf('`') < 0 &&
+                             !hasPreprocessorHazard &&
+                             CSharpLexer.TryFindTypeScopeFromMasked(masked, typeKey, out scopeInfo) &&
+                             !HasGenericParameterListBeforeOpenBrace(masked, scopeInfo.OpenBraceIndex))
+                    {
+                        foundScope = true;
+                        insertPos = PatchGenerator.ResolveScopeInsertionPoint(source, scopeInfo);
+                    }
+                    else
+                    {
+                        lazyWalkedTypes ??= PatchGenerator.WalkTypeDeclarationsOnly(source);
+                        insertPos = PatchGenerator.ResolveInsertionAndScopeFromWalkedTypes(
+                            source,
+                            masked,
+                            typeKey,
+                            lazyWalkedTypes,
+                            out foundScope,
+                            out scopeInfo,
+                            out synthesizedProperties);
+                    }
+
                     ExistingClassMembers existingMembers = foundScope && scopeInfo.CloseBraceIndex > scopeInfo.OpenBraceIndex
                         ? ExtractExistingMembersFromMaskedRange(masked, scopeInfo.OpenBraceIndex + 1, scopeInfo.CloseBraceIndex)
                         : new ExistingClassMembers();
 
-                    int insertPos = string.IsNullOrWhiteSpace(typeKey)
-                        ? PatchGenerator.FindClassInsertionPointFromMasked(source, masked, typeKey)
-                        : (foundScope ? PatchGenerator.ResolveScopeInsertionPoint(source, scopeInfo) : -1);
+                    if (synthesizedProperties != null)
+                    {
+                        foreach (string prop in synthesizedProperties)
+                        {
+                            existingMembers.Properties.Add(prop);
+                        }
+                    }
 
-                    cachedScope = new CachedTypeScope(foundScope, scopeInfo, existingMembers, insertPos);
+                    cachedScope = new CachedTypeScope(foundScope, allowFullFileFallback, scopeInfo, existingMembers, insertPos);
                     scopeCache[typeKey] = cachedScope;
                 }
 
@@ -268,8 +316,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             // Filter to offset groups that actually have stubs to splice
-            var activeSplices = new List<(int InsertPos, string InsertionText, List<PatchCandidate> Candidates)>(spliceGroups.Count);
-            int totalInsertedChars = 0;
+            var activeSplices = new List<(int InsertPos, int ReplaceLength, string InsertionText, List<PatchCandidate> Candidates)>(spliceGroups.Count);
+            int totalNetInsertedChars = 0;
 
             foreach (var group in spliceGroups)
             {
@@ -285,53 +333,223 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string combinedStubs = string.Join(newline + newline, group.NormalizedStubs);
-                string insertionText = newline + combinedStubs + newline;
-                totalInsertedChars += insertionText.Length;
-                activeSplices.Add((group.InsertPos, insertionText, group.Candidates));
+                int replaceLength = 0;
+                string insertionText;
+                if (group.InsertPos >= 0 && group.InsertPos < source.Length && source[group.InsertPos] == ';')
+                {
+                    string indent = PatchGenerator.DetectLineLeadingWhitespace(source, group.InsertPos);
+                    replaceLength = 1;
+                    insertionText = newline + indent + "{" + newline + combinedStubs + newline + indent + "}";
+                }
+                else
+                {
+                    insertionText = newline + combinedStubs + newline;
+                }
+
+                totalNetInsertedChars += insertionText.Length - replaceLength;
+                activeSplices.Add((group.InsertPos, replaceLength, insertionText, group.Candidates));
             }
 
             if (activeSplices.Count == 0)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                return appliedInFile;
             }
 
             // Sort in descending order of insertion offsets so earlier offsets remain valid
             activeSplices.Sort(static (a, b) => b.InsertPos.CompareTo(a.InsertPos));
 
-            string updatedSource = SpliceInDescendingOrder(source, activeSplices, totalInsertedChars);
-            string writePath = confirmedCandidates[0].TargetFilePath;
-            File.WriteAllText(writePath, updatedSource, encoding);
+            string updatedSource = SpliceInDescendingOrder(source, activeSplices, totalNetInsertedChars);
+            File.WriteAllText(fullPath, updatedSource, encoding);
 
             // Preserve candidate order when logging and marking applied candidates
             foreach (var group in spliceGroups)
             {
-                Console.WriteLine($"[ERROR] Could not find class '{candidate.TargetTypeName}' insertion point in {confinedTargetPath}");
-                return false;
+                if (group.NormalizedStubs.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (var candidate in group.Candidates)
+                {
+                    candidate.IsApplied = true;
+                    appliedInFile++;
+                    Console.WriteLine($"[SUCCESS] Successfully applied patch to '{candidate.TargetFilePath}'.");
+                }
             }
 
             return appliedInFile;
         }
 
-        private static string SpliceInDescendingOrder(
-            string source,
-            List<(int InsertPos, string InsertionText, List<PatchCandidate> Candidates)> descendingSplices,
-            int totalInsertedChars)
+        private static bool HasPreprocessorHazard(string source)
         {
-            if (descendingSplices.Count == 1)
+            if (source.IndexOf('#') < 0)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                return false;
             }
 
-            string updatedSource = PatchGenerator.SpliceCodeAtInsertionPoint(source, insertPos, normalizedStubs, newline);
-            File.WriteAllText(confinedTargetPath, updatedSource, encoding);
+            int i = 0;
+            int len = source.Length;
+            if (len > 0 && source[0] == '\uFEFF')
+            {
+                i = 1;
+            }
 
-            candidate.IsApplied = true;
-            Console.WriteLine($"[SUCCESS] Successfully applied patch to '{confinedTargetPath}'.");
-            return true;
+            while (i < len)
+            {
+                while (i < len && (source[i] == ' ' || source[i] == '\t'))
+                {
+                    i++;
+                }
+
+                if (i < len && source[i] == '#')
+                {
+                    i++;
+                    while (i < len && source[i] != '\r' && source[i] != '\n')
+                    {
+                        char c = source[i];
+                        if (c == '/' && i + 1 < len)
+                        {
+                            if (source[i + 1] == '/')
+                            {
+                                while (i < len && source[i] != '\r' && source[i] != '\n')
+                                {
+                                    i++;
+                                }
+                                break;
+                            }
+
+                            if (source[i + 1] == '*')
+                            {
+                                return true;
+                            }
+                        }
+
+                        if (c == '{' || c == '}' || c == '"' || c == '\'' || c == ';')
+                        {
+                            return true;
+                        }
+
+                        if (char.IsLetter(c) || c == '_')
+                        {
+                            int wStart = i;
+                            i++;
+                            while (i < len && (char.IsLetterOrDigit(source[i]) || source[i] == '_'))
+                            {
+                                i++;
+                            }
+
+                            ReadOnlySpan<char> word = source.AsSpan(wStart, i - wStart);
+                            if (word.SequenceEqual("class") ||
+                                word.SequenceEqual("struct") ||
+                                word.SequenceEqual("record") ||
+                                word.SequenceEqual("interface") ||
+                                word.SequenceEqual("namespace"))
+                            {
+                                return true;
+                            }
+
+                            continue;
+                        }
+
+                        i++;
+                    }
+                }
+                else
+                {
+                    while (i < len && source[i] != '\r' && source[i] != '\n')
+                    {
+                        i++;
+                    }
+                }
+
+                while (i < len && (source[i] == '\r' || source[i] == '\n'))
+                {
+                    i++;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool HasGenericParameterListBeforeOpenBrace(string masked, int openBraceIndex)
+        {
+            if (openBraceIndex <= 0 || openBraceIndex > masked.Length)
+            {
+                return false;
+            }
+
+            int headerStart = openBraceIndex - 1;
+            while (headerStart > 0 &&
+                   masked[headerStart - 1] != '{' &&
+                   masked[headerStart - 1] != '}' &&
+                   masked[headerStart - 1] != ';')
+            {
+                headerStart--;
+            }
+
+            int angleDepth = 0;
+            int parenDepth = 0;
+            for (int i = headerStart; i < openBraceIndex; i++)
+            {
+                char c = masked[i];
+                if (c == '(') parenDepth++;
+                else if (c == ')' && parenDepth > 0) parenDepth--;
+                else if (parenDepth == 0)
+                {
+                    if (c == '<')
+                    {
+                        return true;
+                    }
+                    if (c == ':' && angleDepth == 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static string SpliceInDescendingOrder(
+            string source,
+            List<(int InsertPos, int ReplaceLength, string InsertionText, List<PatchCandidate> Candidates)> descendingSplices,
+            int totalNetInsertedChars)
+        {
+            if (descendingSplices.Count == 1 && descendingSplices[0].ReplaceLength == 0)
+            {
+                var single = descendingSplices[0];
+                return source.Insert(single.InsertPos, single.InsertionText);
+            }
+
+            int finalLength = checked(source.Length + totalNetInsertedChars);
+            return string.Create(finalLength, (Source: source, Splices: descendingSplices), static (dest, state) =>
+            {
+                ReadOnlySpan<char> src = state.Source.AsSpan();
+                int writePos = dest.Length;
+                int readEnd = src.Length;
+
+                foreach (var splice in state.Splices)
+                {
+                    int afterReplaced = splice.InsertPos + splice.ReplaceLength;
+                    int tailLen = readEnd - afterReplaced;
+                    if (tailLen > 0)
+                    {
+                        writePos -= tailLen;
+                        src.Slice(afterReplaced, tailLen).CopyTo(dest.Slice(writePos, tailLen));
+                    }
+
+                    ReadOnlySpan<char> ins = splice.InsertionText.AsSpan();
+                    writePos -= ins.Length;
+                    ins.CopyTo(dest.Slice(writePos, ins.Length));
+
+                    readEnd = splice.InsertPos;
+                }
+
+                if (readEnd > 0)
+                {
+                    src.Slice(0, readEnd).CopyTo(dest.Slice(0, readEnd));
+                }
+            });
         }
 
         private static List<PatchMemberEntry> ResolveCandidateMembers(PatchCandidate candidate)
@@ -372,7 +590,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegion);
+            // Fallback checks scoped to the target type body (or full file when target type name is omitted and no scope found)
+            string collapsedRegion = cachedScope.GetOrComputeCollapsedRegion(rawSource);
+            if (string.IsNullOrEmpty(collapsedRegion))
+            {
+                return false;
+            }
 
             if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
             {
@@ -483,14 +706,21 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private sealed class CachedTypeScope
         {
             public bool FoundScope { get; }
+            public bool AllowFullFileFallback { get; }
             public TypeScopeInfo Scope { get; }
             public ExistingClassMembers ExistingMembers { get; }
             public int InsertPos { get; }
             private string? _collapsedRegion;
 
-            public CachedTypeScope(bool foundScope, TypeScopeInfo scope, ExistingClassMembers existingMembers, int insertPos)
+            public CachedTypeScope(
+                bool foundScope,
+                bool allowFullFileFallback,
+                TypeScopeInfo scope,
+                ExistingClassMembers existingMembers,
+                int insertPos)
             {
                 FoundScope = foundScope;
+                AllowFullFileFallback = allowFullFileFallback;
                 Scope = scope;
                 ExistingMembers = existingMembers;
                 InsertPos = insertPos;
@@ -510,7 +740,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         Scope.CloseBraceIndex - Scope.OpenBraceIndex + 1);
                     _collapsedRegion = PatchGenerator.CollapseWhitespace(slice);
                 }
-                else if (InsertPos >= 0 && !FoundScope)
+                else if (AllowFullFileFallback && InsertPos >= 0 && !FoundScope)
                 {
                     _collapsedRegion = PatchGenerator.CollapseWhitespace(rawSource.AsSpan());
                 }
