@@ -197,6 +197,13 @@ namespace CollationModifier
             return ("Failed to load databases.", $"Failed to load databases: {summary}", detailed);
         }
 
+        public static string NormalizeRestoredUserAccessMode(string? userAccessMode)
+        {
+            return string.Equals(userAccessMode?.Trim(), "RESTRICTED_USER", StringComparison.OrdinalIgnoreCase)
+                ? "RESTRICTED_USER"
+                : "MULTI_USER";
+        }
+
         public static bool IsSingleUserLockState(Exception? ex)
         {
             if (ex == null || ex is PreflightValidationException) return false;
@@ -210,10 +217,15 @@ namespace CollationModifier
             string msg = ex.Message ?? string.Empty;
             return msg.IndexOf("SINGLE_USER", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    msg.IndexOf("reset failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
+                   msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   msg.IndexOf("emergency RESTRICTED_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null)
+        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(
+            Exception ex,
+            string? backupFile,
+            Exception? restoreEx = null,
+            string restoredUserMode = "MULTI_USER")
         {
             if (ex is PreflightValidationException preflightEx && backupFile == null)
             {
@@ -234,6 +246,7 @@ namespace CollationModifier
             string primarySummary = GetSafeErrorMessage(ex);
             string detailedPrimary = GetDetailedErrorText(ex);
             bool isSingleUserLocked = IsSingleUserLockState(ex) || IsSingleUserLockState(restoreEx);
+            string normalizedRestoredMode = NormalizeRestoredUserAccessMode(restoredUserMode);
 
             if (backupFile != null)
             {
@@ -256,8 +269,8 @@ namespace CollationModifier
                     }
                     else
                     {
-                        string status = $"Process failed: {primarySummary}. Database restored to MULTI_USER mode successfully.";
-                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {backupFile}";
+                        string status = $"Process failed: {primarySummary}. Database restored to {normalizedRestoredMode} mode successfully.";
+                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to {normalizedRestoredMode} mode successfully from backup: {backupFile}";
                         return (status, status, detailed);
                     }
                 }
