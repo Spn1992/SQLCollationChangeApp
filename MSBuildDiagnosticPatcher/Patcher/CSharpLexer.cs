@@ -74,14 +74,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal static void ResetScanCount() => _scanCount = 0;
 
-        public static ScannedSource Scan(string source)
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters = true)
+        {
+            return ScanCore(source, preserveQuoteDelimiters, recordScanCount: true);
+        }
+
+        private static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters, bool recordScanCount)
         {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
-            _scanCount++;
+            if (recordScanCount)
+            {
+                _scanCount++;
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -118,12 +126,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string StripComments(string source)
         {
-            return Scan(source).CommentStripped;
+            return ScanCore(source, preserveQuoteDelimiters: true, recordScanCount: false).CommentStripped;
         }
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanCore(source, preserveQuoteDelimiters, recordScanCount: false).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -606,7 +614,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return result;
             }
 
-            string masked = MaskCommentsAndLiterals(text);
+            string masked = text.IndexOfAny(new[] { '"', '\'', '/' }) >= 0
+                ? MaskCommentsAndLiterals(text)
+                : text;
             int angleDepth = 0;
             int bracketDepth = 0;
             int parenDepth = 0;

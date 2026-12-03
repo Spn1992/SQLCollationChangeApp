@@ -26,6 +26,7 @@
     <Compile Remove="App.xaml.cs" />
     <Compile Remove="MainWindow.xaml.cs" />
     <Compile Remove="ErrorDetailsWindow.xaml.cs" />
+    <Compile Remove="Behaviors\**\*.cs" />
     <ApplicationDefinition Remove="App.xaml" />
     <Page Remove="App.xaml" />
     <Page Remove="MainWindow.xaml" />
