@@ -3,7 +3,6 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        xmlns:viewmodels="clr-namespace:CollationModifier.ViewModels"
         mc:Ignorable="d"
         xml:lang="en"
         Language="en-US"
@@ -108,7 +107,7 @@
                         <StackPanel IsEnabled="{Binding IsConnected}"
                                     Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                     AutomationProperties.Name="Database Operations">
-                            <Label Content="Database Operations" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level1" FontSize="20" Margin="0,0,0,24" />
+                            <Label Content="Database Operations" Style="{StaticResource CardHeaderLevel1}" AutomationProperties.HeadingLevel="Level1" FontSize="20" Margin="0,0,0,24" />
 
                             <!-- Database Selector -->
                             <TextBlock x:Name="SelectDatabaseLabel" Text="Select Database" Margin="0,0,0,8" FontWeight="SemiBold" />
@@ -311,21 +310,19 @@
                                                 </Style>
                                             </Border.Style>
                                             <TextBlock x:Name="PreflightStatusBadge"
+                                                       Text="{Binding CurrentPreflightReport.StatusBadgeText, FallbackValue='PASSED'}"
                                                        Foreground="#FFFFFF"
                                                        FontWeight="Bold"
                                                        FontSize="12"
                                                        AutomationProperties.LiveSetting="Polite">
                                                 <TextBlock.Style>
                                                     <Style TargetType="TextBlock">
-                                                        <Setter Property="Text" Value="PASSED" />
                                                         <Setter Property="AutomationProperties.Name" Value="Pre-flight status: PASSED" />
                                                         <Style.Triggers>
                                                             <DataTrigger Binding="{Binding CurrentPreflightReport.IsValid}" Value="True">
-                                                                <Setter Property="Text" Value="PASSED" />
                                                                 <Setter Property="AutomationProperties.Name" Value="Pre-flight status: PASSED" />
                                                             </DataTrigger>
                                                             <DataTrigger Binding="{Binding CurrentPreflightReport.HasBlockingConditions}" Value="True">
-                                                                <Setter Property="Text" Value="BLOCKED" />
                                                                 <Setter Property="AutomationProperties.Name" Value="Pre-flight status: BLOCKED" />
                                                             </DataTrigger>
                                                         </Style.Triggers>
@@ -374,7 +371,7 @@
                                         <StackPanel x:Name="ActiveSessionsGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasActiveSessions, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.ActiveSessions.Count, StringFormat='Active User Sessions ({0})'}"
+                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalActiveSessionCount, StringFormat='Active User Sessions ({0})'}"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
@@ -393,7 +390,7 @@
                                         <StackPanel x:Name="SchemaDependenciesGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasSchemaDependencies, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.SchemaDependencies.Count, StringFormat='Schema Dependencies ({0})'}"
+                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalSchemaDependencyCount, StringFormat='Schema Dependencies ({0})'}"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
