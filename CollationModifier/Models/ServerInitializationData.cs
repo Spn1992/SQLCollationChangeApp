@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace CollationModifier.Models
@@ -9,5 +10,9 @@ namespace CollationModifier.Models
         public List<DatabaseInfo> Databases { get; set; } = new();
 
         public List<string> SupportedCollations { get; set; } = new();
+
+        public List<CollationInfo> CollationCatalog { get; set; } = new();
+
+        public Dictionary<string, string> CollationDescriptions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }
