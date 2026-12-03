@@ -23,6 +23,16 @@
         <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF" />
         <SolidColorBrush x:Key="CardPrimaryTextBrush" Color="#1E293B" />
         <SolidColorBrush x:Key="CardSecondaryTextBrush" Color="#334155" />
+        <SolidColorBrush x:Key="CloseBannerBackgroundBrush" Color="#FFFBEB" />
+        <SolidColorBrush x:Key="CloseBannerBorderBrush" Color="#B45309" />
+        <SolidColorBrush x:Key="CloseBannerTitleBrush" Color="#78350F" />
+        <SolidColorBrush x:Key="CloseBannerBodyBrush" Color="#78350F" />
+        <SolidColorBrush x:Key="CloseBannerBadgeBackgroundBrush" Color="#FEF3C7" />
+        <SolidColorBrush x:Key="CloseBannerBadgeBorderBrush" Color="#B45309" />
+        <SolidColorBrush x:Key="DangerOutlineButtonBackgroundBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="DangerOutlineButtonBorderBrush" Color="#B91C1C" />
+        <SolidColorBrush x:Key="DangerOutlineButtonForegroundBrush" Color="#B91C1C" />
+        <SolidColorBrush x:Key="DangerOutlineButtonHoverBackgroundBrush" Color="#FEF2F2" />
         <SolidColorBrush x:Key="StatusWarningBackgroundBrush" Color="#FFFBEB" />
         <SolidColorBrush x:Key="StatusWarningBorderBrush" Color="#B45309" />
         <SolidColorBrush x:Key="StatusWarningForegroundBrush" Color="#92400E" />
@@ -339,95 +349,6 @@
             </Style.Triggers>
         </Style>
 
-        <Style TargetType="CheckBox">
-            <Setter Property="Foreground" Value="{StaticResource CardPrimaryTextBrush}" />
-            <Setter Property="Background" Value="White" />
-            <Setter Property="BorderBrush" Value="{StaticResource InputRestingBorderBrush}" />
-            <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="MinHeight" Value="24" />
-            <Setter Property="MinWidth" Value="24" />
-            <Setter Property="VerticalContentAlignment" Value="Center" />
-            <Setter Property="Cursor" Value="Hand" />
-            <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="CheckBox">
-                        <Grid Background="Transparent" SnapsToDevicePixels="True">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Border x:Name="checkBoxBorder"
-                                    Grid.Column="0"
-                                    Width="18"
-                                    Height="18"
-                                    CornerRadius="4"
-                                    Background="{TemplateBinding Background}"
-                                    BorderBrush="{TemplateBinding BorderBrush}"
-                                    BorderThickness="{TemplateBinding BorderThickness}"
-                                    VerticalAlignment="Center">
-                                <Path x:Name="checkMark"
-                                      Data="M 3.5,9 L 7.2,12.7 L 14.5,5"
-                                      Stroke="#FFFFFF"
-                                      StrokeThickness="2"
-                                      StrokeStartLineCap="Round"
-                                      StrokeEndLineCap="Round"
-                                      StrokeLineJoin="Round"
-                                      Visibility="Collapsed" />
-                            </Border>
-                            <ContentPresenter Grid.Column="1"
-                                              Margin="8,0,0,0"
-                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                              RecognizesAccessKey="True" />
-                        </Grid>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="checkBoxBorder" Property="Background" Value="{StaticResource SecondaryButtonBackgroundBrush}" />
-                                <Setter TargetName="checkBoxBorder" Property="BorderBrush" Value="{StaticResource SecondaryButtonBackgroundBrush}" />
-                                <Setter TargetName="checkMark" Property="Visibility" Value="Visible" />
-                            </Trigger>
-                            <MultiTrigger>
-                                <MultiTrigger.Conditions>
-                                    <Condition Property="IsMouseOver" Value="True" />
-                                    <Condition Property="IsChecked" Value="False" />
-                                    <Condition Property="IsEnabled" Value="True" />
-                                </MultiTrigger.Conditions>
-                                <Setter TargetName="checkBoxBorder" Property="BorderBrush" Value="{StaticResource SecondaryButtonHoverBackgroundBrush}" />
-                            </MultiTrigger>
-                            <MultiTrigger>
-                                <MultiTrigger.Conditions>
-                                    <Condition Property="IsMouseOver" Value="True" />
-                                    <Condition Property="IsChecked" Value="True" />
-                                    <Condition Property="IsEnabled" Value="True" />
-                                </MultiTrigger.Conditions>
-                                <Setter TargetName="checkBoxBorder" Property="Background" Value="{StaticResource SecondaryButtonHoverBackgroundBrush}" />
-                                <Setter TargetName="checkBoxBorder" Property="BorderBrush" Value="{StaticResource SecondaryButtonHoverBackgroundBrush}" />
-                            </MultiTrigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="checkBoxBorder" Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="checkBoxBorder" Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
-                                <Setter TargetName="checkBoxBorder" Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
-                                <Setter TargetName="checkMark" Property="Stroke" Value="{StaticResource DisabledForegroundBrush}" />
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-            <Style.Triggers>
-                <Trigger Property="IsKeyboardFocused" Value="True">
-                    <Setter Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
-                </Trigger>
-                <Trigger Property="IsEnabled" Value="False">
-                    <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
-                    <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
-                    <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
         <Style TargetType="Button" x:Key="PrimaryButton">
             <Setter Property="Background" Value="{StaticResource PrimaryButtonBackgroundBrush}" />
             <Setter Property="Foreground" Value="#FFFFFF" />
@@ -575,6 +496,111 @@
 
         <Style TargetType="Label" x:Key="CardHeaderLevel1" BasedOn="{StaticResource CardHeader}">
             <Setter Property="AutomationProperties.HeadingLevel" Value="Level1" />
+        </Style>
+
+        <Style TargetType="TextBlock" x:Key="CardSubheader" BasedOn="{StaticResource HeadingLevel3}">
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="Foreground" Value="{StaticResource CardPrimaryTextBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Margin" Value="0,0,0,4" />
+            <Setter Property="AutomationProperties.HeadingLevel" Value="Level3" />
+        </Style>
+
+        <!-- Semantic Card Container & Read-Only Checklist Styles (WCAG 2.2 SC 1.3.1 / 4.1.2) -->
+        <Style x:Key="CardContainerGroupBox" TargetType="GroupBox">
+            <Setter Property="Background" Value="{StaticResource CardBackgroundBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource InputRestingBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="20" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="GroupBox">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                CornerRadius="8"
+                                SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}">
+                            <ContentPresenter ContentSource="Content"
+                                              RecognizesAccessKey="True"
+                                              SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ReadOnlyChecklistListBox" TargetType="ListBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="KeyboardNavigation.TabNavigation" Value="None" />
+            <Setter Property="KeyboardNavigation.DirectionalNavigation" Value="None" />
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="ItemsPanel">
+                <Setter.Value>
+                    <ItemsPanelTemplate>
+                        <StackPanel />
+                    </ItemsPanelTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Background" Value="Transparent" />
+                        <Setter Property="BorderBrush" Value="Transparent" />
+                        <Setter Property="BorderThickness" Value="0" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0" />
+                        <Setter Property="Focusable" Value="False" />
+                        <Setter Property="IsTabStop" Value="False" />
+                        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="AutomationProperties.Name">
+                            <Setter.Value>
+                                <Binding Mode="OneWay" StringFormat="{}{0}" />
+                            </Setter.Value>
+                        </Setter>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <Border Background="{TemplateBinding Background}"
+                                            BorderBrush="{TemplateBinding BorderBrush}"
+                                            BorderThickness="{TemplateBinding BorderThickness}"
+                                            Padding="{TemplateBinding Padding}"
+                                            SnapsToDevicePixels="True">
+                                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                                          SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                                    </Border>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBox">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ItemsPresenter SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <!-- Target-bound Form Field Label Style with zero padding and pointer click-to-focus -->

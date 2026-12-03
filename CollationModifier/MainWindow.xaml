@@ -40,94 +40,118 @@
 
             <!-- Authentication Panel (Left) -->
             <Border Grid.Column="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,0,1,0" Padding="24">
-                <StackPanel>
-                    <Label Content="Authentication" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" />
+                <ScrollViewer x:Name="AuthenticationScrollViewer"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <Label Content="Authentication" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" />
 
-                    <TextBlock x:Name="ServerNameLabel" Text="Server Name" Margin="0,0,0,4" />
-                    <TextBox x:Name="ServerNameInput" Text="{Binding ServerName, UpdateSourceTrigger=PropertyChanged}"
-                             AutomationProperties.LabeledBy="{Binding ElementName=ServerNameLabel}"
-                             AutomationProperties.Name="Server Name"
-                             Margin="0,0,0,16" IsEnabled="{Binding CanEditConnectionParameters}" />
+                        <TextBlock x:Name="ServerNameLabel" Text="Server Name" TextWrapping="Wrap" Margin="0,0,0,4" />
+                        <TextBox x:Name="ServerNameInput" Text="{Binding ServerName, UpdateSourceTrigger=PropertyChanged, ValidatesOnNotifyDataErrors=True}"
+                                 AutomationProperties.LabeledBy="{Binding ElementName=ServerNameLabel}"
+                                 AutomationProperties.Name="Server Name"
+                                 AutomationProperties.IsRequiredForForm="True"
+                                 IsEnabled="{Binding CanEditConnectionParameters}" />
+                        <TextBlock x:Name="ServerNameErrorText"
+                                   Text="{Binding ServerNameError}"
+                                   Foreground="{StaticResource StatusErrorBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="0,4,0,0"
+                                   Visibility="{Binding HasServerNameError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                   AutomationProperties.Name="{Binding ServerNameError}"
+                                   AutomationProperties.LiveSetting="Polite" />
 
-                    <TextBlock x:Name="AuthTypeLabel" Text="Authentication Type" Margin="0,0,0,4" />
-                    <ComboBox x:Name="AuthTypeInput" ItemsSource="{Binding AuthenticationTypes}"
-                              SelectedItem="{Binding SelectedAuthenticationType}"
-                              AutomationProperties.LabeledBy="{Binding ElementName=AuthTypeLabel}"
-                              AutomationProperties.Name="Authentication Type"
-                              Margin="0,0,0,16" IsEnabled="{Binding CanEditConnectionParameters}" />
+                        <TextBlock x:Name="AuthTypeLabel" Text="Authentication Type" TextWrapping="Wrap" Margin="0,16,0,4" />
+                        <ComboBox x:Name="AuthTypeInput" ItemsSource="{Binding AuthenticationTypes}"
+                                  SelectedItem="{Binding SelectedAuthenticationType}"
+                                  AutomationProperties.LabeledBy="{Binding ElementName=AuthTypeLabel}"
+                                  AutomationProperties.Name="Authentication Type"
+                                  Margin="0,0,0,16" IsEnabled="{Binding CanEditConnectionParameters}" />
 
-                    <TextBlock x:Name="UsernameLabel" Text="Username" Margin="0,0,0,4" />
-                    <TextBox x:Name="UsernameInput" Text="{Binding Username, UpdateSourceTrigger=PropertyChanged}"
-                             AutomationProperties.LabeledBy="{Binding ElementName=UsernameLabel}"
-                             AutomationProperties.Name="Username"
-                             Margin="0,0,0,16" IsEnabled="{Binding CanEditSqlCredentials}" />
+                        <TextBlock x:Name="UsernameLabel" Text="Username" TextWrapping="Wrap" Margin="0,0,0,4" />
+                        <TextBox x:Name="UsernameInput" Text="{Binding Username, UpdateSourceTrigger=PropertyChanged, ValidatesOnNotifyDataErrors=True}"
+                                 AutomationProperties.LabeledBy="{Binding ElementName=UsernameLabel}"
+                                 AutomationProperties.Name="Username"
+                                 AutomationProperties.IsRequiredForForm="{Binding IsSqlServerAuth}"
+                                 IsEnabled="{Binding CanEditSqlCredentials}" />
+                        <TextBlock x:Name="UsernameErrorText"
+                                   Text="{Binding UsernameError}"
+                                   Foreground="{StaticResource StatusErrorBrush}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap"
+                                   Margin="0,4,0,0"
+                                   Visibility="{Binding HasUsernameError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                   AutomationProperties.Name="{Binding UsernameError}"
+                                   AutomationProperties.LiveSetting="Polite" />
 
-                    <TextBlock x:Name="PasswordLabel" Text="Password" Margin="0,0,0,4" />
-                    <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,16"
-                                 AutomationProperties.LabeledBy="{Binding ElementName=PasswordLabel}"
-                                 AutomationProperties.Name="Password"
-                                 IsEnabled="{Binding CanEditSqlCredentials}"
-                                 PasswordChanged="PasswordBox_PasswordChanged" />
+                        <TextBlock x:Name="PasswordLabel" Text="Password" TextWrapping="Wrap" Margin="0,16,0,4" />
+                        <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,16"
+                                     AutomationProperties.LabeledBy="{Binding ElementName=PasswordLabel}"
+                                     AutomationProperties.Name="Password"
+                                     IsEnabled="{Binding CanEditSqlCredentials}"
+                                     PasswordChanged="PasswordBox_PasswordChanged" />
 
-                    <Border BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="0,12,0,0" Margin="0,0,0,16">
-                        <StackPanel>
-                            <CheckBox x:Name="TrustServerCertificateCheckBox"
-                                      Content="Trust Server Certificate"
-                                      FontWeight="SemiBold"
-                                      IsChecked="{Binding TrustServerCertificate, Mode=TwoWay}"
-                                      IsEnabled="{Binding CanEditConnectionParameters}"
-                                      MinHeight="24"
-                                      AutomationProperties.Name="Trust Server Certificate"
-                                      AutomationProperties.HelpText="{Binding ElementName=TrustServerCertificateHelpText, Path=Text, FallbackValue='Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances.'}" />
-                            <TextBlock x:Name="TrustServerCertificateHelpText"
-                                       Text="Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances."
-                                       Foreground="{StaticResource CardSecondaryTextBrush}"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"
-                                       Margin="26,4,0,0"
-                                       AutomationProperties.Name="Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances." />
-                            <Border x:Name="TrustServerCertificateCautionBanner"
-                                    Background="{StaticResource StatusWarningBackgroundBrush}"
-                                    BorderBrush="{StaticResource StatusWarningBorderBrush}"
-                                    BorderThickness="1"
-                                    CornerRadius="4"
-                                    Padding="10,8"
-                                    Margin="0,10,0,0"
-                                    Visibility="{Binding TrustServerCertificate, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <Grid Grid.Column="0" Width="16" Height="16" VerticalAlignment="Top" Margin="0,1,8,0">
-                                        <Path Data="M 8,1 L 15.5,14.5 L 0.5,14.5 Z"
-                                              Fill="{StaticResource StatusWarningBorderBrush}"
-                                              StrokeLineJoin="Round" />
-                                        <Path Data="M 8,5.5 L 8,9.5 M 8,11.8 L 8,12.2"
-                                              Stroke="#FFFFFF"
-                                              StrokeThickness="1.6"
-                                              StrokeStartLineCap="Round"
-                                              StrokeEndLineCap="Round" />
+                        <Border BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="0,12,0,0" Margin="0,0,0,16">
+                            <StackPanel>
+                                <CheckBox x:Name="TrustServerCertificateCheckBox"
+                                          Content="Trust Server Certificate"
+                                          FontWeight="SemiBold"
+                                          IsChecked="{Binding TrustServerCertificate, Mode=TwoWay}"
+                                          IsEnabled="{Binding CanEditConnectionParameters}"
+                                          MinHeight="24"
+                                          AutomationProperties.Name="Trust Server Certificate"
+                                          AutomationProperties.HelpText="{Binding ElementName=TrustServerCertificateHelpText, Path=Text, FallbackValue='Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances.'}" />
+                                <TextBlock x:Name="TrustServerCertificateHelpText"
+                                           Text="Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances."
+                                           Foreground="{StaticResource CardSecondaryTextBrush}"
+                                           FontSize="12"
+                                           TextWrapping="Wrap"
+                                           Margin="26,4,0,0"
+                                           AutomationProperties.Name="Bypasses certificate chain validation. Enable only for trusted local or test SQL Server instances." />
+                                <Border x:Name="TrustServerCertificateCautionBanner"
+                                        Background="{StaticResource StatusWarningBackgroundBrush}"
+                                        BorderBrush="{StaticResource StatusWarningBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="10,8"
+                                        Margin="0,10,0,0"
+                                        Visibility="{Binding TrustServerCertificate, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid Grid.Column="0" Width="16" Height="16" VerticalAlignment="Top" Margin="0,1,8,0">
+                                            <Path Data="M 8,1 L 15.5,14.5 L 0.5,14.5 Z"
+                                                  Fill="{StaticResource StatusWarningBorderBrush}"
+                                                  StrokeLineJoin="Round" />
+                                            <Path Data="M 8,5.5 L 8,9.5 M 8,11.8 L 8,12.2"
+                                                  Stroke="#FFFFFF"
+                                                  StrokeThickness="1.6"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round" />
+                                        </Grid>
+                                        <TextBlock x:Name="TrustServerCertificateCautionText"
+                                                   Grid.Column="1"
+                                                   Text="Certificate chain verification will be skipped for this session."
+                                                   Foreground="{StaticResource StatusWarningForegroundBrush}"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   TextWrapping="Wrap"
+                                                   AutomationProperties.Name="Certificate chain verification will be skipped for this session."
+                                                   AutomationProperties.LiveSetting="Polite" />
                                     </Grid>
-                                    <TextBlock x:Name="TrustServerCertificateCautionText"
-                                               Grid.Column="1"
-                                               Text="Certificate chain verification will be skipped for this session."
-                                               Foreground="{StaticResource StatusWarningForegroundBrush}"
-                                               FontSize="12"
-                                               FontWeight="SemiBold"
-                                               TextWrapping="Wrap"
-                                               AutomationProperties.Name="Certificate chain verification will be skipped for this session."
-                                               AutomationProperties.LiveSetting="Polite" />
-                                </Grid>
-                            </Border>
-                        </StackPanel>
-                    </Border>
+                                </Border>
+                            </StackPanel>
+                        </Border>
 
-                    <StackPanel Orientation="Horizontal">
-                        <Button x:Name="btnConnect" Content="{Binding ConnectButtonText}" Command="{Binding ConnectCommand}" IsDefault="{Binding CanEditConnectionParameters}" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" />
-                        <Button x:Name="btnCancelConnect" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}"
-                                Visibility="{Binding IsConnecting, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                AutomationProperties.Name="Cancel Connection" />
+                        <WrapPanel Orientation="Horizontal">
+                            <Button x:Name="btnConnect" Content="{Binding ConnectButtonText}" Command="{Binding ConnectCommand}" IsDefault="{Binding CanEditConnectionParameters}" Style="{StaticResource SecondaryButton}" Margin="0,0,8,4" />
+                            <Button x:Name="btnCancelConnect" Content="Cancel" Command="{Binding CancelCommand}" Style="{StaticResource SecondaryButton}" Margin="0,0,0,4"
+                                    Visibility="{Binding IsConnecting, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                    AutomationProperties.Name="Cancel Connection" />
+                        </WrapPanel>
                     </StackPanel>
                 </ScrollViewer>
             </Border>
@@ -271,7 +295,7 @@
 
                             <!-- Database Selector -->
                             <TextBlock x:Name="SelectDatabaseLabel" Text="Select Database" TextWrapping="Wrap" Margin="0,0,0,8" FontWeight="SemiBold" />
-                            <Grid Margin="0,0,0,24">
+                            <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -294,6 +318,15 @@
                                         AutomationProperties.HelpText="Reload database catalog from SQL Server"
                                         ToolTip="Reload database catalog from SQL Server" />
                             </Grid>
+                            <TextBlock x:Name="SelectDatabaseErrorText"
+                                       Text="{Binding SelectedDatabaseError}"
+                                       Foreground="{StaticResource StatusErrorBrush}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Margin="0,6,0,0"
+                                       Visibility="{Binding HasSelectedDatabaseError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                       AutomationProperties.Name="{Binding SelectedDatabaseError}"
+                                       AutomationProperties.LiveSetting="Polite" />
                             <!-- Metadata Panel -->
                             <Border Background="White" CornerRadius="8" Padding="20" Margin="0,24,0,32"
                                     BorderBrush="#E2E8F0" BorderThickness="1">
@@ -376,7 +409,18 @@
                             <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
                             <StackPanel Margin="0,0,0,24">
                                 <StackPanel Margin="0,0,0,16">
-                                    <TextBlock x:Name="TargetCollationLabel" Text="New Collation Name" TextWrapping="Wrap" Margin="0,0,0,4" />
+                                    <DockPanel Margin="0,0,0,4" LastChildFill="True">
+                                        <TextBlock x:Name="CollationMatchCountText"
+                                                   DockPanel.Dock="Right"
+                                                   Text="{Binding CollationMatchCountText}"
+                                                   Foreground="#475569"
+                                                   FontSize="12"
+                                                   VerticalAlignment="Center"
+                                                   Visibility="{Binding HasSupportedCollations, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                   AutomationProperties.LiveSetting="Polite"
+                                                   AutomationProperties.Name="{Binding CollationMatchCountText}" />
+                                        <TextBlock x:Name="TargetCollationLabel" Text="New Collation Name" TextWrapping="Wrap" />
+                                    </DockPanel>
                                     <ComboBox x:Name="TargetCollationInput"
                                               ItemsSource="{Binding FilteredCollations}"
                                               Text="{Binding TargetCollation, UpdateSourceTrigger=PropertyChanged}"
@@ -479,7 +523,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"

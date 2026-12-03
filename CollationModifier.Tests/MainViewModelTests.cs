@@ -9285,6 +9285,181 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
+            RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml should exist at {appXamlPath}");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var styles = doc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
+
+                // Requirement 1: SecondaryButtonSmall overrides MinHeight="24" instead of inheriting 36 from PrimaryButton
+                var primaryBtnStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "PrimaryButton");
+                Assert(primaryBtnStyle != null, "App.xaml must declare PrimaryButton style.");
+                var primaryMinHeight = primaryBtnStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                Assert(primaryMinHeight?.Attribute("Value")?.Value == "36", "PrimaryButton must preserve MinHeight=\"36\".");
+
+                var secondarySmallStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "SecondaryButtonSmall");
+                Assert(secondarySmallStyle != null, "App.xaml must declare SecondaryButtonSmall style.");
+                var smallMinHeight = secondarySmallStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                Assert(smallMinHeight?.Attribute("Value")?.Value == "24",
+                    "SecondaryButtonSmall must override MinHeight=\"24\" so utility buttons are not forced to 36 DIP.");
+
+                // Requirement 2: Implicit ComboBoxItem style sets MinHeight="24" and Padding="8,4" for WCAG 2.2 SC 2.5.8
+                var comboBoxItemStyle = styles.FirstOrDefault(s =>
+                    s.Attribute("TargetType")?.Value == "ComboBoxItem" &&
+                    s.Attribute(xNs + "Key") == null);
+                Assert(comboBoxItemStyle != null, "App.xaml must declare an implicit Style for ComboBoxItem.");
+                var itemMinHeight = comboBoxItemStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                var itemPadding = comboBoxItemStyle.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
+                Assert(itemMinHeight?.Attribute("Value")?.Value == "24",
+                    "Implicit ComboBoxItem style must set MinHeight=\"24\" for WCAG 2.2 SC 2.5.8.");
+                Assert(itemPadding?.Attribute("Value")?.Value == "8,4",
+                    "Implicit ComboBoxItem style must set Padding=\"8,4\".");
+
+                // Requirement 3: CardHeader sets Padding="0" and a wrapping ContentTemplate
+                var cardHeaderStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "CardHeader");
+                Assert(cardHeaderStyle != null, "App.xaml must declare CardHeader style.");
+                var cardHeaderPadding = cardHeaderStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
+                Assert(cardHeaderPadding?.Attribute("Value")?.Value == "0",
+                    "CardHeader style must set Padding=\"0\" to align section headings with form controls.");
+
+                var contentTemplateSetter = cardHeaderStyle.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "ContentTemplate");
+                Assert(contentTemplateSetter != null, "CardHeader style must define a ContentTemplate Setter.");
+                var templateTextBlock = contentTemplateSetter!.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock");
+                Assert(templateTextBlock != null && templateTextBlock.Attribute("TextWrapping")?.Value == "Wrap",
+                    "CardHeader ContentTemplate must wrap heading text using a TextBlock with TextWrapping=\"Wrap\".");
+            });
+
+            RunSyncTest("MainWindowXaml_ProportionalTwoPaneGrid_ScrollableAuth_WrapPanels_AndFluidStatusBar_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var window = doc.Root!;
+
+                // Requirement 4: Window MinWidth="640" and MinHeight="420"
+                Assert(window.Attribute("MinWidth")?.Value == "640", "MainWindow root Window must set MinWidth=\"640\".");
+                Assert(window.Attribute("MinHeight")?.Value == "420", "MainWindow root Window must set MinHeight=\"420\".");
+
+                // Requirement 9: Fluid root Grid with Window Header (row 0), Main Content Grid (row 1), and Status Bar Border (row 2)
+                var rootGrid = window.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(rootGrid != null, "MainWindow must contain root Grid.");
+                var rootChildren = rootGrid!.Elements().Where(e => e.Name.LocalName != "Grid.RowDefinitions").ToList();
+                Assert(rootChildren.Count == 3, $"Root Grid should contain Window Header Border, Main Content Grid, and Status Bar Border, got {rootChildren.Count}.");
+                var windowHeaderBorder = rootChildren[0];
+                var mainContentGrid = rootChildren[1];
+                var statusBarBorder = rootChildren[2];
+                Assert(windowHeaderBorder.Name.LocalName == "Border" && windowHeaderBorder.Attribute("Grid.Row")?.Value == "0",
+                    "Window Header Border must be first child in Grid.Row=\"0\".");
+                Assert(mainContentGrid.Name.LocalName == "Grid" && mainContentGrid.Attribute("Grid.Row")?.Value == "1",
+                    "Main Content Grid must be second child in Grid.Row=\"1\" before Status Bar Border.");
+                Assert(mainContentGrid.Attribute("Margin") == null,
+                    "Main Content Grid must not hardcode bottom Margin=\"0,0,0,30\" now that Status Bar occupies its own Auto row.");
+                Assert(statusBarBorder.Name.LocalName == "Border" && statusBarBorder.Attribute("Grid.Row")?.Value == "2",
+                    "Status Bar Border must be third child in Grid.Row=\"2\".");
+                Assert(statusBarBorder.Attribute("MinHeight")?.Value == "32" && statusBarBorder.Attribute("Height") == null,
+                    "Status Bar Border must set MinHeight=\"32\" without a fixed Height.");
+
+                // Status bar buttons omit fixed Height so SecondaryButtonSmall MinHeight="24" + 2 DIP focus border never clip
+                var btnOpenLog = statusBarBorder.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnOpenLog");
+                var btnErrorDetails = statusBarBorder.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnErrorDetails");
+                Assert(btnOpenLog != null && btnOpenLog.Attribute("Height") == null,
+                    "btnOpenLog must omit fixed Height so scaled text and focus borders are unclipped.");
+                Assert(btnErrorDetails != null && btnErrorDetails.Attribute("Height") == null,
+                    "btnErrorDetails must omit fixed Height so scaled text and focus borders are unclipped.");
+
+                // Requirement 5: Proportional 2* (MinWidth=240, MaxWidth=350) and 3* (MinWidth=340) columns
+                var mainCols = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid.ColumnDefinitions")
+                    ?.Elements().Where(e => e.Name.LocalName == "ColumnDefinition").ToList();
+                Assert(mainCols != null && mainCols.Count == 2, "Main Content Grid must declare 2 ColumnDefinitions.");
+                Assert(mainCols![0].Attribute("Width")?.Value == "2*" &&
+                       mainCols[0].Attribute("MinWidth")?.Value == "240" &&
+                       mainCols[0].Attribute("MaxWidth")?.Value == "350",
+                    "Left column must configure Width=\"2*\", MinWidth=\"240\", and MaxWidth=\"350\".");
+                Assert(mainCols[1].Attribute("Width")?.Value == "3*" &&
+                       mainCols[1].Attribute("MinWidth")?.Value == "340",
+                    "Right column must configure Width=\"3*\" and MinWidth=\"340\".");
+
+                // Requirement 6: Authentication StackPanel wrapped inside a ScrollViewer with VerticalScrollBarVisibility="Auto"
+                var authBorder = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute("Grid.Column")?.Value == "0");
+                Assert(authBorder != null, "Authentication Border must exist in Grid.Column=\"0\".");
+                var authScrollViewer = authBorder!.Elements().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer");
+                Assert(authScrollViewer != null && authScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
+                    "Authentication sidebar must wrap its StackPanel inside a ScrollViewer with VerticalScrollBarVisibility=\"Auto\".");
+                Assert(authScrollViewer!.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel") != null,
+                    "Authentication ScrollViewer must contain the authentication StackPanel.");
+
+                // Requirement 7: WrapPanel rows for both connection and dashboard action buttons
+                var preflightButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
+                var processButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                var cancelOpButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
+                Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",
+                    "Process Collation Change button must be inside a WrapPanel.");
+                Assert(preflightButton?.Parent == processButton.Parent && cancelOpButton?.Parent == processButton.Parent,
+                    "Run Pre-flight Check, Process Collation Change, and btnCancel must share the same action WrapPanel.");
+
+                // Requirement 8: Metadata label and value TextBlocks set TextWrapping="Wrap"
+                var metadataGrid = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Grid" && e.Attribute(xNs + "Name")?.Value == "MetadataPropertyGrid");
+                Assert(metadataGrid != null, "MetadataPropertyGrid must exist in MainWindow.xaml.");
+                var metadataTextBlocks = metadataGrid!.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
+                Assert(metadataTextBlocks.Count == 10, $"Expected 10 metadata TextBlocks, found {metadataTextBlocks.Count}.");
+                Assert(metadataTextBlocks.All(tb => tb.Attribute("TextWrapping")?.Value == "Wrap"),
+                    "Every metadata label and value TextBlock in MetadataPropertyGrid must set TextWrapping=\"Wrap\".");
+            });
+
+            RunSyncTest("ErrorDetailsWindowXaml_MinBounds_WrappingHeader_AndFluidFooterButtons_Configured", () =>
+            {
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml should exist at {errorDetailsXamlPath}");
+
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorDetailsXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var window = doc.Root!;
+
+                // Requirement 10: MinWidth="420" and MinHeight="260", wrapping header, and fluid button bounds
+                Assert(window.Attribute("MinWidth")?.Value == "420", "ErrorDetailsWindow must set MinWidth=\"420\".");
+                Assert(window.Attribute("MinHeight")?.Value == "260", "ErrorDetailsWindow must set MinHeight=\"260\".");
+
+                var headerTb = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute("Grid.Row")?.Value == "0");
+                Assert(headerTb != null && headerTb.Attribute("TextWrapping")?.Value == "Wrap",
+                    "ErrorDetailsWindow header TextBlock must set TextWrapping=\"Wrap\".");
+
+                var btnCopy = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCopy");
+                var btnClose = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnClose");
+                var lblCopiedStatus = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "lblCopiedStatus");
+
+                Assert(btnCopy != null && btnCopy.Attribute("Width") == null && btnCopy.Attribute("Height") == null,
+                    "btnCopy must omit fixed Width and Height so it scales fluidly up to 200% text scale.");
+                Assert(btnClose != null && btnClose.Attribute("Width") == null && btnClose.Attribute("Height") == null,
+                    "btnClose must omit fixed Width and Height so it scales fluidly up to 200% text scale.");
+                Assert(lblCopiedStatus != null && lblCopiedStatus.Attribute("TextWrapping")?.Value == "Wrap",
+                    "lblCopiedStatus must set TextWrapping=\"Wrap\".");
+                Assert(btnCopy!.Parent != null && btnCopy.Parent.Name.LocalName == "WrapPanel" &&
+                       btnClose!.Parent == btnCopy.Parent && lblCopiedStatus!.Parent == btnCopy.Parent,
+                    "ErrorDetailsWindow footer controls must share a fluid WrapPanel row to prevent overlap at 420x260 DIP.");
+            });
+
             RunSyncTest("MainViewModel_TrustServerCertificate_DefaultsFalse_NotifiesAndClearsCachedDiagnostics", () =>
             {
                 var mockService = new MockDatabaseService();
