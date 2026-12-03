@@ -414,38 +414,6 @@ namespace CollationModifier.Services
             report.RetainedColumnCount = normalizedRetained;
         }
 
-        public static void EvaluateColumnCollations(IEnumerable<string?> userColumnCollations, string? targetCollation, PreflightReport report)
-        {
-            if (report == null)
-            {
-                throw new ArgumentNullException(nameof(report));
-            }
-
-            string normalizedTarget = targetCollation?.Trim() ?? string.Empty;
-            int totalCharacterColumns = 0;
-            int retainedColumns = 0;
-
-            if (userColumnCollations != null)
-            {
-                foreach (var colCollation in userColumnCollations)
-                {
-                    if (string.IsNullOrWhiteSpace(colCollation))
-                    {
-                        continue;
-                    }
-
-                    totalCharacterColumns++;
-                    if (!string.IsNullOrEmpty(normalizedTarget) &&
-                        !string.Equals(colCollation.Trim(), normalizedTarget, StringComparison.OrdinalIgnoreCase))
-                    {
-                        retainedColumns++;
-                    }
-                }
-            }
-
-            EvaluateColumnCollationCounts(totalCharacterColumns, retainedColumns, normalizedTarget, report);
-        }
-
         public virtual async Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(
             string databaseName,
             string targetCollation = "",
