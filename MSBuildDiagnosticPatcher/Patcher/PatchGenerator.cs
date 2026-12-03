@@ -124,7 +124,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 .GroupBy(g => g.Key.FileKey, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
-            var scannedFileCache = new Dictionary<string, (string ContentWithoutBom, bool HasUtf8Bom, string Newline, ScannedSource Scanned)>(StringComparer.Ordinal);
+            var scannedFileCache = new Dictionary<string, ScannedSource>(StringComparer.Ordinal);
 
             foreach (var group in groupedByFileAndType)
             {
@@ -210,7 +210,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                var scannedClass = CSharpLexer.Scan(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(group.Key.FileKey, out var scannedClass))
+                {
+                    scannedClass = CSharpLexer.Scan(contentWithoutBom);
+                    scannedFileCache[group.Key.FileKey] = scannedClass;
+                }
                 bool omitVirtual = false;
                 string searchScopeSource = scannedClass.CommentStripped;
                 if (CSharpLexer.TryFindTypeScopeFromMasked(scannedClass.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
@@ -253,7 +257,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 var patchCandidate = CreatePatchForFile(
                     verifiedTargetPath,
                     diffSourceContent,
-                    hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
+                    hasUtf8Bom ? " " + scannedClass.CommentsAndLiteralsMasked : scannedClass.CommentsAndLiteralsMasked,
                     checkDiskBom: false,
                     stubsCode,
                     targetClassName,
@@ -1146,20 +1150,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-            for (int i = 0; i < masked.Length; i++)
-            {
-                char c = masked[i];
-                if (c == '<') angle++;
-                else if (c == '>' && angle > 0) angle--;
-                else if (c == '[') bracket++;
-                else if (c == ']' && bracket > 0) bracket--;
-                else if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '=' && angle == 0 && bracket == 0 && paren == 0)
+                var tokens = clean.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length >= 2)
                 {
-                    hasDefault = true;
-                    defaultValue = paramText.Substring(i + 1).Trim();
-                    return paramText.Substring(0, i).Trim();
+                    string name = tokens[tokens.Length - 1];
+                    string type = string.Join(" ", tokens.Take(tokens.Length - 1));
+                    result.Add((type, name, hasDefault, defVal));
                 }
             }
 
@@ -1206,9 +1202,58 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            string effectiveOriginal = !originalContent.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath)
-                ? "\uFEFF" + originalContent
-                : originalContent;
+            return CreatePatchForFile(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFile(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members = null,
+            string? patchFileNameOverride = null)
+        {
+            if (string.IsNullOrWhiteSpace(className) || !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
+            string effectiveOriginal = originalContent;
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
+            }
 
             // Find insertion point before class closing brace
             int insertPos = effectiveMasked != null
@@ -1295,12 +1340,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var scanned = CSharpLexer.Scan(source);
-            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, className);
+            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, trimmedClassName);
         }
 
         internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
+            {
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
                 return -1;
             }

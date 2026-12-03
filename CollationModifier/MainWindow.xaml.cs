@@ -14,7 +14,14 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
-        private MainViewModel? _subscribedViewModel;
+        private MainViewModel? _attachedViewModel;
+        private INotifyDataErrorInfo? _subscribedErrorInfo;
+        private TextBox? _editableCollationTextBox;
+        private bool _preserveEditableStateOnReset;
+        private bool _isRestoringEditableState;
+        private string _pendingPreservedText = string.Empty;
+        private int _pendingSelectionStart;
+        private int _pendingSelectionLength;
 
         public MainWindow()
             : this((Application.Current as App)?.Logger)
@@ -27,31 +34,50 @@ namespace CollationModifier
             (DataContext as IDisposable)?.Dispose();
             DataContextChanged += MainWindow_DataContextChanged;
             DataContext = new MainViewModel(logger: logger);
+            AttachViewModel(DataContext as MainViewModel);
             Closing += MainWindow_Closing;
             Closed += MainWindow_Closed;
         }
 
         private void MainWindow_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
         {
-            if (_subscribedViewModel != null)
-            {
-                DetachViewModelHandlers(_subscribedViewModel);
-                _subscribedViewModel = null;
-            }
-
-            if (e.OldValue is MainViewModel oldViewModel)
+            if (e.OldValue is MainViewModel oldViewModel && !ReferenceEquals(oldViewModel, _attachedViewModel))
             {
                 DetachViewModelHandlers(oldViewModel);
             }
 
-            if (e.NewValue is MainViewModel viewModel)
+            AttachViewModel(e.NewValue as MainViewModel);
+        }
+
+        private void AttachViewModel(MainViewModel? viewModel)
+        {
+            if (ReferenceEquals(_attachedViewModel, viewModel))
             {
-                _subscribedViewModel = viewModel;
-                AttachViewModelHandlers(viewModel);
-                SyncPasswordBoxFromViewModel(viewModel);
-                if (viewModel.CurrentPreflightReport != null)
+                return;
+            }
+
+            if (_attachedViewModel != null)
+            {
+                DetachViewModelHandlers(_attachedViewModel);
+            }
+
+            if (_subscribedErrorInfo != null)
+            {
+                _subscribedErrorInfo.ErrorsChanged -= ViewModel_ErrorsChanged;
+                _subscribedErrorInfo = null;
+            }
+
+            _attachedViewModel = viewModel;
+
+            if (_attachedViewModel != null)
+            {
+                AttachViewModelHandlers(_attachedViewModel);
+                _subscribedErrorInfo = _attachedViewModel;
+                _subscribedErrorInfo.ErrorsChanged += ViewModel_ErrorsChanged;
+                SyncPasswordBoxFromViewModel(_attachedViewModel);
+                if (_attachedViewModel.CurrentPreflightReport != null)
                 {
-                    QueuePreflightLiveRegionAnnouncement(viewModel);
+                    QueuePreflightLiveRegionAnnouncement(_attachedViewModel);
                 }
             }
         }
@@ -59,6 +85,8 @@ namespace CollationModifier
         private void AttachViewModelHandlers(MainViewModel viewModel)
         {
             DetachViewModelHandlers(viewModel);
+            viewModel.UpdatingFilteredCollations += OnViewModelUpdatingFilteredCollations;
+            viewModel.UpdatedFilteredCollations += OnViewModelUpdatedFilteredCollations;
             viewModel.CloseBannerFocusRequested += ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow += ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged += ViewModel_PropertyChanged;
@@ -66,6 +94,8 @@ namespace CollationModifier
 
         private void DetachViewModelHandlers(MainViewModel viewModel)
         {
+            viewModel.UpdatingFilteredCollations -= OnViewModelUpdatingFilteredCollations;
+            viewModel.UpdatedFilteredCollations -= OnViewModelUpdatedFilteredCollations;
             viewModel.CloseBannerFocusRequested -= ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow -= ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
@@ -106,6 +136,21 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (_editableCollationTextBox != null &&
+                TargetCollationInput != null &&
+                (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CollationValidationMessage)))
+            {
+                AutomationProperties.SetHelpText(
+                    _editableCollationTextBox,
+                    AutomationProperties.GetHelpText(TargetCollationInput));
+            }
+
+            if ((string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport)) &&
+                viewModel.CurrentPreflightReport != null)
+            {
+                QueuePreflightLiveRegionAnnouncement(viewModel);
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +158,40 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -227,11 +306,8 @@ namespace CollationModifier
 
         private async void MainWindow_Closed(object? sender, EventArgs e)
         {
-            if (_subscribedViewModel != null)
-            {
-                DetachViewModelHandlers(_subscribedViewModel);
-                _subscribedViewModel = null;
-            }
+            DetachEditableCollationTextBox();
+            AttachViewModel(null);
 
             if (DataContext is MainViewModel viewModel)
             {
@@ -285,65 +361,160 @@ namespace CollationModifier
                     AutomationProperties.SetName(textBox, AutomationProperties.GetName(TargetCollationInput));
                     AutomationProperties.SetLabeledBy(textBox, AutomationProperties.GetLabeledBy(TargetCollationInput));
                     AutomationProperties.SetHelpText(textBox, AutomationProperties.GetHelpText(TargetCollationInput));
-
-                    if (!ReferenceEquals(_editableCollationTextBox, textBox))
-                    {
-                        if (_editableCollationTextBox != null)
-                        {
-                            _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
-                        }
-
-                        _editableCollationTextBox = textBox;
-                        _editableCollationTextBox.TextChanged += EditableCollationTextBox_TextChanged;
-                    }
+                    AutomationProperties.SetIsRequiredForForm(textBox, AutomationProperties.GetIsRequiredForForm(TargetCollationInput));
+                    AttachEditableCollationTextBox(textBox);
                 }
+            }
+        }
+
+        private void AttachEditableCollationTextBox(TextBox textBox)
+        {
+            if (ReferenceEquals(_editableCollationTextBox, textBox))
+            {
+                return;
+            }
+
+            DetachEditableCollationTextBox();
+            _editableCollationTextBox = textBox;
+            _editableCollationTextBox.TextChanged += EditableCollationTextBox_TextChanged;
+        }
+
+        private void DetachEditableCollationTextBox()
+        {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
             }
         }
 
         private void EditableCollationTextBox_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (_isSyncingCollationInput || TargetCollationInput == null || sender is not TextBox textBox || !textBox.IsKeyboardFocused)
+            if (_isRestoringEditableState || sender is not TextBox textBox || !textBox.IsKeyboardFocusWithin)
             {
                 return;
             }
 
-            try
+            var (clampedStart, clampedLength) = MainViewModel.ClampEditableSelection(
+                textBox.Text,
+                textBox.SelectionStart,
+                textBox.SelectionLength);
+
+            _pendingPreservedText = textBox.Text ?? string.Empty;
+            _pendingSelectionStart = clampedStart;
+            _pendingSelectionLength = clampedLength;
+
+            if (_attachedViewModel != null && TargetCollationInput != null)
             {
-                _isSyncingCollationInput = true;
-                int caretIndex = textBox.CaretIndex;
-                int selectionLength = textBox.SelectionLength;
-                string currentText = textBox.Text ?? string.Empty;
-
-                if (TargetCollationInput.SelectedItem is Models.CollationInfo selectedItem &&
-                    !string.Equals(selectedItem.Name, currentText, StringComparison.OrdinalIgnoreCase))
+                string trimmed = _pendingPreservedText.Trim();
+                if (trimmed.Length > 0 && _attachedViewModel.FilteredCollations.Count > 0)
                 {
-                    TargetCollationInput.SelectedIndex = -1;
-                    if (!string.Equals(textBox.Text, currentText, StringComparison.Ordinal))
-                    {
-                        textBox.Text = currentText;
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(currentText) &&
-                    DataContext is MainViewModel viewModel &&
-                    viewModel.FilteredCollations.Count > 0 &&
-                    !TargetCollationInput.IsDropDownOpen)
-                {
-                    bool isExactSingleSelection = viewModel.FilteredCollations.Count == 1 &&
-                        string.Equals(viewModel.FilteredCollations[0].Name, currentText.Trim(), StringComparison.OrdinalIgnoreCase);
-                    if (!isExactSingleSelection)
+                    bool isSingleExactMatch = _attachedViewModel.FilteredCollations.Count == 1 &&
+                        string.Equals(_attachedViewModel.FilteredCollations[0], trimmed, StringComparison.OrdinalIgnoreCase);
+                    if (!isSingleExactMatch && !TargetCollationInput.IsDropDownOpen)
                     {
                         TargetCollationInput.IsDropDownOpen = true;
-                        string updatedText = textBox.Text ?? string.Empty;
-                        textBox.Select(
-                            Math.Min(caretIndex, updatedText.Length),
-                            Math.Min(selectionLength, Math.Max(0, updatedText.Length - caretIndex)));
+                        RestoreEditableTextBoxState(textBox, TargetCollationInput, _pendingPreservedText, _pendingSelectionStart, _pendingSelectionLength);
                     }
+                }
+            }
+        }
+
+        private void OnViewModelUpdatingFilteredCollations(object? sender, EventArgs e)
+        {
+            if (_isRestoringEditableState || _editableCollationTextBox == null || !_editableCollationTextBox.IsKeyboardFocusWithin)
+            {
+                return;
+            }
+
+            string currentText = _editableCollationTextBox.Text ?? string.Empty;
+            var (clampedStart, clampedLength) = MainViewModel.ClampEditableSelection(
+                currentText,
+                _editableCollationTextBox.SelectionStart,
+                _editableCollationTextBox.SelectionLength);
+
+            _pendingPreservedText = currentText;
+            _pendingSelectionStart = clampedStart;
+            _pendingSelectionLength = clampedLength;
+            _preserveEditableStateOnReset = true;
+        }
+
+        private void OnViewModelUpdatedFilteredCollations(object? sender, EventArgs e)
+        {
+            if (!_preserveEditableStateOnReset || _editableCollationTextBox == null || TargetCollationInput == null)
+            {
+                return;
+            }
+
+            _preserveEditableStateOnReset = false;
+            RestoreEditableTextBoxState(
+                _editableCollationTextBox,
+                TargetCollationInput,
+                _pendingPreservedText,
+                _pendingSelectionStart,
+                _pendingSelectionLength);
+        }
+
+        private void RestoreEditableTextBoxState(
+            TextBox textBox,
+            ComboBox comboBox,
+            string desiredText,
+            int desiredSelectionStart,
+            int desiredSelectionLength)
+        {
+            _isRestoringEditableState = true;
+            try
+            {
+                if (!string.Equals(comboBox.Text, desiredText, StringComparison.Ordinal))
+                {
+                    comboBox.Text = desiredText;
+                }
+
+                if (!string.Equals(textBox.Text, desiredText, StringComparison.Ordinal))
+                {
+                    textBox.Text = desiredText;
+                }
+
+                var (clampedStart, clampedLength) = MainViewModel.ClampEditableSelection(
+                    desiredText,
+                    desiredSelectionStart,
+                    desiredSelectionLength);
+
+                if (textBox.SelectionStart != clampedStart || textBox.SelectionLength != clampedLength)
+                {
+                    textBox.Select(clampedStart, clampedLength);
                 }
             }
             finally
             {
-                _isSyncingCollationInput = false;
+                _isRestoringEditableState = false;
+            }
+        }
+
+        private void TargetCollationInput_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isRestoringEditableState || _preserveEditableStateOnReset || TargetCollationInput == null)
+            {
+                return;
+            }
+
+            if (TargetCollationInput.SelectedItem is string selectedCollation && !string.IsNullOrEmpty(selectedCollation))
+            {
+                if (_attachedViewModel != null &&
+                    !string.Equals(_attachedViewModel.TargetCollation, selectedCollation, StringComparison.Ordinal))
+                {
+                    _attachedViewModel.TargetCollation = selectedCollation;
+                }
+
+                if (_editableCollationTextBox != null && _editableCollationTextBox.IsKeyboardFocusWithin)
+                {
+                    RestoreEditableTextBoxState(
+                        _editableCollationTextBox,
+                        TargetCollationInput,
+                        selectedCollation,
+                        selectedCollation.Length,
+                        0);
+                }
             }
         }
     }
