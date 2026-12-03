@@ -205,7 +205,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
             var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+{Regex.Escape(interfaceName)}\b");
             if (!ifaceMatch.Success)
             {
@@ -218,7 +218,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            int closeBrace = CSharpSourceSanitizer.FindMatchingBrace(sanitized, openBrace);
+            int closeBrace = CSharpLexer.FindMatchingBrace(sanitized, openBrace);
             if (closeBrace < 0)
             {
                 closeBrace = sanitized.Length;

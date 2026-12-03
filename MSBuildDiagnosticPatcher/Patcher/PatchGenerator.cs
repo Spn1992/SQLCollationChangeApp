@@ -350,7 +350,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(contentWithoutBom);
+                string sanitized = CSharpLexer.MaskCommentsAndLiterals(contentWithoutBom, preserveQuoteDelimiters: false);
                 var discoveredClasses = FindClassesImplementingInterfaces(contentWithoutBom, sanitized, interfaceMembersMap.Keys);
                 if (discoveredClasses.Count == 0)
                 {
@@ -614,7 +614,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                int closeBrace = CSharpSourceSanitizer.FindMatchingBrace(sanitized, openBrace);
+                int closeBrace = CSharpLexer.FindMatchingBrace(sanitized, openBrace);
                 if (closeBrace < 0)
                 {
                     continue;
@@ -1469,11 +1469,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return ResolveClosingBraceInsertionIndex(source, -1, fallbackBrace);
         }
 
-        internal static int FindMatchingClosingBrace(string maskedSource, int openBrace)
-        {
-            return CSharpLexer.FindMatchingBrace(maskedSource, openBrace);
-        }
-
         private static int ResolveClosingBraceInsertionIndex(string source, int openBrace, int closingBrace)
         {
             int lineBreakPos = -1;
@@ -1772,11 +1767,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
-        internal static string MaskCommentsAndStrings(string source)
-        {
-            return CSharpLexer.MaskCommentsAndLiterals(source);
-        }
-
         internal static List<PatchMemberEntry> ParseMemberEntriesFromCode(string generatedCode, string? fallbackSignature)
         {
             var entries = new List<PatchMemberEntry>();
@@ -1793,7 +1783,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return entries;
             }
 
-            string masked = MaskCommentsAndStrings(generatedCode);
+            string masked = CSharpLexer.MaskCommentsAndLiterals(generatedCode, preserveQuoteDelimiters: false);
             int n = masked.Length;
             int blockStart = 0;
             int braceDepth = 0;
@@ -1858,7 +1848,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 if (!string.IsNullOrWhiteSpace(trimmed))
                 {
                     var fallbackEntry = !string.IsNullOrWhiteSpace(fallbackSignature)
-                        ? BuildEntryFromHeaderAndBlock(MaskCommentsAndStrings(fallbackSignature!), trimmed)
+                        ? BuildEntryFromHeaderAndBlock(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!, preserveQuoteDelimiters: false), trimmed)
                         : new PatchMemberEntry { GeneratedCode = trimmed };
                     if (!string.IsNullOrWhiteSpace(fallbackSignature))
                     {
@@ -1875,7 +1865,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
                 if (string.IsNullOrWhiteSpace(entries[0].MemberName))
                 {
-                    var parsedSig = TryParseMemberHeader(MaskCommentsAndStrings(fallbackSignature!));
+                    var parsedSig = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!, preserveQuoteDelimiters: false));
                     if (parsedSig != null)
                     {
                         entries[0].MemberName = parsedSig.Value.MemberName;
@@ -1891,7 +1881,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static PatchMemberEntry? CreateEntryFromSignatureOnly(string signature)
         {
-            var parsed = TryParseMemberHeader(MaskCommentsAndStrings(signature));
+            var parsed = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(signature, preserveQuoteDelimiters: false));
             return new PatchMemberEntry
             {
                 MemberName = parsed?.MemberName ?? string.Empty,
