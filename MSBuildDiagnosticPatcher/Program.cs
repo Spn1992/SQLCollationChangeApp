@@ -165,24 +165,8 @@ namespace MSBuildDiagnosticPatcher
             bool autoConfirm)
         {
             var pathComparer = PathBoundary.PathComparer;
-            var originalFileBytes = new Dictionary<string, byte[]>(pathComparer);
-
-            foreach (var patch in patchCandidates)
-            {
-                if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) &&
-                    PathBoundary.HasExtension(patch.TargetFilePath, ".cs") &&
-                    PathBoundary.TryResolveConfinedPath(patch.TargetFilePath, canonicalProjectRoot, out string fullTargetPath) &&
-                    PathBoundary.HasExtension(fullTargetPath, ".cs") &&
-                    File.Exists(fullTargetPath))
-                {
-                    if (!originalFileBytes.ContainsKey(fullTargetPath))
-                    {
-                        originalFileBytes[fullTargetPath] = File.ReadAllBytes(fullTargetPath);
-                    }
-                }
-
-                applicator.ApplyPatch(patch, requireConfirmation: !autoConfirm);
-            }
+            var originalFileSnapshots = new Dictionary<string, (string Content, Encoding Encoding)>(pathComparer);
+            applicator.ApplyPatches(patchCandidates, requireConfirmation: !autoConfirm, originalFileSnapshots);
 
             var appliedByProject = new Dictionary<string, List<PatchCandidate>>(pathComparer);
             foreach (var patch in patchCandidates)
@@ -248,7 +232,7 @@ namespace MSBuildDiagnosticPatcher
                 if (!hasUnevaluatedUpstream)
                 {
                     Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                    RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                    RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileSnapshots);
                     evaluatedProjects.Add(rootCsproj);
                     rolledBackProjects.Add(rootCsproj);
                     continue;
@@ -274,7 +258,7 @@ namespace MSBuildDiagnosticPatcher
                         if (!anyTransitiveUpstreamRolledBack)
                         {
                             Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                            RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                            RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileSnapshots);
                             evaluatedProjects.Add(rootCsproj);
                             rolledBackProjects.Add(rootCsproj);
                             continue;
@@ -290,7 +274,7 @@ namespace MSBuildDiagnosticPatcher
                     else
                     {
                         Console.WriteLine($"[ERROR] Build verification failed for '{subProject}'. Rolling back applied patches...");
-                        RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                        RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileSnapshots);
                         evaluatedProjects.Add(subProject);
                         rolledBackProjects.Add(subProject);
                         rolledBackDuringSubgraph.Add(subProject);

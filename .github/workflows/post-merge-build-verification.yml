@@ -93,7 +93,7 @@ jobs:
 
       - name: Generate diagnostics and candidate patches
         if: failure()
-        run: bin/msbuild-patcher build-diagnostics/build-and-test.log
+        run: bin/msbuild-patcher build-diagnostics/build-and-test.log --report-only
 
       - name: Append diagnostic report to step summary
         if: failure()

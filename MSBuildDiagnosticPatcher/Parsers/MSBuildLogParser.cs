@@ -152,21 +152,35 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             int prefixStart = idx + 1;
             int prefixLen = prefixEnd - prefixStart;
-            if (prefixLen < 2 || prefixLen > 6 || idx < 0 || !char.IsWhiteSpace(line[idx]))
+            if (prefixLen < 2 || prefixLen > 6 || idx <= 0 || !char.IsWhiteSpace(line[idx]))
             {
                 return false;
             }
 
             ReadOnlySpan<char> prefix = line.AsSpan(prefixStart, prefixLen);
-            return prefix.Equals("CS", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("BC", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("FS", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("NU", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("MC", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("CA", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("MSB", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("NETSDK", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("SYSLIB", StringComparison.OrdinalIgnoreCase);
+            bool validPrefix =
+                prefix.Equals("CS", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("BC", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("FS", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("NU", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("MC", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("CA", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("MSB", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("NETSDK", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Equals("SYSLIB", StringComparison.OrdinalIgnoreCase);
+
+            if (!validPrefix)
+            {
+                return false;
+            }
+
+            int ws = idx;
+            while (ws >= 0 && char.IsWhiteSpace(line[ws]))
+            {
+                ws--;
+            }
+
+            return ws >= 0 && IsAsciiLetter(line[ws]);
         }
 
         private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');

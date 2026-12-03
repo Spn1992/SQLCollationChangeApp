@@ -42,6 +42,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private readonly Dictionary<string, Dictionary<string, string>> _rootFileIndexCache = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, ScannedSource> _scannedFileCache = new Dictionary<string, ScannedSource>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, (string BodyStripped, string BodyMasked, Dictionary<string, string>? TypeParamMap)> _interfaceBodyCache =
+            new Dictionary<string, (string, string, Dictionary<string, string>?)>(StringComparer.OrdinalIgnoreCase);
 
         public void ClearCache()
         {
@@ -51,6 +53,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 _rootFileIndexCache.Clear();
                 _fileContentCache.Clear();
                 _scannedFileCache.Clear();
+                _interfaceBodyCache.Clear();
             }
         }
 
@@ -183,7 +186,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 var scanned = GetOrScanFileContent(interfaceFile);
                 if (scanned != null)
                 {
-                    var memberInfo = ExtractMemberFromScannedSource(scanned.Value, interfaceName, memberName, expectedParamTypes);
+                    var memberInfo = ExtractMemberFromScannedSource(
+                        scanned.Value,
+                        interfaceName,
+                        memberName,
+                        expectedParamTypes,
+                        cacheKey: $"{interfaceFile}|{interfaceName}");
                     if (memberInfo != null)
                     {
                         return memberInfo;
@@ -198,10 +206,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
                 PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
-                var contextScanned = GetOrScanFileContent(contextFilePath);
+                var contextScanned = GetOrScanFileContent(confinedContextPath);
                 if (contextScanned != null && ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
                 {
-                    var contextMember = ExtractMemberFromScannedSource(contextScanned.Value, interfaceName, memberName, expectedParamTypes);
+                    var contextMember = ExtractMemberFromScannedSource(
+                        contextScanned.Value,
+                        interfaceName,
+                        memberName,
+                        expectedParamTypes,
+                        cacheKey: $"{confinedContextPath}|{interfaceName}");
                     if (contextMember != null)
                     {
                         return contextMember;
@@ -269,7 +282,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             return scanned;
         }
-
         public List<InterfaceMemberInfo> ResolveRequiredInterfaceMembers(
             string interfaceName,
             string contextFilePath,
@@ -329,7 +341,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
             var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
             if (!ifaceMatch.Success)
             {
@@ -792,27 +804,66 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string memberName,
             string expectedParamTypes)
         {
+            return ExtractMemberFromInterfaceSourceCore(sourceCode, interfaceName, memberName, expectedParamTypes, cacheKey: null);
+        }
+
+        private InterfaceMemberInfo? ExtractMemberFromInterfaceSourceCore(
+            string sourceCode,
+            string interfaceName,
+            string memberName,
+            string expectedParamTypes,
+            string? cacheKey)
+        {
             if (string.IsNullOrWhiteSpace(sourceCode) || string.IsNullOrWhiteSpace(memberName))
             {
                 return null;
             }
 
             var scanned = CSharpLexer.Scan(sourceCode);
-            return ExtractMemberFromScannedSource(scanned, interfaceName, memberName, expectedParamTypes);
+            return ExtractMemberFromScannedSource(scanned, interfaceName, memberName, expectedParamTypes, cacheKey);
         }
 
         private InterfaceMemberInfo? ExtractMemberFromScannedSource(
             ScannedSource scanned,
             string interfaceName,
             string memberName,
-            string expectedParamTypes)
+            string expectedParamTypes,
+            string? cacheKey = null)
         {
             if (string.IsNullOrWhiteSpace(memberName))
             {
                 return null;
             }
 
-            var (bodyStripped, bodyMasked, typeParamMap) = ExtractInterfaceBodySlices(scanned, interfaceName);
+            (string bodyStripped, string bodyMasked, Dictionary<string, string>? typeParamMap) bodySlices =
+                (string.Empty, string.Empty, null);
+            bool foundCached = false;
+
+            if (!string.IsNullOrEmpty(cacheKey))
+            {
+                lock (_cacheLock)
+                {
+                    if (_interfaceBodyCache.TryGetValue(cacheKey, out var cachedSlices))
+                    {
+                        bodySlices = cachedSlices;
+                        foundCached = true;
+                    }
+                }
+            }
+
+            if (!foundCached)
+            {
+                bodySlices = ExtractInterfaceBodySlices(scanned, interfaceName);
+                if (!string.IsNullOrEmpty(cacheKey))
+                {
+                    lock (_cacheLock)
+                    {
+                        _interfaceBodyCache[cacheKey] = bodySlices;
+                    }
+                }
+            }
+
+            var (bodyStripped, bodyMasked, typeParamMap) = bodySlices;
 
             var declarations = SplitInterfaceDeclarations(bodyStripped, bodyMasked);
             string targetBaseMemberName = CSharpLexer.StripGenericArity(memberName).TrimStart('@');
@@ -980,7 +1031,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            // Skip expression-bodied default interface members ('=>')
+            // Reject expression-bodied default interface methods ('=> ...;')
             int sigEnd = FindTopLevelArrowOrEnd(declMasked, pos, declMasked.Length - 1);
             if (sigEnd < declMasked.Length - 1)
             {
@@ -1099,7 +1150,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = NormalizeReturnType(rawReturnType);
+            string returnType = FormatReturnType(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -1212,7 +1263,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = NormalizeReturnType(rawReturnType);
+            string returnType = FormatReturnType(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -1220,6 +1271,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             string access = CSharpLexer.CollapseWhitespacePreservingLiterals(
                 declStripped.Substring(openBrace + 1, closeBrace - openBrace - 1));
+
+            bool hasGetter = Regex.IsMatch(access, @"\bget\b");
+            bool hasSetter = Regex.IsMatch(access, @"\bset\b");
+            bool hasInit = Regex.IsMatch(access, @"\binit\b");
+            if (!hasGetter && !hasSetter && !hasInit)
+            {
+                return false;
+            }
 
             if (typeParamMap != null && typeParamMap.Count > 0)
             {
@@ -1231,50 +1290,36 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 MemberName = parsedName,
                 ReturnType = returnType,
                 IsProperty = true,
-                HasGetter = Regex.IsMatch(access, @"\bget\b"),
-                HasSetter = Regex.IsMatch(access, @"\bset\b")
+                HasGetter = hasGetter,
+                HasSetter = hasSetter || hasInit
             };
             return true;
         }
 
-        private static string NormalizeReturnType(string rawReturnType)
+        private static string FormatReturnType(string rawReturnType)
         {
-            ReadOnlySpan<char> span = rawReturnType.AsSpan().Trim();
-            if (span.IsEmpty)
+            string collapsed = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
+            if (string.IsNullOrEmpty(collapsed))
             {
-                return string.Empty;
+                return collapsed;
             }
 
-            if (span.IndexOfAny('\r', '\n') < 0)
+            var sb = new StringBuilder(collapsed.Length);
+            for (int i = 0; i < collapsed.Length; i++)
             {
-                return CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
-            }
-
-            var sb = new System.Text.StringBuilder(span.Length);
-            bool inWhitespace = false;
-            for (int i = 0; i < span.Length; i++)
-            {
-                char c = span[i];
-                if (char.IsWhiteSpace(c))
+                char c = collapsed[i];
+                if (c == ' ')
                 {
-                    inWhitespace = true;
-                }
-                else
-                {
-                    if (inWhitespace && sb.Length > 0)
+                    char prev = sb.Length > 0 ? sb[sb.Length - 1] : '\0';
+                    char next = i + 1 < collapsed.Length ? collapsed[i + 1] : '\0';
+                    if (prev == '<' || prev == '(' || prev == '[' || prev == '.' ||
+                        next == '>' || next == ')' || next == ']' || next == ',' || next == '[' || next == '?')
                     {
-                        char prev = sb[sb.Length - 1];
-                        if (prev != '<' && prev != '(' && prev != '.' &&
-                            c != '>' && c != ')' && c != ',' && c != '?' && c != '[')
-                        {
-                            sb.Append(' ');
-                        }
+                        continue;
                     }
-                    sb.Append(c);
-                    inWhitespace = false;
                 }
+                sb.Append(c);
             }
-
             return sb.ToString();
         }
 
