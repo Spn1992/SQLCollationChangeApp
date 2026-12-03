@@ -1187,7 +1187,8 @@ namespace CollationModifier.Services
             string newCollation,
             string? backupFile,
             IProgress<int>? restoreProgress = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<bool>? onRollbackStarted = null)
         {
             ValidateCollationFormat(newCollation);
 
@@ -1239,6 +1240,7 @@ namespace CollationModifier.Services
 
                     if (!string.IsNullOrWhiteSpace(backupFile))
                     {
+                        onRollbackStarted?.Invoke(true);
                         return await RollbackFromBackupInSessionAsync(
                             connection,
                             databaseName,
@@ -1249,6 +1251,7 @@ namespace CollationModifier.Services
                             primaryEx);
                     }
 
+                    onRollbackStarted?.Invoke(false);
                     return await ResetMultiUserWithoutBackupInSessionAsync(
                         connection,
                         databaseName,

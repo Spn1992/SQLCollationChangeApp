@@ -177,9 +177,17 @@ namespace CollationModifier.Tests
             return Task.FromResult(CollationsToReturn ?? new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" });
         }
 
-        public Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
+        public CancellationToken LastTrySetMultiUserCancellationToken { get; private set; }
+        public Func<string, CancellationToken, Task>? OnTrySetMultiUser { get; set; }
+
+        public async Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
         {
             TrySetMultiUserCount++;
+            LastTrySetMultiUserCancellationToken = cancellationToken;
+            if (OnTrySetMultiUser != null)
+            {
+                await OnTrySetMultiUser(databaseName, cancellationToken);
+            }
             if (TrySetMultiUserExceptionToThrow != null)
             {
                 IsMultiUser = false;
@@ -191,7 +199,6 @@ namespace CollationModifier.Tests
                 throw new InvalidOperationException("Connection reset failed during emergency MULTI_USER command.");
             }
             IsMultiUser = true;
-            return Task.CompletedTask;
         }
 
         public int GetColumnCollationScopeCount { get; private set; }
@@ -310,6 +317,8 @@ namespace CollationModifier.Tests
             return PreflightReportToReturn;
         }
 
+        public string BackupFilePathToReturn { get; set; } = "/tmp/mock.bak";
+
         public async Task<string> BackupDatabaseAsync(string databaseName, string backupDirectory, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             if (OnBackupDatabase != null)
@@ -322,7 +331,7 @@ namespace CollationModifier.Tests
             }
             BackupProgressSimulator?.Invoke(progress);
             BackupCount++;
-            return "/tmp/mock.bak";
+            return BackupFilePathToReturn;
         }
 
         public async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
@@ -386,7 +395,8 @@ namespace CollationModifier.Tests
             string newCollation,
             string? backupFile,
             IProgress<int>? restoreProgress = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<bool>? onRollbackStarted = null)
         {
             AlterCollationWithRollbackCount++;
             DatabaseService.ValidateCollationFormat(newCollation);
@@ -463,6 +473,7 @@ namespace CollationModifier.Tests
 
                 if (!string.IsNullOrWhiteSpace(backupFile))
                 {
+                    onRollbackStarted?.Invoke(true);
                     LastRestoreCancellationToken = CancellationToken.None;
                     Exception? simulatedRestoreEx = RestoreExceptionToThrow;
                     if (OnRestoreDatabase != null)
@@ -557,6 +568,7 @@ namespace CollationModifier.Tests
 
                 try
                 {
+                    onRollbackStarted?.Invoke(false);
                     await TrySetMultiUserAsync(databaseName, CancellationToken.None);
                     return new CollationAlterationResult
                     {
@@ -10162,6 +10174,341 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_ScopedReadinessReset_PreservesCardOnBlockedOrDeclinedAndClearsOnConfirmedRunOutcomes", async () =>
+            {
+                var targetDb = new DatabaseInfo { Name = "OrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "150 MB" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { targetDb },
+                    DefaultBackupDirectoryToReturn = @"C:\SQLBackups"
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"C:\SQLBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // 1. Pre-flight blocked -> card remains populated with BLOCKED
+                mockService.PreflightReportToReturn = new PreflightReport();
+                mockService.PreflightReportToReturn.ValidationErrors.Add("Missing ALTER permission on database.");
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null,
+                    "PreflightReadinessCard must remain populated when pre-flight validation blocks execution.");
+                Assert(vm.PreflightStatusText == "BLOCKED",
+                    $"Expected PreflightStatusText 'BLOCKED', got '{vm.PreflightStatusText}'.");
+
+                // 2. Pre-flight valid + user declines confirmation -> card remains populated with PASSED
+                mockService.PreflightReportToReturn = new PreflightReport();
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => false;
+                await vm.ProcessCollationChangeAsync();
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null,
+                    "PreflightReadinessCard must remain populated when user cancels at confirmation prompt.");
+                Assert(vm.PreflightStatusText == "PASSED",
+                    $"Expected PreflightStatusText 'PASSED' when user declines confirmation, got '{vm.PreflightStatusText}'.");
+
+                // 3. Confirmed completed run -> cleared before BackupDatabaseAsync runs and stays false at completion
+                bool wasClearedBeforeBackup = false;
+                mockService.OnBackupDatabase = _ =>
+                {
+                    wasClearedBeforeBackup = !vm.HasPreflightReport && vm.CurrentPreflightReport == null;
+                    return Task.CompletedTask;
+                };
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true;
+                await vm.ProcessCollationChangeAsync();
+                Assert(wasClearedBeforeBackup,
+                    "ClearPreflightReport() must execute right after confirmation succeeds before BackupDatabaseAsync runs.");
+                Assert(!vm.HasPreflightReport && vm.CurrentPreflightReport == null,
+                    "Completed collation run must leave HasPreflightReport == false rather than showing a stale pre-run PASSED card.");
+
+                // 4. Confirmed user-cancelled run -> cleared before BackupDatabaseAsync and remains false after cancellation
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CS_AS";
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport, "Pre-flight report should be populated after explicit RunPreflightCheckAsync.");
+
+                mockService.OnBackupDatabase = _ =>
+                {
+                    Assert(!vm.HasPreflightReport, "HasPreflightReport must already be false during BackupDatabaseAsync.");
+                    vm.Cancel();
+                    return Task.CompletedTask;
+                };
+                await vm.ProcessCollationChangeAsync();
+                Assert(!vm.HasPreflightReport && vm.CurrentPreflightReport == null,
+                    "Cancelled collation run after confirmation must leave HasPreflightReport == false.");
+
+                // 5. Confirmed failed run -> cleared before BackupDatabaseAsync and remains false after failure
+                mockService.OnBackupDatabase = null;
+                mockService.ShouldAlterCollationThrow = true;
+                vm.TargetCollation = "Latin1_General_100_CS_AS";
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport, "Pre-flight report should be populated before confirmed failed run.");
+
+                await vm.ProcessCollationChangeAsync();
+                Assert(!vm.HasPreflightReport && vm.CurrentPreflightReport == null,
+                    "Post-confirmation failed collation run must leave HasPreflightReport == false.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_UncancelableRollbackRestore_SetsIsRestoringRollback_DisablesCancel_AndPreservesIsCancellingSemantics", async () =>
+            {
+                var targetDb = new DatabaseInfo { Name = "LedgerDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "250 MB" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { targetDb },
+                    DefaultBackupDirectoryToReturn = @"C:\SQLBackups"
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"C:\SQLBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // Case A: SQL error triggers automatic backup rollback (IsCancelling must stay false, IsRestoringRollback == true)
+                var sqlErrorRestoreGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var sqlErrorRestoreEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                mockService.ShouldAlterCollationThrow = true;
+                mockService.OnRestoreDatabase = async _ =>
+                {
+                    sqlErrorRestoreEntered.TrySetResult(true);
+                    await sqlErrorRestoreGate.Task;
+                };
+
+                var sqlErrorRunTask = vm.ProcessCollationChangeAsync();
+                await sqlErrorRestoreEntered.Task;
+
+                Assert(vm.IsRestoringRollback, "IsRestoringRollback must be true while automatic backup rollback restore runs.");
+                Assert(!vm.IsCancelling, "IsCancelling must remain false during SQL-error rollback restore.");
+                Assert(!vm.CancelCommand.CanExecute(null), "CancelCommand.CanExecute(null) must be false during uncancelable rollback restore.");
+                Assert(vm.StatusMessage.Contains("(cannot cancel)", StringComparison.OrdinalIgnoreCase),
+                    $"Expected rollback StatusMessage to indicate '(cannot cancel)', got '{vm.StatusMessage}'.");
+
+                string statusBeforeCancelAttempt = vm.StatusMessage;
+                vm.Cancel();
+                Assert(!vm.IsCancelling, "Calling Cancel() during IsRestoringRollback must return early without setting IsCancelling.");
+                Assert(vm.StatusMessage == statusBeforeCancelAttempt,
+                    $"Calling Cancel() during IsRestoringRollback must not overwrite StatusMessage ('{statusBeforeCancelAttempt}' vs '{vm.StatusMessage}').");
+
+                sqlErrorRestoreGate.SetResult(true);
+                await sqlErrorRunTask;
+                Assert(!vm.IsRestoringRollback, "IsRestoringRollback must reset to false after rollback completes.");
+
+                // Case B: User cancellation triggers backup rollback (IsCancelling == true AND IsRestoringRollback == true)
+                var cancelRestoreGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var cancelRestoreEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                mockService.ShouldAlterCollationThrow = false;
+                mockService.OnAlterCollation = ct =>
+                {
+                    vm.Cancel();
+                    ct.ThrowIfCancellationRequested();
+                    return Task.CompletedTask;
+                };
+                mockService.OnRestoreDatabase = async _ =>
+                {
+                    cancelRestoreEntered.TrySetResult(true);
+                    await cancelRestoreGate.Task;
+                };
+
+                var cancelRunTask = vm.ProcessCollationChangeAsync();
+                await cancelRestoreEntered.Task;
+
+                Assert(vm.IsRestoringRollback, "IsRestoringRollback must be true during user-cancelled rollback restore.");
+                Assert(vm.IsCancelling, "IsCancelling must remain true during user-cancelled rollback restore.");
+                Assert(!vm.CancelCommand.CanExecute(null), "CancelCommand.CanExecute(null) must be false even when IsCancelling is true if IsRestoringRollback is true.");
+
+                cancelRestoreGate.SetResult(true);
+                await cancelRunTask;
+                Assert(!vm.IsRestoringRollback, "IsRestoringRollback must reset to false after user-cancelled rollback completes.");
+
+                // Case C: Emergency MULTI_USER recovery without backup also marks IsRestoringRollback == true
+                string? capturedEmergencyStatus = null;
+                bool? capturedEmergencyRestoringFlag = null;
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.StatusMessage) &&
+                        vm.StatusMessage.Contains("Restoring database multi-user access (cannot cancel)", StringComparison.Ordinal))
+                    {
+                        capturedEmergencyStatus = vm.StatusMessage;
+                        capturedEmergencyRestoringFlag = vm.IsRestoringRollback;
+                    }
+                };
+                mockService.BackupFilePathToReturn = string.Empty;
+                mockService.OnAlterCollation = null;
+                mockService.OnRestoreDatabase = null;
+                mockService.ShouldAlterCollationThrow = true;
+
+                await vm.ProcessCollationChangeAsync();
+                Assert(capturedEmergencyStatus != null && capturedEmergencyRestoringFlag == true,
+                    "Emergency no-backup MULTI_USER recovery must set IsRestoringRollback == true and announce '(cannot cancel)' status.");
+                Assert(!vm.IsRestoringRollback, "IsRestoringRollback must reset to false after emergency MULTI_USER recovery finishes.");
+            });
+
+            await RunAsyncTest("SingleUserLockWarning_AndRestoreMultiUserCommand_SurfacesOnLockState_RetriesUncancelably_AndClearsOnSuccessOrInputChange", async () =>
+            {
+                var db1 = new DatabaseInfo { Name = "AccountsDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "120 MB" };
+                var db2 = new DatabaseInfo { Name = "InventoryDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "80 MB" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1, db2 },
+                    DefaultBackupDirectoryToReturn = @"C:\SQLBackups"
+                };
+
+                var vm = new MainViewModel(mockService)
+                {
+                    ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"C:\SQLBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                Assert(!vm.HasSingleUserLockWarning && string.IsNullOrEmpty(vm.SingleUserLockMessage),
+                    "HasSingleUserLockWarning must start false.");
+                Assert(!vm.RestoreMultiUserCommand.CanExecute(null),
+                    "RestoreMultiUserCommand must be disabled when HasSingleUserLockWarning is false.");
+
+                // Trigger failed alteration + failed rollback restore + failed emergency MULTI_USER recovery -> database stranded in SINGLE_USER mode
+                mockService.ShouldAlterCollationThrow = true;
+                mockService.RestoreExceptionToThrow = new InvalidOperationException("Backup file unreadable during rollback.");
+                mockService.ShouldTrySetMultiUserFail = true;
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(vm.HasSingleUserLockWarning,
+                    "HasSingleUserLockWarning must be true when database may remain locked in SINGLE_USER mode.");
+                Assert(vm.SingleUserLockMessage.Contains("AccountsDB", StringComparison.Ordinal) &&
+                       vm.SingleUserLockMessage.Contains("SINGLE_USER", StringComparison.Ordinal),
+                    $"SingleUserLockMessage must name the locked database and SINGLE_USER mode, got '{vm.SingleUserLockMessage}'.");
+                Assert(vm.RestoreMultiUserCommand.CanExecute(null),
+                    "RestoreMultiUserCommand must be enabled when HasSingleUserLockWarning is true and connected.");
+
+                // 1. Failed manual RestoreMultiUserAsync attempt keeps warning active and updates DetailedError
+                var retryGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var retryEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                mockService.OnTrySetMultiUser = async (_, _) =>
+                {
+                    retryEntered.TrySetResult(true);
+                    await retryGate.Task;
+                };
+
+                var failedRetryTask = vm.RestoreMultiUserAsync();
+                await retryEntered.Task;
+
+                Assert(vm.IsBusy && vm.IsRestoringRollback,
+                    "Manual RestoreMultiUserAsync must set IsBusy == true and IsRestoringRollback == true while running.");
+                Assert(!vm.CancelCommand.CanExecute(null),
+                    "CancelCommand must remain disabled during manual RestoreMultiUserAsync.");
+                Assert(!vm.RestoreMultiUserCommand.CanExecute(null),
+                    "RestoreMultiUserCommand must disable while busy.");
+                Assert(mockService.LastTrySetMultiUserCancellationToken == CancellationToken.None,
+                    "RestoreMultiUserAsync must invoke TrySetMultiUserAsync with CancellationToken.None.");
+
+                retryGate.SetResult(true);
+                await failedRetryTask;
+
+                Assert(!vm.IsBusy && !vm.IsRestoringRollback,
+                    "IsBusy and IsRestoringRollback must reset after failed RestoreMultiUserAsync.");
+                Assert(vm.HasSingleUserLockWarning,
+                    "HasSingleUserLockWarning must stay true when manual MULTI_USER recovery fails.");
+                Assert(vm.HasDetailedError && !string.IsNullOrWhiteSpace(vm.DetailedError),
+                    "Failed RestoreMultiUserAsync must surface DetailedError diagnostics.");
+
+                // 2. Successful manual RestoreMultiUserAsync clears warning and restores clean status
+                mockService.OnTrySetMultiUser = null;
+                mockService.ShouldTrySetMultiUserFail = false;
+                vm.RestoreMultiUserCommand.Execute(null);
+                // Allow fire-and-forget RelayCommand task to complete if synchronous/yielding
+                for (int spin = 0; spin < 20 && vm.HasSingleUserLockWarning; spin++)
+                {
+                    await Task.Delay(10);
+                }
+
+                Assert(!vm.HasSingleUserLockWarning && string.IsNullOrEmpty(vm.SingleUserLockMessage),
+                    "Successful RestoreMultiUserCommand must clear HasSingleUserLockWarning and SingleUserLockMessage.");
+                Assert(!vm.HasDetailedError && string.IsNullOrEmpty(vm.DetailedError),
+                    "Successful RestoreMultiUserCommand must clear error state.");
+                Assert(vm.StatusMessage == "Database 'AccountsDB' restored to MULTI_USER mode.",
+                    $"Unexpected success StatusMessage: '{vm.StatusMessage}'.");
+
+                // 3. Input/context changes each clear HasSingleUserLockWarning
+                async Task TriggerWarningAsync()
+                {
+                    mockService.ShouldAlterCollationThrow = true;
+                    mockService.RestoreExceptionToThrow = new InvalidOperationException("Backup file unreadable during rollback.");
+                    mockService.ShouldTrySetMultiUserFail = true;
+                    await vm.ProcessCollationChangeAsync();
+                    Assert(vm.HasSingleUserLockWarning, "Expected HasSingleUserLockWarning to be true after failed recovery.");
+                }
+
+                await TriggerWarningAsync();
+                vm.SelectedDatabase = vm.Databases[1];
+                Assert(!vm.HasSingleUserLockWarning, "Changing SelectedDatabase must clear HasSingleUserLockWarning.");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                await TriggerWarningAsync();
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CS_AS";
+                Assert(!vm.HasSingleUserLockWarning, "Changing TargetCollation must clear HasSingleUserLockWarning.");
+
+                await TriggerWarningAsync();
+                vm.BackupDirectory = @"D:\OtherBackups";
+                Assert(!vm.HasSingleUserLockWarning, "Changing BackupDirectory must clear HasSingleUserLockWarning.");
+
+                await TriggerWarningAsync();
+                vm.Disconnect();
+                Assert(!vm.HasSingleUserLockWarning, "Disconnecting (IsConnected change) must clear HasSingleUserLockWarning.");
+            });
+
+            RunSyncTest("MainWindowXaml_SingleUserLockBanner_PositionedAboveActionRow_UsesApprovedThemeBrushes_AndPreservesAccessibilityInvariants", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var banner = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Border" &&
+                                         (string?)e.Attribute(xNs + "Name") == "SingleUserLockBanner");
+                Assert(banner != null, "MainWindow.xaml must declare Border x:Name='SingleUserLockBanner'.");
+                Assert((string?)banner!.Attribute("Background") == "{StaticResource CardBackgroundBrush}",
+                    "SingleUserLockBanner must use {StaticResource CardBackgroundBrush} (#FFFFFF).");
+                Assert((string?)banner.Attribute("BorderBrush") == "{StaticResource StatusErrorBrush}",
+                    "SingleUserLockBanner must use {StaticResource StatusErrorBrush} (#B91C1C).");
+                Assert(((string?)banner.Attribute("Visibility"))?.Contains("HasSingleUserLockWarning", StringComparison.Ordinal) == true,
+                    "SingleUserLockBanner Visibility must bind to HasSingleUserLockWarning.");
+                Assert((string?)banner.Attribute("AutomationProperties.LiveSetting") == "Assertive",
+                    "SingleUserLockBanner must set AutomationProperties.LiveSetting='Assertive'.");
+
+                // Verify SingleUserLockBanner is placed directly above the action button WrapPanel
+                var nextElement = banner.ElementsAfterSelf().FirstOrDefault();
+                Assert(nextElement != null && nextElement.Name.LocalName == "WrapPanel",
+                    $"SingleUserLockBanner must appear directly above the action button WrapPanel, found '{nextElement?.Name.LocalName}'.");
+                var actionButtonNames = nextElement!.Elements()
+                    .Where(e => e.Name.LocalName == "Button")
+                    .Select(e => (string?)e.Attribute(xNs + "Name"))
+                    .ToList();
+                Assert(actionButtonNames.SequenceEqual(new[] { "btnRunPreflightCheck", "btnProcessCollationChange", "btnCancel" }),
+                    $"Expected action row buttons [btnRunPreflightCheck, btnProcessCollationChange, btnCancel] right after SingleUserLockBanner, got [{string.Join(", ", actionButtonNames)}].");
+
+                // Verify wrapping TextBlocks and Restore MULTI_USER Access button inside SingleUserLockBanner
+                var bannerTextBlocks = banner.Descendants()
+                    .Where(e => e.Name.LocalName == "TextBlock")
+                    .ToList();
+                Assert(bannerTextBlocks.Count >= 2 && bannerTextBlocks.All(tb => (string?)tb.Attribute("TextWrapping") == "Wrap"),
+                    "All TextBlocks inside SingleUserLockBanner must set TextWrapping='Wrap' for narrow viewports.");
+                Assert(banner.Descendants().All(e => e.Name.LocalName != "Label"),
+                    "SingleUserLockBanner must use TextBlock elements rather than Label headings so WCAG G141 heading hierarchy remains intact.");
+
+                var restoreButton = banner.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" &&
+                                         (string?)e.Attribute(xNs + "Name") == "btnRestoreMultiUser");
+                Assert(restoreButton != null, "SingleUserLockBanner must contain Button x:Name='btnRestoreMultiUser'.");
+                Assert((string?)restoreButton!.Attribute("Command") == "{Binding RestoreMultiUserCommand}",
+                    "btnRestoreMultiUser must bind Command to {Binding RestoreMultiUserCommand}.");
+                Assert((string?)restoreButton.Attribute("Content") == "Restore MULTI_USER Access",
+                    $"Expected btnRestoreMultiUser Content 'Restore MULTI_USER Access', got '{(string?)restoreButton.Attribute("Content")}'.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

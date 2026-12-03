@@ -22,7 +22,8 @@ namespace CollationModifier.Services
             string newCollation,
             string? backupFile,
             IProgress<int>? restoreProgress = null,
-            CancellationToken cancellationToken = default);
+            CancellationToken cancellationToken = default,
+            Action<bool>? onRollbackStarted = null);
         Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default);
     }
 }
