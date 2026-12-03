@@ -23,6 +23,16 @@
         <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF" />
         <SolidColorBrush x:Key="CardPrimaryTextBrush" Color="#1E293B" />
         <SolidColorBrush x:Key="CardSecondaryTextBrush" Color="#334155" />
+        <SolidColorBrush x:Key="CloseBannerBackgroundBrush" Color="#FFFBEB" />
+        <SolidColorBrush x:Key="CloseBannerBorderBrush" Color="#B45309" />
+        <SolidColorBrush x:Key="CloseBannerTitleBrush" Color="#78350F" />
+        <SolidColorBrush x:Key="CloseBannerBodyBrush" Color="#78350F" />
+        <SolidColorBrush x:Key="CloseBannerBadgeBackgroundBrush" Color="#FEF3C7" />
+        <SolidColorBrush x:Key="CloseBannerBadgeBorderBrush" Color="#B45309" />
+        <SolidColorBrush x:Key="DangerOutlineButtonBackgroundBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="DangerOutlineButtonBorderBrush" Color="#B91C1C" />
+        <SolidColorBrush x:Key="DangerOutlineButtonForegroundBrush" Color="#B91C1C" />
+        <SolidColorBrush x:Key="DangerOutlineButtonHoverBackgroundBrush" Color="#FEF2F2" />
 
         <!-- Global Focus Visual Style -->
         <Style x:Key="FocusVisualStyle">
@@ -386,6 +396,49 @@
         <Style TargetType="Button" x:Key="SecondaryButtonSmall" BasedOn="{StaticResource SecondaryButton}">
             <Setter Property="Padding" Value="8,4" />
             <Setter Property="FontSize" Value="12" />
+        </Style>
+
+        <!-- High-Contrast Danger Outline Button for safe cancellation & exit actions -->
+        <Style TargetType="Button" x:Key="DangerOutlineButton">
+            <Setter Property="Background" Value="{StaticResource DangerOutlineButtonBackgroundBrush}" />
+            <Setter Property="Foreground" Value="{StaticResource DangerOutlineButtonForegroundBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource DangerOutlineButtonBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1.5" />
+            <Setter Property="Padding" Value="16,10" />
+            <Setter Property="MinHeight" Value="36" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="buttonBorder"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="buttonBorder" Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
+                                <Setter TargetName="buttonBorder" Property="BorderThickness" Value="2" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{StaticResource DangerOutlineButtonHoverBackgroundBrush}" />
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Background" Value="{StaticResource DisabledBackgroundBrush}" />
+                    <Setter Property="Foreground" Value="{StaticResource DisabledForegroundBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource DisabledBackgroundBrush}" />
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <!-- Heading Styles with Attached AutomationProperties.HeadingLevel (WCAG 2.2 SC 1.3.1 / 2.4.6) -->

@@ -326,6 +326,7 @@ namespace CollationModifier
         {
             try
             {
+                CollationModifier.ViewModels.MainViewModel.WaitForAllActiveOperations(TimeSpan.FromSeconds(30));
                 _logger?.Dispose();
             }
             catch (Exception ex)
