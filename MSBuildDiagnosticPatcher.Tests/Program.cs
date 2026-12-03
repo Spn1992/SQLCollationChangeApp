@@ -164,6 +164,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms", Test_Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms);
             RunTest("Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled", Test_Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled);
             RunTest("Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles", Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles);
+            RunTest("Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits", Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
             Console.WriteLine("=================================================");
@@ -301,10 +302,17 @@ namespace MSBuildDiagnosticPatcher.Tests
         static void Test_MSBuildLogParser_ParseLine_ExtractsNuGetVulnerabilityAuditErrors()
         {
             var parser = new MSBuildLogParser();
-            string[] codes = { "NU1901", "NU1902", "NU1903", "NU1904", "NU1004" };
+            string[] codes = { "NU1900", "NU1901", "NU1902", "NU1903", "NU1904", "NU1905", "NU1004" };
             foreach (string code in codes)
             {
-                string standaloneRestoreLine = $"/app/CollationModifier/CollationModifier.csproj : error {code}: Warning As Error: Package 'System.Text.Json' 8.0.0 has a known high severity vulnerability, https://github.com/advisories/GHSA-8g4q-xg66-9fp4";
+                string message = code switch
+                {
+                    "NU1900" => "Warning As Error: Error occurred while getting package vulnerability data: Unable to load the service index for source https://api.nuget.org/v3/index.json.",
+                    "NU1905" => "Warning As Error: No package source provides package vulnerability data.",
+                    _ => "Warning As Error: Package 'System.Text.Json' 8.0.0 has a known high severity vulnerability, https://github.com/advisories/GHSA-8g4q-xg66-9fp4"
+                };
+
+                string standaloneRestoreLine = $"/app/CollationModifier/CollationModifier.csproj : error {code}: {message}";
                 var standaloneDiag = parser.ParseLine(standaloneRestoreLine);
                 Assert(standaloneDiag != null, $"Expected standalone {code} restore error to be parsed.");
                 Assert(standaloneDiag!.Code == code, $"Expected code {code}, got {standaloneDiag.Code}");
@@ -5465,14 +5473,17 @@ Time Elapsed 00:00:01.42
             Assert(nugetConfig.Contains("protocolVersion=\"3\""), "nuget.config must specify protocolVersion=\"3\"");
             Assert(!nugetConfig.Contains("api/v2"), "nuget.config must not reference legacy NuGet V2 feed");
 
-            // Directory.Build.props audits and lockfile settings (RestoreLockedMode left unset for local restores)
+            // Directory.Build.props audits, compiler baseline, and lockfile settings (RestoreLockedMode left unset for local restores)
             string dirBuildPropsPath = Path.Combine(repoRoot, "Directory.Build.props");
             Assert(File.Exists(dirBuildPropsPath), "Root Directory.Build.props must exist");
             string dirBuildProps = File.ReadAllText(dirBuildPropsPath);
+            Assert(dirBuildProps.Contains("<LangVersion>12.0</LangVersion>"), "Directory.Build.props must set LangVersion=12.0");
+            Assert(dirBuildProps.Contains("<AnalysisLevel>8.0</AnalysisLevel>"), "Directory.Build.props must set AnalysisLevel=8.0");
+            Assert(dirBuildProps.Contains("<WarningLevel>8</WarningLevel>"), "Directory.Build.props must set WarningLevel=8");
             Assert(dirBuildProps.Contains("<NuGetAudit>true</NuGetAudit>"), "Directory.Build.props must set NuGetAudit=true");
             Assert(dirBuildProps.Contains("<NuGetAuditMode>all</NuGetAuditMode>"), "Directory.Build.props must set NuGetAuditMode=all");
             Assert(dirBuildProps.Contains("<NuGetAuditLevel>low</NuGetAuditLevel>"), "Directory.Build.props must set NuGetAuditLevel=low");
-            foreach (string code in new[] { "NU1901", "NU1902", "NU1903", "NU1904" })
+            foreach (string code in new[] { "NU1900", "NU1901", "NU1902", "NU1903", "NU1904", "NU1905" })
             {
                 Assert(dirBuildProps.Contains(code), $"Directory.Build.props WarningsAsErrors must include {code}");
             }
@@ -5481,10 +5492,27 @@ Time Elapsed 00:00:01.42
             Assert(!dirBuildProps.Contains("RestoreLockedMode"),
                 "Directory.Build.props must leave RestoreLockedMode unset so developers can update lockfiles locally");
 
-            // CollationModifier.csproj must omit NuGetLockFilePath with $(TargetFramework)
+            // Root global.json and setup-dotnet@v4 SDK pinning
+            string globalJsonPath = Path.Combine(repoRoot, "global.json");
+            Assert(File.Exists(globalJsonPath), "Root global.json must exist");
+            using (var globalJsonDoc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(globalJsonPath)))
+            {
+                var sdkElem = globalJsonDoc.RootElement.GetProperty("sdk");
+                Assert(sdkElem.GetProperty("version").GetString() == "10.0.100", "global.json sdk.version must be '10.0.100'");
+                Assert(sdkElem.GetProperty("rollForward").GetString() == "latestPatch", "global.json sdk.rollForward must be 'latestPatch'");
+                Assert(sdkElem.GetProperty("allowPrerelease").GetBoolean() == false, "global.json sdk.allowPrerelease must be false");
+            }
+            Assert(workflow.Contains("actions/setup-dotnet@v4"), "Workflow must use actions/setup-dotnet@v4");
+            Assert(workflow.Contains("dotnet-version: 8.0.x"), "Workflow must pass dotnet-version: 8.0.x to actions/setup-dotnet@v4");
+            Assert(workflow.Contains("global-json-file: global.json"), "Workflow must pass global-json-file: global.json to actions/setup-dotnet@v4");
+            Assert(!workflow.Contains("10.0.x"), "Workflow must not float onto unpinned 10.0.x SDK channels");
+
+            // CollationModifier.csproj must omit NuGetLockFilePath with $(TargetFramework) and legacy LangVersion 10.0
             string collationCsproj = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "CollationModifier.csproj"));
             Assert(!collationCsproj.Contains("NuGetLockFilePath"),
                 "CollationModifier.csproj must omit NuGetLockFilePath so multi-target restores use unified packages.lock.json");
+            Assert(!collationCsproj.Contains("<LangVersion>"),
+                "CollationModifier.csproj must omit project-level LangVersion so all targets inherit LangVersion 12.0 from Directory.Build.props");
 
             // Unified lockfiles exist for all four projects; orphaned per-framework lockfiles are deleted
             string[] expectedLockFiles =
@@ -5592,6 +5620,98 @@ Time Elapsed 00:00:01.42
             var hashTamperDiag = parser.ParseLine(@"D:\a\SQLCollationChangeApp\SQLCollationChangeApp\CollationModifier\CollationModifier.csproj : error NU1403: Package content hash validation failed for System.Threading.Channels.8.0.0. The package is different than the last restore. [D:\a\SQLCollationChangeApp\SQLCollationChangeApp\SQLCollationChangeApp.sln]");
             Assert(hashTamperDiag != null && hashTamperDiag.Code == "NU1403" && hashTamperDiag.Severity == DiagnosticSeverity.Error,
                 "MSBuildLogParser must parse NU1403 content hash validation error on Windows and Linux");
+        }
+
+        static void Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits()
+        {
+            string workflowPath = FindWorkflowPath();
+            string repoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(workflowPath)!, "..", ".."));
+
+            // 1. Verify TargetFramework guardrails remain intact across all four projects
+            string collationTestsCsproj = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier.Tests", "CollationModifier.Tests.csproj"));
+            string patcherCsproj = File.ReadAllText(Path.Combine(repoRoot, "MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher.csproj"));
+            string patcherTestsCsproj = File.ReadAllText(Path.Combine(repoRoot, "MSBuildDiagnosticPatcher.Tests", "MSBuildDiagnosticPatcher.Tests.csproj"));
+
+            Assert(collationTestsCsproj.Contains("<TargetFramework>net10.0</TargetFramework>"),
+                "CollationModifier.Tests.csproj must retain TargetFramework net10.0");
+            Assert(patcherCsproj.Contains("<TargetFramework>net8.0</TargetFramework>"),
+                "MSBuildDiagnosticPatcher.csproj must retain TargetFramework net8.0");
+            Assert(patcherTestsCsproj.Contains("<TargetFramework>net8.0</TargetFramework>"),
+                "MSBuildDiagnosticPatcher.Tests.csproj must retain TargetFramework net8.0");
+
+            // 2. Verify dotnet --version resolves within the 10.0.1xx patch band via root global.json and latestPatch blocks cross-band roll-forward
+            var (sdkExit, sdkOutput) = RunDotnetProcess("--version", repoRoot);
+            Assert(sdkExit == 0, $"Expected 'dotnet --version' in repo root to succeed, got exit {sdkExit}:\n{sdkOutput}");
+            string resolvedSdk = sdkOutput.Trim().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+            Assert(Regex.IsMatch(resolvedSdk, @"^10\.0\.1\d{2}$"),
+                $"Expected global.json to resolve a stable 10.0.1xx SDK patch version, got '{resolvedSdk}'");
+
+            WithTempDirectory("global_json_band_block", tempDir =>
+            {
+                File.WriteAllText(Path.Combine(tempDir, "global.json"), @"{
+  ""sdk"": {
+    ""version"": ""10.0.0"",
+    ""rollForward"": ""latestPatch"",
+    ""allowPrerelease"": false
+  }
+}");
+                var (blockedExit, _) = RunDotnetProcess("--version", tempDir);
+                Assert(blockedExit != 0,
+                    "Expected rollForward='latestPatch' to reject rolling forward across feature bands (e.g., 10.0.0xx -> 10.0.1xx or 10.0.1xx -> 10.0.2xx)");
+            });
+
+            // 3. Verify MSBuild property evaluation across all four projects (including both TFMs of CollationModifier)
+            (string ProjectRelPath, string ExtraArgs)[] targetsToEvaluate =
+            {
+                ("CollationModifier/CollationModifier.csproj", "-p:TargetFramework=net8.0"),
+                ("CollationModifier/CollationModifier.csproj", "-p:TargetFramework=net8.0-windows"),
+                ("CollationModifier.Tests/CollationModifier.Tests.csproj", string.Empty),
+                ("MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj", string.Empty),
+                ("MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj", string.Empty)
+            };
+
+            foreach (var (projectRelPath, extraArgs) in targetsToEvaluate)
+            {
+                string fullProjPath = Path.Combine(repoRoot, projectRelPath.Replace('/', Path.DirectorySeparatorChar));
+                string msbuildArgs = $"msbuild \"{fullProjPath}\" {extraArgs} -getProperty:LangVersion -getProperty:EffectiveAnalysisLevel -getProperty:WarningLevel -getProperty:WarningsAsErrors".Trim();
+                var (evalExit, evalOutput) = RunDotnetProcess(msbuildArgs, repoRoot);
+                Assert(evalExit == 0, $"Expected MSBuild property evaluation to succeed for '{projectRelPath}' ({extraArgs}), got exit {evalExit}:\n{evalOutput}");
+
+                int jsonStart = evalOutput.IndexOf('{');
+                int jsonEnd = evalOutput.LastIndexOf('}');
+                Assert(jsonStart >= 0 && jsonEnd > jsonStart, $"Expected JSON output from dotnet msbuild -getProperty for '{projectRelPath}', got:\n{evalOutput}");
+
+                using var propDoc = System.Text.Json.JsonDocument.Parse(evalOutput.Substring(jsonStart, jsonEnd - jsonStart + 1));
+                var props = propDoc.RootElement.GetProperty("Properties");
+
+                string langVersion = props.GetProperty("LangVersion").GetString() ?? string.Empty;
+                string effectiveAnalysisLevel = props.GetProperty("EffectiveAnalysisLevel").GetString() ?? string.Empty;
+                string warningLevel = props.GetProperty("WarningLevel").GetString() ?? string.Empty;
+                string warningsAsErrors = props.GetProperty("WarningsAsErrors").GetString() ?? string.Empty;
+
+                Assert(langVersion == "12.0", $"Expected LangVersion '12.0' for '{projectRelPath}' ({extraArgs}), got '{langVersion}'");
+                Assert(effectiveAnalysisLevel == "8.0", $"Expected EffectiveAnalysisLevel '8.0' for '{projectRelPath}' ({extraArgs}), got '{effectiveAnalysisLevel}'");
+                Assert(warningLevel == "8", $"Expected WarningLevel '8' for '{projectRelPath}' ({extraArgs}), got '{warningLevel}'");
+                Assert(warningsAsErrors.Contains("NU1900", StringComparison.Ordinal) && warningsAsErrors.Contains("NU1905", StringComparison.Ordinal),
+                    $"Expected WarningsAsErrors to contain NU1900 and NU1905 for '{projectRelPath}' ({extraArgs}), got '{warningsAsErrors}'");
+            }
+
+            // 4. Verify MSBuildDiagnosticPatcher records NU1900 and NU1905 restore errors in diagnostic-report.md and exits 1
+            WithTempDirectory("nu1900_nu1905_report", tempDir =>
+            {
+                string logPath = Path.Combine(tempDir, "restore-audit-failure.log");
+                string outDir = Path.Combine(tempDir, "build-diagnostics");
+                File.WriteAllText(logPath,
+                    "/app/SQLCollationChangeApp/CollationModifier/CollationModifier.csproj : error NU1900: Warning As Error: Error occurred while getting package vulnerability data: Unable to load the service index for source https://api.nuget.org/v3/index.json. [/app/SQLCollationChangeApp/SQLCollationChangeApp.sln]\n" +
+                    "/app/SQLCollationChangeApp/CollationModifier/CollationModifier.csproj : error NU1905: Warning As Error: No package source provides package vulnerability data. [/app/SQLCollationChangeApp/SQLCollationChangeApp.sln]\n");
+
+                int exitCode = InvokePatcherMain(new[] { logPath, "-o", outDir });
+                Assert(exitCode == 1, $"Expected patcher exit code 1 on NU1900/NU1905 restore failure log, got {exitCode}");
+
+                string mdReport = File.ReadAllText(Path.Combine(outDir, "diagnostic-report.md"));
+                Assert(mdReport.Contains("NU1900", StringComparison.Ordinal), "Expected diagnostic-report.md to record NU1900 restore error");
+                Assert(mdReport.Contains("NU1905", StringComparison.Ordinal), "Expected diagnostic-report.md to record NU1905 restore error");
+            });
         }
 
         private static string FindWorkflowPath()
