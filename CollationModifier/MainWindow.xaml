@@ -373,7 +373,7 @@
                                         <StackPanel x:Name="ActiveSessionsGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasActiveSessions, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.ActiveSessions.Count, StringFormat='Active User Sessions ({0})'}"
+                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalActiveSessionCount, StringFormat='Active User Sessions ({0})'}"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
@@ -392,7 +392,7 @@
                                         <StackPanel x:Name="SchemaDependenciesGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasSchemaDependencies, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.SchemaDependencies.Count, StringFormat='Schema Dependencies ({0})'}"
+                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalSchemaDependencyCount, StringFormat='Schema Dependencies ({0})'}"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
@@ -480,10 +480,6 @@
                                AutomationProperties.Name="Status Message" />
                     <ProgressBar x:Name="OperationProgressBar" Grid.Column="1"
                                  Value="{Binding ProgressPercent}" IsIndeterminate="{Binding IsIndeterminateProgress}" Minimum="0" Maximum="100" Width="100" Height="10" Margin="10,0,0,0"
-                                 Background="{StaticResource ProgressBarTrackBackgroundBrush}"
-                                 Foreground="{StaticResource ProgressBarIndicatorBrush}"
-                                 BorderBrush="{StaticResource ProgressBarBorderBrush}"
-                                 BorderThickness="1"
                                  AutomationProperties.Name="Operation Progress"
                                  Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}" />
                 </Grid>
