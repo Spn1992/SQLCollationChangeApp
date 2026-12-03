@@ -7591,6 +7591,22 @@ namespace CollationModifier.Tests
                 Assert(mockService.BackupCount == 0, "BackupDatabaseAsync must NOT be called.");
                 Assert(mockService.RestoreCount == 0, "RestoreDatabaseAsync must NOT be called.");
                 Assert(mockService.TrySetMultiUserCount == 0, "TrySetMultiUserAsync must NOT be called during read-only pre-flight cancellation.");
+
+                // Also verify DatabaseService.PreflightCheckAsync propagates pre-cancelled CancellationToken
+                using var logger = new LoggerService();
+                var realService = new DatabaseService(logger);
+                using var cancelledCts = new CancellationTokenSource();
+                cancelledCts.Cancel();
+                bool threwCanceled = false;
+                try
+                {
+                    await realService.PreflightCheckAsync("CancelPreflightDB", "", "", cancelledCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    threwCanceled = true;
+                }
+                Assert(threwCanceled, "DatabaseService.PreflightCheckAsync must throw OperationCanceledException when token is cancelled.");
             });
 
             await RunAsyncTest("ProcessCollationChangeAsync_WhenBlocked_SkipsConfirmationHandler_AndShowsInlineBlockersWithoutStackTrace", async () =>
@@ -7781,6 +7797,21 @@ namespace CollationModifier.Tests
                 Assert(!formatted.Contains("Error Type:"), "Preflight formatted error must NOT contain 'Error Type:'.");
                 Assert(!formatted.Contains("Stack Trace:"), "Preflight formatted error must NOT contain 'Stack Trace:'.");
                 Assert(!formatted.Contains("PreflightValidationException"), "Preflight formatted error must NOT contain exception type name.");
+
+                // Non-preflight exceptions still include full diagnostic metadata
+                Exception caughtRuntimeEx;
+                try
+                {
+                    throw new InvalidOperationException("Unexpected I/O failure");
+                }
+                catch (Exception ex)
+                {
+                    caughtRuntimeEx = ex;
+                }
+
+                string runtimeFormatted = ErrorFormattingHelper.GetDetailedErrorText(caughtRuntimeEx);
+                Assert(runtimeFormatted.Contains("Error Type: System.InvalidOperationException"), "Standard runtime exception should retain Error Type.");
+                Assert(runtimeFormatted.Contains("Stack Trace:"), "Standard runtime exception should retain Stack Trace.");
             });
 
             RunSyncTest("MainWindowXaml_PreflightButtonAndInlineCard_WcagAccessibilityAndScrollViewer_Configured", () =>
@@ -7853,6 +7884,13 @@ namespace CollationModifier.Tests
                     "App.xaml must declare StatusSuccessBrush with #047857.");
                 Assert(appContent.Contains("x:Key=\"StatusErrorBrush\" Color=\"#B91C1C\""),
                     "App.xaml must declare StatusErrorBrush with #B91C1C.");
+                double errR = 185.0 / 255.0, errG = 28.0 / 255.0, errB = 28.0 / 255.0;
+                double errRLin = errR <= 0.04045 ? errR / 12.92 : Math.Pow((errR + 0.055) / 1.055, 2.4);
+                double errGLin = errG <= 0.04045 ? errG / 12.92 : Math.Pow((errG + 0.055) / 1.055, 2.4);
+                double errBLin = errB <= 0.04045 ? errB / 12.92 : Math.Pow((errB + 0.055) / 1.055, 2.4);
+                double errLum = 0.2126 * errRLin + 0.7152 * errGLin + 0.0722 * errBLin;
+                double errContrastWhite = (1.0 + 0.05) / (errLum + 0.05);
+                Assert(errContrastWhite >= 4.5, $"StatusErrorBrush contrast {errContrastWhite:F2}:1 against white must be >= 4.5:1.");
             });
 
             RunSyncTest("DatabaseInfo_UserCharacterColumns_DefaultsToUnknown_AndUpdatesToZeroWhenZeroColumnCountAssigned", () =>
