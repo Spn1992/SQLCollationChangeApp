@@ -253,6 +253,12 @@
             </Style.Triggers>
         </Style>
 
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="MinHeight" Value="24" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
+
         <Style TargetType="ProgressBar">
             <Setter Property="Background" Value="{StaticResource CardBackgroundBrush}" />
             <Setter Property="BorderBrush" Value="{StaticResource InputRestingBorderBrush}" />
@@ -394,6 +400,7 @@
 
         <!-- Compact Secondary Button for utility controls (status bar, dialog actions) -->
         <Style TargetType="Button" x:Key="SecondaryButtonSmall" BasedOn="{StaticResource SecondaryButton}">
+            <Setter Property="MinHeight" Value="24" />
             <Setter Property="Padding" Value="8,4" />
             <Setter Property="FontSize" Value="12" />
         </Style>
@@ -470,8 +477,18 @@
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="FontSize" Value="16" />
             <Setter Property="Foreground" Value="#1E293B" />
+            <Setter Property="Padding" Value="0" />
             <Setter Property="Margin" Value="0,0,0,12" />
             <Setter Property="AutomationProperties.HeadingLevel" Value="Level2" />
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}"
+                                   TextWrapping="Wrap"
+                                   Foreground="{Binding RelativeSource={RelativeSource AncestorType=Label}, Path=Foreground}" />
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style TargetType="Label" x:Key="CardHeaderLevel1" BasedOn="{StaticResource CardHeader}">
