@@ -538,7 +538,7 @@ namespace CollationModifier.ViewModels
 
         public bool IsAuthenticationContentVisible => !IsNarrowLayout || IsAuthenticationExpanded;
 
-        public bool ShowCompactDisconnectButton => IsNarrowLayout && !IsAuthenticationExpanded && IsConnected && !IsBusy;
+        public bool ShowCompactDisconnectButton => IsNarrowLayout && !IsAuthenticationExpanded && IsConnected;
 
         public string ShortAuthenticationLabel => IsSqlServerAuth ? "SQL Auth" : "Windows Auth";
 

@@ -10262,9 +10262,26 @@ namespace CollationModifier.Tests
                 Assert(vm.IsConnected, "ConnectAsync should succeed.");
                 Assert(!vm.IsAuthenticationExpanded && !vm.IsAuthenticationContentVisible,
                     "Successful connection in narrow mode must auto-collapse authentication into the compact top bar.");
-                Assert(vm.ShowCompactDisconnectButton, "Connected narrow top bar must expose btnCompactDisconnect.");
+                Assert(vm.ShowCompactDisconnectButton && vm.ConnectCommand.CanExecute(null),
+                    "Connected idle narrow top bar must expose an enabled btnCompactDisconnect.");
                 Assert(vm.ConnectionSummaryText == "Connected to PROD-SQL01.corp.local (Windows Auth)",
                     $"Unexpected connected summary text: '{vm.ConnectionSummaryText}'.");
+
+                // During a busy connected operation, compact Disconnect remains visible in place and disabled via ConnectCommand.CanExecute
+                var refreshGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var refreshEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                dbService.OnGetDatabases = async ct =>
+                {
+                    refreshEntered.TrySetResult(true);
+                    await refreshGate.Task.WaitAsync(ct);
+                };
+                vm.SelectedDatabase = vm.Databases[0];
+                var refreshTask = vm.RefreshDatabasesAsync();
+                await refreshEntered.Task;
+                Assert(vm.IsBusy && vm.ShowCompactDisconnectButton && !vm.ConnectCommand.CanExecute(null),
+                    "While busy in narrow collapsed mode, btnCompactDisconnect must remain visible and disabled.");
+                refreshGate.TrySetResult(true);
+                await refreshTask;
 
                 // Disconnecting from compact top bar hides compact Disconnect and updates summary
                 vm.ConnectCommand.Execute(null);
