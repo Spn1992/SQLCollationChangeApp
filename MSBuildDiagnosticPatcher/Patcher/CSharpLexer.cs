@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Text.RegularExpressions;
+using MSBuildDiagnosticPatcher.Models;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
@@ -51,8 +52,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal static class CSharpLexer
+    internal abstract class CSharpLexerScanBase
     {
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters)
+        {
+            return CSharpLexer.ScanCore(source, preserveQuoteDelimiters, recordScan: true);
+        }
+    }
+
+    internal sealed class CSharpLexer : CSharpLexerScanBase
+    {
+        private CSharpLexer()
+        {
+        }
+
         private static readonly HashSet<string> TypeModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
             "public", "private", "protected", "internal", "file",
@@ -76,12 +89,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static ScannedSource Scan(string source)
         {
+            return ScanCore(source, preserveQuoteDelimiters: true, recordScan: true);
+        }
+
+        internal static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters, bool recordScan)
+        {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
-            _scanCount++;
+            if (recordScan)
+            {
+                _scanCount++;
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -118,12 +139,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string StripComments(string source)
         {
-            return Scan(source).CommentStripped;
+            return ScanCore(source, preserveQuoteDelimiters: true, recordScan: false).CommentStripped;
         }
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanCore(source, preserveQuoteDelimiters, recordScan: false).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -686,7 +707,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return string.Empty;
             }
 
-            var scanned = Scan(text);
+            var scanned = ScanCore(text, preserveQuoteDelimiters: true, recordScan: false);
             bool[] literalMask = scanned.LiteralMask;
             var sb = new StringBuilder(text.Length);
             bool prevSpace = false;
@@ -1282,6 +1303,2041 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 i++;
             }
             return i;
+        }
+
+        private static readonly HashSet<string> CSharpReservedKeywords = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked",
+            "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else",
+            "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for",
+            "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock",
+            "long", "namespace", "new", "null", "object", "operator", "out", "override", "params",
+            "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short",
+            "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true",
+            "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual",
+            "void", "volatile", "while"
+        };
+
+        private static readonly HashSet<string> BuiltInTypeKeywords = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "bool", "byte", "sbyte", "char", "decimal", "double", "float", "int", "uint",
+            "nint", "nuint", "long", "ulong", "short", "ushort", "object", "string", "dynamic"
+        };
+
+        public static bool ContainsCommentsOutsideLiterals(string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+
+            var scanned = ScanCore(text, preserveQuoteDelimiters: true, recordScan: false);
+            int start = text[0] == '\uFEFF' ? 1 : 0;
+            for (int i = start; i < text.Length; i++)
+            {
+                if (scanned.CommentStripped[i] != text[i])
+                {
+                    return true;
+                }
+
+                if (!scanned.LiteralMask[i] &&
+                    text[i] == '*' &&
+                    i + 1 < text.Length &&
+                    !scanned.LiteralMask[i + 1] &&
+                    text[i + 1] == '/')
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static bool ContainsForbiddenSignatureSyntax(string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if ((char.IsControl(c) && c != '\t' && c != '\r' && c != '\n') ||
+                    c == '/' ||
+                    c == '\\' ||
+                    c == '*' ||
+                    c == '"' ||
+                    c == '\'' ||
+                    c == ';' ||
+                    c == '{' ||
+                    c == '}' ||
+                    c == '$' ||
+                    c == '=' ||
+                    c == '|')
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static bool HasBalancedSignatureDelimiters(string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return true;
+            }
+
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                switch (text[i])
+                {
+                    case '<':
+                        angle++;
+                        break;
+                    case '>':
+                        angle--;
+                        if (angle < 0) return false;
+                        break;
+                    case '(':
+                        paren++;
+                        break;
+                    case ')':
+                        paren--;
+                        if (paren < 0) return false;
+                        break;
+                    case '[':
+                        bracket++;
+                        break;
+                    case ']':
+                        bracket--;
+                        if (bracket < 0) return false;
+                        break;
+                }
+            }
+
+            return angle == 0 && paren == 0 && bracket == 0;
+        }
+
+        public static bool IsValidIdentifier(string? identifier, bool allowBuiltInTypeKeyword = false)
+        {
+            if (string.IsNullOrEmpty(identifier))
+            {
+                return false;
+            }
+
+            string s = identifier!;
+            bool isVerbatim = false;
+            int start = 0;
+
+            if (s[0] == '@')
+            {
+                if (s.Length < 2)
+                {
+                    return false;
+                }
+                isVerbatim = true;
+                start = 1;
+            }
+
+            char first = s[start];
+            if (!(char.IsLetter(first) || first == '_'))
+            {
+                return false;
+            }
+
+            for (int i = start + 1; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (!(char.IsLetterOrDigit(c) || c == '_'))
+                {
+                    return false;
+                }
+            }
+
+            if (!isVerbatim && CSharpReservedKeywords.Contains(s))
+            {
+                return allowBuiltInTypeKeyword && BuiltInTypeKeywords.Contains(s);
+            }
+
+            return true;
+        }
+
+        private const int MaxTypeValidationWorkItems = 100_000;
+
+        public static bool IsValidTypeName(
+            string? typeText,
+            bool allowVoid = false,
+            bool allowRefReturn = false)
+        {
+            if (string.IsNullOrWhiteSpace(typeText))
+            {
+                return false;
+            }
+
+            string rootText = typeText!.Trim();
+            if (ContainsForbiddenSignatureSyntax(rootText) || !HasBalancedSignatureDelimiters(rootText))
+            {
+                return false;
+            }
+
+            var worklist = new Stack<(string Text, bool AllowVoid, bool AllowRefReturn, bool IsTupleElement)>();
+            worklist.Push((rootText, allowVoid, allowRefReturn, false));
+            int processed = 0;
+
+            while (worklist.Count > 0)
+            {
+                if (++processed > MaxTypeValidationWorkItems)
+                {
+                    return false;
+                }
+
+                var (rawItem, itemAllowVoid, itemAllowRefReturn, isTupleElement) = worklist.Pop();
+                string s = rawItem.Trim();
+                if (s.Length == 0)
+                {
+                    return false;
+                }
+
+                if (isTupleElement)
+                {
+                    int nameStart = ReadIdentifierBackwardSimple(s, 0, s.Length);
+                    if (nameStart > 0 && nameStart < s.Length)
+                    {
+                        char preceding = s[nameStart - 1];
+                        if (char.IsWhiteSpace(preceding) ||
+                            preceding == '>' ||
+                            preceding == ')' ||
+                            preceding == ']' ||
+                            preceding == '?')
+                        {
+                            string elemName = s.Substring(nameStart).Trim();
+                            string elemType = s.Substring(0, nameStart).Trim();
+                            if (!IsValidIdentifier(elemName, allowBuiltInTypeKeyword: false) || elemType.Length == 0)
+                            {
+                                return false;
+                            }
+
+                            worklist.Push((elemType, false, false, false));
+                            continue;
+                        }
+                    }
+
+                    worklist.Push((s, false, false, false));
+                    continue;
+                }
+
+                if (!HasBalancedSignatureDelimiters(s))
+                {
+                    return false;
+                }
+
+                if (itemAllowRefReturn && s.StartsWith("ref", StringComparison.Ordinal) && s.Length > 3 && char.IsWhiteSpace(s[3]))
+                {
+                    string afterRef = s.Substring(3).TrimStart();
+                    if (afterRef.StartsWith("readonly", StringComparison.Ordinal) &&
+                        afterRef.Length > 8 &&
+                        char.IsWhiteSpace(afterRef[8]))
+                    {
+                        afterRef = afterRef.Substring(8).TrimStart();
+                    }
+
+                    if (afterRef.Length == 0)
+                    {
+                        return false;
+                    }
+
+                    worklist.Push((afterRef, false, false, false));
+                    continue;
+                }
+
+                if (s.Equals("void", StringComparison.Ordinal))
+                {
+                    if (!itemAllowVoid)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                // Peel trailing '?' nullability markers and '[,]' array rank specifiers iteratively
+                bool peeledAnySuffix = false;
+                while (s.Length > 0)
+                {
+                    if (s[s.Length - 1] == '?')
+                    {
+                        peeledAnySuffix = true;
+                        s = s.Substring(0, s.Length - 1).TrimEnd();
+                        if (s.Length == 0 || s[s.Length - 1] == '?')
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    if (s[s.Length - 1] == ']')
+                    {
+                        int openBracket = FindMatchingOpenBracket(s, s.Length - 1);
+                        if (openBracket <= 0)
+                        {
+                            return false;
+                        }
+
+                        // Array rank specifier may contain only commas and whitespace (never attributes or expressions)
+                        for (int k = openBracket + 1; k < s.Length - 1; k++)
+                        {
+                            char rc = s[k];
+                            if (rc != ',' && !char.IsWhiteSpace(rc))
+                            {
+                                return false;
+                            }
+                        }
+
+                        peeledAnySuffix = true;
+                        s = s.Substring(0, openBracket).TrimEnd();
+                        if (s.Length == 0)
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    break;
+                }
+
+                if (s.Equals("void", StringComparison.Ordinal))
+                {
+                    if (!itemAllowVoid || peeledAnySuffix)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                // Tuple type: (T1, T2) or (T1 Name1, T2 Name2)
+                if (s[0] == '(')
+                {
+                    int closeParen = SkipBalanced(s, 0, s.Length, '(', ')') - 1;
+                    if (closeParen != s.Length - 1)
+                    {
+                        return false;
+                    }
+
+                    string innerTuple = s.Substring(1, s.Length - 2);
+                    if (!SplitTopLevelCommasStrict(innerTuple, out var elements) || elements.Count < 2)
+                    {
+                        return false;
+                    }
+
+                    for (int idx = elements.Count - 1; idx >= 0; idx--)
+                    {
+                        worklist.Push((elements[idx], false, false, true));
+                    }
+                    continue;
+                }
+
+                // Reject any stray '[' at root of non-tuple base type (blocks attributes)
+                if (s[0] == '[')
+                {
+                    return false;
+                }
+
+                // Optional global:: alias qualifier
+                if (s.StartsWith("global::", StringComparison.Ordinal))
+                {
+                    s = s.Substring("global::".Length).TrimStart();
+                    if (s.Length == 0)
+                    {
+                        return false;
+                    }
+                }
+
+                // Built-in C# type keyword (int, string, object, bool, decimal, nint, etc.)
+                if (BuiltInTypeKeywords.Contains(s))
+                {
+                    continue;
+                }
+
+                // Split top-level '.' and '+' qualified/nested type segments
+                if (!TrySplitTopLevelQualifiedSegments(s, out var segments) || segments.Count == 0)
+                {
+                    return false;
+                }
+
+                for (int segIdx = 0; segIdx < segments.Count; segIdx++)
+                {
+                    string seg = segments[segIdx];
+                    int openAngle = seg.IndexOf('<');
+                    if (openAngle < 0)
+                    {
+                        if (seg.IndexOf(':') >= 0 || seg.IndexOf('>') >= 0 || seg.IndexOf('(') >= 0 || seg.IndexOf(')') >= 0 || seg.IndexOf('[') >= 0 || seg.IndexOf(']') >= 0)
+                        {
+                            return false;
+                        }
+
+                        if (!IsValidIdentifier(seg, allowBuiltInTypeKeyword: false))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        if (!seg.EndsWith(">", StringComparison.Ordinal))
+                        {
+                            return false;
+                        }
+
+                        string baseId = seg.Substring(0, openAngle).TrimEnd();
+                        if (baseId.IndexOf(':') >= 0 || !IsValidIdentifier(baseId, allowBuiltInTypeKeyword: false))
+                        {
+                            return false;
+                        }
+
+                        string innerArgs = seg.Substring(openAngle + 1, seg.Length - openAngle - 2);
+                        if (!SplitTopLevelCommasStrict(innerArgs, out var typeArgs) || typeArgs.Count == 0)
+                        {
+                            return false;
+                        }
+
+                        for (int argIdx = typeArgs.Count - 1; argIdx >= 0; argIdx--)
+                        {
+                            worklist.Push((typeArgs[argIdx], false, false, false));
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        public static bool TrySplitTopLevelQualifiedSegments(string text, out List<string> segments)
+        {
+            segments = new List<string>();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+            int start = 0;
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '<') angle++;
+                else if (c == '>')
+                {
+                    angle--;
+                    if (angle < 0) return false;
+                }
+                else if (c == '(') paren++;
+                else if (c == ')')
+                {
+                    paren--;
+                    if (paren < 0) return false;
+                }
+                else if (c == '[') bracket++;
+                else if (c == ']')
+                {
+                    bracket--;
+                    if (bracket < 0) return false;
+                }
+                else if ((c == '.' || c == '+') && angle == 0 && paren == 0 && bracket == 0)
+                {
+                    string seg = text.Substring(start, i - start).Trim();
+                    if (string.IsNullOrEmpty(seg))
+                    {
+                        return false;
+                    }
+                    segments.Add(seg);
+                    start = i + 1;
+                }
+            }
+
+            if (angle != 0 || paren != 0 || bracket != 0 || start >= text.Length)
+            {
+                return false;
+            }
+
+            string tail = text.Substring(start).Trim();
+            if (string.IsNullOrEmpty(tail))
+            {
+                return false;
+            }
+
+            segments.Add(tail);
+            return true;
+        }
+
+        public static bool IsValidMemberName(string? memberName, bool allowMetadataArity = false)
+        {
+            if (string.IsNullOrWhiteSpace(memberName))
+            {
+                return false;
+            }
+
+            string s = memberName!.Trim();
+            if (ContainsForbiddenSignatureSyntax(s) ||
+                !HasBalancedSignatureDelimiters(s) ||
+                s.IndexOf('.') >= 0 ||
+                s.IndexOf(':') >= 0 ||
+                s.IndexOf('+') >= 0 ||
+                s.IndexOf('(') >= 0 ||
+                s.IndexOf(')') >= 0 ||
+                s.IndexOf('[') >= 0 ||
+                s.IndexOf(']') >= 0 ||
+                s.IndexOf('?') >= 0)
+            {
+                return false;
+            }
+
+            int openAngle = s.IndexOf('<');
+            if (openAngle < 0)
+            {
+                if (s.IndexOf('>') >= 0)
+                {
+                    return false;
+                }
+
+                if (allowMetadataArity)
+                {
+                    int tick = s.IndexOf('`');
+                    if (tick > 0 && tick < s.Length - 1)
+                    {
+                        for (int k = tick + 1; k < s.Length; k++)
+                        {
+                            if (!char.IsAsciiDigit(s[k]))
+                            {
+                                return false;
+                            }
+                        }
+                        return IsValidIdentifier(s.Substring(0, tick), allowBuiltInTypeKeyword: false);
+                    }
+                }
+
+                return IsValidIdentifier(s, allowBuiltInTypeKeyword: false);
+            }
+
+            if (!s.EndsWith(">", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string baseId = s.Substring(0, openAngle).TrimEnd();
+            if (!IsValidIdentifier(baseId, allowBuiltInTypeKeyword: false))
+            {
+                return false;
+            }
+
+            string innerArgs = s.Substring(openAngle + 1, s.Length - openAngle - 2);
+            if (!SplitTopLevelCommasStrict(innerArgs, out var typeArgs) || typeArgs.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (string arg in typeArgs)
+            {
+                if (!IsValidTypeName(arg, allowVoid: false))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public static bool TryStripParameterModifiers(
+            string text,
+            out string normalizedModifiers,
+            out string remainder)
+        {
+            normalizedModifiers = string.Empty;
+            remainder = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            var mods = new List<string>();
+            int pos = 0;
+            int len = text.Length;
+            bool sawRefKind = false;
+
+            while (pos < len)
+            {
+                pos = SkipWhitespace(text, pos, len);
+                if (pos >= len || !char.IsLetter(text[pos]))
+                {
+                    break;
+                }
+
+                int wordEnd = ReadWord(text, pos, len);
+                if (wordEnd >= len || !char.IsWhiteSpace(text[wordEnd]))
+                {
+                    break;
+                }
+
+                string word = text.Substring(pos, wordEnd - pos);
+                if (word == "this" || word == "scoped" || word == "params")
+                {
+                    if (mods.Contains(word))
+                    {
+                        return false;
+                    }
+                    mods.Add(word);
+                    pos = wordEnd;
+                    continue;
+                }
+
+                if (word == "ref")
+                {
+                    if (sawRefKind)
+                    {
+                        return false;
+                    }
+                    sawRefKind = true;
+
+                    int nextPos = SkipWhitespace(text, wordEnd, len);
+                    if (nextPos < len && char.IsLetter(text[nextPos]))
+                    {
+                        int nextEnd = ReadWord(text, nextPos, len);
+                        if (nextEnd < len &&
+                            char.IsWhiteSpace(text[nextEnd]) &&
+                            text.AsSpan(nextPos, nextEnd - nextPos).Equals("readonly", StringComparison.Ordinal))
+                        {
+                            mods.Add("ref readonly");
+                            pos = nextEnd;
+                            continue;
+                        }
+                    }
+
+                    mods.Add("ref");
+                    pos = wordEnd;
+                    continue;
+                }
+
+                if (word == "out" || word == "in")
+                {
+                    if (sawRefKind)
+                    {
+                        return false;
+                    }
+                    sawRefKind = true;
+                    mods.Add(word);
+                    pos = wordEnd;
+                    continue;
+                }
+
+                break;
+            }
+
+            remainder = text.Substring(pos).Trim();
+            if (string.IsNullOrEmpty(remainder))
+            {
+                return false;
+            }
+
+            normalizedModifiers = mods.Count > 0 ? string.Join(" ", mods) : string.Empty;
+            return true;
+        }
+
+        public static bool SplitTopLevelCommasStrict(string text, out List<string> items)
+        {
+            items = new List<string>();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            var scanned = ScanCore(text, preserveQuoteDelimiters: true, recordScan: false);
+            string masked = scanned.CommentsAndLiteralsMasked;
+
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+            int brace = 0;
+            bool inDefault = false;
+            int start = 0;
+
+            for (int i = 0; i < masked.Length; i++)
+            {
+                char c = masked[i];
+                switch (c)
+                {
+                    case '(':
+                        paren++;
+                        break;
+                    case ')':
+                        paren--;
+                        if (paren < 0) return false;
+                        break;
+                    case '[':
+                        bracket++;
+                        break;
+                    case ']':
+                        bracket--;
+                        if (bracket < 0) return false;
+                        break;
+                    case '{':
+                        brace++;
+                        break;
+                    case '}':
+                        brace--;
+                        if (brace < 0) return false;
+                        break;
+                    case '=':
+                        if (paren == 0 && bracket == 0 && brace == 0 && angle == 0)
+                        {
+                            inDefault = true;
+                        }
+                        break;
+                    case '<':
+                        if (!inDefault) angle++;
+                        break;
+                    case '>':
+                        if (!inDefault)
+                        {
+                            angle--;
+                            if (angle < 0) return false;
+                        }
+                        break;
+                    case ',':
+                        if (angle == 0 && paren == 0 && bracket == 0 && brace == 0)
+                        {
+                            string part = text.Substring(start, i - start).Trim();
+                            if (string.IsNullOrEmpty(part))
+                            {
+                                return false;
+                            }
+                            items.Add(part);
+                            start = i + 1;
+                            inDefault = false;
+                        }
+                        break;
+                }
+            }
+
+            if (angle != 0 || paren != 0 || bracket != 0 || brace != 0 || start >= text.Length)
+            {
+                return false;
+            }
+
+            string tail = text.Substring(start).Trim();
+            if (string.IsNullOrEmpty(tail))
+            {
+                return false;
+            }
+
+            items.Add(tail);
+            return true;
+        }
+
+        public static bool IsValidExpectedParameterTypeList(string? expectedParams)
+        {
+            if (string.IsNullOrEmpty(expectedParams))
+            {
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(expectedParams))
+            {
+                return true;
+            }
+
+            if (ContainsForbiddenSignatureSyntax(expectedParams) || !HasBalancedSignatureDelimiters(expectedParams))
+            {
+                return false;
+            }
+
+            if (!SplitTopLevelCommasStrict(expectedParams!, out var items) || items.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (string rawItem in items)
+            {
+                if (!TryStripParameterModifiers(rawItem, out _, out string typePart))
+                {
+                    return false;
+                }
+
+                if (!IsValidTypeName(typePart, allowVoid: false))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public static bool IsSafeDefaultLiteral(string? expression)
+        {
+            if (string.IsNullOrWhiteSpace(expression))
+            {
+                return false;
+            }
+
+            string s = expression!.Trim();
+            if (ContainsCommentsOutsideLiterals(s))
+            {
+                return false;
+            }
+
+            if (s.Equals("null", StringComparison.Ordinal) ||
+                s.Equals("default", StringComparison.Ordinal) ||
+                s.Equals("true", StringComparison.Ordinal) ||
+                s.Equals("false", StringComparison.Ordinal) ||
+                s.Equals("CancellationToken.None", StringComparison.Ordinal) ||
+                s.Equals("System.Threading.CancellationToken.None", StringComparison.Ordinal) ||
+                s.Equals("global::System.Threading.CancellationToken.None", StringComparison.Ordinal) ||
+                s.Equals("string.Empty", StringComparison.Ordinal) ||
+                s.Equals("String.Empty", StringComparison.Ordinal) ||
+                s.Equals("System.String.Empty", StringComparison.Ordinal) ||
+                s.Equals("global::System.String.Empty", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            // default(ValidType)
+            if (s.StartsWith("default", StringComparison.Ordinal) && s.EndsWith(")", StringComparison.Ordinal))
+            {
+                string afterDefault = s.Substring("default".Length).TrimStart();
+                if (afterDefault.Length >= 2 && afterDefault[0] == '(')
+                {
+                    int closeParen = SkipBalanced(afterDefault, 0, afterDefault.Length, '(', ')') - 1;
+                    if (closeParen == afterDefault.Length - 1)
+                    {
+                        string innerType = afterDefault.Substring(1, afterDefault.Length - 2).Trim();
+                        return IsValidTypeName(innerType, allowVoid: false);
+                    }
+                }
+                return false;
+            }
+
+            if (IsSafeNumericLiteral(s))
+            {
+                return true;
+            }
+
+            // Plain non-interpolated character or string literal (no '$' interpolated strings)
+            if (s.IndexOf('$') >= 0 && !StartsWithPlainStringOrCharQuote(s))
+            {
+                return false;
+            }
+
+            if (s[0] == '$')
+            {
+                return false;
+            }
+
+            if (s.Length >= 2 && (s.StartsWith("@$", StringComparison.Ordinal) || s.StartsWith("$@", StringComparison.Ordinal)))
+            {
+                return false;
+            }
+
+            return IsSingleNonInterpolatedStringOrCharLiteral(s);
+        }
+
+        private static bool StartsWithPlainStringOrCharQuote(string s)
+        {
+            return s.Length >= 2 && (s[0] == '"' || s[0] == '\'' || (s[0] == '@' && s[1] == '"'));
+        }
+
+        private static bool IsSingleNonInterpolatedStringOrCharLiteral(string s)
+        {
+            if (s.Length < 2)
+            {
+                return false;
+            }
+
+            char expectedQuote;
+            int delimiterLength = 1;
+            if (s[0] == '\'')
+            {
+                if (s.Length < 3 || s[s.Length - 1] != '\'' || s.IndexOf('\r') >= 0 || s.IndexOf('\n') >= 0)
+                {
+                    return false;
+                }
+                expectedQuote = '\'';
+            }
+            else if (s[0] == '"')
+            {
+                if (s[s.Length - 1] != '"')
+                {
+                    return false;
+                }
+                expectedQuote = '"';
+                int leadingQuotes = 0;
+                while (leadingQuotes < s.Length && s[leadingQuotes] == '"')
+                {
+                    leadingQuotes++;
+                }
+                if (leadingQuotes >= 3)
+                {
+                    if (s.Length < leadingQuotes * 2)
+                    {
+                        return false;
+                    }
+                    for (int q = 0; q < leadingQuotes; q++)
+                    {
+                        if (s[s.Length - 1 - q] != '"')
+                        {
+                            return false;
+                        }
+                    }
+                    delimiterLength = leadingQuotes;
+                }
+            }
+            else if (s[0] == '@' && s.Length >= 3 && s[1] == '"')
+            {
+                if (s[s.Length - 1] != '"')
+                {
+                    return false;
+                }
+                expectedQuote = '"';
+            }
+            else
+            {
+                return false;
+            }
+
+            var scanned = ScanCore(s, preserveQuoteDelimiters: true, recordScan: false);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (!scanned.LiteralMask[i])
+                {
+                    return false;
+                }
+            }
+
+            string masked = scanned.CommentsAndLiteralsMasked;
+            if (masked[0] != expectedQuote || masked[s.Length - 1] != expectedQuote)
+            {
+                return false;
+            }
+
+            for (int i = 1; i < s.Length - 1; i++)
+            {
+                char mc = masked[i];
+                if (mc != ' ' && mc != '\r' && mc != '\n')
+                {
+                    return false;
+                }
+            }
+
+            // Ensure regular single-quote or single-double-quote literal wasn't left unterminated via trailing escape
+            if (expectedQuote == '\'')
+            {
+                int backslashes = 0;
+                for (int k = s.Length - 2; k >= 1 && s[k] == '\\'; k--)
+                {
+                    backslashes++;
+                }
+                if ((backslashes & 1) == 1)
+                {
+                    return false;
+                }
+            }
+            else if (s[0] == '"' && !(s.Length >= 6 && s.StartsWith("\"\"\"", StringComparison.Ordinal)))
+            {
+                int backslashes = 0;
+                for (int k = s.Length - 2; k >= 1 && s[k] == '\\'; k--)
+                {
+                    backslashes++;
+                }
+                if ((backslashes & 1) == 1)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsSafeNumericLiteral(string s)
+        {
+            if (string.IsNullOrEmpty(s))
+            {
+                return false;
+            }
+
+            int i = 0;
+            if (s[0] == '+' || s[0] == '-')
+            {
+                i = 1;
+                while (i < s.Length && char.IsWhiteSpace(s[i]))
+                {
+                    i++;
+                }
+            }
+
+            if (i >= s.Length)
+            {
+                return false;
+            }
+
+            // Hex literal: 0x...
+            if (i + 2 <= s.Length && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X'))
+            {
+                i += 2;
+                bool sawHex = false;
+                while (i < s.Length && (Uri.IsHexDigit(s[i]) || s[i] == '_'))
+                {
+                    if (Uri.IsHexDigit(s[i])) sawHex = true;
+                    i++;
+                }
+                return sawHex && IsValidIntegerTypeSuffix(s.AsSpan(i));
+            }
+
+            // Binary literal: 0b...
+            if (i + 2 <= s.Length && s[i] == '0' && (s[i + 1] == 'b' || s[i + 1] == 'B'))
+            {
+                i += 2;
+                bool sawBit = false;
+                while (i < s.Length && (s[i] == '0' || s[i] == '1' || s[i] == '_'))
+                {
+                    if (s[i] == '0' || s[i] == '1') sawBit = true;
+                    i++;
+                }
+                return sawBit && IsValidIntegerTypeSuffix(s.AsSpan(i));
+            }
+
+            bool sawDigit = false;
+            bool sawDot = false;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (char.IsAsciiDigit(c))
+                {
+                    sawDigit = true;
+                    i++;
+                }
+                else if (c == '_' && sawDigit)
+                {
+                    i++;
+                }
+                else if (c == '.' && !sawDot)
+                {
+                    sawDot = true;
+                    i++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (!sawDigit)
+            {
+                return false;
+            }
+
+            // Optional scientific exponent e.g. 1e-5
+            if (i < s.Length && (s[i] == 'e' || s[i] == 'E'))
+            {
+                i++;
+                if (i < s.Length && (s[i] == '+' || s[i] == '-'))
+                {
+                    i++;
+                }
+                bool sawExpDigit = false;
+                while (i < s.Length && (char.IsAsciiDigit(s[i]) || s[i] == '_'))
+                {
+                    if (char.IsAsciiDigit(s[i])) sawExpDigit = true;
+                    i++;
+                }
+                if (!sawExpDigit)
+                {
+                    return false;
+                }
+                return IsValidRealTypeSuffix(s.AsSpan(i));
+            }
+
+            ReadOnlySpan<char> suffix = s.AsSpan(i);
+            if (sawDot)
+            {
+                return IsValidRealTypeSuffix(suffix);
+            }
+
+            return IsValidIntegerTypeSuffix(suffix) || IsValidRealTypeSuffix(suffix);
+        }
+
+        private static bool IsValidIntegerTypeSuffix(ReadOnlySpan<char> suffix)
+        {
+            if (suffix.IsEmpty) return true;
+            if (suffix.Length == 1)
+            {
+                char c = char.ToUpperInvariant(suffix[0]);
+                return c == 'U' || c == 'L';
+            }
+            if (suffix.Length == 2)
+            {
+                char c0 = char.ToUpperInvariant(suffix[0]);
+                char c1 = char.ToUpperInvariant(suffix[1]);
+                return (c0 == 'U' && c1 == 'L') || (c0 == 'L' && c1 == 'U');
+            }
+            return false;
+        }
+
+        private static bool IsValidRealTypeSuffix(ReadOnlySpan<char> suffix)
+        {
+            if (suffix.IsEmpty) return true;
+            if (suffix.Length == 1)
+            {
+                char c = char.ToUpperInvariant(suffix[0]);
+                return c == 'F' || c == 'D' || c == 'M';
+            }
+            return false;
+        }
+
+        public static bool IsValidParameterDeclarationList(string? paramList)
+        {
+            if (string.IsNullOrWhiteSpace(paramList))
+            {
+                return true;
+            }
+
+            if (ContainsCommentsOutsideLiterals(paramList))
+            {
+                return false;
+            }
+
+            if (!SplitTopLevelCommasStrict(paramList!, out var declarations) || declarations.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (string decl in declarations)
+            {
+                if (!IsValidSingleParameterDeclaration(decl))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsValidSingleParameterDeclaration(string decl)
+        {
+            if (string.IsNullOrWhiteSpace(decl))
+            {
+                return false;
+            }
+
+            string trimmed = decl.Trim();
+            if (trimmed[0] == '[' || ContainsCommentsOutsideLiterals(trimmed))
+            {
+                return false;
+            }
+
+            var scanned = ScanCore(trimmed, preserveQuoteDelimiters: true, recordScan: false);
+            string masked = scanned.CommentsAndLiteralsMasked;
+
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+            int brace = 0;
+            int eqIdx = -1;
+
+            for (int i = 0; i < masked.Length; i++)
+            {
+                char c = masked[i];
+                switch (c)
+                {
+                    case '(':
+                        paren++;
+                        break;
+                    case ')':
+                        paren--;
+                        if (paren < 0) return false;
+                        break;
+                    case '[':
+                        bracket++;
+                        break;
+                    case ']':
+                        bracket--;
+                        if (bracket < 0) return false;
+                        break;
+                    case '{':
+                        brace++;
+                        break;
+                    case '}':
+                        brace--;
+                        if (brace < 0) return false;
+                        break;
+                    case '<':
+                        if (eqIdx < 0) angle++;
+                        break;
+                    case '>':
+                        if (eqIdx < 0)
+                        {
+                            angle--;
+                            if (angle < 0) return false;
+                        }
+                        break;
+                    case '=':
+                        if (paren == 0 && bracket == 0 && brace == 0 && angle == 0)
+                        {
+                            if (eqIdx >= 0)
+                            {
+                                // Reject multiple top-level '=' or '=='
+                                return false;
+                            }
+                            eqIdx = i;
+                        }
+                        break;
+                }
+            }
+
+            if (angle != 0 || paren != 0 || bracket != 0 || brace != 0)
+            {
+                return false;
+            }
+
+            string leftOfEquals;
+            if (eqIdx >= 0)
+            {
+                string defaultExpr = trimmed.Substring(eqIdx + 1).Trim();
+                if (!IsSafeDefaultLiteral(defaultExpr))
+                {
+                    return false;
+                }
+                leftOfEquals = trimmed.Substring(0, eqIdx).Trim();
+            }
+            else
+            {
+                leftOfEquals = trimmed;
+            }
+
+            if (!TryStripParameterModifiers(leftOfEquals, out _, out string typeAndName))
+            {
+                return false;
+            }
+
+            int nameStart = ReadIdentifierBackwardSimple(typeAndName, 0, typeAndName.Length);
+            if (nameStart <= 0 || nameStart >= typeAndName.Length)
+            {
+                return false;
+            }
+
+            char beforeName = typeAndName[nameStart - 1];
+            if (!char.IsWhiteSpace(beforeName) && beforeName != '>' && beforeName != ')' && beforeName != ']' && beforeName != '?')
+            {
+                return false;
+            }
+
+            string paramName = typeAndName.Substring(nameStart).Trim();
+            string paramType = typeAndName.Substring(0, nameStart).Trim();
+
+            return IsValidIdentifier(paramName, allowBuiltInTypeKeyword: false) &&
+                   IsValidTypeName(paramType, allowVoid: false);
+        }
+
+        public static bool IsValidInterfaceMemberInfo(InterfaceMemberInfo? member)
+        {
+            if (member == null)
+            {
+                return false;
+            }
+
+            if (!IsValidMemberName(member.MemberName))
+            {
+                return false;
+            }
+
+            if (member.IsProperty)
+            {
+                if (!member.HasGetter && !member.HasSetter)
+                {
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(member.ParameterList))
+                {
+                    return false;
+                }
+
+                return IsValidTypeName(member.ReturnType, allowVoid: false, allowRefReturn: true);
+            }
+
+            if (!IsValidTypeName(member.ReturnType, allowVoid: true, allowRefReturn: true))
+            {
+                return false;
+            }
+
+            return IsValidParameterDeclarationList(member.ParameterList);
+        }
+
+        private static readonly HashSet<string> AllowedMemberHeaderModifiers = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "public", "private", "protected", "internal", "virtual", "override",
+            "sealed", "static", "async", "new", "readonly", "partial", "required"
+        };
+
+        private static readonly HashSet<string> DisallowedMemberHeaderKeywords = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "class", "struct", "interface", "record", "enum", "event", "delegate",
+            "namespace", "extern", "unsafe", "operator", "implicit", "explicit"
+        };
+
+        public static bool IsValidMemberDeclarationHeader(
+            string? rawHeader,
+            out bool isProperty,
+            out string simpleMemberName,
+            out string returnType,
+            out string rawParamList)
+        {
+            isProperty = false;
+            simpleMemberName = string.Empty;
+            returnType = string.Empty;
+            rawParamList = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(rawHeader) || ContainsCommentsOutsideLiterals(rawHeader))
+            {
+                return false;
+            }
+
+            string trimmedRaw = rawHeader!.Trim();
+            if (trimmedRaw.Length == 0 || trimmedRaw[0] == '[')
+            {
+                return false;
+            }
+
+            var scanned = ScanCore(trimmedRaw, preserveQuoteDelimiters: false, recordScan: false);
+            string trimmedMasked = scanned.CommentsAndLiteralsMasked;
+
+            // Locate any top-level '(' (outside '<...>' and '[...]') that introduces a method parameter list
+            // Note: tuple return types begin with '(' at the type position, whereas a method parameter list '('
+            // has matching ')' at the end of the declaration (or immediately before 'where T : ...' constraints).
+            string workingRaw = trimmedRaw;
+            string workingMasked = trimmedMasked;
+
+            if (!TryStripValidTrailingWhereClauses(ref workingRaw, ref workingMasked))
+            {
+                return false;
+            }
+
+            if (workingRaw.EndsWith(")", StringComparison.Ordinal))
+            {
+                int openParen = FindMatchingOpenParen(workingMasked, workingMasked.Length - 1);
+                if (openParen <= 0)
+                {
+                    return false;
+                }
+
+                string beforeParenRaw = workingRaw.Substring(0, openParen).Trim();
+                rawParamList = workingRaw.Substring(openParen + 1, workingRaw.Length - openParen - 2).Trim();
+
+                if (ContainsForbiddenSignatureSyntax(beforeParenRaw) || !HasBalancedSignatureDelimiters(beforeParenRaw))
+                {
+                    return false;
+                }
+
+                if (!IsValidParameterDeclarationList(rawParamList))
+                {
+                    return false;
+                }
+
+                if (!TryStripLeadingMemberModifiers(beforeParenRaw, out string typeAndMethod))
+                {
+                    return false;
+                }
+
+                string genericAritySuffix = string.Empty;
+                if (typeAndMethod.EndsWith(">", StringComparison.Ordinal))
+                {
+                    int openAngle = FindMatchingOpenAngle(typeAndMethod, typeAndMethod.Length - 1);
+                    if (openAngle <= 0)
+                    {
+                        return false;
+                    }
+
+                    string typeParamText = typeAndMethod.Substring(openAngle + 1, typeAndMethod.Length - openAngle - 2);
+                    if (!SplitTopLevelCommasStrict(typeParamText, out var methodTypeParams) || methodTypeParams.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    foreach (string tp in methodTypeParams)
+                    {
+                        if (!IsValidIdentifier(tp.Trim(), allowBuiltInTypeKeyword: false))
+                        {
+                            return false;
+                        }
+                    }
+
+                    genericAritySuffix = $"`{methodTypeParams.Count}";
+                    typeAndMethod = typeAndMethod.Substring(0, openAngle).TrimEnd();
+                }
+
+                if (!TrySplitReturnTypeAndDeclaredMember(typeAndMethod, allowVoid: true, out returnType, out string methodId))
+                {
+                    return false;
+                }
+
+                isProperty = false;
+                simpleMemberName = methodId + genericAritySuffix;
+                return true;
+            }
+
+            // Property declaration header
+            if (ContainsForbiddenSignatureSyntax(workingRaw) ||
+                !HasBalancedSignatureDelimiters(workingRaw) ||
+                workingRaw.EndsWith(">", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!TryStripLeadingMemberModifiers(workingRaw, out string typeAndProp))
+            {
+                return false;
+            }
+
+            if (!TrySplitReturnTypeAndDeclaredMember(typeAndProp, allowVoid: false, out returnType, out string propId))
+            {
+                return false;
+            }
+
+            isProperty = true;
+            simpleMemberName = propId;
+            return true;
+        }
+
+        public static bool TryValidateGeneratedMemberCode(
+            string? generatedCode,
+            out List<(string RawHeader, string MaskedHeader, string RawBlock, bool IsProperty, string SimpleMemberName, string ReturnType, string RawParamList)> validatedMembers)
+        {
+            validatedMembers = new List<(string, string, string, bool, string, string, string)>();
+            if (string.IsNullOrWhiteSpace(generatedCode) || ContainsCommentsOutsideLiterals(generatedCode))
+            {
+                return false;
+            }
+
+            string code = generatedCode!;
+            var scanned = ScanCore(code, preserveQuoteDelimiters: false, recordScan: false);
+            string masked = scanned.CommentsAndLiteralsMasked;
+
+            int n = masked.Length;
+            int blockStart = 0;
+            int braceDepth = 0;
+            int parenDepth = 0;
+            int bracketDepth = 0;
+            int headerEnd = -1;
+
+            for (int i = 0; i < n; i++)
+            {
+                char c = masked[i];
+                if (braceDepth == 0)
+                {
+                    if (c == '(')
+                    {
+                        parenDepth++;
+                    }
+                    else if (c == ')')
+                    {
+                        parenDepth--;
+                        if (parenDepth < 0) return false;
+                    }
+                    else if (c == '[')
+                    {
+                        bracketDepth++;
+                    }
+                    else if (c == ']')
+                    {
+                        bracketDepth--;
+                        if (bracketDepth < 0) return false;
+                    }
+                    else if (c == '}')
+                    {
+                        return false;
+                    }
+                    else if (c == '{')
+                    {
+                        if (parenDepth != 0 || bracketDepth != 0)
+                        {
+                            return false;
+                        }
+                        headerEnd = i;
+                        braceDepth = 1;
+                    }
+                    else if (parenDepth == 0 && bracketDepth == 0 && c == ';')
+                    {
+                        string memberMasked = masked.Substring(blockStart, i - blockStart);
+                        int arrowIdx = PatchGenerator.FindArrowOutsideParens(memberMasked);
+                        if (arrowIdx <= 0)
+                        {
+                            // Reject empty statements, fields, abstract declarations, or injected top-level statements
+                            return false;
+                        }
+
+                        string exprBodyRaw = code.Substring(blockStart + arrowIdx + 2, i - (blockStart + arrowIdx + 2)).Trim();
+                        if (string.IsNullOrWhiteSpace(exprBodyRaw))
+                        {
+                            return false;
+                        }
+
+                        string rawHeader = code.Substring(blockStart, arrowIdx);
+                        string maskedHeader = masked.Substring(blockStart, arrowIdx);
+                        if (!IsValidMemberDeclarationHeader(rawHeader, out bool isProp, out string memberName, out string retType, out string paramList))
+                        {
+                            return false;
+                        }
+
+                        string rawBlock = code.Substring(blockStart, i - blockStart + 1).Trim();
+                        validatedMembers.Add((rawHeader, maskedHeader, rawBlock, isProp, memberName, retType, paramList));
+                        blockStart = i + 1;
+                        headerEnd = -1;
+                    }
+                }
+                else
+                {
+                    if (c == '(') parenDepth++;
+                    else if (c == ')')
+                    {
+                        parenDepth--;
+                        if (parenDepth < 0) return false;
+                    }
+                    else if (c == '[') bracketDepth++;
+                    else if (c == ']')
+                    {
+                        bracketDepth--;
+                        if (bracketDepth < 0) return false;
+                    }
+                    else if (c == '{')
+                    {
+                        braceDepth++;
+                    }
+                    else if (c == '}')
+                    {
+                        braceDepth--;
+                        if (braceDepth == 0)
+                        {
+                            if (parenDepth != 0 || bracketDepth != 0 || headerEnd <= blockStart)
+                            {
+                                return false;
+                            }
+
+                            string rawHeader = code.Substring(blockStart, headerEnd - blockStart);
+                            string maskedHeader = masked.Substring(blockStart, headerEnd - blockStart);
+                            if (!IsValidMemberDeclarationHeader(rawHeader, out bool isProp, out string memberName, out string retType, out string paramList))
+                            {
+                                return false;
+                            }
+
+                            if (isProp)
+                            {
+                                string propBodyMasked = masked.Substring(headerEnd + 1, i - headerEnd - 1);
+                                if (!IsValidPropertyAccessorBlockBody(propBodyMasked))
+                                {
+                                    return false;
+                                }
+                            }
+
+                            string rawBlock = code.Substring(blockStart, i - blockStart + 1).Trim();
+                            validatedMembers.Add((rawHeader, maskedHeader, rawBlock, isProp, memberName, retType, paramList));
+                            blockStart = i + 1;
+                            headerEnd = -1;
+                        }
+                    }
+                }
+            }
+
+            if (braceDepth != 0 || parenDepth != 0 || bracketDepth != 0 || validatedMembers.Count == 0)
+            {
+                return false;
+            }
+
+            // Reject any trailing unparsed tokens or statements after the final member declaration
+            if (!string.IsNullOrWhiteSpace(code.Substring(blockStart)))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsValidPropertyAccessorBlockBody(string maskedBody)
+        {
+            if (string.IsNullOrWhiteSpace(maskedBody))
+            {
+                return false;
+            }
+
+            int pos = 0;
+            int len = maskedBody.Length;
+            int accessorCount = 0;
+
+            while (pos < len)
+            {
+                pos = SkipWhitespace(maskedBody, pos, len);
+                if (pos >= len)
+                {
+                    break;
+                }
+
+                // Optional accessibility modifier(s) on accessor: private, protected, internal
+                while (pos < len && char.IsLetter(maskedBody[pos]))
+                {
+                    int wEnd = ReadWord(maskedBody, pos, len);
+                    string word = maskedBody.Substring(pos, wEnd - pos);
+                    if ((word == "private" || word == "protected" || word == "internal") &&
+                        wEnd < len && char.IsWhiteSpace(maskedBody[wEnd]))
+                    {
+                        pos = SkipWhitespace(maskedBody, wEnd, len);
+                        continue;
+                    }
+                    break;
+                }
+
+                if (pos >= len || !char.IsLetter(maskedBody[pos]))
+                {
+                    return false;
+                }
+
+                int accEnd = ReadWord(maskedBody, pos, len);
+                string accKeyword = maskedBody.Substring(pos, accEnd - pos);
+                if (accKeyword != "get" && accKeyword != "set" && accKeyword != "init")
+                {
+                    return false;
+                }
+
+                accessorCount++;
+                pos = SkipWhitespace(maskedBody, accEnd, len);
+                if (pos >= len)
+                {
+                    return false;
+                }
+
+                if (maskedBody[pos] == ';')
+                {
+                    pos++;
+                    continue;
+                }
+
+                if (maskedBody[pos] == '{')
+                {
+                    int closeBrace = SkipBalanced(maskedBody, pos, len, '{', '}') - 1;
+                    if (closeBrace <= pos || closeBrace >= len || maskedBody[closeBrace] != '}')
+                    {
+                        return false;
+                    }
+                    pos = closeBrace + 1;
+                    continue;
+                }
+
+                if (pos + 1 < len && maskedBody[pos] == '=' && maskedBody[pos + 1] == '>')
+                {
+                    pos += 2;
+                    int exprStart = pos;
+                    int bDepth = 0;
+                    int pDepth = 0;
+                    int kDepth = 0;
+                    bool foundSemi = false;
+                    while (pos < len)
+                    {
+                        char c = maskedBody[pos];
+                        if (c == '{') bDepth++;
+                        else if (c == '}')
+                        {
+                            bDepth--;
+                            if (bDepth < 0) return false;
+                        }
+                        else if (c == '(') pDepth++;
+                        else if (c == ')')
+                        {
+                            pDepth--;
+                            if (pDepth < 0) return false;
+                        }
+                        else if (c == '[') kDepth++;
+                        else if (c == ']')
+                        {
+                            kDepth--;
+                            if (kDepth < 0) return false;
+                        }
+                        else if (c == ';' && bDepth == 0 && pDepth == 0 && kDepth == 0)
+                        {
+                            if (string.IsNullOrWhiteSpace(maskedBody.Substring(exprStart, pos - exprStart)))
+                            {
+                                return false;
+                            }
+                            foundSemi = true;
+                            pos++;
+                            break;
+                        }
+                        pos++;
+                    }
+
+                    if (!foundSemi)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                return false;
+            }
+
+            return accessorCount > 0;
+        }
+
+        private static bool TryStripLeadingMemberModifiers(string text, out string remainder)
+        {
+            remainder = string.Empty;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            int pos = 0;
+            int len = text.Length;
+
+            while (pos < len)
+            {
+                pos = SkipWhitespace(text, pos, len);
+                if (pos >= len)
+                {
+                    return false;
+                }
+
+                if (!char.IsLetter(text[pos]) && text[pos] != '_' && text[pos] != '@')
+                {
+                    remainder = text.Substring(pos).Trim();
+                    return remainder.Length > 0;
+                }
+
+                int wordEnd = ReadWord(text, pos, len);
+                string word = text.Substring(pos, wordEnd - pos);
+
+                if (DisallowedMemberHeaderKeywords.Contains(word))
+                {
+                    return false;
+                }
+
+                if (AllowedMemberHeaderModifiers.Contains(word) && wordEnd < len && char.IsWhiteSpace(text[wordEnd]))
+                {
+                    if (!seen.Add(word))
+                    {
+                        return false;
+                    }
+                    pos = wordEnd;
+                    continue;
+                }
+
+                remainder = text.Substring(pos).Trim();
+                return remainder.Length > 0;
+            }
+
+            return false;
+        }
+
+        private static bool TrySplitReturnTypeAndDeclaredMember(
+            string typeAndMember,
+            bool allowVoid,
+            out string returnType,
+            out string simpleMemberId)
+        {
+            returnType = string.Empty;
+            simpleMemberId = string.Empty;
+
+            int idStart = ReadIdentifierBackwardSimple(typeAndMember, 0, typeAndMember.Length);
+            if (idStart <= 0 || idStart >= typeAndMember.Length)
+            {
+                return false;
+            }
+
+            string rawId = typeAndMember.Substring(idStart).Trim();
+            if (!IsValidIdentifier(rawId, allowBuiltInTypeKeyword: false))
+            {
+                return false;
+            }
+
+            int splitPos = idStart;
+            if (typeAndMember[splitPos - 1] == '.')
+            {
+                // Explicit interface implementation prefix: e.g. IFoo.Bar or Ns.IFoo<int>.Bar
+                int cursor = splitPos - 1;
+                int angleDepth = 0;
+                int parenDepth = 0;
+                int bracketDepth = 0;
+                while (cursor > 0)
+                {
+                    char c = typeAndMember[cursor - 1];
+                    if (c == '>') angleDepth++;
+                    else if (c == '<')
+                    {
+                        angleDepth--;
+                        if (angleDepth < 0) return false;
+                    }
+                    else if (c == ')') parenDepth++;
+                    else if (c == '(')
+                    {
+                        parenDepth--;
+                        if (parenDepth < 0) return false;
+                    }
+                    else if (c == ']') bracketDepth++;
+                    else if (c == '[')
+                    {
+                        bracketDepth--;
+                        if (bracketDepth < 0) return false;
+                    }
+                    else if (angleDepth == 0 && parenDepth == 0 && bracketDepth == 0 && char.IsWhiteSpace(c))
+                    {
+                        break;
+                    }
+                    cursor--;
+                }
+
+                if (cursor <= 0 || angleDepth != 0 || parenDepth != 0 || bracketDepth != 0)
+                {
+                    return false;
+                }
+
+                string explicitIface = typeAndMember.Substring(cursor, (splitPos - 1) - cursor).Trim();
+                if (!IsValidTypeName(explicitIface, allowVoid: false))
+                {
+                    return false;
+                }
+
+                splitPos = cursor;
+            }
+            else
+            {
+                char sep = typeAndMember[splitPos - 1];
+                if (!char.IsWhiteSpace(sep) && sep != '>' && sep != ')' && sep != ']' && sep != '?')
+                {
+                    return false;
+                }
+            }
+
+            string candidateReturnType = typeAndMember.Substring(0, splitPos).Trim();
+            if (!IsValidTypeName(candidateReturnType, allowVoid: allowVoid, allowRefReturn: true))
+            {
+                return false;
+            }
+
+            returnType = candidateReturnType;
+            simpleMemberId = rawId.TrimStart('@');
+            return true;
+        }
+
+        private static bool TryStripValidTrailingWhereClauses(ref string workingRaw, ref string workingMasked)
+        {
+            // Find last ')' at top-level (brace/bracket/angle/paren == 0)
+            int angle = 0;
+            int paren = 0;
+            int bracket = 0;
+            int lastTopCloseParen = -1;
+
+            for (int i = 0; i < workingMasked.Length; i++)
+            {
+                char c = workingMasked[i];
+                if (c == '(')
+                {
+                    paren++;
+                }
+                else if (c == ')')
+                {
+                    paren--;
+                    if (paren < 0) return false;
+                    if (paren == 0 && angle == 0 && bracket == 0)
+                    {
+                        lastTopCloseParen = i;
+                    }
+                }
+                else if (paren == 0)
+                {
+                    if (c == '<') angle++;
+                    else if (c == '>')
+                    {
+                        angle--;
+                        if (angle < 0) return false;
+                    }
+                    else if (c == '[') bracket++;
+                    else if (c == ']')
+                    {
+                        bracket--;
+                        if (bracket < 0) return false;
+                    }
+                }
+            }
+
+            if (lastTopCloseParen < 0 || lastTopCloseParen == workingRaw.Length - 1)
+            {
+                return true;
+            }
+
+            string tailRaw = workingRaw.Substring(lastTopCloseParen + 1).Trim();
+            if (!tailRaw.StartsWith("where", StringComparison.Ordinal) || tailRaw.Length <= 5 || !char.IsWhiteSpace(tailRaw[5]))
+            {
+                // Not a trailing generic where-clause (e.g. tuple property type '(int a, int b) Prop')
+                return true;
+            }
+
+            if (ContainsForbiddenSignatureSyntax(tailRaw) || !HasBalancedSignatureDelimiters(tailRaw))
+            {
+                return false;
+            }
+
+            // Validate 'where T : c1, c2 [where U : ...]'
+            int pos = 0;
+            while (pos < tailRaw.Length)
+            {
+                pos = SkipWhitespace(tailRaw, pos, tailRaw.Length);
+                if (pos >= tailRaw.Length) break;
+
+                int wEnd = ReadWord(tailRaw, pos, tailRaw.Length);
+                if (!tailRaw.AsSpan(pos, wEnd - pos).Equals("where", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                pos = SkipWhitespace(tailRaw, wEnd, tailRaw.Length);
+                if (pos >= tailRaw.Length) return false;
+                int tpEnd = ReadWord(tailRaw, pos, tailRaw.Length);
+                string tp = tailRaw.Substring(pos, tpEnd - pos);
+                if (!IsValidIdentifier(tp, allowBuiltInTypeKeyword: false))
+                {
+                    return false;
+                }
+
+                pos = SkipWhitespace(tailRaw, tpEnd, tailRaw.Length);
+                if (pos >= tailRaw.Length || tailRaw[pos] != ':')
+                {
+                    return false;
+                }
+                pos++;
+
+                // Read until next top-level 'where' keyword or end
+                int clauseStart = pos;
+                int cAngle = 0;
+                int cParen = 0;
+                int cBracket = 0;
+                int clauseEnd = tailRaw.Length;
+                while (pos < tailRaw.Length)
+                {
+                    char ch = tailRaw[pos];
+                    if (ch == '<') cAngle++;
+                    else if (ch == '>' && cAngle > 0) cAngle--;
+                    else if (ch == '(') cParen++;
+                    else if (ch == ')' && cParen > 0) cParen--;
+                    else if (ch == '[') cBracket++;
+                    else if (ch == ']' && cBracket > 0) cBracket--;
+                    else if (cAngle == 0 && cParen == 0 && cBracket == 0 && char.IsLetter(ch) && (pos == 0 || char.IsWhiteSpace(tailRaw[pos - 1])))
+                    {
+                        int kwEnd = ReadWord(tailRaw, pos, tailRaw.Length);
+                        if (tailRaw.AsSpan(pos, kwEnd - pos).Equals("where", StringComparison.Ordinal) &&
+                            kwEnd < tailRaw.Length && char.IsWhiteSpace(tailRaw[kwEnd]))
+                        {
+                            clauseEnd = pos;
+                            break;
+                        }
+                        pos = kwEnd;
+                        continue;
+                    }
+                    pos++;
+                }
+
+                string constraintsBody = tailRaw.Substring(clauseStart, clauseEnd - clauseStart).Trim();
+                if (!SplitTopLevelCommasStrict(constraintsBody, out var constraints) || constraints.Count == 0)
+                {
+                    return false;
+                }
+
+                foreach (string rawConstraint in constraints)
+                {
+                    string c = rawConstraint.Trim();
+                    if (c == "class" || c == "class?" || c == "struct" || c == "notnull" || c == "unmanaged" || c == "default")
+                    {
+                        continue;
+                    }
+                    if (c.Replace(" ", "") == "new()")
+                    {
+                        continue;
+                    }
+                    if (!IsValidTypeName(c, allowVoid: false))
+                    {
+                        return false;
+                    }
+                }
+
+                pos = clauseEnd;
+            }
+
+            workingRaw = workingRaw.Substring(0, lastTopCloseParen + 1).TrimEnd();
+            workingMasked = workingMasked.Substring(0, lastTopCloseParen + 1).TrimEnd();
+            return true;
+        }
+
+        private static int FindMatchingOpenParen(string text, int closeParenIndex)
+        {
+            int depth = 0;
+            for (int i = closeParenIndex; i >= 0; i--)
+            {
+                if (text[i] == ')') depth++;
+                else if (text[i] == '(')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        private static int FindMatchingOpenAngle(string text, int closeAngleIndex)
+        {
+            int depth = 0;
+            for (int i = closeAngleIndex; i >= 0; i--)
+            {
+                if (text[i] == '>') depth++;
+                else if (text[i] == '<')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        private static int FindMatchingOpenBracket(string text, int closeBracketIndex)
+        {
+            int depth = 0;
+            for (int i = closeBracketIndex; i >= 0; i--)
+            {
+                if (text[i] == ']') depth++;
+                else if (text[i] == '[')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        private static int ReadIdentifierBackwardSimple(string text, int minIndex, int endExclusive)
+        {
+            int i = endExclusive;
+            while (i > minIndex && (char.IsLetterOrDigit(text[i - 1]) || text[i - 1] == '_'))
+            {
+                i--;
+            }
+
+            if (i == endExclusive)
+            {
+                return -1;
+            }
+
+            if (i > minIndex && text[i - 1] == '@')
+            {
+                i--;
+            }
+
+            return IsIdentifierStart(text[i]) ? i : -1;
         }
     }
 }
