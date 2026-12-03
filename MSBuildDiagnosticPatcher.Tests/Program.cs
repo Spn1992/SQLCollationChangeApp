@@ -71,6 +71,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline_PreservesAllFrames", Test_TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline);
             RunTest("TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces", Test_TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces);
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
+            RunTest("LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures", Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures);
+            RunTest("LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader", Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader);
 
             // 3. InterfaceDefinitionResolver Tests
             RunTest("InterfaceDefinitionResolver_ParseCs0535Message_ExtractsComponents", Test_InterfaceDefinitionResolver_ParseCs0535Message);
@@ -106,6 +108,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("PatchApplicator_ApplyPatch_GuardsAgainstDuplicateApplication", Test_PatchApplicator_GuardsDuplicate);
             RunTest("PatchApplicator_ApplyPatch_PreservesBomAndNativeLineEndings", Test_PatchApplicator_PreservesBomAndNativeLineEndings);
             RunTest("PatchApplicator_ApplyPatch_MultiMemberDuplicateGuardFiltersExistingMembers", Test_PatchApplicator_MultiMemberDuplicateGuardFiltersExistingMembers);
+            RunTest("PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults", Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults);
+            RunTest("PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults", Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults);
             RunTest("PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun", Test_PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun);
             RunTest("PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards", Test_PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards);
             RunTest("PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets", Test_PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets);
@@ -1277,6 +1281,176 @@ TEST SUITE FAILED with 2 failures.
             Console.WriteLine($"    TestExecutionLogParser parsed {lines.Count} lines in {sw.ElapsedMilliseconds} ms (Extracted {failures.Count} failures).");
             Assert(sw.Elapsed.TotalSeconds < 10.0, $"Expected parse duration under 10 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
             Assert(failures.Count == 40, $"Expected 40 failures, got {failures.Count}.");
+        }
+
+        private sealed class SinglePassTrackingReader : TextReader
+        {
+            private readonly StringReader _inner;
+            public int ReadLineCalls { get; private set; }
+            public bool ReachedEof { get; private set; }
+
+            public SinglePassTrackingReader(string content)
+            {
+                _inner = new StringReader(content);
+            }
+
+            public override string? ReadLine()
+            {
+                ReadLineCalls++;
+                string? line = _inner.ReadLine();
+                if (line == null)
+                {
+                    ReachedEof = true;
+                }
+                return line;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _inner.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        static void Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures()
+        {
+            var msbuildParser = new MSBuildLogParser();
+            var testParser = new TestExecutionLogParser();
+
+            string inlineAnsiWarning = "  ViewModels\\MainViewModel.cs(45,9): \u001b[33mwarning CS0219\u001b[0m: The variable 'flag' is assigned but its value is never used [C:\\Repo\\CollationModifier\\CollationModifier.csproj]";
+            string summaryPlainWarning = "    ViewModels/MainViewModel.cs(45,9): warning CS0219: The variable 'flag' is assigned but its value is never used [C:/Repo/CollationModifier/CollationModifier.csproj]";
+            string inlineAnsiError = "  Services\\DatabaseService.cs(11,36): \u001b[31;1merror CS0535\u001b[0m: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [C:\\Repo\\CollationModifier\\CollationModifier.csproj]";
+            string summaryAnsiError = "    \u001b[31;1mServices/DatabaseService.cs(11,36): error cs0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [C:/Repo/CollationModifier/CollationModifier.csproj]\u001b[0m";
+            string runnerError = "/app/SQLCollationChangeApp/Directory.ConsoleTestRunner.targets(22,5): error MSB3073: Console test runner 'CollationModifier.Tests' failed with exit code 1. [/app/SQLCollationChangeApp/CollationModifier.Tests/CollationModifier.Tests.csproj]";
+
+            string[] logLines =
+            {
+                "   \u001b[36m\u001b[0m   ",
+                inlineAnsiWarning,
+                inlineAnsiError,
+                "Starting test execution, please wait...",
+                "  \u001b[31mFailed\u001b[0m MainViewModelTests.ProcessCollationChangeAsync [45 ms]",
+                "  Error Message:",
+                "   Assertion Failed: Expected status ready",
+                "   Expected: Ready",
+                "   Actual:   Busy",
+                "  Stack Trace:",
+                "     at CollationModifier.Tests.MainViewModelTests.ProcessCollationChangeAsync() in /app/Tests.cs:line 80",
+                "     at CollationModifier.Tests.MainViewModelTests.RunAsync() in /app/Tests.cs:line 120",
+                "  [FAIL] DatabaseServiceTests.ConnectAsync - System.InvalidOperationException: Connection workflow failed",
+                " ---> System.Data.Common.DbException: Login failed for user 'sa'.",
+                "   at CollationModifier.Services.DatabaseService.OpenAsync() in /app/DatabaseService.cs:line 42",
+                "   --- End of inner exception stack trace ---",
+                "   at CollationModifier.Tests.DatabaseServiceTests.ConnectAsync() in /app/DatabaseServiceTests.cs:line 99",
+                runnerError,
+                "Build FAILED.",
+                summaryPlainWarning,
+                summaryAnsiError,
+                "  " + runnerError
+            };
+
+            string combinedLog = string.Join("\n", logLines);
+            using var trackingReader = new SinglePassTrackingReader(combinedLog);
+
+            var (diagnostics, testFailures) = LogStreamParser.Parse(trackingReader, msbuildParser, testParser);
+
+            Assert(trackingReader.ReachedEof, "Expected LogStreamParser.Parse to read through end of stream.");
+            Assert(trackingReader.ReadLineCalls == logLines.Length + 1,
+                $"Expected single-pass ReadLine call count {logLines.Length + 1}, got {trackingReader.ReadLineCalls}.");
+
+            Assert(diagnostics.Count == 3, $"Expected 3 deduplicated diagnostics, got {diagnostics.Count}.");
+            Assert(diagnostics[0].Code == "CS0219" && diagnostics[0].Severity == DiagnosticSeverity.Warning && diagnostics[0].RawLine == inlineAnsiWarning,
+                "Expected first warning occurrence and RawLine to be preserved.");
+            Assert(diagnostics[1].Code == "CS0535" && diagnostics[1].Severity == DiagnosticSeverity.Error && diagnostics[1].RawLine == inlineAnsiError,
+                "Expected first CS0535 error occurrence and RawLine to be preserved.");
+            Assert(diagnostics[2].Code == "MSB3073" && diagnostics[2].Severity == DiagnosticSeverity.Error && diagnostics[2].RawLine == runnerError,
+                "Expected first MSB3073 occurrence to terminate preceding failure block and deduplicate summary copy.");
+
+            Assert(testFailures.Count == 2, $"Expected 2 multi-line test failures, got {testFailures.Count}.");
+            Assert(testFailures[0].TestClass == "MainViewModelTests" && testFailures[0].TestMethod == "ProcessCollationChangeAsync",
+                $"Unexpected first failure target: {testFailures[0].TestClass}.{testFailures[0].TestMethod}");
+            Assert(testFailures[0].AssertionFailureMessage.Contains("Expected: Ready") && testFailures[0].AssertionFailureMessage.Contains("Actual:   Busy"),
+                "Expected full multi-line VSTest Error Message.");
+            Assert(testFailures[0].StackTrace.Contains("ProcessCollationChangeAsync") && testFailures[0].StackTrace.Contains("RunAsync"),
+                "Expected full multi-line VSTest Stack Trace.");
+
+            Assert(testFailures[1].TestClass == "DatabaseServiceTests" && testFailures[1].TestMethod == "ConnectAsync",
+                $"Unexpected second failure target: {testFailures[1].TestClass}.{testFailures[1].TestMethod}");
+            Assert(testFailures[1].AssertionFailureMessage.Contains("Connection workflow failed") &&
+                   testFailures[1].AssertionFailureMessage.Contains("---> System.Data.Common.DbException: Login failed for user 'sa'."),
+                "Expected custom runner failure message and inner exception chain.");
+            Assert(testFailures[1].StackTrace.Contains("OpenAsync") && testFailures[1].StackTrace.Contains("DatabaseServiceTests.ConnectAsync"),
+                "Expected custom runner inner and outer stack frames.");
+        }
+
+        static void Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader()
+        {
+            var msbuildParser = new MSBuildLogParser();
+            var testParser = new TestExecutionLogParser();
+
+            string diag1 = "Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [CollationModifier.csproj]";
+            string diag2 = "Program.cs(10,5): warning CS0168: The variable 'ex' is declared but never used [CollationModifier.csproj]";
+            string sampleLog = string.Join("\n", new[]
+            {
+                "",
+                "   ",
+                "\u001b[31m\u001b[0m",
+                diag1,
+                "  [FAIL] SuiteTests.SampleCheck: Expected true",
+                "   at CollationModifier.Tests.SuiteTests.SampleCheck() in /app/SuiteTests.cs:line 15",
+                diag2,
+                "  " + diag1
+            });
+
+            // testParser == null still drains the entire stream and collects deduplicated diagnostics
+            using (var diagOnlyReader = new SinglePassTrackingReader(sampleLog))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(diagOnlyReader, msbuildParser, testParser: null);
+                Assert(diagOnlyReader.ReachedEof, "Expected null testParser drain loop to consume stream to EOF.");
+                Assert(diagnostics.Count == 2, $"Expected 2 deduplicated diagnostics when testParser is null, got {diagnostics.Count}.");
+                Assert(testFailures.Count == 0, $"Expected 0 test failures when testParser is null, got {testFailures.Count}.");
+            }
+
+            // msbuildParser == null collects test failures while leaving diagnostics empty
+            using (var testOnlyReader = new SinglePassTrackingReader(sampleLog))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(testOnlyReader, msbuildParser: null, testParser);
+                Assert(testOnlyReader.ReachedEof, "Expected testParser to consume stream to EOF when msbuildParser is null.");
+                Assert(diagnostics.Count == 0, $"Expected 0 diagnostics when msbuildParser is null, got {diagnostics.Count}.");
+                Assert(testFailures.Count == 1 && testFailures[0].TestClass == "SuiteTests" && testFailures[0].TestMethod == "SampleCheck",
+                    "Expected test failure to be parsed when msbuildParser is null.");
+            }
+
+            // Both parsers null still drains stream cleanly to EOF
+            using (var drainOnlyReader = new SinglePassTrackingReader("\u001b[0m\n   \n"))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(drainOnlyReader, msbuildParser: null, testParser: null);
+                Assert(drainOnlyReader.ReachedEof, "Expected stream to reach EOF when both parsers are null.");
+                Assert(diagnostics.Count == 0 && testFailures.Count == 0, "Expected empty results for ANSI/whitespace stream.");
+            }
+
+            // Empty stream immediately hits ReadLine() == null at EOF
+            using (var emptyReader = new SinglePassTrackingReader(string.Empty))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(emptyReader, msbuildParser, testParser);
+                Assert(emptyReader.ReachedEof && emptyReader.ReadLineCalls == 1, "Expected single EOF ReadLine call on empty stream.");
+                Assert(diagnostics.Count == 0 && testFailures.Count == 0, "Expected empty results on empty stream.");
+            }
+
+            // Null reader throws ArgumentNullException
+            bool threwArgNull = false;
+            try
+            {
+                LogStreamParser.Parse(null!, msbuildParser, testParser);
+            }
+            catch (ArgumentNullException ex) when (ex.ParamName == "reader")
+            {
+                threwArgNull = true;
+            }
+            Assert(threwArgNull, "Expected LogStreamParser.Parse(null, ...) to throw ArgumentNullException for 'reader'.");
         }
 
         // 3. InterfaceDefinitionResolver Tests
@@ -3054,6 +3228,196 @@ public class SyncService : ISyncService
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
             }
         }
 
