@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using MSBuildDiagnosticPatcher.Models;
+using MSBuildDiagnosticPatcher.Parsers;
 
 namespace MSBuildDiagnosticPatcher.Reporting
 {
@@ -52,7 +53,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 sb.AppendLine("| :--- | :--- | :--- | :--- | :--- |");
                 foreach (var diag in report.Diagnostics)
                 {
-                    string file = Path.GetFileName(diag.FilePath);
+                    string file = AnsiCleaner.Clean(Path.GetFileName(AnsiCleaner.Clean(diag.FilePath)));
                     string loc = diag.LineNumber > 0 ? $"{diag.LineNumber}:{diag.ColumnNumber}" : "-";
                     string cleanMsg = FormatMarkdownTableCell(diag.Message);
                     sb.AppendLine($"| {FormatInlineCodeSpan(diag.Code, escapePipes: true)} | {FormatInlineCodeSpan(diag.Severity.ToString(), escapePipes: true)} | {FormatInlineCodeSpan(file, escapePipes: true)} | {FormatInlineCodeSpan(loc, escapePipes: true)} | {cleanMsg} |");
@@ -74,9 +75,10 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 foreach (var tf in report.TestFailures)
                 {
                     string classSpan = FormatInlineCodeSpan(tf.TestClass, escapePipes: true);
-                    string method = string.IsNullOrWhiteSpace(tf.TestMethod)
+                    string cleanMethod = AnsiCleaner.Clean(SanitizeFencedBlock(tf.TestMethod));
+                    string method = string.IsNullOrWhiteSpace(cleanMethod)
                         ? "-"
-                        : FormatInlineCodeSpan(tf.TestMethod, escapePipes: true);
+                        : FormatInlineCodeSpan(cleanMethod, escapePipes: true);
                     string cleanMsg = FormatMarkdownTableCell(tf.AssertionFailureMessage);
                     sb.AppendLine($"| {classSpan} | {method} | {cleanMsg} |");
                 }
@@ -86,16 +88,18 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 sb.AppendLine();
                 foreach (var tf in report.TestFailures)
                 {
-                    string methodSuffix = string.IsNullOrWhiteSpace(tf.TestMethod)
+                    string detailMethod = AnsiCleaner.Clean(SanitizeFencedBlock(tf.TestMethod));
+                    string methodSuffix = string.IsNullOrWhiteSpace(detailMethod)
                         ? string.Empty
-                        : $".{FormatInlineCodeSpan(tf.TestMethod)}";
+                        : $".{FormatInlineCodeSpan(detailMethod)}";
                     sb.AppendLine($"#### {FormatInlineCodeSpan(tf.TestClass)}{methodSuffix}");
                     sb.AppendLine("**Assertion / Error:**");
-                    AppendFencedCodeBlock(sb, tf.AssertionFailureMessage);
-                    if (!string.IsNullOrWhiteSpace(tf.StackTrace))
+                    AppendFencedCodeBlock(sb, SanitizeFencedBlock(tf.AssertionFailureMessage));
+                    string sanitizedStack = SanitizeFencedBlock(tf.StackTrace);
+                    if (!string.IsNullOrWhiteSpace(sanitizedStack))
                     {
                         sb.AppendLine("**Stack Trace:**");
-                        AppendFencedCodeBlock(sb, tf.StackTrace);
+                        AppendFencedCodeBlock(sb, sanitizedStack);
                     }
                     sb.AppendLine();
                 }
@@ -136,6 +140,41 @@ namespace MSBuildDiagnosticPatcher.Reporting
             return JsonSerializer.Serialize(report, JsonOptions);
         }
 
+        private static string SanitizeFencedBlock(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(value.Length);
+            int lineStart = 0;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c == '\r' && i + 1 < value.Length && value[i + 1] == '\n')
+                {
+                    sb.Append(AnsiCleaner.Clean(value.Substring(lineStart, i - lineStart)));
+                    sb.Append("\r\n");
+                    i++;
+                    lineStart = i + 1;
+                }
+                else if (c == '\n')
+                {
+                    sb.Append(AnsiCleaner.Clean(value.Substring(lineStart, i - lineStart)));
+                    sb.Append('\n');
+                    lineStart = i + 1;
+                }
+            }
+
+            if (lineStart <= value.Length)
+            {
+                sb.Append(AnsiCleaner.Clean(value.Substring(lineStart)));
+            }
+
+            return sb.ToString();
+        }
+
         private static int GetMaxBacktickRun(string? value)
         {
             if (string.IsNullOrEmpty(value))
@@ -171,7 +210,12 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 return "` `";
             }
 
-            string sanitized = LineBreakRegex.Replace(value, " ");
+            string sanitized = AnsiCleaner.Clean(LineBreakRegex.Replace(SanitizeFencedBlock(value), " "));
+            if (string.IsNullOrEmpty(sanitized))
+            {
+                return "` `";
+            }
+
             if (escapePipes && sanitized.IndexOf('|') >= 0)
             {
                 var pipeBuilder = new StringBuilder(sanitized.Length + 4);
@@ -236,7 +280,8 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 return string.Empty;
             }
 
-            string singleLine = LineBreakRegex.Replace(value, " ").Trim();
+            string sanitized = SanitizeFencedBlock(value);
+            string singleLine = AnsiCleaner.Clean(LineBreakRegex.Replace(sanitized, " "));
             if (singleLine.Length == 0)
             {
                 return string.Empty;
@@ -287,7 +332,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
             Console.WriteLine("=================================================");
             Console.WriteLine(" MSBuild Log Diagnostic & Patch Generator Report");
             Console.WriteLine("=================================================");
-            Console.WriteLine($" Source Log:       {report.SourceLogPath}");
+            Console.WriteLine($" Source Log:       {AnsiCleaner.Clean(report.SourceLogPath)}");
             Console.WriteLine($" Parse Duration:   {report.ParseDuration.TotalMilliseconds:F1} ms");
             Console.WriteLine($" Compiler Errors:  {errorCount}");
             Console.WriteLine($" Unresolved Errors:{report.UnresolvedErrorCount}");
@@ -304,7 +349,10 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 {
                     if (err.Severity == DiagnosticSeverity.Error)
                     {
-                        Console.WriteLine($"  [{err.Code}] {err.FilePath}({err.LineNumber},{err.ColumnNumber}): {err.Message}");
+                        string code = AnsiCleaner.Clean(err.Code);
+                        string filePath = AnsiCleaner.Clean(err.FilePath);
+                        string message = AnsiCleaner.Clean(err.Message);
+                        Console.WriteLine($"  [{code}] {filePath}({err.LineNumber},{err.ColumnNumber}): {message}");
                     }
                 }
             }
@@ -314,8 +362,11 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 Console.WriteLine("\n[Test Failures]");
                 foreach (var tf in report.TestFailures)
                 {
-                    string name = string.IsNullOrEmpty(tf.TestMethod) ? tf.TestClass : $"{tf.TestClass}.{tf.TestMethod}";
-                    Console.WriteLine($"  [TEST-FAILURE] {name}: {tf.AssertionFailureMessage}");
+                    string testClass = AnsiCleaner.Clean(tf.TestClass);
+                    string testMethod = AnsiCleaner.Clean(tf.TestMethod);
+                    string name = string.IsNullOrEmpty(testMethod) ? testClass : $"{testClass}.{testMethod}";
+                    string failureMessage = AnsiCleaner.Clean(tf.AssertionFailureMessage);
+                    Console.WriteLine($"  [TEST-FAILURE] {name}: {failureMessage}");
                 }
             }
 
@@ -324,8 +375,10 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 Console.WriteLine("\n[Generated Candidate Patches]");
                 foreach (var patch in report.CandidatePatches)
                 {
+                    string patchFileName = AnsiCleaner.Clean(patch.PatchFileName);
+                    string targetFilePath = AnsiCleaner.Clean(patch.TargetFilePath);
                     string patchStatus = patch.IsApplied ? "Applied" : "Not Applied";
-                    Console.WriteLine($"  [PATCH] {patch.PatchFileName} -> {patch.TargetFilePath} (Status: {patchStatus}, Resolved Errors: {patch.ResolvedErrorCount})");
+                    Console.WriteLine($"  [PATCH] {patchFileName} -> {targetFilePath} (Status: {patchStatus}, Resolved Errors: {patch.ResolvedErrorCount})");
                 }
             }
             Console.WriteLine("=================================================");

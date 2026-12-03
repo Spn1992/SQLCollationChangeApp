@@ -82,13 +82,13 @@ namespace MSBuildDiagnosticPatcher
 
             if (!File.Exists(logFilePath))
             {
-                Console.WriteLine($"[ERROR] Log file not found: {logFilePath}");
+                Console.WriteLine($"[ERROR] Log file not found: {AnsiCleaner.Clean(logFilePath)}");
                 return 1;
             }
 
             var stopwatch = Stopwatch.StartNew();
 
-            Console.WriteLine($"[INFO] Parsing build & test execution log: {logFilePath}...");
+            Console.WriteLine($"[INFO] Parsing build & test execution log: {AnsiCleaner.Clean(logFilePath)}...");
             var msbuildParser = new MSBuildLogParser();
             var testParser = new TestExecutionLogParser();
 
@@ -105,7 +105,7 @@ namespace MSBuildDiagnosticPatcher
 
             if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalProjectRoot))
             {
-                Console.WriteLine($"[ERROR] Invalid project root: {projectRoot}");
+                Console.WriteLine($"[ERROR] Invalid project root: {AnsiCleaner.Clean(projectRoot)}");
                 return 1;
             }
 
@@ -126,7 +126,7 @@ namespace MSBuildDiagnosticPatcher
             var reporter = new ReportGenerator();
             reporter.PrintConsoleSummary(report);
             reporter.WriteReportFiles(report, outputDir);
-            Console.WriteLine($"[INFO] Diagnostic reports and patches written to: {Path.GetFullPath(outputDir)}");
+            Console.WriteLine($"[INFO] Diagnostic reports and patches written to: {AnsiCleaner.Clean(Path.GetFullPath(outputDir))}");
 
             if (!reportOnly && applyPatches && patchCandidates.Count > 0)
             {
@@ -165,24 +165,9 @@ namespace MSBuildDiagnosticPatcher
             bool autoConfirm)
         {
             var pathComparer = PathBoundary.PathComparer;
-            var originalFileBytes = new Dictionary<string, byte[]>(pathComparer);
+            var originalFileContents = new Dictionary<string, (string Content, Encoding Encoding)>(pathComparer);
 
-            foreach (var patch in patchCandidates)
-            {
-                if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) &&
-                    PathBoundary.HasExtension(patch.TargetFilePath, ".cs") &&
-                    PathBoundary.TryResolveConfinedPath(patch.TargetFilePath, canonicalProjectRoot, out string fullTargetPath) &&
-                    PathBoundary.HasExtension(fullTargetPath, ".cs") &&
-                    File.Exists(fullTargetPath))
-                {
-                    if (!originalFileBytes.ContainsKey(fullTargetPath))
-                    {
-                        originalFileBytes[fullTargetPath] = File.ReadAllBytes(fullTargetPath);
-                    }
-                }
-
-                applicator.ApplyPatch(patch, requireConfirmation: !autoConfirm);
-            }
+            applicator.ApplyPatches(patchCandidates, requireConfirmation: !autoConfirm, originalFileContents);
 
             var appliedByProject = new Dictionary<string, List<PatchCandidate>>(pathComparer);
             foreach (var patch in patchCandidates)
@@ -230,10 +215,11 @@ namespace MSBuildDiagnosticPatcher
                     ? sub
                     : new[] { rootCsproj };
 
-                Console.WriteLine($"[INFO] Verifying compilation for '{rootCsproj}'...");
+                string cleanRootCsproj = AnsiCleaner.Clean(rootCsproj);
+                Console.WriteLine($"[INFO] Verifying compilation for '{cleanRootCsproj}'...");
                 if (applicator.VerifyProjectBuild(rootCsproj, out _))
                 {
-                    Console.WriteLine($"[SUCCESS] Build verification succeeded for '{rootCsproj}'.");
+                    Console.WriteLine($"[SUCCESS] Build verification succeeded for '{cleanRootCsproj}'.");
                     foreach (string coveredProject in subgraph)
                     {
                         evaluatedProjects.Add(coveredProject);
@@ -247,14 +233,14 @@ namespace MSBuildDiagnosticPatcher
 
                 if (!hasUnevaluatedUpstream)
                 {
-                    Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                    RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                    Console.WriteLine($"[ERROR] Build verification failed for '{cleanRootCsproj}'. Rolling back applied patches...");
+                    RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileContents);
                     evaluatedProjects.Add(rootCsproj);
                     rolledBackProjects.Add(rootCsproj);
                     continue;
                 }
 
-                Console.WriteLine($"[WARN] Root build verification failed for '{rootCsproj}'. Verifying subgraph projects in dependency order...");
+                Console.WriteLine($"[WARN] Root build verification failed for '{cleanRootCsproj}'. Verifying subgraph projects in dependency order...");
                 var rolledBackDuringSubgraph = new HashSet<string>(pathComparer);
 
                 foreach (string subProject in subgraph)
@@ -273,24 +259,25 @@ namespace MSBuildDiagnosticPatcher
 
                         if (!anyTransitiveUpstreamRolledBack)
                         {
-                            Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                            RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                            Console.WriteLine($"[ERROR] Build verification failed for '{cleanRootCsproj}'. Rolling back applied patches...");
+                            RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileContents);
                             evaluatedProjects.Add(rootCsproj);
                             rolledBackProjects.Add(rootCsproj);
                             continue;
                         }
                     }
 
-                    Console.WriteLine($"[INFO] Verifying compilation for '{subProject}'...");
+                    string cleanSubProject = AnsiCleaner.Clean(subProject);
+                    Console.WriteLine($"[INFO] Verifying compilation for '{cleanSubProject}'...");
                     if (applicator.VerifyProjectBuild(subProject, out _))
                     {
-                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{subProject}'.");
+                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{cleanSubProject}'.");
                         evaluatedProjects.Add(subProject);
                     }
                     else
                     {
-                        Console.WriteLine($"[ERROR] Build verification failed for '{subProject}'. Rolling back applied patches...");
-                        RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                        Console.WriteLine($"[ERROR] Build verification failed for '{cleanSubProject}'. Rolling back applied patches...");
+                        RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileContents);
                         evaluatedProjects.Add(subProject);
                         rolledBackProjects.Add(subProject);
                         rolledBackDuringSubgraph.Add(subProject);
@@ -323,7 +310,7 @@ namespace MSBuildDiagnosticPatcher
                         originalFileContents.TryGetValue(fullTargetPath, out var originalSnapshot))
                     {
                         File.WriteAllText(fullTargetPath, originalSnapshot.Content, originalSnapshot.Encoding);
-                        Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
+                        Console.WriteLine($"[INFO] Rolled back '{AnsiCleaner.Clean(fullTargetPath)}' to original contents.");
                     }
                 }
             }

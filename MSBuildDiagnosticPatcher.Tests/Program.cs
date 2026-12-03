@@ -61,6 +61,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("AnsiCleaner_Clean_RemovesColorCodes", Test_AnsiCleaner_Clean_RemovesColorCodes);
             RunTest("AnsiCleaner_Clean_RemovesCursorMovementCodes", Test_AnsiCleaner_Clean_RemovesCursorMovementCodes);
             RunTest("AnsiCleaner_Clean_PreservesRegularLogTextAndPunctuation", Test_AnsiCleaner_Clean_PreservesRegularLogTextAndPunctuation);
+            RunTest("AnsiCleaner_Clean_RemovesOsc52Osc8DcsAndControlStrings", Test_AnsiCleaner_Clean_RemovesOsc52Osc8DcsAndControlStrings);
+            RunTest("AnsiCleaner_Clean_RemovesC1BareEscBackspaceAndControlChars", Test_AnsiCleaner_Clean_RemovesC1BareEscBackspaceAndControlChars);
 
             // 2. TestExecutionLogParser Tests
             RunTest("TestExecutionLogParser_ParseCustomRunner_ExtractsFailedClassAndAssertion", Test_TestExecutionLogParser_ParseCustomRunner);
@@ -133,6 +135,7 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("ReportGenerator_MarkdownAndConsole_ReportsPatchStatusAppliedCountAndUnresolvedErrors", Test_ReportGenerator_MarkdownAndConsole_ReportsPatchStatusAppliedCountAndUnresolvedErrors);
             RunTest("ReportGenerator_WriteReportFiles_PurgesStaleTopLevelPatchFilesAndPreservesArtifacts", Test_ReportGenerator_WriteReportFiles_PurgesStaleTopLevelPatchFilesAndPreservesArtifacts);
             RunTest("ReportGenerator_WriteReportFiles_ValidatesPatchFileNameContainmentBeforeDeletingPatches", Test_ReportGenerator_WriteReportFiles_ValidatesPatchFileNameContainmentBeforeDeletingPatches);
+            RunTest("ReportGenerator_SanitizesEscapesAndControlsInConsoleAndMarkdown", Test_ReportGenerator_SanitizesEscapesAndControlsInConsoleAndMarkdown);
 
             // 7. End-to-End Diagnostic & Patching Workflow
             RunTest("EndToEnd_ParseLogAndGeneratePatch_RestoresInterfaceImplementation", Test_EndToEnd_Workflow);
@@ -969,6 +972,87 @@ Build FAILED.
             string mixedLog = "Services/DatabaseService.cs(11,36): \u001b[31;1merror CS0535\u001b[0m: 'DatabaseService' does not implement interface member";
             string expectedClean = "Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member";
             Assert(AnsiCleaner.Clean(mixedLog) == expectedClean, "Failed inline ANSI escape sequence removal in log line.");
+        }
+
+        static void Test_AnsiCleaner_Clean_RemovesOsc52Osc8DcsAndControlStrings()
+        {
+            // OSC 52 clipboard write terminated by BEL and 7-bit ST (ESC \)
+            string osc52Bel = "\u001b]52;c;SGVsbG8gd29ybGQ=\u0007Build error in DatabaseService";
+            Assert(AnsiCleaner.Clean(osc52Bel) == "Build error in DatabaseService", "Failed OSC 52 BEL stripping.");
+
+            string osc52St = "\u001b]52;c;SGVsbG8gd29ybGQ=\u001b\\Build error in DatabaseService";
+            Assert(AnsiCleaner.Clean(osc52St) == "Build error in DatabaseService", "Failed OSC 52 7-bit ST stripping.");
+
+            string osc52C1 = "\u009d52;c;SGVsbG8gd29ybGQ=\u009cBuild error in DatabaseService";
+            Assert(AnsiCleaner.Clean(osc52C1) == "Build error in DatabaseService", "Failed 8-bit OSC 52 ST stripping.");
+
+            // OSC 8 hyperlinks terminated by BEL and 7-bit ST
+            string osc8Bel = "\u001b]8;;https://evil.example/payload\u0007Services/DatabaseService.cs\u001b]8;;\u0007(11,36): error CS0535: Missing member";
+            Assert(AnsiCleaner.Clean(osc8Bel) == "Services/DatabaseService.cs(11,36): error CS0535: Missing member", "Failed OSC 8 hyperlink BEL stripping.");
+
+            string osc8St = "\u001b]8;id=err1;https://evil.example/payload\u001b\\Services/DatabaseService.cs\u001b]8;;\u001b\\";
+            Assert(AnsiCleaner.Clean(osc8St) == "Services/DatabaseService.cs", "Failed OSC 8 hyperlink ST stripping.");
+
+            // DCS (7-bit and 8-bit), SOS, PM, and APC sequences
+            string dcs7Bit = "\u001bP1$r0m\u001b\\Compiler diagnostic text";
+            Assert(AnsiCleaner.Clean(dcs7Bit) == "Compiler diagnostic text", "Failed 7-bit DCS stripping.");
+
+            string dcs8Bit = "\u00901$r0m\u009cCompiler diagnostic text";
+            Assert(AnsiCleaner.Clean(dcs8Bit) == "Compiler diagnostic text", "Failed 8-bit DCS stripping.");
+
+            string sosPmApc = "\u001bXsos_data\u001b\\\u001b^pm_data\u001b\\\u001b_apc_data\u001b\\Keep\u0098sos8\u009c\u009epm8\u009c\u009fapc8\u009cText";
+            Assert(AnsiCleaner.Clean(sosPmApc) == "KeepText", "Failed SOS/PM/APC stripping.");
+
+            // Unterminated OSC and DCS at end of line must strip cleanly without hanging
+            string unterminatedOsc = "Services/DatabaseService.cs: error CS0535\u001b]52;c;unterminated_payload";
+            Assert(AnsiCleaner.Clean(unterminatedOsc) == "Services/DatabaseService.cs: error CS0535", "Failed unterminated OSC stripping.");
+
+            string unterminatedDcs = "Services/DatabaseService.cs: error CS0535\u001bP1$r_unterminated_dcs";
+            Assert(AnsiCleaner.Clean(unterminatedDcs) == "Services/DatabaseService.cs: error CS0535", "Failed unterminated DCS stripping.");
+
+            string interruptedOscByCsi = "\u001b]0;UnterminatedWindowTitle\u001b[31merror CS0535\u001b[0m";
+            Assert(AnsiCleaner.Clean(interruptedOscByCsi) == "error CS0535", "Failed OSC interrupted by CSI sequence.");
+
+            // Linear time guarantee on malformed escape-heavy input (no regex backtracking)
+            string malformedCsi = "PrefixText" + string.Concat(Enumerable.Repeat("\u001b[1;2;3;4;5", 4000));
+            string malformedOsc = "PrefixText\u001b]52;c;" + new string('A', 20000);
+            var sw = Stopwatch.StartNew();
+            string cleanedMalformedCsi = AnsiCleaner.Clean(malformedCsi);
+            string cleanedMalformedOsc = AnsiCleaner.Clean(malformedOsc);
+            sw.Stop();
+            Assert(cleanedMalformedCsi == "PrefixText", $"Unexpected malformed CSI clean result: {cleanedMalformedCsi}");
+            Assert(cleanedMalformedOsc == "PrefixText", $"Unexpected malformed OSC clean result: {cleanedMalformedOsc}");
+            Assert(sw.ElapsedMilliseconds < 1000, $"Expected linear-time scan under 1s, took {sw.ElapsedMilliseconds}ms.");
+        }
+
+        static void Test_AnsiCleaner_Clean_RemovesC1BareEscBackspaceAndControlChars()
+        {
+            // 8-bit CSI and standalone C1 control characters (0x80..0x9F)
+            string c1Csi = "\u009b31;1merror CS0535\u009b0m: Missing interface implementation";
+            Assert(AnsiCleaner.Clean(c1Csi) == "error CS0535: Missing interface implementation", "Failed 8-bit C1 CSI stripping.");
+
+            string rawC1 = "Start\u0080\u0085\u008d\u008e\u008f\u009a\u009cEnd";
+            Assert(AnsiCleaner.Clean(rawC1) == "StartEnd", "Failed standalone C1 control byte stripping.");
+
+            // Two-byte ESC, nF charset ESC, and bare/residual ESC bytes
+            string twoByteEsc = "\u001bcReset\u001b7Save\u001b8\u001b(BCharset";
+            Assert(AnsiCleaner.Clean(twoByteEsc) == "ResetSaveCharset", "Failed two-byte and nF ESC sequence stripping.");
+
+            Assert(AnsiCleaner.Clean("\u001b") == string.Empty, "Failed sole bare ESC stripping.");
+            Assert(AnsiCleaner.Clean("Trailing bare escape\u001b") == "Trailing bare escape", "Failed trailing bare ESC stripping.");
+            Assert(AnsiCleaner.Clean("Word \u001b next") == "Word  next", "Failed bare ESC surrounded by spaces.");
+            Assert(AnsiCleaner.Clean("\u001b\u001b[31mError\u001b[0m") == "Error", "Failed residual ESC before CSI.");
+
+            // Backspace (\b), C0 controls (except \t), and DEL (0x7F)
+            string backspaceInput = "Hidden\b\b\b\b\b\bVisible";
+            Assert(AnsiCleaner.Clean(backspaceInput) == "HiddenVisible", "Failed backspace C0 stripping.");
+
+            string c0AndDel = "\u0000\u0001\u0007\u000b\u000c\r\n\u001fClean\u007fValue";
+            Assert(AnsiCleaner.Clean(c0AndDel) == "CleanValue", "Failed C0 and DEL (0x7F) stripping.");
+
+            // Preserve internal horizontal tab (\t) and non-ASCII printable Unicode
+            Assert(AnsiCleaner.Clean("\tColumnA\tColumnB\t") == "ColumnA\tColumnB", "Expected internal tab to be preserved and outer tabs trimmed.");
+            Assert(AnsiCleaner.Clean("Café — テスト") == "Café — テスト", "Expected printable Unicode characters above C1 range to be preserved.");
         }
 
         // 2. TestExecutionLogParser Tests
@@ -3466,6 +3550,196 @@ public class SyncService : ISyncService
             }
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator(Path.GetDirectoryName(tempFile));
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
         private static readonly Type CSharpLexerReflectedType =
             typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.CSharpLexer", throwOnError: true)!;
 
@@ -3479,7 +3753,7 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, new[] { typeof(string) })!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -3595,7 +3869,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3745,7 +4019,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3937,7 +4211,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4118,7 +4392,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -4857,6 +5131,116 @@ public class UnifiedHub : IHubA, IHubB
                     emptyDirThrew = true;
                 }
                 Assert(emptyDirThrew, "Expected empty outputDir to throw ArgumentException.");
+            });
+        }
+
+        static void Test_ReportGenerator_SanitizesEscapesAndControlsInConsoleAndMarkdown()
+        {
+            var report = new DiagnosticReport
+            {
+                SourceLogPath = "/tmp/\u001b]52;c;c2VjcmV0\u0007build\b.log\u001b",
+                ParseDuration = TimeSpan.FromMilliseconds(9.4),
+                Diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "\u009b31mCS0535\u009b0m",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = "Services/\u001b]8;;https://evil.example\u0007DatabaseService.cs\u001b]8;;\u0007",
+                        LineNumber = 11,
+                        ColumnNumber = 36,
+                        Message = "Missing | member\u001bP1$r0m\u001b\\\nSecond line\b!"
+                    }
+                },
+                TestFailures = new List<TestFailure>
+                {
+                    new TestFailure
+                    {
+                        TestClass = "\u001b]8;;https://evil.example\u001b\\SuiteTests\u001b]8;;\u001b\\",
+                        TestMethod = "Run\bTest\u001b",
+                        AssertionFailureMessage = "Assertion Failed: \u001b]52;c;c2VjcmV0\u0007Expected 1\rSpoof\nActual: \u009b31m2\u009b0m\b",
+                        StackTrace = "at \u001bP1$r0m\u001b\\SuiteTests.Helper()\nat \u0085SuiteTests.RunTest()\u001b"
+                    }
+                },
+                CandidatePatches = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        PatchFileName = "Database\bService.patch\u001b",
+                        TargetFilePath = "Services/\u009b32mDatabaseService.cs\u009b0m",
+                        InterfaceName = "IDatabaseService\u0007",
+                        TargetTypeName = "DatabaseService\u007f",
+                        DiagnosticCode = "CS0535\u001b",
+                        Description = "Stub \u001b]52;c;YWJj\u0007implementation",
+                        UnifiedDiff = "--- a/Services/DatabaseService.cs\n+++ b/Services/DatabaseService.cs"
+                    }
+                }
+            };
+
+            static void AssertNoTerminalControls(string text, string label)
+            {
+                for (int i = 0; i < text.Length; i++)
+                {
+                    char c = text[i];
+                    bool allowedWhitespace = c == '\n' || c == '\r' || c == '\t';
+                    if ((c < '\x20' && !allowedWhitespace) || (c >= '\x7F' && c <= '\u009F'))
+                    {
+                        throw new Exception($"Assertion Failed: Found prohibited control char U+{(int)c:X4} at index {i} in {label}.");
+                    }
+                }
+            }
+
+            var reporter = new ReportGenerator();
+            string consoleOutput;
+            TextWriter originalOut = Console.Out;
+            try
+            {
+                using var sw = new StringWriter();
+                Console.SetOut(sw);
+                reporter.PrintConsoleSummary(report);
+                consoleOutput = sw.ToString();
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+            }
+
+            AssertNoTerminalControls(consoleOutput, "PrintConsoleSummary");
+            Assert(consoleOutput.Contains("Source Log:       /tmp/build.log"), $"Expected sanitized Source Log in console output, got:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("  [CS0535] Services/DatabaseService.cs(11,36): Missing | memberSecond line!"), $"Expected sanitized diagnostic line in console output, got:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("  [TEST-FAILURE] SuiteTests.RunTest: Assertion Failed: Expected 1SpoofActual: 2"), $"Expected sanitized test failure in console output, got:\n{consoleOutput}");
+            Assert(consoleOutput.Contains("  [PATCH] DatabaseService.patch -> Services/DatabaseService.cs (Status: Not Applied, Resolved Errors: 0)"), $"Expected sanitized patch line in console output, got:\n{consoleOutput}");
+
+            string markdown = reporter.GenerateMarkdownReport(report);
+            AssertNoTerminalControls(markdown, "GenerateMarkdownReport");
+            Assert(markdown.Contains("- **Source Log**: `/tmp/build.log`"), "Expected sanitized Source Log in Markdown.");
+            Assert(markdown.Contains("| `CS0535` | `Error` | `DatabaseService.cs` | `11:36` | Missing \\| member Second line\\! |"), $"Expected sanitized diagnostic Markdown row, got:\n{markdown}");
+            Assert(markdown.Contains("| `SuiteTests` | `RunTest` | Assertion Failed: Expected 1Spoof Actual: 2 |"), $"Expected sanitized test failure Markdown row, got:\n{markdown}");
+            Assert(markdown.Contains("#### `SuiteTests`.`RunTest`"), "Expected sanitized failure details header.");
+            Assert(markdown.Contains("Assertion Failed: Expected 1Spoof\nActual: 2"), "Expected multi-line AssertionFailureMessage fenced block to retain \\n line breaks while stripping controls.");
+            Assert(markdown.Contains("at SuiteTests.Helper()\nat SuiteTests.RunTest()"), "Expected multi-line StackTrace fenced block to retain \\n line breaks while stripping controls.");
+
+            // Verify Program.Main sanitizes missing log path and parsed log outputs
+            int missingExit = InvokePatcherMain(new[] { "/tmp/nonexistent_\u001b]52;c;YWJj\u0007\b.log" }, out string missingStdout, out _);
+            Assert(missingExit == 1, "Expected exit code 1 for missing log.");
+            AssertNoTerminalControls(missingStdout, "Program.Main missing file stdout");
+            Assert(missingStdout.Contains("[ERROR] Log file not found: /tmp/nonexistent_.log"), $"Expected sanitized missing path in stdout, got: {missingStdout}");
+
+            WithTempDirectory("ansi_e2e", tempDir =>
+            {
+                string logFile = Path.Combine(tempDir, "escaped.log");
+                string outDir = Path.Combine(tempDir, "out");
+                File.WriteAllText(logFile, string.Join("\n", new[]
+                {
+                    "\u001b]8;;https://evil.example\u0007Services/DatabaseService.cs\u001b]8;;\u0007(11,36): \u009b31merror CS0535\u009b0m: Missing\b member\u001bP1$r0m\u001b\\",
+                    "  [FAIL] SuiteTests.RunTest - \u001b]52;c;c2VjcmV0\u0007Expected ok\u001b"
+                }));
+
+                int runExit = InvokePatcherMain(new[] { logFile, "-o", outDir }, out string runStdout, out _);
+                Assert(runExit == 1, $"Expected exit code 1 when errors/failures parsed, got {runExit}");
+                AssertNoTerminalControls(runStdout, "Program.Main run stdout");
+                string writtenMd = File.ReadAllText(Path.Combine(outDir, "diagnostic-report.md"));
+                AssertNoTerminalControls(writtenMd, "Program.Main diagnostic-report.md");
             });
         }
 
@@ -6571,7 +6955,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6671,7 +7055,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
