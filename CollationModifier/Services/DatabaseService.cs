@@ -1120,6 +1120,7 @@ namespace CollationModifier.Services
             {
                 try
                 {
+                    progress?.Report(0);
                     AttachProgressHandler(connection, progress);
                     await OpenConnectionAsync(connection, cancellationToken);
                     await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
@@ -1297,6 +1298,7 @@ namespace CollationModifier.Services
             bool wasCancelled,
             Exception primaryEx)
         {
+            restoreProgress?.Report(0);
             SqlConnection? recoveryConnection = null;
             try
             {

@@ -14,6 +14,8 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private MainViewModel? _subscribedViewModel;
 
         public MainWindow()
@@ -53,6 +55,10 @@ namespace CollationModifier
                 {
                     QueuePreflightLiveRegionAnnouncement(viewModel);
                 }
+                if (viewModel.IsOperationCardVisible)
+                {
+                    QueueOperationCardLiveRegionAnnouncement(viewModel);
+                }
             }
         }
 
@@ -62,6 +68,7 @@ namespace CollationModifier
             viewModel.CloseBannerFocusRequested += ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow += ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged += ViewModel_PropertyChanged;
+            viewModel.ErrorsChanged += ViewModel_ErrorsChanged;
         }
 
         private void DetachViewModelHandlers(MainViewModel viewModel)
@@ -69,6 +76,7 @@ namespace CollationModifier
             viewModel.CloseBannerFocusRequested -= ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow -= ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
+            viewModel.ErrorsChanged -= ViewModel_ErrorsChanged;
         }
 
         private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
@@ -106,6 +114,23 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            {
+                if (viewModel.CurrentPreflightReport != null)
+                {
+                    QueuePreflightLiveRegionAnnouncement(viewModel);
+                }
+            }
+
+            if (viewModel.IsOperationCardVisible &&
+                (string.IsNullOrEmpty(e.PropertyName) ||
+                 e.PropertyName == nameof(MainViewModel.IsOperationCardVisible) ||
+                 e.PropertyName == nameof(MainViewModel.OperationCardTitle) ||
+                 e.PropertyName == nameof(MainViewModel.OperationCardMessage)))
+            {
+                QueueOperationCardLiveRegionAnnouncement(viewModel);
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +138,64 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private void QueueOperationCardLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (!viewModel.IsOperationCardVisible)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    !viewModel.IsOperationCardVisible ||
+                    !IsVisible ||
+                    OperationStatusCard == null ||
+                    !OperationStatusCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(OperationStatusCard);
+                RaiseLiveRegionChanged(OperationCardTitleText);
+                RaiseLiveRegionChanged(OperationCardMessageText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -227,6 +310,12 @@ namespace CollationModifier
 
         private async void MainWindow_Closed(object? sender, EventArgs e)
         {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+
             if (_subscribedViewModel != null)
             {
                 DetachViewModelHandlers(_subscribedViewModel);
@@ -302,7 +391,7 @@ namespace CollationModifier
 
         private void EditableCollationTextBox_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (_isSyncingCollationInput || TargetCollationInput == null || sender is not TextBox textBox || !textBox.IsKeyboardFocused)
+            if (_isSyncingCollationInput || TargetCollationInput is not ComboBox comboBox || sender is not TextBox textBox || !textBox.IsKeyboardFocused)
             {
                 return;
             }
@@ -314,10 +403,10 @@ namespace CollationModifier
                 int selectionLength = textBox.SelectionLength;
                 string currentText = textBox.Text ?? string.Empty;
 
-                if (TargetCollationInput.SelectedItem is Models.CollationInfo selectedItem &&
+                if (comboBox.SelectedItem is Models.CollationInfo selectedItem &&
                     !string.Equals(selectedItem.Name, currentText, StringComparison.OrdinalIgnoreCase))
                 {
-                    TargetCollationInput.SelectedIndex = -1;
+                    comboBox.SelectedIndex = -1;
                     if (!string.Equals(textBox.Text, currentText, StringComparison.Ordinal))
                     {
                         textBox.Text = currentText;
@@ -327,13 +416,13 @@ namespace CollationModifier
                 if (!string.IsNullOrWhiteSpace(currentText) &&
                     DataContext is MainViewModel viewModel &&
                     viewModel.FilteredCollations.Count > 0 &&
-                    !TargetCollationInput.IsDropDownOpen)
+                    !comboBox.IsDropDownOpen)
                 {
                     bool isExactSingleSelection = viewModel.FilteredCollations.Count == 1 &&
                         string.Equals(viewModel.FilteredCollations[0].Name, currentText.Trim(), StringComparison.OrdinalIgnoreCase);
                     if (!isExactSingleSelection)
                     {
-                        TargetCollationInput.IsDropDownOpen = true;
+                        comboBox.IsDropDownOpen = true;
                         string updatedText = textBox.Text ?? string.Empty;
                         textBox.Select(
                             Math.Min(caretIndex, updatedText.Length),

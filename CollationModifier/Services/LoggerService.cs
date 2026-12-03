@@ -18,6 +18,64 @@ namespace CollationModifier.Services
 
         public string LogFilePath => _logFilePath;
 
+        public string LogDirectoryPath
+        {
+            get
+            {
+                if (string.IsNullOrWhiteSpace(_logFilePath))
+                {
+                    return string.Empty;
+                }
+
+                try
+                {
+                    string? directory = Path.GetDirectoryName(_logFilePath);
+                    if (!string.IsNullOrWhiteSpace(directory))
+                    {
+                        return directory;
+                    }
+
+                    string fullPath = Path.GetFullPath(_logFilePath);
+                    return Path.GetDirectoryName(fullPath) ?? string.Empty;
+                }
+                catch
+                {
+                    return string.Empty;
+                }
+            }
+        }
+
+        public string LogFileName
+        {
+            get
+            {
+                if (string.IsNullOrWhiteSpace(_logFilePath))
+                {
+                    return string.Empty;
+                }
+
+                try
+                {
+                    return Path.GetFileName(_logFilePath);
+                }
+                catch
+                {
+                    return _logFilePath;
+                }
+            }
+        }
+
+        public bool LogFileExists()
+        {
+            return !string.IsNullOrWhiteSpace(_logFilePath) && File.Exists(_logFilePath);
+        }
+
+        public bool LogDirectoryExists()
+        {
+            string directory = LogDirectoryPath;
+            return !string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory);
+        }
+
         internal bool IsDisposed => _disposed;
 
         public LoggerService() : this(null, null)
