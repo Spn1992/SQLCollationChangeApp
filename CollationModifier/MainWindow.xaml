@@ -298,6 +298,11 @@
                                              AutomationProperties.Name="Backup Directory (Server Host)"
                                              AutomationProperties.HelpText="Path is evaluated on the SQL Server host filesystem, not the local client."
                                              ToolTip="Path is evaluated on the SQL Server host filesystem, not the local client." />
+                                    <TextBlock x:Name="BackupDirectoryHintText"
+                                               Text="Evaluated on the SQL Server host filesystem, not this client machine."
+                                               FontSize="12"
+                                               Margin="0,4,0,0"
+                                               TextWrapping="Wrap" />
                                 </StackPanel>
                             </StackPanel>
 
