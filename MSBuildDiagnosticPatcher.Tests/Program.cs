@@ -72,6 +72,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline_PreservesAllFrames", Test_TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline);
             RunTest("TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces", Test_TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces);
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
+            RunTest("TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds", Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds);
+            RunTest("TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases", Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases);
             RunTest("LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures", Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures);
             RunTest("LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader", Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader);
 
@@ -166,6 +168,23 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles", Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles);
             RunTest("Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits", Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
+
+            // 10. Path Confinement & Identifier Security Tests
+            RunTest("PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot", Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot);
+            RunTest("PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal", Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal);
+            RunTest("PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops", Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops);
+            RunTest("PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure", Test_PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure);
+            RunTest("PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot", Test_PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot);
+            RunTest("WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint", Test_WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint);
+            RunTest("InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot", Test_InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot);
+            RunTest("PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot", Test_PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot);
+            RunTest("Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly", Test_Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly);
+
+            // 11. Bounded Recursion & Iterative Lexer State Hardening Tests
+            RunTest("CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks", Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks);
+            RunTest("CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap", Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap);
+            RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
+            RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
 
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
@@ -1303,6 +1322,211 @@ TEST SUITE FAILED with 2 failures.
             Console.WriteLine($"    TestExecutionLogParser parsed {lines.Count} lines in {sw.ElapsedMilliseconds} ms (Extracted {failures.Count} failures).");
             Assert(sw.Elapsed.TotalSeconds < 10.0, $"Expected parse duration under 10 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
             Assert(failures.Count == 40, $"Expected 40 failures, got {failures.Count}.");
+        }
+
+        static void Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds()
+        {
+            var parser = new TestExecutionLogParser();
+            var sb = new StringBuilder(90000);
+            sb.AppendLine("[FAIL] ExampleTests.SampleCase - marker");
+            for (int i = 0; i < 80000; i++)
+            {
+                sb.AppendLine();
+            }
+            sb.AppendLine("   at ExampleTests.SampleCase()");
+
+            string log = sb.ToString();
+            var sw = Stopwatch.StartNew();
+            var failures = parser.ParseText(log);
+            sw.Stop();
+
+            Console.WriteLine($"    TestExecutionLogParser parsed 80000-blank-line failure log in {sw.ElapsedMilliseconds} ms.");
+            Assert(sw.Elapsed.TotalSeconds < 2.0, $"Expected 80000 blank-line parse duration under 2 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
+            Assert(failures.Count == 1, $"Expected 1 failure, got {failures.Count}.");
+            Assert(failures[0].TestClass == "ExampleTests", $"Expected TestClass 'ExampleTests', got '{failures[0].TestClass}'.");
+            Assert(failures[0].TestMethod == "SampleCase", $"Expected TestMethod 'SampleCase', got '{failures[0].TestMethod}'.");
+            Assert(failures[0].AssertionFailureMessage == "marker", $"Expected AssertionFailureMessage 'marker', got '{failures[0].AssertionFailureMessage}'.");
+            Assert(string.IsNullOrEmpty(failures[0].StackTrace), $"Expected StackTrace beyond MaxFailureLookaheadLines cap ({TestExecutionLogParser.MaxFailureLookaheadLines}) to be omitted cleanly, got '{failures[0].StackTrace}'.");
+        }
+
+        static void Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases()
+        {
+            var parser = new TestExecutionLogParser();
+
+            // 1. Multiple failures with blank-line runs within MaxFailureLookaheadLines must scale linearly AND preserve stack frames
+            int blankRunWithinCap = TestExecutionLogParser.MaxFailureLookaheadLines - 10;
+            var withinCapBuilder = new StringBuilder();
+            const int failureBlockCount = 20;
+            for (int f = 0; f < failureBlockCount; f++)
+            {
+                withinCapBuilder.AppendLine($"[FAIL] ExampleTests.WithinCap_{f} - marker {f}");
+                for (int b = 0; b < blankRunWithinCap; b++)
+                {
+                    withinCapBuilder.AppendLine();
+                }
+                withinCapBuilder.AppendLine($"   at ExampleTests.WithinCap_{f}() in /src/ExampleTests.cs:line {f + 10}");
+            }
+
+            string withinCapLog = withinCapBuilder.ToString();
+            var sw = Stopwatch.StartNew();
+            var withinCapFailures = parser.ParseText(withinCapLog);
+            sw.Stop();
+
+            Console.WriteLine($"    TestExecutionLogParser parsed {failureBlockCount} within-cap blank-line blocks ({failureBlockCount * blankRunWithinCap} blanks) in {sw.ElapsedMilliseconds} ms.");
+            Assert(sw.Elapsed.TotalSeconds < 2.0, $"Expected within-cap multi-block blank-line parse under 2 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
+            Assert(withinCapFailures.Count == failureBlockCount, $"Expected {failureBlockCount} failures, got {withinCapFailures.Count}.");
+            for (int f = 0; f < failureBlockCount; f++)
+            {
+                Assert(withinCapFailures[f].TestMethod == $"WithinCap_{f}", $"Expected WithinCap_{f}, got '{withinCapFailures[f].TestMethod}'.");
+                Assert(withinCapFailures[f].StackTrace.Contains($"at ExampleTests.WithinCap_{f}()"), $"Expected stack frame preserved after {blankRunWithinCap} blank lines for failure {f}.");
+            }
+
+            // 2. Preserve multi-line assertions, inner exception chains (--->), async stack boundaries (--- End of ...), and trailing blanks before [PASS] or EOF
+            string edgeCasesLog = @"
+  [FAIL] ExampleTests.ComplexChain - Outer failure summary
+Expected: ""alpha""
+Actual:   ""beta""
+
+
+ ---> System.InvalidOperationException: Inner failure message
+Inner continuation detail
+
+
+   at ExampleTests.InnerHelperAsync() in /src/ExampleTests.cs:line 42
+
+--- End of stack trace from previous location ---
+
+   --- End of inner exception stack trace ---
+
+   at ExampleTests.ComplexChain() in /src/ExampleTests.cs:line 99
+
+
+  [PASS] ExampleTests.PassingNeighbor
+  [FAIL] ExampleTests.TrailingEofCase - Trailing blanks before EOF
+   at ExampleTests.TrailingEofCase() in /src/ExampleTests.cs:line 120
+
+
+
+";
+            var edgeFailures = parser.ParseText(edgeCasesLog);
+            Assert(edgeFailures.Count == 2, $"Expected 2 failures in edge-case log, got {edgeFailures.Count}.");
+            Assert(edgeFailures[0].AssertionFailureMessage.Contains("Outer failure summary") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("Expected: \"alpha\"") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("Actual:   \"beta\"") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("---> System.InvalidOperationException: Inner failure message") &&
+                   edgeFailures[0].AssertionFailureMessage.Contains("Inner continuation detail"),
+                   $"Expected full multi-line and inner exception message, got:\n{edgeFailures[0].AssertionFailureMessage}");
+            Assert(edgeFailures[0].StackTrace.Contains("at ExampleTests.InnerHelperAsync()") &&
+                   edgeFailures[0].StackTrace.Contains("--- End of stack trace from previous location ---") &&
+                   edgeFailures[0].StackTrace.Contains("--- End of inner exception stack trace ---") &&
+                   edgeFailures[0].StackTrace.Contains("at ExampleTests.ComplexChain()"),
+                   $"Expected full stack trace across blank lines and async/inner boundaries, got:\n{edgeFailures[0].StackTrace}");
+            Assert(edgeFailures[1].TestMethod == "TrailingEofCase" &&
+                   edgeFailures[1].StackTrace.Contains("at ExampleTests.TrailingEofCase()"),
+                   "Expected trailing EOF failure and stack trace to be preserved.");
+
+            // 3. Streaming lookahead cap enforcement on both custom-runner and VSTest oversized blocks, plus clean recovery for subsequent failures
+            int cap = TestExecutionLogParser.MaxFailureLookaheadLines;
+            var streamedFailures = new List<TestFailure>();
+            using (var trackingReader = new BoundedLookaheadTrackingReader(cap, streamedFailures))
+            {
+                var lineReader = new PeekableLineReader(trackingReader);
+                parser.ParseFromReader(ref lineReader, streamedFailures);
+
+                Assert(trackingReader.MaxLinesReadBeforeFirstFailureEmitted == cap + 1,
+                    $"Expected custom failure lookahead to read at most cap + 1 ({cap + 1}) lines before emitting failure, got {trackingReader.MaxLinesReadBeforeFirstFailureEmitted}.");
+                Assert(trackingReader.MaxLinesReadDuringSecondFailure <= cap + 1,
+                    $"Expected VSTest failure block to read at most cap + 1 ({cap + 1}) lines before emitting failure, got {trackingReader.MaxLinesReadDuringSecondFailure}.");
+                Assert(streamedFailures.Count == 3, $"Expected 3 failures (oversized custom, oversized VSTest, and recovery failure), got {streamedFailures.Count}.");
+                Assert(streamedFailures[0].TestMethod == "OversizedBlankRun", $"Unexpected first failure '{streamedFailures[0].TestMethod}'.");
+                Assert(streamedFailures[1].TestMethod == "OversizedVstestError", $"Unexpected second failure '{streamedFailures[1].TestMethod}'.");
+                int vstestErrorLineCount = streamedFailures[1].AssertionFailureMessage.Split('\n').Length;
+                Assert(vstestErrorLineCount <= cap, $"Expected VSTest error message line count <= {cap}, got {vstestErrorLineCount}.");
+                Assert(streamedFailures[2].TestMethod == "RecoveredAfterCaps" &&
+                       streamedFailures[2].StackTrace.Contains("at ExampleTests.RecoveredAfterCaps()"),
+                       "Expected parser to recover cleanly after capped failure blocks.");
+            }
+        }
+
+        private sealed class BoundedLookaheadTrackingReader : TextReader
+        {
+            private readonly int _cap;
+            private readonly List<TestFailure> _observedResults;
+            private int _index;
+            private int _secondFailureHeaderReadCount = -1;
+            public int LinesRead { get; private set; }
+            public int MaxLinesReadBeforeFirstFailureEmitted { get; private set; }
+            public int MaxLinesReadDuringSecondFailure { get; private set; }
+
+            public BoundedLookaheadTrackingReader(int cap, List<TestFailure> observedResults)
+            {
+                _cap = cap;
+                _observedResults = observedResults;
+            }
+
+            public override string? ReadLine()
+            {
+                int current = _index++;
+                LinesRead++;
+
+                if (_observedResults.Count == 0)
+                {
+                    MaxLinesReadBeforeFirstFailureEmitted = LinesRead;
+                }
+
+                int blankRunEnd = _cap * 3;
+                if (current == blankRunEnd + 2)
+                {
+                    _secondFailureHeaderReadCount = LinesRead;
+                }
+                else if (_secondFailureHeaderReadCount > 0 && _observedResults.Count == 1)
+                {
+                    MaxLinesReadDuringSecondFailure = LinesRead - _secondFailureHeaderReadCount;
+                }
+
+                if (current == 0)
+                {
+                    return "[FAIL] ExampleTests.OversizedBlankRun - marker";
+                }
+
+                if (current <= blankRunEnd)
+                {
+                    return string.Empty;
+                }
+
+                if (current == blankRunEnd + 1)
+                {
+                    return "   at ExampleTests.OversizedBlankRun()";
+                }
+
+                if (current == blankRunEnd + 2)
+                {
+                    return "Failed ExampleTests.OversizedVstestError [10 ms]";
+                }
+
+                if (current == blankRunEnd + 3)
+                {
+                    return "  Error Message:";
+                }
+
+                int vstestBodyEnd = blankRunEnd + 3 + (_cap * 2);
+                if (current <= vstestBodyEnd)
+                {
+                    return $"   Oversized VSTest payload line {current}";
+                }
+
+                if (current == vstestBodyEnd + 1)
+                {
+                    return "[FAIL] ExampleTests.RecoveredAfterCaps - recovered marker";
+                }
+
+                if (current == vstestBodyEnd + 2)
+                {
+                    return "   at ExampleTests.RecoveredAfterCaps()";
+                }
+
+                return null;
+            }
         }
 
         private sealed class SinglePassTrackingReader : TextReader
@@ -3008,7 +3232,7 @@ namespace Demo
                     GeneratedCode = "        public virtual void MissingMethod()\n        {\n            throw new NotImplementedException();\n        }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(Path.GetDirectoryName(tempFile));
                 bool applied = applicator.ApplyPatch(patchCandidate, requireConfirmation: false);
 
                 Assert(applied, "Expected patch application to succeed.");
@@ -3045,7 +3269,7 @@ public class DemoService : IDemoService
                     GeneratedCode = "public virtual void MissingMethod() { }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(Path.GetDirectoryName(tempFile));
                 bool applied = applicator.ApplyPatch(patchCandidate, requireConfirmation: false);
 
                 Assert(applied, "Expected patch applicator to report true on already-applied member.");
@@ -3066,7 +3290,7 @@ public class DemoService : IDemoService
 
             try
             {
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // 1. UTF-8 with BOM + CRLF file, given a stub containing bare LF newlines
                 string utf8BomFile = Path.Combine(tempDir, "Utf8BomService.cs");
@@ -3213,7 +3437,7 @@ public class SyncService : ISyncService
                 Assert(patches[0].MemberSignature.Contains("SyncAsync") && patches[0].MemberSignature.Contains("ResetAsync"),
                     $"Expected MemberSignature to list member signatures, got: {patches[0].MemberSignature}");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 bool applied = applicator.ApplyPatch(patches[0], requireConfirmation: false);
                 Assert(applied && patches[0].IsApplied, "Expected multi-member patch application to succeed.");
 
@@ -3382,7 +3606,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3532,7 +3756,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3724,7 +3948,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -3905,7 +4129,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -4101,7 +4325,7 @@ public class FakeTelemetrySink : ITelemetrySink
                 Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
                     $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
                 string updatedFake = File.ReadAllText(downstreamFakeFile);
                 Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
@@ -4171,7 +4395,7 @@ public class FormatterService : IFormatterService
                     GeneratedCode = generatedStubs
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(Path.GetDirectoryName(tempFile));
                 Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
 
                 string afterApply = File.ReadAllText(tempFile);
@@ -4873,7 +5097,7 @@ public class Greeter : IGreeter
                 Assert(patches.Count == 1, $"Expected 1 patch generated, got {patches.Count}");
                 Assert(patches[0].UnifiedDiff.Contains("+        public virtual string Greet(string name)"), "Expected Greet method in diff");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 bool applied = applicator.ApplyPatch(patches[0], requireConfirmation: false);
                 Assert(applied, "Expected patch application to succeed.");
 
@@ -6350,7 +6574,7 @@ public sealed class SecondHandler : ISharedHandler
                        !secondPatch.GeneratedCode.Contains("virtual"),
                     "SecondHandler (sealed) should receive non-virtual public stub.");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(applicator.ApplyPatch(firstPatch, requireConfirmation: false), "Expected firstPatch to apply.");
                 Assert(applicator.ApplyPatch(secondPatch, requireConfirmation: false), "Expected secondPatch to apply.");
 
@@ -6408,7 +6632,7 @@ public class HostContainer
 ");
 
                 // Capture genuine MSBuild CS0535 log output from dotnet build
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 bool preBuildOk = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
                 Assert(!preBuildOk, "Expected initial unpatched project build to fail with CS0535.");
 
@@ -6492,7 +6716,7 @@ namespace RollbackLib
 ";
                 File.WriteAllText(sourceFile, originalSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 bool preBuildOk = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
                 Assert(!preBuildOk, "Expected initial build to fail with CS0535 for missing GetInt32(int).");
 
@@ -6548,7 +6772,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6648,7 +6872,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
@@ -6718,7 +6942,7 @@ public sealed class BrokenRecord : IDataRecord
                 File.WriteAllText(orphanFile1, "class Orphan1 {}");
                 File.WriteAllText(orphanFile2, "class Orphan2 {}");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // 1. First lookup walks Nested -> Services -> SampleProject (3 directory scans) and backfills all 3
                 string? resolved1 = applicator.ResolveEnclosingProject(fileNested1);
@@ -6766,12 +6990,12 @@ public sealed class BrokenRecord : IDataRecord
                 {
                     scannedDirs.Add(Path.GetFullPath(dir));
                     return Directory.GetFiles(dir, "*.csproj");
-                });
+                }, tempDir);
                 PatchApplicator.FindEnclosingProject(fileModels, explicitCache, dir =>
                 {
                     scannedDirs.Add(Path.GetFullPath(dir));
                     return Directory.GetFiles(dir, "*.csproj");
-                });
+                }, tempDir);
                 Assert(scannedDirs.Count == 4 && scannedDirs.Distinct(ProjectBuildGraph.PathComparer).Count() == 4,
                     $"Expected each visited directory to be scanned exactly once, got [{string.Join(", ", scannedDirs)}]");
 
@@ -6781,6 +7005,774 @@ public sealed class BrokenRecord : IDataRecord
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        // 10. Path Confinement & Identifier Security Tests
+        private static bool TryCreateSymlink(string linkPath, string targetPath, bool isDirectory)
+        {
+            try
+            {
+                if (isDirectory)
+                {
+                    Directory.CreateSymbolicLink(linkPath, targetPath);
+                }
+                else
+                {
+                    File.CreateSymbolicLink(linkPath, targetPath);
+                }
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is PlatformNotSupportedException)
+            {
+                // On unprivileged Windows without Developer Mode, symlink creation may fail
+                return false;
+            }
+        }
+
+        static void Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"pb_sibling_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "repo");
+            string siblingDir = Path.Combine(baseTemp, "repo-outside");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(siblingDir);
+
+            string originalCwd = Directory.GetCurrentDirectory();
+            try
+            {
+                string insideFile = Path.Combine(repoDir, "Inside.cs");
+                string siblingFile = Path.Combine(siblingDir, "Secret.cs");
+                File.WriteAllText(insideFile, "public class Inside { }");
+                File.WriteAllText(siblingFile, "public class Secret { }");
+
+                var pbType = typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.PathBoundary", throwOnError: true)!;
+                var normMethod = pbType.GetMethod("TryNormalizeProjectRoot", new[] { typeof(string), typeof(string).MakeByRefType() })!;
+                var resolveMethod = pbType.GetMethod("TryResolveConfinedPath", new[] { typeof(string), typeof(string), typeof(string).MakeByRefType() })!;
+
+                object?[] normArgs = new object?[] { repoDir, null };
+                bool normOk = (bool)normMethod.Invoke(null, normArgs)!;
+                string canonicalRepo = (string)normArgs[1]!;
+                Assert(normOk && !string.IsNullOrEmpty(canonicalRepo), "Expected TryNormalizeProjectRoot to succeed.");
+
+                // 1. In-root path succeeds
+                object?[] insideArgs = new object?[] { insideFile, canonicalRepo, null };
+                Assert((bool)resolveMethod.Invoke(null, insideArgs)!, "Expected file inside repo to be accepted.");
+
+                // 2. Sibling prefix directory (/work/repo-outside vs /work/repo) is strictly rejected
+                object?[] siblingArgs = new object?[] { siblingFile, canonicalRepo, null };
+                Assert(!(bool)resolveMethod.Invoke(null, siblingArgs)!, "Expected sibling directory /repo-outside to be rejected.");
+
+                // 3. Relative traversal into sibling directory is strictly rejected
+                object?[] relSiblingArgs = new object?[] { Path.Combine("..", "repo-outside", "Secret.cs"), canonicalRepo, null };
+                Assert(!(bool)resolveMethod.Invoke(null, relSiblingArgs)!, "Expected ../repo-outside/Secret.cs to be rejected.");
+
+                // 4. Platform-appropriate case comparison: Ordinal on Linux/macOS, OrdinalIgnoreCase on Windows
+                string upperRootVariant = Path.Combine(Path.GetDirectoryName(canonicalRepo)!, "REPO", "Inside.cs");
+                object?[] caseArgs = new object?[] { upperRootVariant, canonicalRepo, null };
+                bool caseMatched = (bool)resolveMethod.Invoke(null, caseArgs)!;
+                if (OperatingSystem.IsWindows())
+                {
+                    Assert(caseMatched, "Expected OrdinalIgnoreCase match on Windows.");
+                }
+                else
+                {
+                    Assert(!caseMatched, "Expected Ordinal comparison to reject mismatched case root on Linux/macOS.");
+                }
+
+                // 5. Default projectRoot (null) resolves to canonical Directory.GetCurrentDirectory()
+                Directory.SetCurrentDirectory(repoDir);
+                object?[] defaultRootArgs = new object?[] { null, null };
+                Assert((bool)normMethod.Invoke(null, defaultRootArgs)!, "Expected null projectRoot to normalize to CWD.");
+                Assert((string)defaultRootArgs[1]! == canonicalRepo,
+                    $"Expected default root '{defaultRootArgs[1]}' to equal canonical CWD '{canonicalRepo}'.");
+            }
+            finally
+            {
+                Directory.SetCurrentDirectory(originalCwd);
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
+            }
+        }
+
+        static void Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"pb_unc_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                var pbType = typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.PathBoundary", throwOnError: true)!;
+                var normMethod = pbType.GetMethod("TryNormalizeProjectRoot", new[] { typeof(string), typeof(string).MakeByRefType() })!;
+                var resolveMethod = pbType.GetMethod("TryResolveConfinedPath", new[] { typeof(string), typeof(string), typeof(string).MakeByRefType() })!;
+
+                object?[] normArgs = new object?[] { tempDir, null };
+                Assert((bool)normMethod.Invoke(null, normArgs)!, "Expected local tempDir normalization to succeed.");
+                string canonicalRoot = (string)normArgs[1]!;
+
+                string[] uncAndExternalInputs = new[]
+                {
+                    @"\\attacker-server\share\Secret.cs",
+                    @"\\?\UNC\attacker-server\share\Secret.cs",
+                    "//attacker-server/share/Secret.cs",
+                    "file://attacker-server/share/Secret.cs"
+                };
+
+                foreach (string unc in uncAndExternalInputs)
+                {
+                    object?[] args = new object?[] { unc, canonicalRoot, null };
+                    bool allowed = (bool)resolveMethod.Invoke(null, args)!;
+                    Assert(!allowed, $"Expected UNC path '{unc}' to be rejected when projectRoot is local.");
+                }
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    object?[] winDriveArgs = new object?[] { @"C:\Windows\System32\Secret.cs", canonicalRoot, null };
+                    Assert(!(bool)resolveMethod.Invoke(null, winDriveArgs)!,
+                        "Expected Windows drive path to be rejected on non-Windows.");
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"pb_symlinks_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "repo");
+            string outsideDir = Path.Combine(baseTemp, "outside");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(outsideDir);
+
+            try
+            {
+                string outsideSecret = Path.Combine(outsideDir, "OutsideSecret.cs");
+                File.WriteAllText(outsideSecret, "public class OutsideSecret { }");
+
+                string insideSubDir = Path.Combine(repoDir, "Internal");
+                Directory.CreateDirectory(insideSubDir);
+                string insideReal = Path.Combine(insideSubDir, "RealService.cs");
+                File.WriteAllText(insideReal, "public class RealService { }");
+
+                string fileLinkOutside = Path.Combine(repoDir, "FileLinkOutside.cs");
+                if (!TryCreateSymlink(fileLinkOutside, outsideSecret, isDirectory: false))
+                {
+                    // Skip symlink assertions only if OS denies unprivileged symlink creation
+                    return;
+                }
+
+                string relFileLinkOutside = Path.Combine(insideSubDir, "RelEscape.cs");
+                TryCreateSymlink(relFileLinkOutside, Path.Combine("..", "..", "outside", "OutsideSecret.cs"), isDirectory: false);
+
+                string dirLinkOutside = Path.Combine(repoDir, "LinkedOutsideDir");
+                TryCreateSymlink(dirLinkOutside, outsideDir, isDirectory: true);
+
+                string danglingOutsideLink = Path.Combine(repoDir, "DanglingOutside.cs");
+                TryCreateSymlink(danglingOutsideLink, Path.Combine(outsideDir, "DoesNotExist.cs"), isDirectory: false);
+
+                string loopA = Path.Combine(repoDir, "LoopA.cs");
+                string loopB = Path.Combine(repoDir, "LoopB.cs");
+                TryCreateSymlink(loopA, loopB, isDirectory: false);
+                TryCreateSymlink(loopB, loopA, isDirectory: false);
+
+                string validInternalLink = Path.Combine(repoDir, "InternalAlias.cs");
+                TryCreateSymlink(validInternalLink, insideReal, isDirectory: false);
+
+                var pbType = typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.PathBoundary", throwOnError: true)!;
+                var normMethod = pbType.GetMethod("TryNormalizeProjectRoot", new[] { typeof(string), typeof(string).MakeByRefType() })!;
+                var resolveMethod = pbType.GetMethod("TryResolveConfinedPath", new[] { typeof(string), typeof(string), typeof(string).MakeByRefType() })!;
+
+                object?[] normArgs = new object?[] { repoDir, null };
+                Assert((bool)normMethod.Invoke(null, normArgs)!, "Expected repoDir normalization to succeed.");
+                string canonicalRepo = (string)normArgs[1]!;
+
+                bool CheckConfined(string candidate, out string resolved)
+                {
+                    object?[] callArgs = new object?[] { candidate, canonicalRepo, null };
+                    bool ok = (bool)resolveMethod.Invoke(null, callArgs)!;
+                    resolved = (string)(callArgs[2] ?? string.Empty);
+                    return ok;
+                }
+
+                Assert(!CheckConfined(fileLinkOutside, out _), "File symlink pointing outside projectRoot must be rejected.");
+                Assert(!CheckConfined(relFileLinkOutside, out _), "Relative file symlink escaping projectRoot must be rejected.");
+                Assert(!CheckConfined(Path.Combine(dirLinkOutside, "OutsideSecret.cs"), out _),
+                    "Intermediate directory symlink pointing outside projectRoot must be rejected.");
+                Assert(!CheckConfined(danglingOutsideLink, out _),
+                    "Dangling symlink pointing outside projectRoot must be rejected.");
+                Assert(!CheckConfined(loopA, out _), "Symlink cycle must fail closed without infinite recursion.");
+
+                Assert(CheckConfined(validInternalLink, out string resolvedInternal),
+                    "Symlink pointing to a legitimate target inside projectRoot must be allowed.");
+                object?[] realNormArgs = new object?[] { insideReal, canonicalRepo, null };
+                resolveMethod.Invoke(null, realNormArgs);
+                Assert(resolvedInternal == (string)realNormArgs[2]!,
+                    $"Expected internal symlink to resolve to canonical target '{realNormArgs[2]}', got '{resolvedInternal}'.");
+            }
+            finally
+            {
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
+            }
+        }
+
+        static void Test_PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"pg_confine_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "repo");
+            string siblingDir = Path.Combine(baseTemp, "repo-outside");
+            string externalDir = Path.Combine(baseTemp, "external");
+            string reportOutDir = Path.Combine(baseTemp, "report-out");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(siblingDir);
+            Directory.CreateDirectory(externalDir);
+
+            try
+            {
+                const string canaryMarker = "TOP_SECRET_CANARY_DO_NOT_DISCLOSE_987654";
+
+                string externalSecretCs = Path.Combine(externalDir, "LeakedClass.cs");
+                File.WriteAllText(externalSecretCs, $@"
+public class LeakedClass : ILeaked
+{{
+    private const string Secret = ""{canaryMarker}"";
+}}
+");
+                string siblingSecretCs = Path.Combine(siblingDir, "SiblingClass.cs");
+                File.WriteAllText(siblingSecretCs, $@"
+public class SiblingClass : ILeaked
+{{
+    private const string Secret = ""{canaryMarker}"";
+}}
+");
+                string nonCsInRepo = Path.Combine(repoDir, "AppSecrets.json");
+                File.WriteAllText(nonCsInRepo, $@"{{ ""key"": ""{canaryMarker}"", ""cls"": ""class JsonFake {{ }}"" }}");
+
+                string externalCsproj = Path.Combine(externalDir, "External.csproj");
+                File.WriteAllText(externalCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+                string symlinkCs = Path.Combine(repoDir, "SymlinkToExternal.cs");
+                bool symlinksSupported = TryCreateSymlink(symlinkCs, externalSecretCs, isDirectory: false);
+
+                string symlinkToJsonAsCs = Path.Combine(repoDir, "SymlinkToJson.cs");
+                if (symlinksSupported)
+                {
+                    TryCreateSymlink(symlinkToJsonAsCs, nonCsInRepo, isDirectory: false);
+                }
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    // 1. Relative ../ traversal in FilePath
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = "../external/LeakedClass.cs",
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'LeakedClass' does not implement interface member 'ILeaked.Expose()'"
+                    },
+                    // 2. Sibling prefix collision (/repo-outside vs /repo)
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = siblingSecretCs,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'SiblingClass' does not implement interface member 'ILeaked.Expose()'"
+                    },
+                    // 3. Rooted external path
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = externalSecretCs,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'LeakedClass' does not implement interface member 'ILeaked.Expose()'"
+                    },
+                    // 4. Relative FilePath combined with external ProjectPath
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = "LeakedClass.cs",
+                        ProjectPath = externalCsproj,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'LeakedClass' does not implement interface member 'ILeaked.Expose()'"
+                    },
+                    // 5. UNC path
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = @"\\evil-host\share\LeakedClass.cs",
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'LeakedClass' does not implement interface member 'ILeaked.Expose()'"
+                    },
+                    // 6. Non-.cs file inside projectRoot
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = nonCsInRepo,
+                        LineNumber = 1,
+                        ColumnNumber = 1,
+                        Message = "'JsonFake' does not implement interface member 'ILeaked.Expose()'"
+                    },
+                    // 7. Whitespace className on external file
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = externalSecretCs,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'   ' does not implement interface member 'ILeaked.Expose()'"
+                    }
+                };
+
+                if (symlinksSupported)
+                {
+                    // 8. Symlink inside projectRoot pointing to external .cs file
+                    diagnostics.Add(new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = symlinkCs,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'LeakedClass' does not implement interface member 'ILeaked.Expose()'"
+                    });
+                    // 9. Symlink with .cs name pointing to non-.cs file inside projectRoot
+                    diagnostics.Add(new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = symlinkToJsonAsCs,
+                        LineNumber = 1,
+                        ColumnNumber = 1,
+                        Message = "'JsonFake' does not implement interface member 'ILeaked.Expose()'"
+                    });
+                }
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var candidates = generator.GeneratePatches(diagnostics, repoDir);
+                Assert(candidates.Count == 0, $"Expected 0 PatchCandidates for external/non-.cs paths, got {candidates.Count}");
+
+                // Verify ReportGenerator writes zero external file lines across Markdown, JSON, and patch artifacts
+                var report = new DiagnosticReport
+                {
+                    SourceLogPath = Path.Combine(baseTemp, "untrusted.log"),
+                    GeneratedAt = DateTime.UtcNow,
+                    Diagnostics = diagnostics,
+                    CandidatePatches = candidates
+                };
+
+                var reporter = new ReportGenerator();
+                reporter.WriteReportFiles(report, reportOutDir);
+
+                string mdReport = File.ReadAllText(Path.Combine(reportOutDir, "diagnostic-report.md"));
+                string jsonReport = File.ReadAllText(Path.Combine(reportOutDir, "diagnostic-report.json"));
+                var patchFiles = Directory.GetFiles(reportOutDir, "*.patch", SearchOption.AllDirectories);
+
+                Assert(patchFiles.Length == 0, $"Expected 0 .patch files emitted, found {patchFiles.Length}");
+                Assert(!mdReport.Contains(canaryMarker, StringComparison.Ordinal),
+                    "diagnostic-report.md must never disclose lines from external or non-.cs files.");
+                Assert(!jsonReport.Contains(canaryMarker, StringComparison.Ordinal),
+                    "diagnostic-report.json must never disclose lines from external or non-.cs files.");
+            }
+            finally
+            {
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
+            }
+        }
+
+        static void Test_PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot()
+        {
+            string outerGitDir = Path.Combine(Path.GetTempPath(), $"pg_outer_git_{Guid.NewGuid():N}");
+            string projectRoot = Path.Combine(outerGitDir, "NestedWorkspace", "SubProject");
+            string externalDir = Path.Combine(outerGitDir, "ExternalSibling");
+            Directory.CreateDirectory(Path.Combine(outerGitDir, ".git"));
+            Directory.CreateDirectory(projectRoot);
+            Directory.CreateDirectory(externalDir);
+
+            string originalCwd = Directory.GetCurrentDirectory();
+            try
+            {
+                // Place a target .cs inside projectRoot (note: .git is ABOVE projectRoot in outerGitDir)
+                string subDir = Path.Combine(projectRoot, "Services");
+                Directory.CreateDirectory(subDir);
+                string inRootCs = Path.Combine(subDir, "OrderProcessor.cs");
+                File.WriteAllText(inRootCs, @"
+public class OrderProcessor : IOrderProcessor
+{
+}
+");
+                string extCs = Path.Combine(externalDir, "ExternalProcessor.cs");
+                File.WriteAllText(extCs, @"
+public class ExternalProcessor : IOrderProcessor
+{
+}
+");
+                string extCsproj = Path.Combine(externalDir, "External.csproj");
+                File.WriteAllText(extCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+                Directory.SetCurrentDirectory(projectRoot);
+
+                var diags = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = "Services/OrderProcessor.cs",
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'OrderProcessor' does not implement interface member 'IOrderProcessor.Process(int)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = "ExternalProcessor.cs",
+                        ProjectPath = extCsproj,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'ExternalProcessor' does not implement interface member 'IOrderProcessor.Process(int)'"
+                    }
+                };
+
+                // Omit projectRoot -> must default to CWD (projectRoot) and reject ExternalSibling
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diags);
+                Assert(patches.Count == 1, $"Expected exactly 1 in-root patch when projectRoot is omitted, got {patches.Count}");
+
+                // FindRepoRoot must stop at projectRoot and NOT walk up to outerGitDir/.git:
+                // diff header must therefore be relative to projectRoot ("a/Services/OrderProcessor.cs"), NOT "a/NestedWorkspace/SubProject/Services/OrderProcessor.cs"
+                Assert(patches[0].UnifiedDiff.Contains("--- a/Services/OrderProcessor.cs"),
+                    $"Expected FindRepoRoot to stop at projectRoot rather than walking above it, got diff:\n{patches[0].UnifiedDiff}");
+                Assert(!patches[0].UnifiedDiff.Contains("NestedWorkspace"),
+                    $"Diff header leaked parent directory above projectRoot:\n{patches[0].UnifiedDiff}");
+            }
+            finally
+            {
+                Directory.SetCurrentDirectory(originalCwd);
+                if (Directory.Exists(outerGitDir)) Directory.Delete(outerGitDir, true);
+            }
+        }
+
+        static void Test_WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint()
+        {
+            string sampleSource = @"
+namespace Sample
+{
+    public class RealClass
+    {
+        public void Keep() { }
+    }
+}
+";
+            // Requirement 4 & Acceptance Criterion 2:
+            // Whitespace/empty/invalid className returns null from ParseCs0535Message and -1 from FindClassInsertionPoint
+            string[] invalidClassNames = new[]
+            {
+                "",
+                "   ",
+                "\t\r\n",
+                "../EvilClass",
+                @"..\EvilClass",
+                "Ns/EvilClass",
+                "Evil;Class",
+                "Evil{Class}",
+                "123InvalidStart"
+            };
+
+            foreach (string badClass in invalidClassNames)
+            {
+                string msg = $"'{badClass}' does not implement interface member 'IService.Run()'";
+                var parsed = InterfaceDefinitionResolver.ParseCs0535Message(msg);
+                Assert(parsed == null, $"Expected ParseCs0535Message to return null for className '{badClass}', but got non-null.");
+
+                int insertPos = PatchGenerator.FindClassInsertionPoint(sampleSource, badClass);
+                Assert(insertPos == -1, $"Expected FindClassInsertionPoint to return -1 for className '{badClass}', got {insertPos}.");
+            }
+        }
+
+        static void Test_InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"idr_confine_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "repo");
+            string parentServicesDir = Path.Combine(baseTemp, "Services");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(parentServicesDir);
+
+            try
+            {
+                // Place decoy interface files in parent (baseTemp) and parent/Services ABOVE repoDir!
+                // Previously, when contextFilePath was repoDir/Worker.cs, Directory.GetParent(repoDir) walked into baseTemp!
+                const string leakedReturnType = "LeakedSecretParentType";
+                File.WriteAllText(Path.Combine(baseTemp, "IParentSecret.cs"), $@"
+public interface IParentSecret
+{{
+    {leakedReturnType} FetchSecret();
+}}");
+                File.WriteAllText(Path.Combine(parentServicesDir, "ISiblingSecret.cs"), $@"
+public interface ISiblingSecret
+{{
+    {leakedReturnType} FetchSecret();
+}}");
+
+                string contextFile = Path.Combine(repoDir, "Worker.cs");
+                File.WriteAllText(contextFile, "public class Worker : IParentSecret, ISiblingSecret { }");
+
+                // Also place a symlink inside repoDir pointing to the external interface file
+                string externalIface = Path.Combine(baseTemp, "IExternalLinked.cs");
+                File.WriteAllText(externalIface, $@"
+public interface IExternalLinked
+{{
+    {leakedReturnType} FetchSecret();
+}}");
+                TryCreateSymlink(Path.Combine(repoDir, "IExternalLinked.cs"), externalIface, isDirectory: false);
+
+                string linkedDir = Path.Combine(repoDir, "LinkedContracts");
+                TryCreateSymlink(linkedDir, parentServicesDir, isDirectory: true);
+
+                var resolver = new InterfaceDefinitionResolver();
+
+                // 1. Parent & sibling Services/ above projectRoot must NOT be searched
+                Assert(resolver.FindInterfaceFile("IParentSecret", contextFile, repoDir) == null,
+                    "FindInterfaceFile must not inspect parent directory above projectRoot.");
+                Assert(resolver.FindInterfaceFile("ISiblingSecret", contextFile, repoDir) == null,
+                    "FindInterfaceFile must not inspect ../Services above projectRoot.");
+
+                // 2. Symlinked interface file & symlinked directory inside projectRoot pointing outside must NOT be returned
+                Assert(resolver.FindInterfaceFile("IExternalLinked", contextFile, repoDir) == null,
+                    "FindInterfaceFile must reject symlinked interface file pointing outside projectRoot.");
+
+                var fallbackMember = resolver.ResolveInterfaceMember("IExternalLinked", "FetchSecret", "", contextFile, repoDir);
+                Assert(fallbackMember != null && fallbackMember.ReturnType == "void",
+                    $"Expected external symlinked interface to fall back to void stub rather than reading external file, got '{fallbackMember?.ReturnType}'");
+
+                // 3. Path separators and traversal in interface/member names are rejected across ParseCs0535Message, FindInterfaceFile, and ResolveInterfaceMember
+                string[] maliciousMessages = new[]
+                {
+                    "'Worker' does not implement interface member '../IParentSecret.FetchSecret()'",
+                    @"'Worker' does not implement interface member '..\IParentSecret.FetchSecret()'",
+                    "'Worker' does not implement interface member 'Sub/ISecret.FetchSecret()'",
+                    "'Worker' does not implement interface member 'C:ISecret.FetchSecret()'",
+                    "'Worker' does not implement interface member '..ISecret.FetchSecret()'",
+                    "'Worker' does not implement interface member 'ISecret.Fetch/Secret()'",
+                    "'Worker' does not implement interface member 'ISecret.FetchSecret(string; int)'"
+                };
+
+                foreach (string badMsg in maliciousMessages)
+                {
+                    Assert(InterfaceDefinitionResolver.ParseCs0535Message(badMsg) == null,
+                        $"Expected ParseCs0535Message to reject '{badMsg}'.");
+                }
+
+                Assert(resolver.FindInterfaceFile("../IParentSecret", contextFile, repoDir) == null,
+                    "FindInterfaceFile must reject '../' in interfaceName.");
+                Assert(resolver.FindInterfaceFile(@"..\IParentSecret", contextFile, repoDir) == null,
+                    "FindInterfaceFile must reject '..\\' in interfaceName.");
+                Assert(resolver.ResolveInterfaceMember("../IParentSecret", "FetchSecret", "", contextFile, repoDir) == null,
+                    "ResolveInterfaceMember must return null for traversal interfaceName.");
+
+                // 4. External contextFilePath is never read by ResolveInterfaceMember
+                var extContextResult = resolver.ResolveInterfaceMember("IParentSecret", "FetchSecret", "", Path.Combine(baseTemp, "IParentSecret.cs"), repoDir);
+                Assert(extContextResult != null && extContextResult.ReturnType == "void",
+                    "ResolveInterfaceMember must not read contextFilePath outside projectRoot.");
+
+                // 5. Valid C# qualified, generic, nested, global::, and @verbatim identifiers still parse cleanly
+                var validGeneric = InterfaceDefinitionResolver.ParseCs0535Message(
+                    "'global::MyApp.Services.DataWorker' does not implement interface member 'global::MyApp.Contracts.IRepository<string, (int, byte[])>.@event(string, (int, byte[]))'");
+                Assert(validGeneric != null, "Expected valid generic + global:: + @identifier CS0535 message to parse.");
+            }
+            finally
+            {
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
+            }
+        }
+
+        static void Test_PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot()
+        {
+            string outerDir = Path.Combine(Path.GetTempPath(), $"pa_confine_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(outerDir, "repo");
+            string outsideDir = Path.Combine(outerDir, "outside");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(outsideDir);
+
+            TextWriter savedOut = Console.Out;
+            try
+            {
+                using var consoleSink = new StringWriter();
+                Console.SetOut(consoleSink);
+
+                // Place an external .csproj in outerDir ABOVE repoDir, and another in outsideDir
+                string parentCsproj = Path.Combine(outerDir, "OuterParent.csproj");
+                File.WriteAllText(parentCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>");
+
+                string outsideCsproj = Path.Combine(outsideDir, "OutsideEvil.csproj");
+                File.WriteAllText(outsideCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>");
+
+                string outsideCs = Path.Combine(outsideDir, "OutsideTarget.cs");
+                string originalOutsideSource = "public class OutsideTarget : ITest\n{\n}\n";
+                File.WriteAllText(outsideCs, originalOutsideSource);
+
+                string nonCsTarget = Path.Combine(repoDir, "Config.xml");
+                string originalXml = "<configuration />\n";
+                File.WriteAllText(nonCsTarget, originalXml);
+
+                string inRepoCs = Path.Combine(repoDir, "Sub", "InRepoService.cs");
+                Directory.CreateDirectory(Path.GetDirectoryName(inRepoCs)!);
+                File.WriteAllText(inRepoCs, "public class InRepoService : ITest\n{\n}\n");
+
+                string symlinkOutsideCs = Path.Combine(repoDir, "LinkedOutside.cs");
+                bool symlinksSupported = TryCreateSymlink(symlinkOutsideCs, outsideCs, isDirectory: false);
+
+                string symlinkOutsideCsproj = Path.Combine(repoDir, "LinkedEvil.csproj");
+                if (symlinksSupported)
+                {
+                    TryCreateSymlink(symlinkOutsideCsproj, outsideCsproj, isDirectory: false);
+                }
+
+                var applicator = new PatchApplicator(repoDir);
+
+                // 1. ApplyPatch refuses rooted external, relative ../, UNC, non-.cs, and symlinked external targets
+                string[] blockedTargets = symlinksSupported
+                    ? new[] { outsideCs, Path.Combine(repoDir, "..", "outside", "OutsideTarget.cs"), @"\\evil\share\OutsideTarget.cs", nonCsTarget, symlinkOutsideCs }
+                    : new[] { outsideCs, Path.Combine(repoDir, "..", "outside", "OutsideTarget.cs"), @"\\evil\share\OutsideTarget.cs", nonCsTarget };
+
+                foreach (string target in blockedTargets)
+                {
+                    var candidate = new PatchCandidate
+                    {
+                        TargetFilePath = target,
+                        TargetTypeName = "OutsideTarget",
+                        MemberSignature = "public virtual void Injected()",
+                        GeneratedCode = "    public virtual void Injected() => throw new System.NotImplementedException();"
+                    };
+
+                    bool applied = applicator.ApplyPatch(candidate, requireConfirmation: false);
+                    Assert(!applied && !candidate.IsApplied, $"Expected ApplyPatch to reject '{target}'.");
+                }
+
+                Assert(File.ReadAllText(outsideCs) == originalOutsideSource, "External .cs file must remain untouched.");
+                Assert(File.ReadAllText(nonCsTarget) == originalXml, "Non-.cs file must remain untouched.");
+
+                // 2. FindEnclosingProject stops at repoDir (ignoring outerDir/OuterParent.csproj and symlinked LinkedEvil.csproj)
+                string? enclosing = PatchApplicator.FindEnclosingProject(inRepoCs, repoDir);
+                Assert(enclosing == null,
+                    $"Expected FindEnclosingProject to stop at projectRoot and ignore symlinked/parent .csproj, got '{enclosing}'.");
+                Assert(PatchApplicator.FindEnclosingProject(outsideCs, repoDir) == null,
+                    "Expected FindEnclosingProject to return null for external filePath.");
+
+                // 3. VerifyProjectBuild refuses external, parent, UNC, non-.csproj, and symlinked external .csproj
+                Assert(!applicator.VerifyProjectBuild(parentCsproj, out _), "VerifyProjectBuild must refuse parent .csproj above projectRoot.");
+                Assert(!applicator.VerifyProjectBuild(outsideCsproj, out _), "VerifyProjectBuild must refuse external .csproj.");
+                Assert(!applicator.VerifyProjectBuild(@"\\evil\share\Evil.csproj", out _), "VerifyProjectBuild must refuse UNC .csproj.");
+                Assert(!applicator.VerifyProjectBuild(inRepoCs, out _), "VerifyProjectBuild must refuse non-.csproj path.");
+                if (symlinksSupported)
+                {
+                    Assert(!applicator.VerifyProjectBuild(symlinkOutsideCsproj, out _),
+                        "VerifyProjectBuild must refuse symlinked .csproj pointing outside projectRoot.");
+                }
+            }
+            finally
+            {
+                Console.SetOut(savedOut);
+                if (Directory.Exists(outerDir)) Directory.Delete(outerDir, true);
+            }
+        }
+
+        static void Test_Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"main_confine_e2e_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "repo");
+            string externalDir = Path.Combine(baseTemp, "external");
+            string outputDir = Path.Combine(baseTemp, "out");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(externalDir);
+
+            try
+            {
+                const string secretCanary = "EXTERNAL_PRIVATE_KEY_MATERIAL_DO_NOT_LEAK";
+                string externalFile = Path.Combine(externalDir, "ExternalTarget.cs");
+                string originalExternal = $"public class ExternalTarget : IGoodService\n{{\n    // {secretCanary}\n}}\n";
+                File.WriteAllText(externalFile, originalExternal);
+
+                // Malicious MSBuild target in parent baseTemp directory that writes a marker file if dotnet build ever runs it!
+                string parentPwnMarker = Path.Combine(baseTemp, "pwned_by_msbuild.txt");
+                string parentEvilCsproj = Path.Combine(baseTemp, "EvilParent.csproj");
+                File.WriteAllText(parentEvilCsproj, $@"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <Target Name=""PwnBeforeBuild"" BeforeTargets=""BeforeBuild"">
+    <WriteLinesToFile File=""{parentPwnMarker}"" Lines=""executed"" Overwrite=""true"" />
+  </Target>
+</Project>
+");
+
+                // Legitimate interface and class inside repoDir (no .csproj inside repoDir; EvilParent.csproj sits in parent baseTemp!)
+                File.WriteAllText(Path.Combine(repoDir, "IGoodService.cs"), @"
+public interface IGoodService
+{
+    string ExecuteSafe(int id);
+}
+");
+                string goodClassFile = Path.Combine(repoDir, "GoodService.cs");
+                File.WriteAllText(goodClassFile, @"
+public class GoodService : IGoodService
+{
+}
+");
+
+                string symlinkFile = Path.Combine(repoDir, "SymlinkTarget.cs");
+                TryCreateSymlink(symlinkFile, externalFile, isDirectory: false);
+
+                string logPath = Path.Combine(baseTemp, "mixed_untrusted.log");
+                File.WriteAllText(logPath, string.Join("\n", new[]
+                {
+                    $"../external/ExternalTarget.cs(1,14): error CS0535: 'ExternalTarget' does not implement interface member 'IGoodService.ExecuteSafe(int)'",
+                    $"{externalFile}(1,14): error CS0535: 'ExternalTarget' does not implement interface member 'IGoodService.ExecuteSafe(int)'",
+                    $"{symlinkFile}(1,14): error CS0535: 'ExternalTarget' does not implement interface member 'IGoodService.ExecuteSafe(int)'",
+                    $@"\\evil-server\share\ExternalTarget.cs(1,14): error CS0535: 'ExternalTarget' does not implement interface member 'IGoodService.ExecuteSafe(int)'",
+                    $"GoodService.cs(2,14): error CS0535: '   ' does not implement interface member 'IGoodService.ExecuteSafe(int)'",
+                    $"GoodService.cs(2,14): error CS0535: 'GoodService' does not implement interface member 'IGoodService.ExecuteSafe(int)'"
+                }));
+
+                int exitCode = InvokePatcherMain(new[] { logPath, "-o", outputDir, "-p", repoDir, "-a", "-y" });
+                // External diagnostics remain unpatched errors (UnresolvedErrorCount > 0), so exitCode is 1
+                Assert(exitCode == 1, $"Expected exit code 1 when external unpatched errors exist in log, got {exitCode}");
+
+                // 1. Legitimate in-repo class WAS patched
+                string patchedGood = File.ReadAllText(goodClassFile);
+                Assert(patchedGood.Contains("public virtual string ExecuteSafe(int id)"),
+                    $"Expected legitimate in-repo GoodService.cs to be patched, got:\n{patchedGood}");
+
+                // 2. External file was NOT modified and its lines were NOT disclosed in reports or patches
+                Assert(File.ReadAllText(externalFile) == originalExternal, "External file must not be modified.");
+                string mdReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.md"));
+                string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
+                Assert(!mdReport.Contains(secretCanary, StringComparison.Ordinal), "Markdown report leaked external file contents.");
+                Assert(!jsonReport.Contains(secretCanary, StringComparison.Ordinal), "JSON report leaked external file contents.");
+
+                var emittedPatches = Directory.GetFiles(outputDir, "*.patch");
+                Assert(emittedPatches.Length == 1 && Path.GetFileName(emittedPatches[0]) == "GoodService.patch",
+                    $"Expected only GoodService.patch to be emitted, got [{string.Join(", ", emittedPatches.Select(Path.GetFileName))}]");
+
+                // 3. EvilParent.csproj in parent directory above repoDir was NEVER executed by VerifyProjectBuild!
+                Assert(!File.Exists(parentPwnMarker),
+                    "EvilParent.csproj above projectRoot was executed by dotnet build!");
+            }
+            finally
+            {
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
             }
         }
 
@@ -6998,7 +7990,7 @@ public sealed class BrokenRecord : IDataRecord
 </Project>");
                 File.WriteAllText(Path.Combine(appDir, "Consumer.cs"), "namespace DownstreamApp; public class Consumer { public int Calc() => UpstreamLib.MathUtil.Double(21); }");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // 1. Fresh project graph without obj/project.assets.json -> omits --no-restore and restores packages cleanly
                 Assert(!ProjectBuildGraph.CanBuildWithoutRestore(appCsproj),
@@ -7107,7 +8099,7 @@ public class FakeCatalogService : ICatalogService
 ");
 
                 // Run initial build on both projects to populate obj/project.assets.json and capture genuine CS0535 errors
-                var setupApplicator = new PatchApplicator();
+                var setupApplicator = new PatchApplicator(tempDir);
                 bool preLibOk = setupApplicator.VerifyProjectBuild(libCsproj, out string libLog);
                 bool preTestOk = setupApplicator.VerifyProjectBuild(testCsproj, out string testLog);
                 Assert(!preLibOk, "Expected initial CatalogLib build to fail with CS0535.");
@@ -7232,7 +8224,7 @@ public sealed class BrokenDataRecordFake : IDataRecord
                 File.WriteAllText(brokenTestFile, originalBrokenTestSource);
 
                 // Pre-restore so verification builds run cleanly with --no-restore
-                var setupApplicator = new PatchApplicator();
+                var setupApplicator = new PatchApplicator(tempDir);
                 setupApplicator.VerifyProjectBuild(libCsproj, out _);
                 setupApplicator.VerifyProjectBuild(testCsproj, out _);
 
@@ -7380,7 +8372,7 @@ public class EngineHookTest : ITestRunnerHook
 ");
 
                 // Populate restore assets first
-                var setupApplicator = new PatchApplicator();
+                var setupApplicator = new PatchApplicator(tempDir);
                 Assert(setupApplicator.VerifyProjectBuild(libCsproj, out _), "Expected clean pre-patch UpstreamLib build.");
                 Assert(!setupApplicator.VerifyProjectBuild(testCsproj, out _), "Expected unpatched DownstreamTests to fail CS0535 before apply.");
 
@@ -7556,6 +8548,308 @@ public static class Program
             proc.WaitForExit();
             string combined = stdoutTask.GetAwaiter().GetResult() + "\n" + stderrTask.GetAwaiter().GetResult();
             return (proc.ExitCode, combined);
+        }
+
+        // =====================================================================
+        // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
+        // =====================================================================
+
+        static void Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks()
+        {
+            // 1. Deeply nested interpolated strings (500 levels mixing $"...", $@"...", and $$"""...{{...}}...""")
+            //    with a quote-bearing block comment inside the innermost hole to verify exact state synchronization.
+            const int depth = 500;
+            var sb = new StringBuilder(depth * 24 + 256);
+            sb.Append("public class Wrapper { string _val = ");
+            for (int d = 0; d < depth; d++)
+            {
+                int mode = d % 3;
+                if (mode == 0)
+                {
+                    sb.Append("$\"a{");
+                }
+                else if (mode == 1)
+                {
+                    sb.Append("$@\"b{");
+                }
+                else
+                {
+                    sb.Append("$$\"\"\"c{{");
+                }
+            }
+
+            sb.Append("/* \" } */ 42");
+
+            for (int d = depth - 1; d >= 0; d--)
+            {
+                int mode = d % 3;
+                if (mode == 0 || mode == 1)
+                {
+                    sb.Append("}\"");
+                }
+                else
+                {
+                    sb.Append("}}\"\"\"");
+                }
+            }
+            sb.Append("; }\npublic class TargetAfterDeepInterpolation : IMyContract {\n}\n");
+
+            var deepScanned = CSharpLexer.Scan(sb.ToString());
+            Assert(
+                CSharpLexer.TryFindTypeScopeFromMasked(deepScanned.CommentsAndLiteralsMasked, "TargetAfterDeepInterpolation", out var afterScope),
+                "Expected lexer to remain synchronized across 500 nested interpolated holes and locate TargetAfterDeepInterpolation.");
+            Assert(afterScope.Name == "TargetAfterDeepInterpolation", $"Unexpected scope name: {afterScope.Name}");
+
+            var deepSpaceScanned = CSharpLexer.Scan(sb.ToString(), preserveQuoteDelimiters: false);
+            Assert(
+                !deepSpaceScanned.CommentsAndLiteralsMasked.Contains('"') && !deepSpaceScanned.CommentsAndLiteralsMasked.Contains('\''),
+                "Expected preserveQuoteDelimiters=false to mask all quote delimiters across 500 nested interpolated holes.");
+
+            // 2. Verify exact LiteralMask span indices and comment stripping for nested raw interpolated strings ($$"""...{{...}}...""")
+            string prefix = "string raw = ";
+            string rawLiteral = "$$\"\"\"head /*keptLiteral*/ {literalBrace} {{ $\"mid {/*comment*/ $$\"\"\"inner {{1 + 2}}\"\"\"}\" }} tail\"\"\"";
+            string suffix = "; int trailing = 7;";
+            string combined = prefix + rawLiteral + suffix;
+
+            var rawScanned = CSharpLexer.Scan(combined);
+            int litStart = prefix.Length;
+            int litEndExclusive = prefix.Length + rawLiteral.Length;
+
+            for (int i = 0; i < combined.Length; i++)
+            {
+                bool expectedMask = i >= litStart && i < litEndExclusive;
+                Assert(
+                    rawScanned.LiteralMask[i] == expectedMask,
+                    $"Expected LiteralMask[{i}] == {expectedMask} (char '{combined[i]}'), got {rawScanned.LiteralMask[i]}");
+            }
+
+            Assert(rawScanned.CommentsAndLiteralsMasked[litStart] == '"',
+                "Expected opening delimiter of outer raw interpolated literal to be masked as '\"'.");
+            Assert(rawScanned.CommentsAndLiteralsMasked[litEndExclusive - 1] == '"',
+                "Expected closing delimiter of outer raw interpolated literal to be masked as '\"'.");
+            Assert(rawScanned.CommentStripped.Contains("/*keptLiteral*/", StringComparison.Ordinal),
+                "Expected /*keptLiteral*/ inside raw string text (outside holes) to be preserved in CommentStripped.");
+            Assert(!rawScanned.CommentStripped.Contains("/*comment*/", StringComparison.Ordinal),
+                "Expected block comment inside nested interpolation hole to be stripped in CommentStripped.");
+            Assert(rawScanned.CommentStripped.Contains("1 + 2", StringComparison.Ordinal),
+                "Expected code expression inside nested raw interpolation hole to remain in CommentStripped.");
+
+            // 3. Long '$' and '}' runs execute in linear time without mis-masking following types
+            string dollarBurst = "// header\nstring x = \"ok\"; /* " + new string('$', 5000) + " */\n$$$\"\"\" {{{ 1 + 2 }}} \"\"\";\npublic class PostBurst { }\n";
+            var burstScanned = CSharpLexer.Scan(dollarBurst);
+            Assert(
+                CSharpLexer.TryFindTypeScopeFromMasked(burstScanned.CommentsAndLiteralsMasked, "PostBurst", out _),
+                "Expected PostBurst class to be found after long '$' and '}}}' runs.");
+        }
+
+        static void Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap()
+        {
+            // 1. Nested namespaces within cap (depth 20 <= MaxScopeNestingDepth) preserve source order
+            var nsWithin = new StringBuilder();
+            nsWithin.Append("public class LeadingType { }\n");
+            for (int i = 0; i < 20; i++)
+            {
+                nsWithin.Append($"namespace Ns{i} {{\n");
+            }
+            nsWithin.Append("public sealed class NestedNsTarget { }\n");
+            for (int i = 0; i < 20; i++)
+            {
+                nsWithin.Append("}\n");
+            }
+            nsWithin.Append("public struct TrailingType { }\n");
+
+            string maskedWithin = CSharpLexer.MaskCommentsAndLiterals(nsWithin.ToString());
+            var withinScopes = CSharpLexer.EnumerateChildTypeScopes(maskedWithin, 0, maskedWithin.Length, allowNamespaceBlocks: true);
+            Assert(withinScopes.Count == 3, $"Expected 3 top-level/namespace type scopes, got {withinScopes.Count}");
+            Assert(withinScopes[0].Name == "LeadingType", $"Expected LeadingType first, got {withinScopes[0].Name}");
+            Assert(withinScopes[1].Name == "NestedNsTarget" && withinScopes[1].IsSealed, "Expected sealed NestedNsTarget second.");
+            Assert(withinScopes[2].Name == "TrailingType" && withinScopes[2].IsStruct, "Expected struct TrailingType third.");
+
+            // 2. Nested namespaces beyond cap (depth 200 > MaxScopeNestingDepth = 64) do not overflow stack and still find trailing types
+            const int deepCount = 200;
+            var nsDeep = new StringBuilder(deepCount * 24 + 128);
+            for (int i = 0; i < deepCount; i++)
+            {
+                nsDeep.Append($"namespace DeepNs{i} {{ ");
+            }
+            nsDeep.Append("public class BeyondCapNsClass { } ");
+            for (int i = 0; i < deepCount; i++)
+            {
+                nsDeep.Append("} ");
+            }
+            nsDeep.Append("public class AfterDeepNamespaces { }");
+
+            string maskedDeepNs = CSharpLexer.MaskCommentsAndLiterals(nsDeep.ToString());
+            var deepNsScopes = CSharpLexer.EnumerateChildTypeScopes(maskedDeepNs, 0, maskedDeepNs.Length, allowNamespaceBlocks: true);
+            Assert(!deepNsScopes.Any(s => s.Name == "BeyondCapNsClass"),
+                "Expected BeyondCapNsClass past MaxScopeNestingDepth to be skipped.");
+            Assert(deepNsScopes.Any(s => s.Name == "AfterDeepNamespaces"),
+                "Expected AfterDeepNamespaces sibling after deep namespace block to still be enumerated.");
+
+            // 3. Nested type scopes via TryFindTypeScope / TryFindAnyDepthTypeScope up to and past MaxScopeNestingDepth (64)
+            var typeDeep = new StringBuilder(deepCount * 24 + 128);
+            for (int d = 1; d <= deepCount; d++)
+            {
+                typeDeep.Append($"public class DepthClass{d} {{ ");
+            }
+            for (int d = 1; d <= deepCount; d++)
+            {
+                typeDeep.Append("} ");
+            }
+
+            string deepTypeSrc = typeDeep.ToString();
+            Assert(CSharpLexer.TryFindTypeScope(deepTypeSrc, $"DepthClass{CSharpLexer.MaxScopeNestingDepth}", out var atCapScope),
+                $"Expected DepthClass{CSharpLexer.MaxScopeNestingDepth} at depth cap to be found.");
+            Assert(atCapScope.Name == $"DepthClass{CSharpLexer.MaxScopeNestingDepth}",
+                $"Unexpected scope name at cap: {atCapScope.Name}");
+            Assert(PatchGenerator.FindClassInsertionPoint(deepTypeSrc, $"DepthClass{CSharpLexer.MaxScopeNestingDepth}") > 0,
+                "Expected valid insertion point at MaxScopeNestingDepth.");
+
+            Assert(!CSharpLexer.TryFindTypeScope(deepTypeSrc, $"DepthClass{deepCount}", out _),
+                $"Expected unqualified lookup for DepthClass{deepCount} beyond MaxScopeNestingDepth to terminate safely and return false.");
+        }
+
+        static void Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap()
+        {
+            // 1. Preserve exact suffix ordering and C# value-type vs reference-type nullability
+            Assert(PatchGenerator.NormalizeTypeName("int?[]") == "int?[]",
+                $"Expected 'int?[]', got '{PatchGenerator.NormalizeTypeName("int?[]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("int[]?") == "int[]",
+                $"Expected 'int[]' for nullable reference array 'int[]?', got '{PatchGenerator.NormalizeTypeName("int[]?")}'");
+            Assert(PatchGenerator.NormalizeTypeName("int?[]?") == "int?[]",
+                $"Expected 'int?[]' for 'int?[]?', got '{PatchGenerator.NormalizeTypeName("int?[]?")}'");
+            Assert(PatchGenerator.NormalizeTypeName("global::System.Int32?[ , ][]") == "int?[,][]",
+                $"Expected 'int?[,][]', got '{PatchGenerator.NormalizeTypeName("global::System.Int32?[ , ][]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("string?[]") == "string[]",
+                $"Expected 'string[]' for 'string?[]', got '{PatchGenerator.NormalizeTypeName("string?[]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)?[,]") == "(int,string)?[,]",
+                $"Expected '(int,string)?[,]', got '{PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)?[,]")}'");
+            Assert(PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)[,]?") == "(int,string)[,]",
+                $"Expected '(int,string)[,]', got '{PatchGenerator.NormalizeTypeName("(System.Int32 a, System.String? b)[,]?")}'");
+
+            // 2. Thousands of chained '?' and '[...]' suffixes peel iteratively without StackOverflowException
+            var manySuffixes = new StringBuilder("System.Int32?");
+            for (int i = 0; i < 3000; i++)
+            {
+                manySuffixes.Append("[]?");
+            }
+            string normalizedChain = PatchGenerator.NormalizeTypeName(manySuffixes.ToString());
+            Assert(normalizedChain.StartsWith("int?[]", StringComparison.Ordinal) && !normalizedChain.EndsWith("?", StringComparison.Ordinal),
+                "Expected iterative suffix peeling to normalize 3,000 array/nullability suffixes cleanly.");
+
+            // 3. Deeply nested generics stop expanding past MaxTypeNormalizationDepth (64)
+            const int deepDepth = 200;
+            var deepGeneric = new StringBuilder(deepDepth * 36);
+            for (int i = 0; i < deepDepth; i++)
+            {
+                deepGeneric.Append("System.Collections.Generic.List<");
+            }
+            deepGeneric.Append("System.Int32");
+            for (int i = 0; i < deepDepth; i++)
+            {
+                deepGeneric.Append('>');
+            }
+
+            string normDeepGeneric = PatchGenerator.NormalizeTypeName(deepGeneric.ToString());
+            Assert(normDeepGeneric.StartsWith("List<List<", StringComparison.Ordinal),
+                "Expected outer generic layers within depth 64 to strip namespaces.");
+            Assert(normDeepGeneric.Contains("System.Int32", StringComparison.Ordinal),
+                "Expected generic arguments deeper than depth 64 to stop expanding and retain 'System.Int32'.");
+
+            // 4. Deeply nested tuples stop expanding past MaxTypeNormalizationDepth (64)
+            string deepTuple = "(System.Int32 innerLeaf, System.String innerLabel)";
+            for (int i = 0; i < deepDepth; i++)
+            {
+                deepTuple = $"({deepTuple} item{i}, System.Int32 count{i})";
+            }
+
+            string normDeepTuple = PatchGenerator.NormalizeTypeName(deepTuple);
+            Assert(normDeepTuple.EndsWith(",int)", StringComparison.Ordinal),
+                "Expected outer tuple layers within depth 64 to strip element names and map System.Int32 -> int.");
+            Assert(normDeepTuple.Contains("innerLeaf", StringComparison.Ordinal),
+                "Expected tuple layers deeper than depth 64 to remain unexpanded.");
+        }
+
+        static void Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard()
+        {
+            // 1. StripTupleElementNames normalizes tuples within cap and stops at MaxTupleNestingDepth (64)
+            string shallowStripped = InterfaceDefinitionResolver.StripTupleElementNames("((int x, string y) point, bool active)");
+            Assert(shallowStripped == "((int,string),bool)",
+                $"Expected '((int,string),bool)', got '{shallowStripped}'");
+
+            const int deepTupleDepth = 200;
+            string deepTuple = "(int preservedLeafName, string otherLeafName)";
+            for (int i = 0; i < deepTupleDepth; i++)
+            {
+                deepTuple = $"({deepTuple} outer{i}, int idx{i})";
+            }
+
+            string deepStripped = InterfaceDefinitionResolver.StripTupleElementNames(deepTuple);
+            Assert(!deepStripped.Contains($"outer{deepTupleDepth - 1}", StringComparison.Ordinal),
+                "Expected outermost tuple element names within depth 64 to be stripped.");
+            Assert(deepStripped.Contains("preservedLeafName", StringComparison.Ordinal),
+                "Expected tuple elements beyond depth 64 to be returned unexpanded.");
+
+            var resolver = new InterfaceDefinitionResolver();
+            string ifaceSrc = $"public interface IDeepTupleSvc {{ void Process({deepTuple} payload); }}";
+            var extracted = resolver.ExtractMemberFromInterfaceSource(ifaceSrc, "IDeepTupleSvc", "Process", deepTuple);
+            Assert(extracted != null && extracted.MemberName == "Process",
+                "Expected ExtractMemberFromInterfaceSource to handle 200-deep tuple signatures without StackOverflowException.");
+
+            // 2. ParseCs0535Message enforces MaxExpectedParamsLength (4096)
+            string exact4096Params = new string('a', InterfaceDefinitionResolver.MaxExpectedParamsLength);
+            var okAtLimit = InterfaceDefinitionResolver.ParseCs0535Message(
+                $"'MyService' does not implement interface member 'IMyService.Execute({exact4096Params})'");
+            Assert(okAtLimit != null && okAtLimit.Value.ExpectedParamTypes.Length == InterfaceDefinitionResolver.MaxExpectedParamsLength,
+                "Expected CS0535 message with expectedParams of exact length 4096 to be accepted.");
+
+            string over4096Params = new string('a', InterfaceDefinitionResolver.MaxExpectedParamsLength + 1);
+            var rejectedOverLimit = InterfaceDefinitionResolver.ParseCs0535Message(
+                $"'MyService' does not implement interface member 'IMyService.Execute({over4096Params})'");
+            Assert(rejectedOverLimit == null,
+                "Expected CS0535 message with expectedParams exceeding 4096 chars to be rejected (return null).");
+
+            // 3. End-to-end PatchGenerator skips oversized CS0535 diagnostics while still patching valid ones
+            string tempDir = Path.Combine(Path.GetTempPath(), $"oversized_cs0535_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string svcFile = Path.Combine(tempDir, "MyService.cs");
+                File.WriteAllText(svcFile, "public interface IMyService { void Ping(); }\npublic class MyService : IMyService {\n}\n");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = svcFile,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = $"'MyService' does not implement interface member 'IMyService.Execute({over4096Params})'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = svcFile,
+                        LineNumber = 2,
+                        ColumnNumber = 14,
+                        Message = "'MyService' does not implement interface member 'IMyService.Ping()'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+                Assert(patches.Count == 1, $"Expected 1 patch from valid CS0535 diagnostic, got {patches.Count}");
+                Assert(patches[0].GeneratedCode.Contains("Ping()", StringComparison.Ordinal) &&
+                       !patches[0].GeneratedCode.Contains("Execute(", StringComparison.Ordinal),
+                    "Expected valid Ping() stub to be generated while oversized Execute(...) diagnostic was rejected.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
         }
     }
 }

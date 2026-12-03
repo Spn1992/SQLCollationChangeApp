@@ -31,6 +31,8 @@ namespace CollationModifier.Tests
     {
         public List<DatabaseInfo> DatabasesToReturn { get; set; } = new();
         public List<string>? CollationsToReturn { get; set; } = null;
+        public Dictionary<string, string>? CollationDescriptionsToReturn { get; set; } = null;
+        public List<CollationInfo>? CollationCatalogToReturn { get; set; } = null;
         public string? CurrentCollationToReturn { get; set; } = null;
         public PreflightReport PreflightReportToReturn { get; set; } = new PreflightReport();
         public bool ThrowOnGetDatabases { get; set; } = false;
@@ -41,6 +43,10 @@ namespace CollationModifier.Tests
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
         public int TrySetMultiUserCount { get; private set; }
+        public int PreflightCheckCount { get; private set; }
+        public string? LastPreflightDatabase { get; private set; }
+        public string? LastPreflightBackupDirectory { get; private set; }
+        public string? LastPreflightTargetCollation { get; private set; }
         public CancellationToken LastRestoreCancellationToken { get; private set; }
         public bool IsMultiUser { get; set; } = true;
         public string? LastAlteredDatabase { get; private set; }
@@ -52,12 +58,9 @@ namespace CollationModifier.Tests
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
         public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
-        public int PreflightCheckCount { get; private set; }
-        public string? LastPreflightDatabase { get; private set; }
-        public string? LastPreflightBackupDirectory { get; private set; }
-        public string? LastPreflightTargetCollation { get; private set; }
         public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
+        public Func<CancellationToken, Task>? OnRestoreDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
         public Action<IProgress<int>?>? BackupProgressSimulator { get; set; }
@@ -110,12 +113,46 @@ namespace CollationModifier.Tests
             var collations = await GetSupportedCollationsAsync(cancellationToken);
             var backupDir = DefaultBackupDirectoryToReturn;
 
-            return new ServerInitializationData
+            var initData = new ServerInitializationData
             {
                 DefaultBackupDirectory = backupDir,
                 Databases = new List<DatabaseInfo>(dbs),
                 SupportedCollations = new List<string>(collations)
             };
+
+            if (CollationDescriptionsToReturn != null)
+            {
+                foreach (var kvp in CollationDescriptionsToReturn)
+                {
+                    initData.CollationDescriptions[kvp.Key] = kvp.Value;
+                }
+            }
+
+            if (CollationCatalogToReturn != null)
+            {
+                initData.CollationCatalog = new List<CollationInfo>(CollationCatalogToReturn);
+                foreach (var item in CollationCatalogToReturn)
+                {
+                    if (!string.IsNullOrWhiteSpace(item.Name) && !initData.CollationDescriptions.ContainsKey(item.Name))
+                    {
+                        initData.CollationDescriptions[item.Name] = item.Description;
+                    }
+                }
+            }
+            else if (CollationDescriptionsToReturn != null)
+            {
+                foreach (var name in collations)
+                {
+                    CollationDescriptionsToReturn.TryGetValue(name, out string? desc);
+                    initData.CollationCatalog.Add(new CollationInfo
+                    {
+                        Name = name,
+                        Description = desc ?? string.Empty
+                    });
+                }
+            }
+
+            return initData;
         }
 
         public async Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default)
@@ -291,6 +328,10 @@ namespace CollationModifier.Tests
         public async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             LastRestoreCancellationToken = cancellationToken;
+            if (OnRestoreDatabase != null)
+            {
+                await OnRestoreDatabase(cancellationToken);
+            }
             cancellationToken.ThrowIfCancellationRequested();
             RestoreCount++;
             IsMultiUser = true;
@@ -423,10 +464,23 @@ namespace CollationModifier.Tests
                 if (!string.IsNullOrWhiteSpace(backupFile))
                 {
                     LastRestoreCancellationToken = CancellationToken.None;
+                    Exception? simulatedRestoreEx = RestoreExceptionToThrow;
+                    if (OnRestoreDatabase != null)
+                    {
+                        try
+                        {
+                            await OnRestoreDatabase(CancellationToken.None);
+                        }
+                        catch (Exception hookRestoreEx)
+                        {
+                            simulatedRestoreEx = hookRestoreEx;
+                        }
+                    }
+
                     RestoreCount++;
                     RestoreProgressSimulator?.Invoke(restoreProgress);
 
-                    if (RestoreExceptionToThrow != null)
+                    if (simulatedRestoreEx != null)
                     {
                         try
                         {
@@ -440,15 +494,15 @@ namespace CollationModifier.Tests
                                 RollbackSucceeded = false,
                                 MultiUserRestored = true,
                                 PrimaryException = primaryEx,
-                                RollbackException = RestoreExceptionToThrow
+                                RollbackException = simulatedRestoreEx
                             };
                         }
                         catch (Exception resetEx)
                         {
                             IsMultiUser = false;
                             var aggEx = new AggregateException(
-                                $"Failed to restore database '{databaseName}' ({RestoreExceptionToThrow.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
-                                RestoreExceptionToThrow,
+                                $"Failed to restore database '{databaseName}' ({simulatedRestoreEx.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                                simulatedRestoreEx,
                                 resetEx);
                             return new CollationAlterationResult
                             {
@@ -589,6 +643,8 @@ namespace CollationModifier.Tests
         public bool ThrowOnGetSupportedCollations { get; set; } = false;
 
         public bool SimulateConnectionOpen { get; set; } = false;
+        public ServerInitializationData? InitializationDataToReturn { get; set; }
+        public bool SkipInternalCacheInInit { get; set; } = false;
         public Func<SqlConnection, CancellationToken, Task>? OnOpenConnection { get; set; }
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
         public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecuteReader { get; set; }
@@ -600,6 +656,21 @@ namespace CollationModifier.Tests
         public List<RecordedSqlCommand> ExecutedReaderCommands { get; } = new List<RecordedSqlCommand>();
 
         public TestableDatabaseService(LoggerService logger) : base(logger) { }
+
+        public override Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
+        {
+            if (InitializationDataToReturn != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!SkipInternalCacheInInit)
+                {
+                    CacheSupportedCollations(InitializationDataToReturn.SupportedCollations);
+                }
+                return Task.FromResult(InitializationDataToReturn);
+            }
+
+            return base.GetServerInitializationDataAsync(cancellationToken);
+        }
 
         public void MarkConnectionOpen(SqlConnection connection)
         {
@@ -5012,15 +5083,15 @@ namespace CollationModifier.Tests
                     "Target Configuration section header must expose AutomationProperties.HeadingLevel Level2 directly or via CardHeader style");
 
                 // 3. Input field labels must NOT have heading levels attached
+                var xNameAttr = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
                 var inputLabelNames = new[] { "ServerNameLabel", "AuthTypeLabel", "UsernameLabel", "PasswordLabel", "SelectDatabaseLabel", "TargetCollationLabel", "BackupDirectoryLabel" };
                 foreach (var labelName in inputLabelNames)
                 {
-                    var inputTb = textBlocks.FirstOrDefault(tb => tb.Attribute(System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == labelName);
-                    if (inputTb != null)
-                    {
-                        Assert(inputTb.Attribute("AutomationProperties.HeadingLevel") == null,
-                            $"Input field label '{labelName}' must NOT have AutomationProperties.HeadingLevel specified.");
-                    }
+                    var inputLabelElement = labels.FirstOrDefault(l => l.Attribute(xNameAttr)?.Value == labelName)
+                        ?? textBlocks.FirstOrDefault(tb => tb.Attribute(xNameAttr)?.Value == labelName);
+                    Assert(inputLabelElement != null, $"MainWindow.xaml should declare input field label '{labelName}'.");
+                    Assert(inputLabelElement!.Attribute("AutomationProperties.HeadingLevel") == null,
+                        $"Input field label '{labelName}' must NOT have AutomationProperties.HeadingLevel specified.");
                 }
             });
 
@@ -5236,14 +5307,25 @@ namespace CollationModifier.Tests
                 Assert(serverNameInputIndex < btnOpenLogIndex, "ServerNameInput must precede btnOpenLog in visual tree for logical tab order");
                 Assert(serverNameInputIndex < btnErrorDetailsIndex, "ServerNameInput must precede btnErrorDetails in visual tree for logical tab order");
 
-                // Verify status bar layout and z-index attributes are preserved
+                // Verify three-row root Grid (Window Header, Main Content, Status Bar) and fluid status bar MinHeight="32" and z-index attributes
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                var rootGrid = doc.Root!.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(rootGrid != null, "MainWindow.xaml must contain root Grid");
+                var rootRows = rootGrid!.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid.RowDefinitions")
+                    ?.Elements().Where(e => e.Name.LocalName == "RowDefinition").ToList();
+                Assert(rootRows != null && rootRows.Count == 3, "Root Grid must define 3 RowDefinitions for window header, main content, and status bar");
+                Assert(rootRows![0].Attribute("Height")?.Value == "Auto", "Root Grid row 0 (Window Header) must use Height=\"Auto\"");
+                Assert(rootRows[1].Attribute("Height")?.Value == "*", "Root Grid row 1 (Main Content) must use Height=\"*\"");
+                Assert(rootRows[2].Attribute("Height")?.Value == "Auto", "Root Grid row 2 (Status Bar) must use Height=\"Auto\"");
+
                 int statusBarBorderStart = content.IndexOf("<Border Background=\"#E2E8F0\"", statusBarIndex);
                 Assert(statusBarBorderStart >= 0, "Status bar Border element should exist after the status bar comment");
                 int statusBarBorderEnd = content.IndexOf(">", statusBarBorderStart);
                 string statusBarBorderTag = content.Substring(statusBarBorderStart, statusBarBorderEnd - statusBarBorderStart + 1);
 
-                Assert(statusBarBorderTag.Contains("Height=\"30\""), "Status bar Border should preserve Height=\"30\"");
-                Assert(statusBarBorderTag.Contains("VerticalAlignment=\"Bottom\""), "Status bar Border should preserve VerticalAlignment=\"Bottom\"");
+                Assert(statusBarBorderTag.Contains("Grid.Row=\"2\""), "Status bar Border should be placed in Grid.Row=\"2\"");
+                Assert(statusBarBorderTag.Contains("MinHeight=\"32\""), "Status bar Border should set MinHeight=\"32\"");
+                Assert(!statusBarBorderTag.Contains("Height=\"30\""), "Status bar Border must not use fixed Height=\"30\"");
                 Assert(statusBarBorderTag.Contains("Grid.ZIndex=\"10\""), "Status bar Border should preserve Grid.ZIndex=\"10\"");
             });
 
@@ -5819,12 +5901,12 @@ namespace CollationModifier.Tests
                 Assert(btnCancelConnect != null, "MainWindow.xaml must declare btnCancelConnect button.");
 
                 var parent = btnCancelConnect!.Parent;
-                Assert(parent != null && parent.Name.LocalName == "StackPanel", "btnCancelConnect must be wrapped inside a StackPanel.");
-                Assert(parent!.Attribute("Orientation")?.Value == "Horizontal", "Containing StackPanel for connection controls must have Orientation=\"Horizontal\".");
+                Assert(parent != null && parent.Name.LocalName == "WrapPanel", "btnCancelConnect must be wrapped inside a WrapPanel.");
+                Assert(parent!.Attribute("Orientation")?.Value == "Horizontal", "Containing WrapPanel for connection controls must have Orientation=\"Horizontal\".");
 
                 var siblingButtons = parent.Elements().Where(e => e.Name.LocalName == "Button").ToList();
                 Assert(siblingButtons.Any(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnConnect")),
-                    "Containing StackPanel must contain both btnConnect and btnCancelConnect.");
+                    "Containing WrapPanel must contain both btnConnect and btnCancelConnect.");
 
                 var commandAttr = btnCancelConnect.Attribute("Command")?.Value;
                 Assert(commandAttr != null && commandAttr.Contains("CancelCommand"),
@@ -5841,6 +5923,57 @@ namespace CollationModifier.Tests
                     $"btnCancelConnect must set AutomationProperties.Name to 'Cancel Connection', got '{automationName}'");
             });
 
+            static string? StripWpfAccessKey(string? text)
+            {
+                if (string.IsNullOrEmpty(text)) return text;
+                var sb = new System.Text.StringBuilder(text.Length);
+                bool consumedMnemonic = false;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    if (text[i] == '_')
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == '_')
+                        {
+                            sb.Append('_');
+                            i++;
+                        }
+                        else if (!consumedMnemonic && i + 1 < text.Length)
+                        {
+                            consumedMnemonic = true;
+                        }
+                        else
+                        {
+                            sb.Append('_');
+                        }
+                    }
+                    else
+                    {
+                        sb.Append(text[i]);
+                    }
+                }
+                return sb.ToString();
+            }
+
+            static char? ExtractWpfAccessKey(string? text)
+            {
+                if (string.IsNullOrEmpty(text)) return null;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    if (text[i] == '_')
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == '_')
+                        {
+                            i++;
+                        }
+                        else if (i + 1 < text.Length)
+                        {
+                            return char.ToUpperInvariant(text[i + 1]);
+                        }
+                    }
+                }
+                return null;
+            }
+
             RunSyncTest("ErrorDetailsWindowXaml_ActionButtons_AutomationProperties_Configured", () =>
             {
                 string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
@@ -5853,12 +5986,13 @@ namespace CollationModifier.Tests
                 var btnCopy = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnCopy"));
                 Assert(btnCopy != null, "ErrorDetailsWindow.xaml must declare btnCopy Button.");
                 var copyContent = btnCopy!.Attribute("Content")?.Value;
+                var copyVisibleLabel = StripWpfAccessKey(copyContent);
                 var copyAutomationName = btnCopy.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
                 var copyHelpText = btnCopy.Attributes().FirstOrDefault(a => (a.Name.LocalName == "HelpText" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.HelpText"))?.Value;
 
-                Assert(copyContent == "Copy Details", $"btnCopy Content should be 'Copy Details', got '{copyContent}'");
+                Assert(copyVisibleLabel == "Copy Details", $"btnCopy visible Content should be 'Copy Details', got '{copyContent}'");
                 Assert(copyAutomationName == "Copy Details", $"btnCopy AutomationProperties.Name must match visible Content 'Copy Details' per WCAG 2.2 SC 2.5.3 (G211), got '{copyAutomationName}'");
-                Assert(copyAutomationName == copyContent, "btnCopy AutomationProperties.Name must match its visible label exactly.");
+                Assert(copyAutomationName == copyVisibleLabel, "btnCopy AutomationProperties.Name must match its visible label without mnemonic underscores.");
                 Assert(!string.IsNullOrWhiteSpace(copyHelpText), "btnCopy must declare valid AutomationProperties.HelpText");
                 Assert(copyHelpText == "Copy error details to clipboard", $"btnCopy AutomationProperties.HelpText should be 'Copy error details to clipboard', got '{copyHelpText}'");
 
@@ -5866,12 +6000,13 @@ namespace CollationModifier.Tests
                 var btnClose = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnClose"));
                 Assert(btnClose != null, "ErrorDetailsWindow.xaml must declare btnClose Button.");
                 var closeContent = btnClose!.Attribute("Content")?.Value;
+                var closeVisibleLabel = StripWpfAccessKey(closeContent);
                 var closeAutomationName = btnClose.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
                 var closeHelpText = btnClose.Attributes().FirstOrDefault(a => (a.Name.LocalName == "HelpText" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.HelpText"))?.Value;
 
-                Assert(closeContent == "Close", $"btnClose Content should be 'Close', got '{closeContent}'");
+                Assert(closeVisibleLabel == "Close", $"btnClose visible Content should be 'Close', got '{closeContent}'");
                 Assert(closeAutomationName == "Close", $"btnClose AutomationProperties.Name must match visible Content 'Close' per WCAG 2.2 SC 2.5.3 (G211), got '{closeAutomationName}'");
-                Assert(closeAutomationName == closeContent, "btnClose AutomationProperties.Name must match its visible label exactly.");
+                Assert(closeAutomationName == closeVisibleLabel, "btnClose AutomationProperties.Name must match its visible label without mnemonic underscores.");
                 Assert(!string.IsNullOrWhiteSpace(closeHelpText), "btnClose must declare valid AutomationProperties.HelpText");
                 Assert(closeHelpText == "Close error details dialog", $"btnClose AutomationProperties.HelpText should be 'Close error details dialog', got '{closeHelpText}'");
             });
@@ -5888,12 +6023,13 @@ namespace CollationModifier.Tests
                 Assert(btnErrorDetails != null, "MainWindow.xaml must declare btnErrorDetails Button.");
 
                 var errorDetailsContent = btnErrorDetails!.Attribute("Content")?.Value;
+                var errorDetailsVisibleLabel = StripWpfAccessKey(errorDetailsContent);
                 var errorDetailsAutomationName = btnErrorDetails.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
                 var errorDetailsHelpText = btnErrorDetails.Attributes().FirstOrDefault(a => (a.Name.LocalName == "HelpText" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.HelpText"))?.Value;
 
-                Assert(errorDetailsContent == "Details...", $"btnErrorDetails Content should be 'Details...', got '{errorDetailsContent}'");
+                Assert(errorDetailsVisibleLabel == "Details...", $"btnErrorDetails visible Content should be 'Details...', got '{errorDetailsContent}'");
                 Assert(errorDetailsAutomationName == "Details...", $"btnErrorDetails AutomationProperties.Name must match visible Content 'Details...' per WCAG 2.2 SC 2.5.3 (G211), got '{errorDetailsAutomationName}'");
-                Assert(errorDetailsAutomationName == errorDetailsContent, "btnErrorDetails AutomationProperties.Name must match its visible label exactly.");
+                Assert(errorDetailsAutomationName == errorDetailsVisibleLabel, "btnErrorDetails AutomationProperties.Name must match its visible label without mnemonic underscores.");
                 Assert(!string.IsNullOrWhiteSpace(errorDetailsHelpText), "btnErrorDetails must declare valid AutomationProperties.HelpText");
                 Assert(errorDetailsHelpText == "View detailed error information", $"btnErrorDetails AutomationProperties.HelpText should be 'View detailed error information', got '{errorDetailsHelpText}'");
             });
@@ -6048,7 +6184,7 @@ namespace CollationModifier.Tests
 
                 var doc = System.Xml.Linq.XDocument.Parse(content);
                 var processButton = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && StripWpfAccessKey(e.Attribute("Content")?.Value) == "Process Collation Change");
                 Assert(processButton != null, "MainWindow.xaml must declare the 'Process Collation Change' Button.");
 
                 string? helpTextAttr = processButton!.Attribute("AutomationProperties.HelpText")?.Value;
@@ -6100,7 +6236,7 @@ namespace CollationModifier.Tests
 
                 // 3. Verify deduplicated action buttons
                 var processButtons = doc.Descendants()
-                    .Where(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change")
+                    .Where(e => e.Name.LocalName == "Button" && StripWpfAccessKey(e.Attribute("Content")?.Value) == "Process Collation Change")
                     .ToList();
                 Assert(processButtons.Count == 1, $"Expected exactly 1 'Process Collation Change' Button, found {processButtons.Count}.");
 
@@ -6385,8 +6521,8 @@ namespace CollationModifier.Tests
                     "btnCancel must bind Command to CancelCommand.");
 
                 var actionPanel = preflightButtons[0].Parent;
-                Assert(actionPanel != null && actionPanel.Name.LocalName == "StackPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
-                    "Action buttons must share a single horizontal StackPanel.");
+                Assert(actionPanel != null && actionPanel.Name.LocalName == "WrapPanel" && actionPanel.Attribute("Orientation")?.Value == "Horizontal",
+                    "Action buttons must share a single horizontal WrapPanel.");
                 var actionRowButtonNames = actionPanel!.Elements()
                     .Where(e => e.Name.LocalName == "Button")
                     .Select(e => e.Attribute(xNs + "Name")?.Value)
@@ -7421,6 +7557,181 @@ namespace CollationModifier.Tests
                     $"Expected LastServer 'sql-strict.corp.internal', got '{mockDb.LastServer}'.");
                 Assert(mockDb.LastTrustServerCertificate.HasValue && mockDb.LastTrustServerCertificate.Value == false,
                     $"Expected MainViewModel.ConnectAsync to pass trustServerCertificate=false by default, got '{mockDb.LastTrustServerCertificate}'.");
+            });
+
+            RunSyncTest("DefaultConfirmCollationChange_RoutesThroughBuildConfirmationMessage_SetsLastConfirmationMessage_AndHonorsPresenter", () =>
+            {
+                var vm = new MainViewModel();
+                string? capturedMessage = null;
+                string? capturedTitle = null;
+                bool presenterResult = false;
+
+                vm.ConfirmationDialogPresenter = (msg, title) =>
+                {
+                    capturedMessage = msg;
+                    capturedTitle = title;
+                    return presenterResult;
+                };
+
+                // 1. Plural retained columns + user declines ("No")
+                bool confirmedNo = vm.DefaultConfirmCollationChange("SalesInventory", "Latin1_General_100_CI_AS", 42);
+                string expectedPlural = MainViewModel.BuildConfirmationMessage("SalesInventory", "Latin1_General_100_CI_AS", 42);
+                Assert(!confirmedNo, "DefaultConfirmCollationChange must return false when presenter returns false (No).");
+                Assert(capturedTitle == "Confirm Collation Change", $"Expected dialog title 'Confirm Collation Change', got '{capturedTitle}'.");
+                Assert(capturedMessage == expectedPlural, "DefaultConfirmCollationChange must pass BuildConfirmationMessage output to presenter.");
+                Assert(vm.LastConfirmationMessage == expectedPlural, "DefaultConfirmCollationChange must store BuildConfirmationMessage output in LastConfirmationMessage.");
+                Assert(capturedMessage!.Contains("42 existing character columns in user tables differ from 'Latin1_General_100_CI_AS' and will retain prior collations."),
+                    "Confirmation message must disclose exact retained column count and scope.");
+
+                // 2. Singular retained column + user accepts ("Yes")
+                presenterResult = true;
+                bool confirmedYes = vm.DefaultConfirmCollationChange("HR_Core", "SQL_Latin1_General_CP1_CS_AS", 1);
+                string expectedSingular = MainViewModel.BuildConfirmationMessage("HR_Core", "SQL_Latin1_General_CP1_CS_AS", 1);
+                Assert(confirmedYes, "DefaultConfirmCollationChange must return true when presenter returns true (Yes).");
+                Assert(capturedMessage == expectedSingular, "DefaultConfirmCollationChange must format singular retained column scope.");
+                Assert(vm.LastConfirmationMessage == expectedSingular, "LastConfirmationMessage must update for singular retained column prompt.");
+                Assert(capturedMessage!.Contains("1 existing character column in user tables differs from 'SQL_Latin1_General_CP1_CS_AS'"),
+                    "Confirmation message must use singular grammar when retainedColumnCount is 1.");
+
+                // 3. Headless net8.0 fallback (presenter == null) still populates LastConfirmationMessage and returns true
+                vm.ConfirmationDialogPresenter = null;
+                bool headlessDefault = vm.DefaultConfirmCollationChange("HeadlessDB", "Latin1_General_100_CI_AS", 7);
+                string expectedHeadless = MainViewModel.BuildConfirmationMessage("HeadlessDB", "Latin1_General_100_CI_AS", 7);
+                Assert(headlessDefault, "Headless #else branch must preserve true return value when ConfirmationDialogPresenter is null.");
+                Assert(vm.LastConfirmationMessage == expectedHeadless, "Headless DefaultConfirmCollationChange must still populate LastConfirmationMessage.");
+            });
+
+            await RunAsyncTest("DefaultConfirmCollationChange_LogsError_AndFailsClosed_BeforeBackupOrSingleUser_WhenPresenterThrows", async () =>
+            {
+                string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"confirm_fail_closed_{Guid.NewGuid():N}.log");
+                try
+                {
+                    using (var logger = new LoggerService(logPath))
+                    {
+                        var initialDb = new DatabaseInfo
+                        {
+                            Name = "SalesInventory",
+                            Collation = "SQL_Latin1_General_CP1_CI_AS",
+                            UserCharacterColumnCount = 42,
+                            RetainedColumnCount = 42
+                        };
+                        var mockService = new MockDatabaseService
+                        {
+                            DatabasesToReturn = new List<DatabaseInfo> { initialDb },
+                            PreflightReportToReturn = new PreflightReport
+                            {
+                                UserCharacterColumnCount = 42,
+                                RetainedColumnCount = 42
+                            }
+                        };
+
+                        using var vm = new MainViewModel(mockService, logger)
+                        {
+                            ConfirmationDialogPresenter = (_, _) => throw new InvalidOperationException("Simulated modal owner handle failure")
+                        };
+
+                        // 1. Direct call fails closed and logs exception
+                        bool directConfirmed = vm.DefaultConfirmCollationChange("SalesInventory", "Latin1_General_100_CI_AS", 42);
+                        Assert(!directConfirmed, "DefaultConfirmCollationChange must fail closed (return false) when dialog presentation throws.");
+                        Assert(vm.LastConfirmationMessage == MainViewModel.BuildConfirmationMessage("SalesInventory", "Latin1_General_100_CI_AS", 42),
+                            "LastConfirmationMessage must still be recorded before dialog presentation throws.");
+
+                        string closePrompt = MainViewModel.BuildCloseWhileBusyMessage("SalesInventory");
+                        bool closeConfirmed = vm.DefaultConfirmCloseWhileBusy(closePrompt);
+                        Assert(!closeConfirmed, "DefaultConfirmCloseWhileBusy must also fail closed (return false) when dialog presentation throws.");
+                        Assert(vm.LastCloseConfirmationMessage == closePrompt,
+                            "LastCloseConfirmationMessage must be recorded before dialog presentation throws.");
+
+                        // 2. ProcessCollationChangeAsync with default handlers aborts before BackupDatabaseAsync or AlterCollationAsync
+                        await vm.LoadDatabasesAsync();
+                        vm.SelectedDatabase = vm.Databases[0];
+                        vm.TargetCollation = "Latin1_General_100_CI_AS";
+                        vm.BackupDirectory = "/tmp";
+
+                        await vm.ProcessCollationChangeAsync();
+
+                        Assert(mockService.PreflightCheckCount == 1, "PreflightCheckAsync should run before confirmation.");
+                        Assert(mockService.BackupCount == 0, "BackupDatabaseAsync must NOT execute when confirmation dialog throws and fails closed.");
+                        Assert(mockService.AlterCollationCount == 0, "AlterCollationAsync must NOT execute or lock database in SINGLE_USER mode when confirmation fails closed.");
+                        Assert(mockService.IsMultiUser, "Database must remain in MULTI_USER mode when confirmation fails closed.");
+                        Assert(vm.SelectedDatabase.Collation == "SQL_Latin1_General_CP1_CI_AS", "SelectedDatabase.Collation must remain unchanged.");
+                        Assert(vm.StatusMessage == "Collation change operation cancelled.",
+                            $"Expected cancellation status when confirmation fails closed, got '{vm.StatusMessage}'.");
+                        Assert(!vm.IsBusy, "IsBusy must reset to false after confirmation failure.");
+
+                        logger.Flush();
+                    }
+
+                    string logContent = System.IO.File.ReadAllText(logPath);
+                    Assert(logContent.Contains("[ERROR]") && logContent.Contains("Failed to display confirmation dialog for database 'SalesInventory'"),
+                        "LoggerService must record an [ERROR] entry when confirmation dialog presentation throws.");
+                    Assert(logContent.Contains("Failed to display window close confirmation dialog"),
+                        "LoggerService must record an [ERROR] entry when close confirmation dialog presentation throws.");
+                    Assert(logContent.Contains("Simulated modal owner handle failure"),
+                        "Logged confirmation error must include the thrown exception message.");
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(logPath))
+                    {
+                        System.IO.File.Delete(logPath);
+                    }
+                }
+            });
+
+            RunSyncTest("WpfModalDialogs_SourceVerification_ScopeFailClosedLoadedOwnerAndNoDefaults", () =>
+            {
+                string vmCode = System.IO.File.ReadAllText(ResolveCollationModifierFilePath(System.IO.Path.Combine("ViewModels", "MainViewModel.cs")));
+                string mainWindowCs = System.IO.File.ReadAllText(ResolveCollationModifierFilePath("MainWindow.xaml.cs"));
+                string errorDetailsCs = System.IO.File.ReadAllText(ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs"));
+
+                // 1. MainWindow.xaml.cs relies on default confirmation handler
+                Assert(!mainWindowCs.Contains("ConfirmCollationChangeHandler") && !mainWindowCs.Contains("ConfirmCollationChangeWithScopeHandler"),
+                    "MainWindow.xaml.cs uses MainViewModel default confirmation handler.");
+
+                // 2. DefaultConfirmCollationChange routes through BuildConfirmationMessage, sets LastConfirmationMessage, binds owner with fallback, defaults to No, and fails closed
+                int confirmIdx = vmCode.IndexOf("internal bool DefaultConfirmCollationChange(string databaseName, string targetCollation, int retainedColumnCount)", StringComparison.Ordinal);
+                Assert(confirmIdx >= 0, "MainViewModel.cs must declare DefaultConfirmCollationChange(string, string, int).");
+                int nextMemberIdx = vmCode.IndexOf("public bool CanCloseWindow()", confirmIdx, StringComparison.Ordinal);
+                string confirmBody = nextMemberIdx > confirmIdx ? vmCode.Substring(confirmIdx, nextMemberIdx - confirmIdx) : vmCode.Substring(confirmIdx);
+
+                Assert(confirmBody.Contains("BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount)"),
+                    "DefaultConfirmCollationChange must call BuildConfirmationMessage with retainedColumnCount.");
+                Assert(confirmBody.Contains("LastConfirmationMessage = message;"),
+                    "DefaultConfirmCollationChange must set LastConfirmationMessage.");
+                Assert(confirmBody.Contains("App.ResolveLoadedOwnerWindow()"),
+                    "DefaultConfirmCollationChange must resolve loaded owner window via App.ResolveLoadedOwnerWindow().");
+                Assert(confirmBody.Contains("System.Windows.MessageBoxResult.No"),
+                    "DefaultConfirmCollationChange must default focus to MessageBoxResult.No.");
+                Assert(confirmBody.Contains("_logger.LogError") && confirmBody.Contains("return false;"),
+                    "DefaultConfirmCollationChange catch block must log via _logger.LogError and return false.");
+
+                int catchIdx = confirmBody.IndexOf("catch", StringComparison.Ordinal);
+                Assert(catchIdx >= 0, "DefaultConfirmCollationChange must contain a catch block.");
+                string catchSlice = confirmBody.Substring(catchIdx);
+                Assert(!catchSlice.Contains("return true;"),
+                    "DefaultConfirmCollationChange catch block must never fail open with return true.");
+
+                // 3. DefaultShowErrorDetails resolves loaded owner (excluding new ErrorDetailsWindow) and binds fallback MessageBox owner safely
+                int errorIdx = vmCode.IndexOf("private void DefaultShowErrorDetails(string errorDetails)", StringComparison.Ordinal);
+                Assert(errorIdx >= 0, "MainViewModel.cs must declare DefaultShowErrorDetails.");
+                int openLogIdx = vmCode.IndexOf("public void OpenLogFile()", errorIdx, StringComparison.Ordinal);
+                string errorBody = openLogIdx > errorIdx ? vmCode.Substring(errorIdx, openLogIdx - errorIdx) : vmCode.Substring(errorIdx);
+
+                Assert(errorBody.Contains("App.ResolveLoadedOwnerWindow(window)"),
+                    "DefaultShowErrorDetails must resolve a loaded owner window excluding the newly created ErrorDetailsWindow.");
+                Assert(errorBody.Contains("if (owner != null)") && errorBody.Contains("window.Owner = owner;"),
+                    "DefaultShowErrorDetails must guard window.Owner assignment on resolved loaded owner != null.");
+                Assert(errorBody.Contains("var fallbackOwner = App.ResolveLoadedOwnerWindow();") &&
+                       errorBody.Contains("MessageBox.Show(fallbackOwner, errorDetails") &&
+                       errorBody.Contains("MessageBox.Show(errorDetails"),
+                    "DefaultShowErrorDetails catch block must pass fallbackOwner when loaded and fall back to ownerless MessageBox.Show.");
+
+                // 4. ErrorDetailsWindow.xaml.cs passes 'this' as owner when IsLoaded is true and falls back when unloaded
+                Assert(errorDetailsCs.Contains("if (IsLoaded)") &&
+                       errorDetailsCs.Contains("MessageBox.Show(this,") &&
+                       errorDetailsCs.Contains("MessageBox.Show(errorMessage,"),
+                    "ErrorDetailsWindow.BtnCopy_Click must pass 'this' when IsLoaded is true and fall back to ownerless MessageBox.Show otherwise.");
             });
 
             RunSyncTest("RunPreflightCheckCommand_CanExecute_EnabledWhenConnectedIdleAndDatabaseSelected", () =>
@@ -8974,308 +9285,179 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
-            RunSyncTest("MainViewModel_TrustServerCertificate_DefaultsToFalse_NotifiesPropertyChanged_AndClearsErrorDiagnostics", () =>
-            {
-                using var vm = new MainViewModel(new MockDatabaseService());
-                Assert(vm.TrustServerCertificate == false, "TrustServerCertificate must default to false.");
-
-                var notifiedProperties = new List<string>();
-                vm.PropertyChanged += (s, e) =>
-                {
-                    if (e.PropertyName != null)
-                    {
-                        notifiedProperties.Add(e.PropertyName);
-                    }
-                };
-
-                vm.SetStatus(
-                    "Connection error occurred.",
-                    "Error: The certificate chain was issued by an authority that is not trusted.",
-                    "Error Type: Microsoft.Data.SqlClient.SqlException\nMessage: The certificate chain was issued by an authority that is not trusted.");
-                Assert(vm.HasDetailedError, "Expected HasDetailedError to be true after seeding connection error.");
-                Assert(!string.IsNullOrEmpty(vm.StatusToolTip), "Expected StatusToolTip to be populated after seeding connection error.");
-
-                notifiedProperties.Clear();
-                vm.TrustServerCertificate = true;
-
-                Assert(vm.TrustServerCertificate == true, "Expected TrustServerCertificate to update to true.");
-                Assert(notifiedProperties.Contains(nameof(MainViewModel.TrustServerCertificate)),
-                    "Updating TrustServerCertificate must raise PropertyChanged(TrustServerCertificate).");
-                Assert(vm.DetailedError == null && !vm.HasDetailedError,
-                    "Updating TrustServerCertificate must clear prior DetailedError diagnostics.");
-                Assert(vm.StatusToolTip == null,
-                    "Updating TrustServerCertificate must clear prior StatusToolTip diagnostics.");
-
-                // Re-assigning the same value must be a no-op
-                notifiedProperties.Clear();
-                vm.TrustServerCertificate = true;
-                Assert(!notifiedProperties.Contains(nameof(MainViewModel.TrustServerCertificate)),
-                    "Assigning identical TrustServerCertificate value must not fire duplicate PropertyChanged.");
-
-                // Toggling back to false must also notify and clear any seeded error diagnostics
-                vm.SetStatus("Connection error occurred.", "Error: Login failed.", "Detailed login failure");
-                notifiedProperties.Clear();
-                vm.TrustServerCertificate = false;
-
-                Assert(vm.TrustServerCertificate == false, "Expected TrustServerCertificate to update back to false.");
-                Assert(notifiedProperties.Contains(nameof(MainViewModel.TrustServerCertificate)),
-                    "Toggling TrustServerCertificate back to false must raise PropertyChanged(TrustServerCertificate).");
-                Assert(vm.DetailedError == null && !vm.HasDetailedError && vm.StatusToolTip == null,
-                    "Toggling TrustServerCertificate back to false must clear prior error diagnostics.");
-            });
-
-            await RunAsyncTest("ConnectAsync_ForwardsTrustServerCertificate_FalseAndTrue_AndLocksCheckBoxStateWhileConnectedOrBusy", async () =>
-            {
-                var mockService = new MockDatabaseService
-                {
-                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "DevDb" } }
-                };
-
-                using var vm = new MainViewModel(mockService);
-                Assert(vm.CanEditConnectionParameters, "CanEditConnectionParameters must be true initially.");
-                Assert(vm.TrustServerCertificate == false, "TrustServerCertificate must default to false.");
-
-                // 1. Default connection forwards trustServerCertificate = false
-                await vm.ConnectAsync();
-                Assert(mockService.LastTrustServerCertificate == false,
-                    $"Expected ConnectAsync to forward TrustServerCertificate=false by default, got {mockService.LastTrustServerCertificate}.");
-                Assert(vm.IsConnected && !vm.CanEditConnectionParameters,
-                    "CanEditConnectionParameters must be false when connected.");
-
-                vm.Disconnect();
-                Assert(!vm.IsConnected && vm.CanEditConnectionParameters,
-                    "CanEditConnectionParameters must re-enable after Disconnect().");
-
-                // 2. Opt-in connection forwards trustServerCertificate = true and locks while busy and connected
-                var connectionStarted = new TaskCompletionSource<bool>();
-                var releaseConnection = new TaskCompletionSource<bool>();
-                mockService.OnTestConnection = async _ =>
-                {
-                    connectionStarted.SetResult(true);
-                    await releaseConnection.Task;
-                    return true;
-                };
-
-                vm.TrustServerCertificate = true;
-                var connectTask = vm.ConnectAsync();
-                await connectionStarted.Task;
-
-                Assert(vm.IsBusy && !vm.IsConnected, "Expected IsBusy=true while connection is in progress.");
-                Assert(!vm.CanEditConnectionParameters, "CanEditConnectionParameters must be false while IsBusy is true.");
-                Assert(mockService.LastTrustServerCertificate == true,
-                    $"Expected ConnectAsync to forward TrustServerCertificate=true, got {mockService.LastTrustServerCertificate}.");
-
-                releaseConnection.SetResult(true);
-                await connectTask;
-
-                Assert(vm.IsConnected && !vm.IsBusy && !vm.CanEditConnectionParameters,
-                    "CanEditConnectionParameters must remain false while IsConnected is true.");
-
-                vm.Disconnect();
-                Assert(vm.CanEditConnectionParameters,
-                    "CanEditConnectionParameters must be true again after Disconnect().");
-                Assert(vm.TrustServerCertificate == true,
-                    "Disconnect() should preserve current session TrustServerCertificate selection.");
-            });
-
-            await RunAsyncTest("DatabaseService_SetConnectionString_PreservesMandatoryTls_AndClearsCollationCacheWhenTrustChanges", async () =>
-            {
-                using var logger = new LoggerService();
-                var dbService = new TestableDatabaseService(logger);
-                var connStrField = typeof(DatabaseService).GetField("_connectionString", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                Assert(connStrField != null, "DatabaseService must declare private _connectionString field.");
-
-                // 1. Default trustServerCertificate = false keeps Mandatory encryption and strict cert validation
-                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: false);
-                var builderFalse = new SqlConnectionStringBuilder((string)connStrField!.GetValue(dbService)!);
-                Assert(builderFalse.Encrypt == SqlConnectionEncryptOption.Mandatory,
-                    $"Expected Encrypt=Mandatory when trustServerCertificate=false, got {builderFalse.Encrypt}.");
-                Assert(builderFalse.TrustServerCertificate == false,
-                    "Expected TrustServerCertificate=false in connection string.");
-
-                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
-                Assert(dbService.GetSupportedCollationsCallCount == 1,
-                    $"Expected 1 collation query on initial connection, got {dbService.GetSupportedCollationsCallCount}.");
-
-                // Calling SetConnectionString with identical trustServerCertificate preserves cache
-                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: false);
-                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
-                Assert(dbService.GetSupportedCollationsCallCount == 1,
-                    "Collation cache must be preserved when connection string and trustServerCertificate do not change.");
-
-                // 2. Enabling trustServerCertificate = true keeps Mandatory encryption and invalidates collation cache
-                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: true);
-                var builderTrue = new SqlConnectionStringBuilder((string)connStrField.GetValue(dbService)!);
-                Assert(builderTrue.Encrypt == SqlConnectionEncryptOption.Mandatory,
-                    $"Expected Encrypt=Mandatory to remain enforced when trustServerCertificate=true, got {builderTrue.Encrypt}.");
-                Assert(builderTrue.TrustServerCertificate == true,
-                    "Expected TrustServerCertificate=true in connection string.");
-
-                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
-                Assert(dbService.GetSupportedCollationsCallCount == 2,
-                    $"Collation cache must be cleared when trustServerCertificate changes to true, got call count {dbService.GetSupportedCollationsCallCount}.");
-
-                // 3. Reverting trustServerCertificate = false invalidates collation cache again
-                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: false);
-                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
-                Assert(dbService.GetSupportedCollationsCallCount == 3,
-                    $"Collation cache must be cleared when trustServerCertificate reverts to false, got call count {dbService.GetSupportedCollationsCallCount}.");
-            });
-
-            RunSyncTest("AppXaml_And_MainWindowXaml_TrustServerCertificateCheckBox_WcagAccessibilityAndLayout_Configured", () =>
+            RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>
             {
                 string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
-                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(appXamlPath), $"App.xaml should exist at {appXamlPath}");
 
-                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
-                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var styles = doc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
 
-                static double RelativeLuminance(int r, int g, int b)
-                {
-                    static double Channel(int c)
-                    {
-                        double s = c / 255.0;
-                        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
-                    }
-                    return 0.2126 * Channel(r) + 0.7152 * Channel(g) + 0.0722 * Channel(b);
-                }
+                // Requirement 1: SecondaryButtonSmall overrides MinHeight="24" instead of inheriting 36 from PrimaryButton
+                var primaryBtnStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "PrimaryButton");
+                Assert(primaryBtnStyle != null, "App.xaml must declare PrimaryButton style.");
+                var primaryMinHeight = primaryBtnStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                Assert(primaryMinHeight?.Attribute("Value")?.Value == "36", "PrimaryButton must preserve MinHeight=\"36\".");
 
-                static double ContrastRatio((int R, int G, int B) c1, (int R, int G, int B) c2)
-                {
-                    double l1 = RelativeLuminance(c1.R, c1.G, c1.B);
-                    double l2 = RelativeLuminance(c2.R, c2.G, c2.B);
-                    return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
-                }
+                var secondarySmallStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "SecondaryButtonSmall");
+                Assert(secondarySmallStyle != null, "App.xaml must declare SecondaryButtonSmall style.");
+                var smallMinHeight = secondarySmallStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                Assert(smallMinHeight?.Attribute("Value")?.Value == "24",
+                    "SecondaryButtonSmall must override MinHeight=\"24\" so utility buttons are not forced to 36 DIP.");
 
-                // 1. Verify accessible implicit CheckBox style in App.xaml
-                var checkBoxStyle = appDoc.Descendants().FirstOrDefault(e =>
-                    e.Name.LocalName == "Style" &&
-                    e.Attribute("TargetType")?.Value == "CheckBox" &&
-                    e.Attributes().All(a => a.Name.LocalName != "Key"));
-                Assert(checkBoxStyle != null, "App.xaml must declare an implicit <Style TargetType=\"CheckBox\">.");
+                // Requirement 2: Implicit ComboBoxItem style sets MinHeight="24" and Padding="8,4" for WCAG 2.2 SC 2.5.8
+                var comboBoxItemStyle = styles.FirstOrDefault(s =>
+                    s.Attribute("TargetType")?.Value == "ComboBoxItem" &&
+                    s.Attribute(xNs + "Key") == null);
+                Assert(comboBoxItemStyle != null, "App.xaml must declare an implicit Style for ComboBoxItem.");
+                var itemMinHeight = comboBoxItemStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "MinHeight");
+                var itemPadding = comboBoxItemStyle.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
+                Assert(itemMinHeight?.Attribute("Value")?.Value == "24",
+                    "Implicit ComboBoxItem style must set MinHeight=\"24\" for WCAG 2.2 SC 2.5.8.");
+                Assert(itemPadding?.Attribute("Value")?.Value == "8,4",
+                    "Implicit ComboBoxItem style must set Padding=\"8,4\".");
 
-                var setters = checkBoxStyle!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
-                double styleMinHeight = double.TryParse(setters.FirstOrDefault(s => s.Attribute("Property")?.Value == "MinHeight")?.Attribute("Value")?.Value, out var smh) ? smh : 0;
-                double styleMinWidth = double.TryParse(setters.FirstOrDefault(s => s.Attribute("Property")?.Value == "MinWidth")?.Attribute("Value")?.Value, out var smw) ? smw : 0;
-                Assert(styleMinHeight >= 24.0, $"CheckBox style MinHeight ({styleMinHeight}) must be >= 24 DIP per WCAG 2.2 SC 2.5.8.");
-                Assert(styleMinWidth >= 24.0, $"CheckBox style MinWidth ({styleMinWidth}) must be >= 24 DIP per WCAG 2.2 SC 2.5.8.");
-                Assert(setters.Any(s => s.Attribute("Property")?.Value == "FocusVisualStyle" && s.Attribute("Value")?.Value == "{StaticResource FocusVisualStyle}"),
-                    "CheckBox style must use shared {StaticResource FocusVisualStyle}.");
-                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{StaticResource InputRestingBorderBrush}"),
-                    "CheckBox style must use shared {StaticResource InputRestingBorderBrush}.");
-                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource CardPrimaryTextBrush}"),
-                    "CheckBox style must use shared {StaticResource CardPrimaryTextBrush}.");
-                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderThickness" && s.Attribute("Value")?.Value == "1"),
-                    "CheckBox style must set BorderThickness=\"1\" to prevent layout shift.");
+                // Requirement 3: CardHeader sets Padding="0" and a wrapping ContentTemplate
+                var cardHeaderStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "CardHeader");
+                Assert(cardHeaderStyle != null, "App.xaml must declare CardHeader style.");
+                var cardHeaderPadding = cardHeaderStyle!.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Padding");
+                Assert(cardHeaderPadding?.Attribute("Value")?.Value == "0",
+                    "CardHeader style must set Padding=\"0\" to align section headings with form controls.");
 
-                var allTriggerSetters = checkBoxStyle.Descendants()
-                    .Where(e => e.Name.LocalName == "Trigger" || e.Name.LocalName == "MultiTrigger")
-                    .SelectMany(t => t.Elements().Where(e => e.Name.LocalName == "Setter"))
-                    .ToList();
-                Assert(!allTriggerSetters.Any(s => s.Attribute("Property")?.Value == "BorderThickness"),
-                    "CheckBox triggers must not alter BorderThickness (no layout shift on focus/hover/check).");
+                var contentTemplateSetter = cardHeaderStyle.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "ContentTemplate");
+                Assert(contentTemplateSetter != null, "CardHeader style must define a ContentTemplate Setter.");
+                var templateTextBlock = contentTemplateSetter!.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock");
+                Assert(templateTextBlock != null && templateTextBlock.Attribute("TextWrapping")?.Value == "Wrap",
+                    "CardHeader ContentTemplate must wrap heading text using a TextBlock with TextWrapping=\"Wrap\".");
+            });
 
-                var styleTriggers = checkBoxStyle.Elements().FirstOrDefault(e => e.Name.LocalName == "Style.Triggers");
-                Assert(styleTriggers != null, "CheckBox style must declare Style.Triggers.");
-                var disabledTrigger = styleTriggers!.Elements().FirstOrDefault(t =>
-                    t.Name.LocalName == "Trigger" &&
-                    t.Attribute("Property")?.Value == "IsEnabled" &&
-                    t.Attribute("Value")?.Value == "False");
-                Assert(disabledTrigger != null, "CheckBox style must define IsEnabled=\"False\" trigger.");
-                Assert(disabledTrigger!.Elements().Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{StaticResource DisabledBackgroundBrush}"),
-                    "CheckBox disabled trigger must set Background to {StaticResource DisabledBackgroundBrush}.");
-                Assert(disabledTrigger.Elements().Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource DisabledForegroundBrush}"),
-                    "CheckBox disabled trigger must set Foreground to {StaticResource DisabledForegroundBrush}.");
+            RunSyncTest("MainWindowXaml_ProportionalTwoPaneGrid_ScrollableAuth_WrapPanels_AndFluidStatusBar_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml should exist at {mainWindowXamlPath}");
 
-                // Verify WCAG 2.2 contrast ratios for tokens used by CheckBox and helper text
-                var white = (0xFF, 0xFF, 0xFF);
-                var restingBorder = (0x64, 0x74, 0x8B); // InputRestingBorderBrush
-                var checkedFill = (0x1D, 0x4E, 0xD8);   // SecondaryButtonBackgroundBrush
-                var focusRing = (0x02, 0x84, 0xC7);     // FocusBorderBrush
-                var primaryText = (0x1E, 0x29, 0x3B);   // CardPrimaryTextBrush
-                var secondaryText = (0x33, 0x41, 0x55); // CardSecondaryTextBrush
-                var disabledBg = (0xE2, 0xE8, 0xF0);    // DisabledBackgroundBrush
-                var disabledFg = (0x47, 0x55, 0x69);    // DisabledForegroundBrush
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var window = doc.Root!;
 
-                Assert(ContrastRatio(restingBorder, white) >= 3.0, "InputRestingBorderBrush must meet >= 3:1 against White.");
-                Assert(ContrastRatio(checkedFill, white) >= 3.0, "Checked indicator fill and white checkmark must meet >= 3:1.");
-                Assert(ContrastRatio(focusRing, white) >= 3.0, "FocusBorderBrush must meet >= 3:1 against White.");
-                Assert(ContrastRatio(primaryText, white) >= 4.5, "CardPrimaryTextBrush must meet >= 4.5:1 against White.");
-                Assert(ContrastRatio(secondaryText, white) >= 4.5, "CardSecondaryTextBrush helper text must meet >= 4.5:1 against White.");
-                Assert(ContrastRatio(disabledFg, disabledBg) >= 3.0, "Disabled checkmark stroke must remain >= 3:1 against DisabledBackgroundBrush.");
+                // Requirement 4: Window MinWidth="640" and MinHeight="420"
+                Assert(window.Attribute("MinWidth")?.Value == "640", "MainWindow root Window must set MinWidth=\"640\".");
+                Assert(window.Attribute("MinHeight")?.Value == "420", "MainWindow root Window must set MinHeight=\"420\".");
 
-                // 2. Verify TrustServerCertificateCheckBox and helper text in MainWindow.xaml Authentication panel
-                var passwordBox = mainDoc.Descendants().FirstOrDefault(e =>
-                    e.Name.LocalName == "PasswordBox" && e.Attribute(xNs + "Name")?.Value == "PasswordBoxInput");
-                Assert(passwordBox != null, "MainWindow.xaml must contain PasswordBoxInput.");
+                // Requirement 9: Fluid root Grid with Window Header (row 0), Main Content Grid (row 1), and Status Bar Border (row 2)
+                var rootGrid = window.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(rootGrid != null, "MainWindow must contain root Grid.");
+                var rootChildren = rootGrid!.Elements().Where(e => e.Name.LocalName != "Grid.RowDefinitions").ToList();
+                Assert(rootChildren.Count == 3, $"Root Grid should contain Window Header Border, Main Content Grid, and Status Bar Border, got {rootChildren.Count}.");
+                var windowHeaderBorder = rootChildren[0];
+                var mainContentGrid = rootChildren[1];
+                var statusBarBorder = rootChildren[2];
+                Assert(windowHeaderBorder.Name.LocalName == "Border" && windowHeaderBorder.Attribute("Grid.Row")?.Value == "0",
+                    "Window Header Border must be first child in Grid.Row=\"0\".");
+                Assert(mainContentGrid.Name.LocalName == "Grid" && mainContentGrid.Attribute("Grid.Row")?.Value == "1",
+                    "Main Content Grid must be second child in Grid.Row=\"1\" before Status Bar Border.");
+                Assert(mainContentGrid.Attribute("Margin") == null,
+                    "Main Content Grid must not hardcode bottom Margin=\"0,0,0,30\" now that Status Bar occupies its own Auto row.");
+                Assert(statusBarBorder.Name.LocalName == "Border" && statusBarBorder.Attribute("Grid.Row")?.Value == "2",
+                    "Status Bar Border must be third child in Grid.Row=\"2\".");
+                Assert(statusBarBorder.Attribute("MinHeight")?.Value == "32" && statusBarBorder.Attribute("Height") == null,
+                    "Status Bar Border must set MinHeight=\"32\" without a fixed Height.");
 
-                var authStackPanel = passwordBox!.Parent;
-                Assert(authStackPanel != null && authStackPanel.Name.LocalName == "StackPanel",
-                    "Authentication panel controls must reside inside the Authentication StackPanel.");
+                // Status bar buttons omit fixed Height so SecondaryButtonSmall MinHeight="24" + 2 DIP focus border never clip
+                var btnOpenLog = statusBarBorder.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnOpenLog");
+                var btnErrorDetails = statusBarBorder.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnErrorDetails");
+                Assert(btnOpenLog != null && btnOpenLog.Attribute("Height") == null,
+                    "btnOpenLog must omit fixed Height so scaled text and focus borders are unclipped.");
+                Assert(btnErrorDetails != null && btnErrorDetails.Attribute("Height") == null,
+                    "btnErrorDetails must omit fixed Height so scaled text and focus borders are unclipped.");
 
-                var authChildren = authStackPanel!.Elements().ToList();
-                int passwordIndex = authChildren.IndexOf(passwordBox);
-                int checkBoxIndex = authChildren.FindIndex(e =>
-                    e.Name.LocalName == "CheckBox" && e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateCheckBox");
-                int helperTextIndex = authChildren.FindIndex(e =>
-                    e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateHelpText");
-                int connectRowIndex = authChildren.FindIndex(e =>
-                    e.Name.LocalName == "StackPanel" &&
-                    e.Descendants().Any(b => b.Name.LocalName == "Button" && b.Attribute(xNs + "Name")?.Value == "btnConnect"));
+                // Requirement 5: Proportional 2* (MinWidth=240, MaxWidth=350) and 3* (MinWidth=340) columns
+                var mainCols = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid.ColumnDefinitions")
+                    ?.Elements().Where(e => e.Name.LocalName == "ColumnDefinition").ToList();
+                Assert(mainCols != null && mainCols.Count == 2, "Main Content Grid must declare 2 ColumnDefinitions.");
+                Assert(mainCols![0].Attribute("Width")?.Value == "2*" &&
+                       mainCols[0].Attribute("MinWidth")?.Value == "240" &&
+                       mainCols[0].Attribute("MaxWidth")?.Value == "350",
+                    "Left column must configure Width=\"2*\", MinWidth=\"240\", and MaxWidth=\"350\".");
+                Assert(mainCols[1].Attribute("Width")?.Value == "3*" &&
+                       mainCols[1].Attribute("MinWidth")?.Value == "340",
+                    "Right column must configure Width=\"3*\" and MinWidth=\"340\".");
 
-                Assert(checkBoxIndex > passwordIndex && checkBoxIndex < connectRowIndex,
-                    $"TrustServerCertificateCheckBox (index {checkBoxIndex}) must be placed between PasswordBoxInput ({passwordIndex}) and btnConnect row ({connectRowIndex}).");
-                Assert(helperTextIndex > checkBoxIndex && helperTextIndex < connectRowIndex,
-                    $"TrustServerCertificateHelpText (index {helperTextIndex}) must appear after TrustServerCertificateCheckBox ({checkBoxIndex}) and before btnConnect row ({connectRowIndex}).");
+                // Requirement 6: Authentication StackPanel wrapped inside a ScrollViewer with VerticalScrollBarVisibility="Auto"
+                var authBorder = mainContentGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute("Grid.Column")?.Value == "0");
+                Assert(authBorder != null, "Authentication Border must exist in Grid.Column=\"0\".");
+                var authScrollViewer = authBorder!.Elements().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer");
+                Assert(authScrollViewer != null && authScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value == "Auto",
+                    "Authentication sidebar must wrap its StackPanel inside a ScrollViewer with VerticalScrollBarVisibility=\"Auto\".");
+                Assert(authScrollViewer!.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel") != null,
+                    "Authentication ScrollViewer must contain the authentication StackPanel.");
 
-                var trustCheckBox = authChildren[checkBoxIndex];
-                var helpTextBlock = authChildren[helperTextIndex];
+                // Requirement 7: WrapPanel rows for both connection and dashboard action buttons
+                var preflightButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
+                var processButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && StripWpfAccessKey(e.Attribute("Content")?.Value) == "Process Collation Change");
+                var cancelOpButton = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
+                Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",
+                    "Process Collation Change button must be inside a WrapPanel.");
+                Assert(preflightButton?.Parent == processButton.Parent && cancelOpButton?.Parent == processButton.Parent,
+                    "Run Pre-flight Check, Process Collation Change, and btnCancel must share the same action WrapPanel.");
 
-                Assert(trustCheckBox.Attribute("Content")?.Value == "Trust server certificate",
-                    $"Expected CheckBox Content='Trust server certificate', got '{trustCheckBox.Attribute("Content")?.Value}'.");
-                Assert(trustCheckBox.Attribute("AutomationProperties.Name")?.Value == "Trust server certificate",
-                    $"Expected AutomationProperties.Name='Trust server certificate', got '{trustCheckBox.Attribute("AutomationProperties.Name")?.Value}'.");
+                // Requirement 8: Metadata label and value TextBlocks set TextWrapping="Wrap"
+                var metadataGrid = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Grid" && e.Attribute(xNs + "Name")?.Value == "MetadataPropertyGrid");
+                Assert(metadataGrid != null, "MetadataPropertyGrid must exist in MainWindow.xaml.");
+                var metadataTextBlocks = metadataGrid!.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
+                Assert(metadataTextBlocks.Count == 10, $"Expected 10 metadata TextBlocks, found {metadataTextBlocks.Count}.");
+                Assert(metadataTextBlocks.All(tb => tb.Attribute("TextWrapping")?.Value == "Wrap"),
+                    "Every metadata label and value TextBlock in MetadataPropertyGrid must set TextWrapping=\"Wrap\".");
+            });
 
-                double checkBoxMinHeight = double.TryParse(trustCheckBox.Attribute("MinHeight")?.Value, out var cbmh) ? cbmh : 0;
-                Assert(checkBoxMinHeight >= 24.0, $"TrustServerCertificateCheckBox MinHeight ({checkBoxMinHeight}) must be >= 24 DIP.");
+            RunSyncTest("ErrorDetailsWindowXaml_MinBounds_WrappingHeader_AndFluidFooterButtons_Configured", () =>
+            {
+                string errorDetailsXamlPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml");
+                Assert(System.IO.File.Exists(errorDetailsXamlPath), $"ErrorDetailsWindow.xaml should exist at {errorDetailsXamlPath}");
 
-                string isCheckedBinding = trustCheckBox.Attribute("IsChecked")?.Value ?? string.Empty;
-                Assert(isCheckedBinding.Contains("Binding") && isCheckedBinding.Contains("TrustServerCertificate"),
-                    $"TrustServerCertificateCheckBox IsChecked must bind to TrustServerCertificate, got '{isCheckedBinding}'.");
+                var doc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(errorDetailsXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var window = doc.Root!;
 
-                Assert(trustCheckBox.Attribute("IsEnabled")?.Value == "{Binding CanEditConnectionParameters}",
-                    $"TrustServerCertificateCheckBox IsEnabled must bind to '{{Binding CanEditConnectionParameters}}', got '{trustCheckBox.Attribute("IsEnabled")?.Value}'.");
+                // Requirement 10: MinWidth="420" and MinHeight="260", wrapping header, and fluid button bounds
+                Assert(window.Attribute("MinWidth")?.Value == "420", "ErrorDetailsWindow must set MinWidth=\"420\".");
+                Assert(window.Attribute("MinHeight")?.Value == "260", "ErrorDetailsWindow must set MinHeight=\"260\".");
 
-                string helpTextAttr = trustCheckBox.Attribute("AutomationProperties.HelpText")?.Value ?? string.Empty;
-                string toolTipAttr = trustCheckBox.Attribute("ToolTip")?.Value ?? string.Empty;
-                string inlineHelperText = helpTextBlock.Attribute("Text")?.Value ?? string.Empty;
+                var headerTb = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute("Grid.Row")?.Value == "0");
+                Assert(headerTb != null && headerTb.Attribute("TextWrapping")?.Value == "Wrap",
+                    "ErrorDetailsWindow header TextBlock must set TextWrapping=\"Wrap\".");
 
-                Assert(!string.IsNullOrWhiteSpace(helpTextAttr) &&
-                       helpTextAttr.Contains("certificate authority", StringComparison.OrdinalIgnoreCase) &&
-                       helpTextAttr.Contains("encryption", StringComparison.OrdinalIgnoreCase),
-                    $"AutomationProperties.HelpText must explain bypassing CA validation for encrypted connections, got '{helpTextAttr}'.");
-                Assert(!string.IsNullOrWhiteSpace(toolTipAttr) &&
-                       toolTipAttr.Contains("certificate authority", StringComparison.OrdinalIgnoreCase) &&
-                       toolTipAttr.Contains("encryption", StringComparison.OrdinalIgnoreCase),
-                    $"ToolTip must explain bypassing CA validation for encrypted connections, got '{toolTipAttr}'.");
-                Assert(!string.IsNullOrWhiteSpace(inlineHelperText) &&
-                       inlineHelperText.Contains("certificate authority", StringComparison.OrdinalIgnoreCase) &&
-                       inlineHelperText.Contains("encryption", StringComparison.OrdinalIgnoreCase),
-                    $"Inline helper TextBlock must explain bypassing CA validation for encrypted connections, got '{inlineHelperText}'.");
+                var btnCopy = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCopy");
+                var btnClose = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnClose");
+                var lblCopiedStatus = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "lblCopiedStatus");
 
-                Assert(helpTextBlock.Attribute("Foreground")?.Value == "{StaticResource CardSecondaryTextBrush}",
-                    "Helper TextBlock must use high-contrast {StaticResource CardSecondaryTextBrush}.");
-                Assert(helpTextBlock.Attribute("TextWrapping")?.Value == "Wrap",
-                    "Helper TextBlock must set TextWrapping=\"Wrap\".");
-
-                // Guardrails: omit HeadingLevel and UWP properties
-                Assert(trustCheckBox.Attribute("AutomationProperties.HeadingLevel") == null,
-                    "TrustServerCertificateCheckBox must omit AutomationProperties.HeadingLevel.");
-                Assert(helpTextBlock.Attribute("AutomationProperties.HeadingLevel") == null,
-                    "TrustServerCertificateHelpText must omit AutomationProperties.HeadingLevel.");
-                Assert(!trustCheckBox.Attributes().Any(a => a.Name.LocalName.Contains("DescribedBy", StringComparison.Ordinal) || a.Name.LocalName.Contains("FullDescription", StringComparison.Ordinal)),
-                    "TrustServerCertificateCheckBox must use AutomationProperties.HelpText instead of UWP properties.");
+                Assert(btnCopy != null && btnCopy.Attribute("Width") == null && btnCopy.Attribute("Height") == null,
+                    "btnCopy must omit fixed Width and Height so it scales fluidly up to 200% text scale.");
+                Assert(btnClose != null && btnClose.Attribute("Width") == null && btnClose.Attribute("Height") == null,
+                    "btnClose must omit fixed Width and Height so it scales fluidly up to 200% text scale.");
+                Assert(lblCopiedStatus != null && lblCopiedStatus.Attribute("TextWrapping")?.Value == "Wrap",
+                    "lblCopiedStatus must set TextWrapping=\"Wrap\".");
+                Assert(btnCopy!.Parent != null && btnCopy.Parent.Name.LocalName == "WrapPanel" &&
+                       btnClose!.Parent == btnCopy.Parent && lblCopiedStatus!.Parent == btnCopy.Parent,
+                    "ErrorDetailsWindow footer controls must share a fluid WrapPanel row to prevent overlap at 420x260 DIP.");
             });
 
             await RunAsyncTest("ProcessCollationChangeAsync_CancelDuringCollateOnOpenSession_ReusesConnectionWithZeroNewConnectionsAndReportsRestoreProgress", async () =>
