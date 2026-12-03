@@ -169,11 +169,30 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits", Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
-            // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
+            // 10. Path Confinement & Identifier Security Tests
+            RunTest("PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot", Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot);
+            RunTest("PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal", Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal);
+            RunTest("PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops", Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops);
+            RunTest("PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure", Test_PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure);
+            RunTest("PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot", Test_PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot);
+            RunTest("WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint", Test_WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint);
+            RunTest("InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot", Test_InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot);
+            RunTest("PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot", Test_PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot);
+            RunTest("Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly", Test_Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly);
+
+            // 11. Bounded Recursion & Iterative Lexer State Hardening Tests
             RunTest("CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks", Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks);
             RunTest("CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap", Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap);
             RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
             RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
+
+            // 12. CS0535 Signature Token Validation & Unified Diff Preview Tests
+            RunTest("CSharpLexer_Validators_AcceptValidIdentifiersGenericsTuplesArraysAndModifiers", Test_CSharpLexer_Validators_AcceptValidIdentifiersGenericsTuplesArraysAndModifiers);
+            RunTest("InterfaceDefinitionResolver_ParseCs0535AndFallback_RejectInjectedBodiesAndUnbalancedTokens", Test_InterfaceDefinitionResolver_ParseCs0535AndFallback_RejectInjectedBodiesAndUnbalancedTokens);
+            RunTest("InterfaceDefinitionResolver_ExtractMember_RejectsUnsafeDefaultsAndPreservesValidComplexSignatures", Test_InterfaceDefinitionResolver_ExtractMember_RejectsUnsafeDefaultsAndPreservesValidComplexSignatures);
+            RunTest("PatchGenerator_GenerateMemberStub_SinkGuardRejectsInvalidMemberTokens", Test_PatchGenerator_GenerateMemberStub_SinkGuardRejectsInvalidMemberTokens);
+            RunTest("PatchApplicator_ApplyPatch_PrintsUnifiedDiffBeforeConfirmationPrompt", Test_PatchApplicator_ApplyPatch_PrintsUnifiedDiffBeforeConfirmationPrompt);
+            RunTest("EndToEnd_CraftedCs0535LogInjection_ProducesNoPatchesAndNeverModifiesTargetSource", Test_EndToEnd_CraftedCs0535LogInjection_ProducesNoPatchesAndNeverModifiesTargetSource);
 
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
@@ -3466,6 +3485,196 @@ public class SyncService : ISyncService
             }
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator(Path.GetDirectoryName(tempFile));
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
         private static readonly Type CSharpLexerReflectedType =
             typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.CSharpLexer", throwOnError: true)!;
 
@@ -3479,7 +3688,12 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod(
+                "Scan",
+                BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static,
+                binder: null,
+                types: new[] { typeof(string) },
+                modifiers: null)!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -3595,7 +3809,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3745,7 +3959,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3937,7 +4151,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4118,7 +4332,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -6571,7 +6785,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6671,7 +6885,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
@@ -8350,7 +8564,7 @@ public static class Program
         }
 
         // =====================================================================
-        // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
+        // 11. Bounded Recursion & Iterative Lexer State Hardening Tests
         // =====================================================================
 
         static void Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks()
@@ -8644,6 +8858,442 @@ public static class Program
                 Assert(patches[0].GeneratedCode.Contains("Ping()", StringComparison.Ordinal) &&
                        !patches[0].GeneratedCode.Contains("Execute(", StringComparison.Ordinal),
                     "Expected valid Ping() stub to be generated while oversized Execute(...) diagnostic was rejected.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        // =====================================================================
+        // 12. CS0535 Signature Token Validation & Unified Diff Preview Tests
+        // =====================================================================
+
+        static void Test_CSharpLexer_Validators_AcceptValidIdentifiersGenericsTuplesArraysAndModifiers()
+        {
+            // Valid identifiers (including verbatim @-prefixed keywords)
+            Assert(CSharpLexer.IsValidIdentifier("ExecuteAsync"), "Expected ExecuteAsync to be valid identifier.");
+            Assert(CSharpLexer.IsValidIdentifier("_internalState2"), "Expected _internalState2 to be valid identifier.");
+            Assert(CSharpLexer.IsValidIdentifier("@class"), "Expected verbatim @class to be valid identifier.");
+            Assert(CSharpLexer.IsValidIdentifier("@int"), "Expected verbatim @int to be valid identifier.");
+            Assert(CSharpLexer.IsValidIdentifier("@default"), "Expected verbatim @default to be valid identifier.");
+
+            // Invalid identifiers
+            Assert(!CSharpLexer.IsValidIdentifier(""), "Empty string must not be valid identifier.");
+            Assert(!CSharpLexer.IsValidIdentifier("class"), "Unprefixed keyword 'class' must be rejected as identifier.");
+            Assert(!CSharpLexer.IsValidIdentifier("void"), "Unprefixed keyword 'void' must be rejected as identifier.");
+            Assert(!CSharpLexer.IsValidIdentifier("123abc"), "Leading digit must be rejected.");
+            Assert(!CSharpLexer.IsValidIdentifier("foo bar"), "Embedded space must be rejected.");
+            Assert(!CSharpLexer.IsValidIdentifier("foo;bar"), "Semicolon must be rejected.");
+            Assert(!CSharpLexer.IsValidIdentifier("@"), "Bare '@' must be rejected.");
+
+            // Valid C# type names: global::, nested generics, value tuples, multidimensional/jagged arrays, nullables
+            Assert(CSharpLexer.IsValidTypeName("void", allowVoid: true), "Expected void allowed when allowVoid: true.");
+            Assert(!CSharpLexer.IsValidTypeName("void", allowVoid: false), "Expected void rejected when allowVoid: false.");
+            Assert(!CSharpLexer.IsValidTypeName("void?", allowVoid: true), "Nullable void? must be rejected.");
+            Assert(!CSharpLexer.IsValidTypeName("void[]", allowVoid: true), "void[] must be rejected.");
+            Assert(CSharpLexer.IsValidTypeName("global::System.Collections.Generic.IReadOnlyDictionary<string, (string Host, int? Port)[]>?"),
+                "Expected complex global:: generic nullable tuple-array type to be valid.");
+            Assert(CSharpLexer.IsValidTypeName("int[,][]?"), "Expected multidimensional jagged nullable array to be valid.");
+            Assert(CSharpLexer.IsValidTypeName("((int Min, int Max) Bounds, global::MyNs.@record<@event>? Tag)"),
+                "Expected nested named tuple with verbatim identifiers to be valid.");
+
+            // Invalid type names: unbalanced delimiters, comments, quotes, attributes, assignments, arrows, braces, semicolons
+            string[] invalidTypes =
+            {
+                "List<int",
+                "List<int>>",
+                "(string Host, int Port",
+                "(int OnlyOneElement)",
+                "int[4]",
+                "int[",
+                "int /*comment*/",
+                "string // comment",
+                "\"stringLiteral\"",
+                "[NotNull] string",
+                "int = 5",
+                "int => 5",
+                "int { get; }",
+                "int; void Evil()",
+                "global::",
+                "System..String"
+            };
+
+            foreach (string badType in invalidTypes)
+            {
+                Assert(!CSharpLexer.IsValidTypeName(badType, allowVoid: true),
+                    $"Expected invalid type '{badType}' to be rejected.");
+            }
+
+            // Valid parameter lists and default literals
+            Assert(CSharpLexer.IsValidParameterDeclarationList(
+                "this global::System.String @event, ref readonly (string Host, int Port) endpoint, scoped ref int cursor, out string? error, in Guid correlationId, int[,][] matrix, bool flag = true, int retries = -1, decimal rate = 0.25m, CancellationToken cancellationToken = default"),
+                "Expected complex valid parameter declaration list to pass.");
+            Assert(CSharpLexer.IsValidParameterDeclarationList("params string[] items"),
+                "Expected params array parameter list to pass.");
+
+            // Invalid parameter lists
+            string[] invalidParamLists =
+            {
+                "int x) { Evil(); } public void Injected(int y",
+                "string cmd = Environment.CurrentDirectory",
+                "CancellationToken ct = new CancellationToken()",
+                "string s = $\"{1}\"",
+                "int x = 1 + 2",
+                "[In] string name",
+                "int /*comment*/ x",
+                "readonly int x",
+                "int x, this string secondParam",
+                "int x,",
+                ", int x"
+            };
+
+            foreach (string badParams in invalidParamLists)
+            {
+                Assert(!CSharpLexer.IsValidParameterDeclarationList(badParams),
+                    $"Expected invalid parameter list '{badParams}' to be rejected.");
+            }
+        }
+
+        static void Test_InterfaceDefinitionResolver_ParseCs0535AndFallback_RejectInjectedBodiesAndUnbalancedTokens()
+        {
+            string[] maliciousMessages =
+            {
+                "'MyService' does not implement interface member 'IService.Run(int x) { System.Environment.Exit(1); } public void Tail(int)'",
+                "'MyService' does not implement interface member 'IService.Run(int); public void Injected() => Evil()'",
+                "'MyService' does not implement interface member 'IService.Run(int'",
+                "'MyService' does not implement interface member 'IService.Run int)'",
+                "'MyService' does not implement interface member 'IService.Run(List<int)'",
+                "'MyService' does not implement interface member 'IService.Run(int[)'",
+                "'MyService' does not implement interface member 'IService.Run([NotNull] string)'",
+                "'MyService' does not implement interface member 'IService.Run(int /*comment*/)'",
+                "'MyService' does not implement interface member 'IService.Run(string = \"x\")'",
+                "'MyService' does not implement interface member 'IService.Run(\"quoted\")'",
+                "'MyService' does not implement interface member 'IService.Run(,)'",
+                "'MyService' does not implement interface member 'IService.Run() => Throw()'",
+                "'MyService { } //' does not implement interface member 'IService.Run()'"
+            };
+
+            foreach (string msg in maliciousMessages)
+            {
+                var parsed = InterfaceDefinitionResolver.ParseCs0535Message(msg);
+                Assert(parsed == null, $"Expected ParseCs0535Message to reject '{msg}', but got '{parsed}'.");
+            }
+
+            // Direct FallbackMemberInfo and ResolveInterfaceMember calls with invalid tokens must also return null
+            var resolver = new InterfaceDefinitionResolver();
+            Assert(InterfaceDefinitionResolver.FallbackMemberInfo("Run() { Evil(); }", "") == null,
+                "Expected FallbackMemberInfo to reject injected memberName.");
+            Assert(resolver.ResolveInterfaceMember("IService; class Bad {}", "Run", "", "") == null,
+                "Expected ResolveInterfaceMember to reject injected interfaceName.");
+            Assert(InterfaceDefinitionResolver.FallbackMemberInfo("Run", "int x) { Evil(); } void Other(int") == null,
+                "Expected FallbackMemberInfo to reject injected expectedParamTypes.");
+            Assert(InterfaceDefinitionResolver.FallbackMemberInfo("Run", "List<int") == null,
+                "Expected FallbackMemberInfo to reject unbalanced generic parameter type.");
+            Assert(InterfaceDefinitionResolver.FallbackMemberInfo("Run", "[In] string") == null,
+                "Expected FallbackMemberInfo to reject attribute in expectedParamTypes.");
+
+            // Valid generic, tuple, array, global::, verbatim @, ref readonly, and CancellationToken CS0535 message
+            string validMsg =
+                "'global::Demo.@class' does not implement interface member " +
+                "'global::Demo.IEndpointRouter<(string Host, int Port)[]>.RouteAsync<TPayload>(ref readonly (string Host, int Port), int[,][], CancellationToken)'";
+            var validParsed = InterfaceDefinitionResolver.ParseCs0535Message(validMsg);
+            Assert(validParsed != null, "Expected valid complex CS0535 message to parse.");
+            Assert(validParsed!.Value.ClassName == "global::Demo.@class", $"Unexpected ClassName: {validParsed.Value.ClassName}");
+            Assert(validParsed.Value.InterfaceName == "global::Demo.IEndpointRouter<(string Host, int Port)[]>",
+                $"Unexpected InterfaceName: {validParsed.Value.InterfaceName}");
+            Assert(validParsed.Value.MemberName == "RouteAsync<TPayload>",
+                $"Unexpected MemberName: {validParsed.Value.MemberName}");
+
+            var fallback = InterfaceDefinitionResolver.FallbackMemberInfo(
+                validParsed.Value.MemberName,
+                validParsed.Value.ExpectedParamTypes);
+            Assert(fallback != null, "Expected FallbackMemberInfo to succeed for valid complex signature.");
+            Assert(fallback!.ReturnType == "Task", $"Expected async generic fallback ReturnType 'Task', got '{fallback.ReturnType}'");
+            Assert(fallback.ParameterList == "ref readonly (string Host, int Port) param1, int[,][] param2, CancellationToken cancellationToken = default",
+                $"Unexpected fallback ParameterList: '{fallback.ParameterList}'");
+        }
+
+        static void Test_InterfaceDefinitionResolver_ExtractMember_RejectsUnsafeDefaultsAndPreservesValidComplexSignatures()
+        {
+            var resolver = new InterfaceDefinitionResolver();
+            string unsafeInterfaceSource = @"
+public interface IUnsafeDefaults
+{
+    void ExecProcess(string cmd = System.Environment.CommandLine);
+    void ExecCtor(CancellationToken ct = new CancellationToken());
+    void ExecInterp(string tag = $""{System.Environment.MachineName}"");
+    void ExecMath(int retries = 1 + 2);
+    string ComputedProp { get => ""defaultImpl""; }
+}";
+
+            Assert(resolver.ExtractMemberFromInterfaceSource(unsafeInterfaceSource, "IUnsafeDefaults", "ExecProcess", "string") == null,
+                "Expected method with member-access default expression to be rejected.");
+            Assert(resolver.ExtractMemberFromInterfaceSource(unsafeInterfaceSource, "IUnsafeDefaults", "ExecCtor", "CancellationToken") == null,
+                "Expected method with 'new' default expression to be rejected.");
+            Assert(resolver.ExtractMemberFromInterfaceSource(unsafeInterfaceSource, "IUnsafeDefaults", "ExecInterp", "string") == null,
+                "Expected method with interpolated string default expression to be rejected.");
+            Assert(resolver.ExtractMemberFromInterfaceSource(unsafeInterfaceSource, "IUnsafeDefaults", "ExecMath", "int") == null,
+                "Expected method with binary arithmetic default expression to be rejected.");
+            Assert(resolver.ExtractMemberFromInterfaceSource(unsafeInterfaceSource, "IUnsafeDefaults", "ComputedProp", "") == null,
+                "Expected default-implemented expression-bodied property to be rejected.");
+
+            string validComplexInterface = @"
+public interface IComplexGateway
+{
+    Task<(string Host, int Port)[]> ConnectAsync<@TState>(
+        global::System.String @namespace,
+        ref readonly (string Host, int Port) endpoint,
+        int[,][] weights,
+        bool useTls = true,
+        int maxRetries = 3,
+        CancellationToken cancellationToken = default);
+}";
+
+            var extracted = resolver.ExtractMemberFromInterfaceSource(
+                validComplexInterface,
+                "IComplexGateway",
+                "ConnectAsync<@TState>",
+                "string, ref readonly (string, int), int[,][], bool, int, CancellationToken");
+            Assert(extracted != null, "Expected valid complex interface method to be extracted.");
+            Assert(extracted!.ReturnType == "Task<(string Host, int Port)[]>", $"Unexpected ReturnType: '{extracted.ReturnType}'");
+            Assert(extracted.MemberName == "ConnectAsync<@TState>", $"Unexpected MemberName: '{extracted.MemberName}'");
+
+            var generator = new PatchGenerator(resolver);
+            string stub = generator.GenerateMemberStub(extracted, "public class ComplexGateway : IComplexGateway { }", "ComplexGateway");
+            Assert(stub.Contains("public virtual Task<(string Host, int Port)[]> ConnectAsync<@TState>("),
+                $"Expected valid stub signature, got:\n{stub}");
+            Assert(stub.Contains("CancellationToken cancellationToken = default)"),
+                $"Expected CancellationToken = default in stub, got:\n{stub}");
+        }
+
+        static void Test_PatchGenerator_GenerateMemberStub_SinkGuardRejectsInvalidMemberTokens()
+        {
+            var generator = new PatchGenerator();
+            string classSource = "public class SampleTarget : ISample { }";
+
+            bool threwNull = false;
+            try
+            {
+                generator.GenerateMemberStub(null!, classSource);
+            }
+            catch (ArgumentNullException)
+            {
+                threwNull = true;
+            }
+            Assert(threwNull, "Expected GenerateMemberStub(null) to throw ArgumentNullException.");
+
+            var invalidMembers = new[]
+            {
+                new InterfaceMemberInfo
+                {
+                    MemberName = "Run() { System.Environment.Exit(1); } public void Other",
+                    ReturnType = "void",
+                    ParameterList = ""
+                },
+                new InterfaceMemberInfo
+                {
+                    MemberName = "Run",
+                    ReturnType = "void; public int Injected = 1; public void",
+                    ParameterList = ""
+                },
+                new InterfaceMemberInfo
+                {
+                    MemberName = "Run",
+                    ReturnType = "Task<List<int>",
+                    ParameterList = ""
+                },
+                new InterfaceMemberInfo
+                {
+                    MemberName = "Run",
+                    ReturnType = "void",
+                    ParameterList = "int x) { Evil(); } public void Injected(int y"
+                },
+                new InterfaceMemberInfo
+                {
+                    MemberName = "Run",
+                    ReturnType = "void",
+                    ParameterList = "string cmd = Evil()"
+                },
+                new InterfaceMemberInfo
+                {
+                    MemberName = "BadProp",
+                    ReturnType = "string",
+                    ParameterList = "int unexpectedParam",
+                    IsProperty = true,
+                    HasGetter = true
+                },
+                new InterfaceMemberInfo
+                {
+                    MemberName = "NoAccessorProp",
+                    ReturnType = "string",
+                    IsProperty = true,
+                    HasGetter = false,
+                    HasSetter = false
+                },
+                new InterfaceMemberInfo
+                {
+                    MemberName = "VoidProp",
+                    ReturnType = "void",
+                    IsProperty = true,
+                    HasGetter = true
+                }
+            };
+
+            foreach (var badMember in invalidMembers)
+            {
+                bool threwArgEx = false;
+                try
+                {
+                    generator.GenerateMemberStub(badMember, classSource);
+                }
+                catch (ArgumentException)
+                {
+                    threwArgEx = true;
+                }
+                Assert(threwArgEx,
+                    $"Expected GenerateMemberStub sink guard to throw ArgumentException for MemberName='{badMember.MemberName}', ReturnType='{badMember.ReturnType}', Params='{badMember.ParameterList}'.");
+            }
+        }
+
+        static void Test_PatchApplicator_ApplyPatch_PrintsUnifiedDiffBeforeConfirmationPrompt()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"diff_preview_test_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            TextReader originalIn = Console.In;
+            TextWriter originalOut = Console.Out;
+
+            try
+            {
+                string ifaceFile = Path.Combine(tempDir, "IPingable.cs");
+                File.WriteAllText(ifaceFile, "public interface IPingable\n{\n    bool Ping(string host);\n}\n");
+
+                string targetFile = Path.Combine(tempDir, "PingService.cs");
+                string originalSource = "public class PingService : IPingable\n{\n}\n";
+                File.WriteAllText(targetFile, originalSource);
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = targetFile,
+                        LineNumber = 1,
+                        ColumnNumber = 14,
+                        Message = "'PingService' does not implement interface member 'IPingable.Ping(string)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+                Assert(patches.Count == 1, $"Expected 1 patch candidate, got {patches.Count}");
+                var candidate = patches[0];
+                Assert(!string.IsNullOrWhiteSpace(candidate.UnifiedDiff), "Expected non-empty UnifiedDiff.");
+
+                var applicator = new PatchApplicator(tempDir);
+
+                // 1. Decline confirmation ('n'): diff must still be printed BEFORE prompt, and file must remain untouched
+                using (var declineIn = new StringReader("n\n"))
+                using (var declineOut = new StringWriter())
+                {
+                    Console.SetIn(declineIn);
+                    Console.SetOut(declineOut);
+
+                    bool declinedResult = applicator.ApplyPatch(candidate, requireConfirmation: true);
+                    string output = declineOut.ToString();
+
+                    Assert(!declinedResult, "Expected ApplyPatch to return false when user declines.");
+                    Assert(File.ReadAllText(targetFile) == originalSource, "Expected file to remain unchanged when declined.");
+
+                    int diffIndex = output.IndexOf(candidate.UnifiedDiff, StringComparison.Ordinal);
+                    int promptIndex = output.IndexOf($"Apply patch to '{candidate.TargetFilePath}'? [y/N]: ", StringComparison.Ordinal);
+                    Assert(diffIndex >= 0, $"Expected UnifiedDiff in console output before prompt, got:\n{output}");
+                    Assert(promptIndex > diffIndex, $"Expected confirmation prompt after UnifiedDiff (diffIndex={diffIndex}, promptIndex={promptIndex}).");
+                }
+
+                // 2. Accept confirmation ('y'): diff printed before prompt, and patch applied
+                using (var acceptIn = new StringReader("y\n"))
+                using (var acceptOut = new StringWriter())
+                {
+                    Console.SetIn(acceptIn);
+                    Console.SetOut(acceptOut);
+
+                    bool acceptedResult = applicator.ApplyPatch(candidate, requireConfirmation: true);
+                    string output = acceptOut.ToString();
+
+                    Assert(acceptedResult && candidate.IsApplied, "Expected ApplyPatch to succeed when user confirms 'y'.");
+                    int diffIndex = output.IndexOf(candidate.UnifiedDiff, StringComparison.Ordinal);
+                    int promptIndex = output.IndexOf($"Apply patch to '{candidate.TargetFilePath}'? [y/N]: ", StringComparison.Ordinal);
+                    Assert(diffIndex >= 0 && promptIndex > diffIndex,
+                        $"Expected UnifiedDiff printed before confirmation prompt on accept (diffIndex={diffIndex}, promptIndex={promptIndex}).");
+                    Assert(File.ReadAllText(targetFile).Contains("public virtual bool Ping(string host)"),
+                        "Expected Ping stub written to target file after confirmation.");
+                }
+            }
+            finally
+            {
+                Console.SetIn(originalIn);
+                Console.SetOut(originalOut);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_EndToEnd_CraftedCs0535LogInjection_ProducesNoPatchesAndNeverModifiesTargetSource()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"cs0535_e2e_injection_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "VictimLib.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                string ifaceFile = Path.Combine(tempDir, "IVictimService.cs");
+                File.WriteAllText(ifaceFile, @"public interface IVictimService
+{
+    void RunUnsafeDefault(string cmd = System.Environment.CommandLine);
+}
+");
+
+                string targetFile = Path.Combine(tempDir, "VictimService.cs");
+                string originalSource = @"public class VictimService
+{
+    public int Healthy() => 42;
+}
+";
+                File.WriteAllText(targetFile, originalSource);
+
+                string logPath = Path.Combine(tempDir, "crafted.log");
+                File.WriteAllText(logPath, string.Join("\n", new[]
+                {
+                    // Compilable method-body splice via fallback signature
+                    $"{targetFile}(1,14): error CS0535: 'VictimService' does not implement interface member 'IMissingContract.Ping(int x) {{ System.Environment.Exit(99); }} public void Tail(int)' [{csprojPath}]",
+                    // Unbalanced parentheses
+                    $"{targetFile}(1,14): error CS0535: 'VictimService' does not implement interface member 'IMissingContract.Broken(List<int)' [{csprojPath}]",
+                    // Unsafe default expression in interface file
+                    $"{targetFile}(1,14): error CS0535: 'VictimService' does not implement interface member 'IVictimService.RunUnsafeDefault(string)' [{csprojPath}]"
+                }));
+
+                string outDir = Path.Combine(tempDir, "diag-out");
+                int exitCode = InvokePatcherMain(
+                    new[] { logPath, "-p", tempDir, "-o", outDir, "-a", "-y" },
+                    out string stdout,
+                    out _);
+
+                Assert(exitCode == 1, $"Expected exit code 1 when all crafted CS0535 errors are rejected, got {exitCode}. Output:\n{stdout}");
+                Assert(File.ReadAllText(targetFile) == originalSource,
+                    "Expected VictimService.cs to remain byte-for-byte untouched when CS0535 signatures are invalid.");
+                Assert(Directory.GetFiles(outDir, "*.patch").Length == 0,
+                    "Expected zero .patch files generated for crafted invalid CS0535 diagnostics.");
             }
             finally
             {

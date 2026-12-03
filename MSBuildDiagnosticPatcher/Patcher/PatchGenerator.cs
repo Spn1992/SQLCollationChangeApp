@@ -143,8 +143,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 patchedClasses.Add($"{verifiedTargetPath}|{targetClassName}");
 
-                var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(verifiedTargetPath);
-                string newline = DetectNewline(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(group.Key.FileKey, out var cachedFile))
+                {
+                    var (readContent, _, readBom) = ReadFileWithEncoding(verifiedTargetPath);
+                    string readNewline = DetectNewline(readContent);
+                    var readScanned = CSharpLexer.Scan(readContent);
+                    cachedFile = (readContent, readBom, readNewline, readScanned);
+                    scannedFileCache[group.Key.FileKey] = cachedFile;
+                }
+
+                string contentWithoutBom = cachedFile.ContentWithoutBom;
+                bool hasUtf8Bom = cachedFile.HasUtf8Bom;
+                string newline = cachedFile.Newline;
+                ScannedSource scanned = cachedFile.Scanned;
 
                 var memberInfos = new List<InterfaceMemberInfo>();
                 var seenMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -162,11 +173,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             resolvedDiagnosticCount++;
                         }
                         continue;
-                    }
-
-                    if (!distinctInterfaces.Contains(entry.InterfaceName, StringComparer.Ordinal))
-                    {
-                        distinctInterfaces.Add(entry.InterfaceName);
                     }
 
                     string interfaceSearchRoot = hasExplicitProjectRoot
@@ -187,8 +193,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         verifiedTargetPath,
                         interfaceSearchRoot);
 
-                    if (member != null)
+                    if (member != null && IsValidMemberInfo(member))
                     {
+                        if (!distinctInterfaces.Contains(entry.InterfaceName, StringComparer.Ordinal))
+                        {
+                            distinctInterfaces.Add(entry.InterfaceName);
+                        }
+
                         memberInfos.Add(member);
                         resolvedMemberKeys.Add(memberKey);
                         if (entry.Severity == DiagnosticSeverity.Error)
@@ -210,25 +221,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                var scannedClass = CSharpLexer.Scan(contentWithoutBom);
                 bool omitVirtual = false;
-                string searchScopeSource = scannedClass.CommentStripped;
-                if (CSharpLexer.TryFindTypeScopeFromMasked(scannedClass.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
+                if (CSharpLexer.TryFindTypeScopeFromMasked(scanned.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
                 {
                     omitVirtual = targetScope.IsSealed || targetScope.IsStruct;
-                    if (!string.IsNullOrWhiteSpace(targetClassName) && targetScope.CloseBraceIndex > targetScope.OpenBraceIndex)
-                    {
-                        searchScopeSource = searchScopeSource.Substring(
-                            targetScope.OpenBraceIndex + 1,
-                            targetScope.CloseBraceIndex - targetScope.OpenBraceIndex - 1);
-                    }
                 }
 
                 var overloadCache = new Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>(StringComparer.Ordinal);
                 var memberEntries = new List<PatchMemberEntry>(memberInfos.Count);
                 foreach (var member in memberInfos)
                 {
-                    string rawStub = GenerateMemberStubCore(member, omitVirtual, searchScopeSource, overloadCache).Trim('\r', '\n');
+                    string rawStub = GenerateMemberStubFromScanned(member, scanned, targetClassName, overloadCache).Trim('\r', '\n');
                     string normalizedStub = NormalizeNewlines(rawStub, newline);
                     string signature = BuildMemberSignature(member, omitVirtual);
 
@@ -250,7 +253,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
                 string patchFileName = BuildUniquePatchFileName(verifiedTargetPath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
+                var patchCandidate = CreatePatchForFileCore(
                     verifiedTargetPath,
                     diffSourceContent,
                     hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
@@ -312,7 +315,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 foreach (var m in requiredFromSource)
                 {
-                    if (seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
+                    if (IsValidMemberInfo(m) && seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
                     {
                         combined.Add(m);
                     }
@@ -320,7 +323,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 foreach (var m in kvp.Value.DiagnosticMembers)
                 {
-                    if (seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
+                    if (IsValidMemberInfo(m) && seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
                     {
                         combined.Add(m);
                     }
@@ -908,9 +911,71 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString().Trim('.', '_');
         }
 
+        public static bool IsValidMemberInfo(InterfaceMemberInfo? member)
+        {
+            if (member == null)
+            {
+                return false;
+            }
+
+            if (!CSharpLexer.IsValidTypeName(member.ReturnType, allowVoid: !member.IsProperty))
+            {
+                return false;
+            }
+
+            if (!CSharpLexer.IsValidMemberName(member.MemberName, allowGenericTypeParameters: !member.IsProperty))
+            {
+                return false;
+            }
+
+            if (member.IsProperty)
+            {
+                return string.IsNullOrWhiteSpace(member.ParameterList) &&
+                       (member.HasGetter || member.HasSetter);
+            }
+
+            return CSharpLexer.IsValidParameterDeclarationList(member.ParameterList);
+        }
+
+        private static void ValidateMemberInfoOrThrow(InterfaceMemberInfo member)
+        {
+            if (member == null)
+            {
+                throw new ArgumentNullException(nameof(member));
+            }
+
+            if (!CSharpLexer.IsValidTypeName(member.ReturnType, allowVoid: !member.IsProperty))
+            {
+                throw new ArgumentException($"Invalid C# return type '{member.ReturnType}'.", nameof(member));
+            }
+
+            if (!CSharpLexer.IsValidMemberName(member.MemberName, allowGenericTypeParameters: !member.IsProperty))
+            {
+                throw new ArgumentException($"Invalid C# member name '{member.MemberName}'.", nameof(member));
+            }
+
+            if (member.IsProperty)
+            {
+                if (!string.IsNullOrWhiteSpace(member.ParameterList))
+                {
+                    throw new ArgumentException("Property member cannot specify a parameter list.", nameof(member));
+                }
+
+                if (!member.HasGetter && !member.HasSetter)
+                {
+                    throw new ArgumentException("Property member must declare at least one accessor.", nameof(member));
+                }
+            }
+            else if (!CSharpLexer.IsValidParameterDeclarationList(member.ParameterList))
+            {
+                throw new ArgumentException($"Invalid C# parameter declaration list '{member.ParameterList}'.", nameof(member));
+            }
+        }
+
         private static bool ShouldOmitVirtual(string classSource, string? targetClassName)
         {
-            if (CSharpLexer.TryFindTypeScope(classSource, targetClassName, out var scope))
+            if (!string.IsNullOrEmpty(classSource) &&
+                CSharpLexer.TryFindTypeScope(classSource, targetClassName, out var scope))
             {
                 return scope.IsSealed || scope.IsStruct;
             }
@@ -920,7 +985,21 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public string GenerateMemberStub(InterfaceMemberInfo member, string classSource, string? targetClassName = null)
         {
-            var scanned = CSharpLexer.Scan(classSource);
+            // Defense-in-depth sink guard: validate all member tokens before string interpolation
+            ValidateMemberInfoOrThrow(member);
+
+            var scanned = CSharpLexer.Scan(classSource ?? string.Empty);
+            return GenerateMemberStubFromScanned(member, scanned, targetClassName, overloadCache: null);
+        }
+
+        private string GenerateMemberStubFromScanned(
+            InterfaceMemberInfo member,
+            ScannedSource scanned,
+            string? targetClassName,
+            Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>? overloadCache)
+        {
+            ValidateMemberInfoOrThrow(member);
+
             bool omitVirtual = false;
             string searchScopeSource = scanned.CommentStripped;
 
@@ -935,7 +1014,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            return GenerateMemberStubCore(member, omitVirtual, searchScopeSource, overloadCache: null);
+            return GenerateMemberStubCore(member, omitVirtual, searchScopeSource, overloadCache);
         }
 
         private static string BuildMemberSignature(InterfaceMemberInfo member, bool omitVirtual = false)
@@ -954,6 +1033,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string searchScopeSource,
             Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>? overloadCache)
         {
+            ValidateMemberInfoOrThrow(member);
+
             var sb = new StringBuilder();
             string modifierPrefix = omitVirtual ? "public" : "public virtual";
 
@@ -1004,6 +1085,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string strippedClassSource,
             Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>? overloadCache = null)
         {
+            if (string.IsNullOrWhiteSpace(strippedClassSource) ||
+                !CSharpLexer.IsValidMemberName(member.MemberName, allowGenericTypeParameters: true))
+            {
+                return null;
+            }
+
             List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>? overloads = null;
             if (overloadCache == null || !overloadCache.TryGetValue(member.MemberName, out overloads))
             {
@@ -1037,13 +1124,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     for (int i = 0; i < existingParams.Count; i++)
                     {
                         var (pType, pName, hasDefault, defaultValue) = existingParams[i];
+                        if (!CSharpLexer.IsValidIdentifier(pName))
+                        {
+                            canDelegate = false;
+                            break;
+                        }
 
                         // Match by name or type with missing member's parameters
                         var matchMyParam = myParamNames.FirstOrDefault(p =>
-                            p.Equals(pName, StringComparison.OrdinalIgnoreCase) ||
-                            (p.EndsWith("token", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("token", StringComparison.OrdinalIgnoreCase)) ||
-                            (p.EndsWith("directory", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("directory", StringComparison.OrdinalIgnoreCase)) ||
-                            (p.EndsWith("database", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("database", StringComparison.OrdinalIgnoreCase)));
+                            CSharpLexer.IsValidIdentifier(p) &&
+                            (p.Equals(pName, StringComparison.OrdinalIgnoreCase) ||
+                             (p.EndsWith("token", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("token", StringComparison.OrdinalIgnoreCase)) ||
+                             (p.EndsWith("directory", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("directory", StringComparison.OrdinalIgnoreCase)) ||
+                             (p.EndsWith("database", StringComparison.OrdinalIgnoreCase) && pName.EndsWith("database", StringComparison.OrdinalIgnoreCase))));
 
                         if (matchMyParam != null)
                         {
@@ -1051,8 +1144,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         else if (hasDefault)
                         {
-                            // If parameter has a default, pass default value or fallback expression
-                            callArgs.Add(!string.IsNullOrWhiteSpace(defaultValue) ? defaultValue : "default");
+                            if (string.IsNullOrWhiteSpace(defaultValue))
+                            {
+                                callArgs.Add("default");
+                            }
+                            else if (CSharpLexer.IsValidDefaultLiteral(defaultValue))
+                            {
+                                callArgs.Add(defaultValue);
+                            }
+                            else
+                            {
+                                canDelegate = false;
+                                break;
+                            }
                         }
                         else if (pType.EndsWith("?", StringComparison.Ordinal))
                         {
@@ -1146,20 +1250,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-            for (int i = 0; i < masked.Length; i++)
-            {
-                char c = masked[i];
-                if (c == '<') angle++;
-                else if (c == '>' && angle > 0) angle--;
-                else if (c == '[') bracket++;
-                else if (c == ']' && bracket > 0) bracket--;
-                else if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '=' && angle == 0 && bracket == 0 && paren == 0)
+                var tokens = clean.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length >= 2)
                 {
-                    hasDefault = true;
-                    defaultValue = paramText.Substring(i + 1).Trim();
-                    return paramText.Substring(0, i).Trim();
+                    string name = tokens[tokens.Length - 1];
+                    string type = string.Join(" ", tokens.Take(tokens.Length - 1));
+                    result.Add((type, name, hasDefault, defVal));
                 }
             }
 
@@ -1206,9 +1302,55 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            string effectiveOriginal = !originalContent.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath)
-                ? "\uFEFF" + originalContent
-                : originalContent;
+            return CreatePatchForFileCore(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride)
+        {
+            if (string.IsNullOrWhiteSpace(targetFilePath) ||
+                !PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot) ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(className) || !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()))
+            {
+                return null;
+            }
+
+            string effectiveOriginal = originalContent;
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
+            }
 
             // Find insertion point before class closing brace
             int insertPos = effectiveMasked != null
@@ -1295,12 +1437,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var scanned = CSharpLexer.Scan(source);
-            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, className);
+            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, trimmedClassName);
         }
 
         internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
+            {
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
                 return -1;
             }
