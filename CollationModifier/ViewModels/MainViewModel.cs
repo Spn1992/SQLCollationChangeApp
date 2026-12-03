@@ -4,6 +4,7 @@ using CollationModifier.Models;
 using CollationModifier.Services;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -31,6 +32,14 @@ namespace CollationModifier.ViewModels
         private readonly RelayCommand _showErrorDetailsCommand;
         private readonly RelayCommand _keepRunningCommand;
         private readonly AsyncRelayCommand _cancelAndExitSafelyCommand;
+        private readonly RelayCommand _copyDatabaseCollationCommand;
+        private readonly RelayCommand _startFromCurrentCollationCommand;
+        private readonly RelayCommand _clearTargetCollationCommand;
+
+        private readonly List<CollationInfo> _collationCatalog = new List<CollationInfo>();
+        private readonly HashSet<string> _supportedCollationLookup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _canonicalCollationNamesByLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _collationDescriptionsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private CancellationTokenSource? _cts;
         private CancellationTokenSource? _selectionScopeCts;
@@ -41,6 +50,11 @@ namespace CollationModifier.ViewModels
         private bool _allowImmediateClose;
         private bool _disposeLoggerAfterOperation;
         private bool _lastOperationRecoveryFailed;
+        private bool _selectedDatabaseEvaluated;
+        private bool _targetCollationEvaluated;
+        private bool _suppressDisconnectFieldEvaluation;
+        private bool _isUpdatingFromSelection;
+        private string _activeSearchQuery = string.Empty;
 
         public MainViewModel() : this(null, null) { }
 
@@ -66,6 +80,9 @@ namespace CollationModifier.ViewModels
             _showErrorDetailsCommand = new RelayCommand(_ => ShowErrorDetails(), _ => HasDetailedError);
             _keepRunningCommand = new RelayCommand(_ => KeepRunning(), _ => CanInteractWithCloseBanner);
             _cancelAndExitSafelyCommand = new AsyncRelayCommand(CancelAndExitSafelyAsync, () => CanInteractWithCloseBanner);
+            _copyDatabaseCollationCommand = new RelayCommand(_ => CopyDatabaseCollation(), _ => CanCopyDatabaseCollation());
+            _startFromCurrentCollationCommand = new RelayCommand(_ => StartFromCurrentCollation(), _ => CanStartFromCurrentCollation());
+            _clearTargetCollationCommand = new RelayCommand(_ => ClearTargetCollation(), _ => CanClearCollationSearch && IsNotBusy);
 
             ConnectCommand = _connectCommand;
             RefreshDatabasesCommand = _refreshDatabasesCommand;
@@ -76,6 +93,9 @@ namespace CollationModifier.ViewModels
             ShowErrorDetailsCommand = _showErrorDetailsCommand;
             KeepRunningCommand = _keepRunningCommand;
             CancelAndExitSafelyCommand = _cancelAndExitSafelyCommand;
+            CopyDatabaseCollationCommand = _copyDatabaseCollationCommand;
+            StartFromCurrentCollationCommand = _startFromCurrentCollationCommand;
+            ClearTargetCollationCommand = _clearTargetCollationCommand;
 
             Databases = new ObservableRangeCollection<DatabaseInfo>();
             Databases.CollectionChanged += (s, e) =>
@@ -481,6 +501,11 @@ namespace CollationModifier.ViewModels
             set
             {
                 var previous = _selectedDatabase;
+                if (!_suppressDisconnectFieldEvaluation && IsConnected)
+                {
+                    _selectedDatabaseEvaluated = true;
+                }
+
                 if (SetProperty(ref _selectedDatabase, value))
                 {
                     if (previous != null)
@@ -495,9 +520,12 @@ namespace CollationModifier.ViewModels
                     CancelSelectionScopeInspection();
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
+                    ValidateSelectedDatabase();
+                    ValidateTargetCollation();
                     OnPropertyChanged(nameof(HasSelectedDatabase));
                     OnPropertyChanged(nameof(MetadataEmptyStateText));
                     OnPropertyChanged(nameof(CloseBannerMessage));
+                    NotifyTargetCollationStateChanged();
                     InvalidateRequerySuggested();
 
                     if (value != null)
@@ -511,6 +539,7 @@ namespace CollationModifier.ViewModels
                 {
                     ValidateSelectedDatabase();
                     ValidateTargetCollation();
+                    NotifyTargetCollationStateChanged();
                 }
             }
         }
@@ -518,37 +547,22 @@ namespace CollationModifier.ViewModels
         public string SelectedDatabaseError => GetFirstError(nameof(SelectedDatabase));
         public bool HasSelectedDatabaseError => !string.IsNullOrEmpty(SelectedDatabaseError);
 
-        private void UpdateSelectedDatabaseSubscription(DatabaseInfo? database)
-        {
-            if (_subscribedDatabase != null)
-            {
-                _subscribedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-                _subscribedDatabase = null;
-            }
-
-            if (database != null)
-            {
-                _subscribedDatabase = database;
-                _subscribedDatabase.PropertyChanged += SelectedDatabase_PropertyChanged;
-            }
-        }
-
         private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
             {
                 ValidateTargetCollation();
-                InvalidateRequerySuggested();
-            }
-        }
-
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
-            {
                 NotifyTargetCollationStateChanged();
-                InvalidateRequerySuggested();
             }
+
+            if (string.IsNullOrEmpty(e.PropertyName) ||
+                e.PropertyName == nameof(DatabaseInfo.Collation) ||
+                e.PropertyName == nameof(DatabaseInfo.Name))
+            {
+                OnPropertyChanged(nameof(CloseBannerMessage));
+            }
+
+            InvalidateRequerySuggested();
         }
 
         private async Task RunSelectionScopeInspectionAsync(CancellationTokenSource scopeCts)
@@ -595,15 +609,6 @@ namespace CollationModifier.ViewModels
             }
         }
 
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (e.PropertyName == nameof(DatabaseInfo.Collation) || e.PropertyName == nameof(DatabaseInfo.Name))
-            {
-                OnPropertyChanged(nameof(CloseBannerMessage));
-                InvalidateRequerySuggested();
-            }
-        }
-
         public bool HasSelectedDatabase => SelectedDatabase != null;
         public bool HasDatabases => Databases != null && Databases.Count > 0;
 
@@ -629,24 +634,217 @@ namespace CollationModifier.ViewModels
             get => _targetCollation;
             set
             {
+                string normalizedValue = value ?? string.Empty;
                 if (!_suppressDisconnectFieldEvaluation)
                 {
                     _targetCollationEvaluated = true;
                 }
 
-                if (SetProperty(ref _targetCollation, value))
+                if (!_isUpdatingFromSelection)
+                {
+                    _activeSearchQuery = normalizedValue.Trim();
+                }
+
+                if (SetProperty(ref _targetCollation, normalizedValue))
                 {
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
-                    UpdateFilteredCollations();
+                    if (!_isUpdatingFromSelection)
+                    {
+                        UpdateFilteredCollations();
+                        SyncSelectedCollationItemFromTargetCollation();
+                    }
+                    ValidateTargetCollation();
                     NotifyTargetCollationStateChanged();
                     InvalidateRequerySuggested();
                 }
                 else
                 {
+                    if (!_isUpdatingFromSelection)
+                    {
+                        UpdateFilteredCollations();
+                        SyncSelectedCollationItemFromTargetCollation();
+                    }
                     ValidateTargetCollation();
+                    NotifyTargetCollationStateChanged();
                 }
             }
+        }
+
+        private CollationInfo? _selectedCollationItem;
+        public CollationInfo? SelectedCollationItem
+        {
+            get => _selectedCollationItem;
+            set
+            {
+                if (SetProperty(ref _selectedCollationItem, value))
+                {
+                    if (value != null && !_isUpdatingFromSelection)
+                    {
+                        try
+                        {
+                            _isUpdatingFromSelection = true;
+                            TargetCollation = value.Name;
+                        }
+                        finally
+                        {
+                            _isUpdatingFromSelection = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        private bool _filterUtf8;
+        public bool FilterUtf8
+        {
+            get => _filterUtf8;
+            set
+            {
+                if (SetProperty(ref _filterUtf8, value))
+                {
+                    OnCollationFilterChipChanged();
+                }
+            }
+        }
+
+        private bool _filterCi;
+        public bool FilterCi
+        {
+            get => _filterCi;
+            set
+            {
+                if (SetProperty(ref _filterCi, value))
+                {
+                    OnCollationFilterChipChanged();
+                }
+            }
+        }
+
+        private bool _filterCs;
+        public bool FilterCs
+        {
+            get => _filterCs;
+            set
+            {
+                if (SetProperty(ref _filterCs, value))
+                {
+                    OnCollationFilterChipChanged();
+                }
+            }
+        }
+
+        private bool _filterAs;
+        public bool FilterAs
+        {
+            get => _filterAs;
+            set
+            {
+                if (SetProperty(ref _filterAs, value))
+                {
+                    OnCollationFilterChipChanged();
+                }
+            }
+        }
+
+        private bool _filterAi;
+        public bool FilterAi
+        {
+            get => _filterAi;
+            set
+            {
+                if (SetProperty(ref _filterAi, value))
+                {
+                    OnCollationFilterChipChanged();
+                }
+            }
+        }
+
+        private bool _filterBin2;
+        public bool FilterBin2
+        {
+            get => _filterBin2;
+            set
+            {
+                if (SetProperty(ref _filterBin2, value))
+                {
+                    OnCollationFilterChipChanged();
+                }
+            }
+        }
+
+        public bool HasActiveCollationFilters =>
+            FilterUtf8 || FilterCi || FilterCs || FilterAs || FilterAi || FilterBin2;
+
+        public bool CanClearCollationSearch =>
+            !string.IsNullOrEmpty(TargetCollation) || HasActiveCollationFilters;
+
+        public bool HasNoFilteredCollationMatches =>
+            HasSupportedCollations && FilteredCollations.Count == 0;
+
+        private void OnCollationFilterChipChanged()
+        {
+            ClearErrorDiagnosticsIfPresent();
+            UpdateFilteredCollations();
+            SyncSelectedCollationItemFromTargetCollation();
+            ValidateTargetCollation();
+            NotifyTargetCollationStateChanged();
+            InvalidateRequerySuggested();
+        }
+
+        private void ResetCollationFilters()
+        {
+            bool changed = false;
+            changed |= SetProperty(ref _filterUtf8, false, nameof(FilterUtf8));
+            changed |= SetProperty(ref _filterCi, false, nameof(FilterCi));
+            changed |= SetProperty(ref _filterCs, false, nameof(FilterCs));
+            changed |= SetProperty(ref _filterAs, false, nameof(FilterAs));
+            changed |= SetProperty(ref _filterAi, false, nameof(FilterAi));
+            changed |= SetProperty(ref _filterBin2, false, nameof(FilterBin2));
+            _activeSearchQuery = string.Empty;
+            SetProperty(ref _selectedCollationItem, null, nameof(SelectedCollationItem));
+            if (changed)
+            {
+                UpdateFilteredCollations();
+                NotifyTargetCollationStateChanged();
+            }
+        }
+
+        private void SyncSelectedCollationItemFromTargetCollation()
+        {
+            string trimmed = _targetCollation?.Trim() ?? string.Empty;
+            CollationInfo? exactMatch = null;
+            if (!string.IsNullOrEmpty(trimmed) && FilteredCollations.Count > 0)
+            {
+                for (int i = 0; i < FilteredCollations.Count; i++)
+                {
+                    var item = FilteredCollations[i];
+                    if (string.Equals(item.Name.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                    {
+                        exactMatch = item;
+                        break;
+                    }
+                }
+            }
+
+            SetProperty(ref _selectedCollationItem, exactMatch, nameof(SelectedCollationItem));
+        }
+
+        public string ResolveCanonicalCollationName(string? collation)
+        {
+            if (string.IsNullOrWhiteSpace(collation))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = collation.Trim();
+            if (_canonicalCollationNamesByLookup.TryGetValue(trimmed, out string? canonicalName) &&
+                !string.IsNullOrWhiteSpace(canonicalName))
+            {
+                return canonicalName;
+            }
+
+            return trimmed;
         }
 
         public bool HasSupportedCollations => SupportedCollations.Count > 0;
@@ -656,54 +854,60 @@ namespace CollationModifier.ViewModels
         public int TotalCollationCount => SupportedCollations.Count;
 
         public string CollationMatchCountText => SupportedCollations.Count == 0
-            ? string.Empty
-            : $"Showing {FilteredCollations.Count:N0} of {SupportedCollations.Count:N0} collations";
+            ? "Manual entry mode"
+            : $"{FilteredCollations.Count:N0} of {SupportedCollations.Count:N0} collations";
 
-        public string TargetCollationValidationMessage
+        public string TargetCollationError => GetFirstError(nameof(TargetCollation));
+        public bool HasTargetCollationError => !string.IsNullOrEmpty(TargetCollationError);
+
+        public string TargetCollationValidationMessage => TargetCollationError;
+        public bool HasTargetCollationValidationError => HasTargetCollationError;
+
+        private string? EvaluateTargetCollationValidationError()
         {
-            get
+            if (string.IsNullOrWhiteSpace(TargetCollation))
             {
-                if (string.IsNullOrWhiteSpace(TargetCollation))
+                if (_targetCollationEvaluated)
                 {
-                    return string.Empty;
+                    return "New Collation Name is required. Enter or select a target collation.";
                 }
 
-                string trimmed = TargetCollation.Trim();
-
-                if (!DatabaseService.IsValidCollationName(trimmed))
-                {
-                    if (SupportedCollations.Count > 0 && FilteredCollations.Count > 0)
-                    {
-                        string noun = FilteredCollations.Count == 1 ? "collation" : "collations";
-                        return $"Invalid collation identifier syntax ('{trimmed}'). Select one of the {FilteredCollations.Count:N0} matching {noun} from the dropdown, or enter letters, numbers, and underscores only.";
-                    }
-
-                    return $"Invalid collation format ('{trimmed}'). Collation names may contain only letters, numbers, and underscores.";
-                }
-
-                if (SelectedDatabase != null &&
-                    !string.IsNullOrWhiteSpace(SelectedDatabase.Collation) &&
-                    string.Equals(trimmed, SelectedDatabase.Collation.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    return $"Target collation '{trimmed}' matches the current database collation ({SelectedDatabase.Collation.Trim()}). Select a different collation to proceed.";
-                }
-
-                if (SupportedCollations.Count > 0 && !_supportedCollationLookup.Contains(trimmed))
-                {
-                    if (FilteredCollations.Count > 0)
-                    {
-                        string noun = FilteredCollations.Count == 1 ? "collation" : "collations";
-                        return $"'{trimmed}' is incomplete or not an exact collation name ({FilteredCollations.Count:N0} matching {noun}). Select a supported collation from the dropdown list.";
-                    }
-
-                    return $"'{trimmed}' is not recognized in the server's supported collation catalog ({SupportedCollations.Count:N0} collations). Check spelling or search by keyword (e.g., UTF8, CI_AS, case-insensitive).";
-                }
-
-                return string.Empty;
+                return null;
             }
-        }
 
-        public bool HasTargetCollationValidationError => !string.IsNullOrEmpty(TargetCollationValidationMessage);
+            string trimmed = TargetCollation.Trim();
+
+            if (!DatabaseService.IsValidCollationName(trimmed))
+            {
+                if (SupportedCollations.Count > 0 && FilteredCollations.Count > 0)
+                {
+                    string noun = FilteredCollations.Count == 1 ? "collation" : "collations";
+                    return $"Invalid collation identifier syntax ('{trimmed}'). Select one of the {FilteredCollations.Count:N0} matching {noun} from the list below, or enter letters, numbers, and underscores only.";
+                }
+
+                return $"Invalid collation format ('{trimmed}'). Collation names may contain only letters, numbers, and underscores.";
+            }
+
+            if (SelectedDatabase != null &&
+                !string.IsNullOrWhiteSpace(SelectedDatabase.Collation) &&
+                string.Equals(trimmed, SelectedDatabase.Collation.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return $"Target collation '{trimmed}' matches the current database collation ({SelectedDatabase.Collation.Trim()}). Select or enter a different collation to proceed.";
+            }
+
+            if (SupportedCollations.Count > 0 && !_supportedCollationLookup.Contains(trimmed))
+            {
+                if (FilteredCollations.Count > 0)
+                {
+                    string noun = FilteredCollations.Count == 1 ? "collation" : "collations";
+                    return $"'{trimmed}' is incomplete or not an exact collation name ({FilteredCollations.Count:N0} matching {noun}). Select a supported collation from the list below.";
+                }
+
+                return $"'{trimmed}' is not recognized in the server's supported collation catalog ({SupportedCollations.Count:N0} collations). Check spelling or adjust the quick filters.";
+            }
+
+            return null;
+        }
 
         public bool IsTargetCollationValid
         {
@@ -747,16 +951,17 @@ namespace CollationModifier.ViewModels
                     return string.Empty;
                 }
 
+                string canonical = ResolveCanonicalCollationName(TargetCollation);
                 if (SelectedDatabase != null &&
                     !string.IsNullOrWhiteSpace(SelectedDatabase.Collation) &&
                     !string.Equals(SelectedDatabase.Collation.Trim(), "Unknown", StringComparison.OrdinalIgnoreCase))
                 {
-                    return $"Valid target collation selected (differs from {SelectedDatabase.Collation.Trim()}).";
+                    return $"Valid target collation '{canonical}' selected (differs from {SelectedDatabase.Collation.Trim()}).";
                 }
 
                 if (SupportedCollations.Count > 0)
                 {
-                    return "Valid target collation selected.";
+                    return $"Valid target collation '{canonical}' selected.";
                 }
 
                 return "Valid collation identifier format.";
@@ -791,6 +996,7 @@ namespace CollationModifier.ViewModels
         {
             _collationCatalog.Clear();
             _supportedCollationLookup.Clear();
+            _canonicalCollationNamesByLookup.Clear();
 
             for (int i = 0; i < SupportedCollations.Count; i++)
             {
@@ -802,15 +1008,21 @@ namespace CollationModifier.ViewModels
 
                 string trimmedName = collationName.Trim();
                 _supportedCollationLookup.Add(trimmedName);
+                if (!_canonicalCollationNamesByLookup.ContainsKey(trimmedName))
+                {
+                    _canonicalCollationNamesByLookup[trimmedName] = trimmedName;
+                }
                 _collationDescriptionsByName.TryGetValue(trimmedName, out string? description);
                 _collationCatalog.Add(new CollationInfo
                 {
-                    Name = collationName,
+                    Name = trimmedName,
                     Description = description ?? string.Empty
                 });
             }
 
             UpdateFilteredCollations();
+            SyncSelectedCollationItemFromTargetCollation();
+            ValidateTargetCollation();
             NotifyTargetCollationStateChanged();
             InvalidateRequerySuggested();
         }
@@ -826,8 +1038,9 @@ namespace CollationModifier.ViewModels
                 return;
             }
 
-            string query = _targetCollation?.Trim() ?? string.Empty;
-            if (string.IsNullOrEmpty(query))
+            string query = _activeSearchQuery?.Trim() ?? string.Empty;
+            bool hasChips = HasActiveCollationFilters;
+            if (string.IsNullOrEmpty(query) && !hasChips)
             {
                 if (!SequenceReferencesEqual(FilteredCollations, _collationCatalog))
                 {
@@ -836,22 +1049,101 @@ namespace CollationModifier.ViewModels
                 return;
             }
 
-            string[] tokens = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            string[] tokens = string.IsNullOrEmpty(query)
+                ? Array.Empty<string>()
+                : query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
             var matches = new List<CollationInfo>(_collationCatalog.Count);
 
             for (int i = 0; i < _collationCatalog.Count; i++)
             {
                 var candidate = _collationCatalog[i];
-                if (MatchesAllTokens(candidate, tokens))
+                if (hasChips && !MatchesActiveFilterChips(candidate))
                 {
-                    matches.Add(candidate);
+                    continue;
                 }
+
+                if (tokens.Length > 0 && !MatchesAllTokens(candidate, tokens))
+                {
+                    continue;
+                }
+
+                matches.Add(candidate);
             }
 
             if (!SequenceReferencesEqual(FilteredCollations, matches))
             {
                 FilteredCollations.ReplaceRange(matches);
             }
+        }
+
+        private bool MatchesActiveFilterChips(CollationInfo candidate)
+        {
+            string name = candidate.Name;
+            if (_filterUtf8 && !HasCollationAttributeToken(name, "UTF8"))
+            {
+                return false;
+            }
+
+            if (_filterCi && !HasCollationAttributeToken(name, "CI"))
+            {
+                return false;
+            }
+
+            if (_filterCs && !HasCollationAttributeToken(name, "CS"))
+            {
+                return false;
+            }
+
+            if (_filterAs && !HasCollationAttributeToken(name, "AS"))
+            {
+                return false;
+            }
+
+            if (_filterAi && !HasCollationAttributeToken(name, "AI"))
+            {
+                return false;
+            }
+
+            if (_filterBin2 && !HasCollationAttributeToken(name, "BIN2"))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool HasCollationAttributeToken(string? collationName, string attributeToken)
+        {
+            if (string.IsNullOrEmpty(collationName) || string.IsNullOrEmpty(attributeToken))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<char> span = collationName.AsSpan().Trim();
+            ReadOnlySpan<char> target = attributeToken.AsSpan();
+            int start = 0;
+            while (start < span.Length)
+            {
+                int separator = span.Slice(start).IndexOf('_');
+                ReadOnlySpan<char> segment = separator < 0
+                    ? span.Slice(start)
+                    : span.Slice(start, separator);
+
+                if (segment.Equals(target, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if (separator < 0)
+                {
+                    break;
+                }
+
+                start += separator + 1;
+            }
+
+            return false;
         }
 
         private static bool MatchesAllTokens(CollationInfo candidate, string[] tokens)
@@ -896,6 +1188,11 @@ namespace CollationModifier.ViewModels
             OnPropertyChanged(nameof(FilteredCollationCount));
             OnPropertyChanged(nameof(TotalCollationCount));
             OnPropertyChanged(nameof(CollationMatchCountText));
+            OnPropertyChanged(nameof(HasActiveCollationFilters));
+            OnPropertyChanged(nameof(CanClearCollationSearch));
+            OnPropertyChanged(nameof(HasNoFilteredCollationMatches));
+            OnPropertyChanged(nameof(TargetCollationError));
+            OnPropertyChanged(nameof(HasTargetCollationError));
             OnPropertyChanged(nameof(TargetCollationValidationMessage));
             OnPropertyChanged(nameof(HasTargetCollationValidationError));
             OnPropertyChanged(nameof(IsTargetCollationValid));
@@ -973,7 +1270,7 @@ namespace CollationModifier.ViewModels
 
         private void ValidateSelectedDatabase()
         {
-            string? error = ((IsConnected || _selectedDatabaseEvaluated) && SelectedDatabase == null)
+            string? error = (_selectedDatabaseEvaluated && SelectedDatabase == null)
                 ? "Select Database is required. Choose a database to continue."
                 : null;
 
@@ -986,26 +1283,14 @@ namespace CollationModifier.ViewModels
 
         private void ValidateTargetCollation()
         {
-            string? error = null;
-
-            if (string.IsNullOrWhiteSpace(TargetCollation))
-            {
-                if (IsConnected || SelectedDatabase != null || _targetCollationEvaluated)
-                {
-                    error = "New Collation Name is required.";
-                }
-            }
-            else if (SelectedDatabase != null &&
-                     !string.IsNullOrWhiteSpace(SelectedDatabase.Collation) &&
-                     string.Equals(TargetCollation.Trim(), SelectedDatabase.Collation.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                error = $"New Collation Name matches Database Default Collation ({SelectedDatabase.Collation.Trim()}). Choose a different collation.";
-            }
+            string? error = EvaluateTargetCollationValidationError();
 
             if (SetError(nameof(TargetCollation), error))
             {
                 OnPropertyChanged(nameof(TargetCollationError));
                 OnPropertyChanged(nameof(HasTargetCollationError));
+                OnPropertyChanged(nameof(TargetCollationValidationMessage));
+                OnPropertyChanged(nameof(HasTargetCollationValidationError));
             }
         }
 
@@ -1024,6 +1309,9 @@ namespace CollationModifier.ViewModels
             _showErrorDetailsCommand?.RaiseCanExecuteChanged();
             _keepRunningCommand?.RaiseCanExecuteChanged();
             _cancelAndExitSafelyCommand?.RaiseCanExecuteChanged();
+            _copyDatabaseCollationCommand?.RaiseCanExecuteChanged();
+            _startFromCurrentCollationCommand?.RaiseCanExecuteChanged();
+            _clearTargetCollationCommand?.RaiseCanExecuteChanged();
 #if NETFRAMEWORK || WINDOWS
             try
             {
@@ -1159,6 +1447,64 @@ namespace CollationModifier.ViewModels
         public ICommand ShowErrorDetailsCommand { get; }
         public ICommand KeepRunningCommand { get; }
         public ICommand CancelAndExitSafelyCommand { get; }
+        public ICommand CopyDatabaseCollationCommand { get; }
+        public ICommand StartFromCurrentCollationCommand { get; }
+        public ICommand ClearTargetCollationCommand { get; }
+
+        public Action<string>? CopyToClipboardHandler { get; set; }
+
+        private bool CanCopyDatabaseCollation()
+        {
+            return SelectedDatabase != null &&
+                   !string.IsNullOrWhiteSpace(SelectedDatabase.Collation) &&
+                   !string.Equals(SelectedDatabase.Collation.Trim(), "Unknown", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public void CopyDatabaseCollation()
+        {
+            if (!CanCopyDatabaseCollation() || SelectedDatabase == null)
+            {
+                return;
+            }
+
+            string collation = SelectedDatabase.Collation.Trim();
+            try
+            {
+                CopyToClipboardHandler?.Invoke(collation);
+                StatusMessage = $"Copied database collation '{collation}' to clipboard.";
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError("Failed to copy database collation to clipboard.", ex);
+                StatusMessage = $"Unable to copy database collation: {ex.Message}";
+            }
+        }
+
+        private bool CanStartFromCurrentCollation()
+        {
+            return IsNotBusy && CanCopyDatabaseCollation();
+        }
+
+        public void StartFromCurrentCollation()
+        {
+            if (!CanStartFromCurrentCollation() || SelectedDatabase == null)
+            {
+                return;
+            }
+
+            TargetCollation = SelectedDatabase.Collation.Trim();
+        }
+
+        public void ClearTargetCollation()
+        {
+            if (IsBusy)
+            {
+                return;
+            }
+
+            ResetCollationFilters();
+            TargetCollation = string.Empty;
+        }
 
         public bool TryRequestClose()
         {
@@ -1392,13 +1738,28 @@ namespace CollationModifier.ViewModels
 
             if (IsConnected)
             {
-                IsConnected = false;
-                ClearPassword();
-                TargetCollation = string.Empty;
-                Databases.Clear();
-                _collationDescriptionsByName.Clear();
-                SupportedCollations.Clear();
-                SelectedDatabase = null;
+                _suppressDisconnectFieldEvaluation = true;
+                try
+                {
+                    IsConnected = false;
+                    ClearPassword();
+                    ResetCollationFilters();
+                    TargetCollation = string.Empty;
+                    Databases.Clear();
+                    _collationDescriptionsByName.Clear();
+                    SupportedCollations.Clear();
+                    SelectedDatabase = null;
+                }
+                finally
+                {
+                    _suppressDisconnectFieldEvaluation = false;
+                }
+
+                _selectedDatabaseEvaluated = false;
+                _targetCollationEvaluated = false;
+                ValidateSelectedDatabase();
+                ValidateTargetCollation();
+                NotifyTargetCollationStateChanged();
                 SetStatus("Disconnected from server. Database operations panel locked.");
                 _logger.LogInfo("Disconnected from server.");
             }
@@ -1428,12 +1789,23 @@ namespace CollationModifier.ViewModels
             var cts = ReplaceCancellationTokenSource();
             var token = cts.Token;
 
+            string trimmedServerName = ServerName?.Trim() ?? string.Empty;
+            string trimmedUsername = Username?.Trim() ?? string.Empty;
+            if (!string.Equals(ServerName, trimmedServerName, StringComparison.Ordinal))
+            {
+                ServerName = trimmedServerName;
+            }
+            if (IsSqlServerAuth && !string.Equals(Username, trimmedUsername, StringComparison.Ordinal))
+            {
+                Username = trimmedUsername;
+            }
+
             SetStatus("Connecting to server...");
-            _logger.LogInfo($"Attempting to connect to server: {ServerName} using {SelectedAuthenticationType}");
+            _logger.LogInfo($"Attempting to connect to server: {trimmedServerName} using {SelectedAuthenticationType}");
 
             try
             {
-                _databaseService.SetConnectionString(ServerName, SelectedAuthenticationType, Username, Password, TrustServerCertificate);
+                _databaseService.SetConnectionString(trimmedServerName, SelectedAuthenticationType, trimmedUsername, Password, TrustServerCertificate);
                 var initData = await _databaseService.GetServerInitializationDataAsync(token);
 
                 if (_hasCustomBackupDirectory && !string.IsNullOrWhiteSpace(BackupDirectory))
@@ -1624,7 +1996,7 @@ namespace CollationModifier.ViewModels
             }
 
             string databaseName = targetDatabase.Name;
-            string targetCollation = TargetCollation;
+            string targetCollation = TargetCollation?.Trim() ?? string.Empty;
 
             try
             {
@@ -1803,7 +2175,7 @@ namespace CollationModifier.ViewModels
 
         private bool CanProcessCollationChange()
         {
-            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid)
+            if (!IsConnected || IsBusy || SelectedDatabase == null || string.IsNullOrWhiteSpace(BackupDirectory) || !IsTargetCollationValid)
             {
                 return false;
             }
@@ -1832,6 +2204,7 @@ namespace CollationModifier.ViewModels
             var token = cts.Token;
 
             string dbName = SelectedDatabase.Name;
+            string trimmedTargetCollation = ResolveCanonicalCollationName(TargetCollation);
             _logger.LogInfo($"Running standalone pre-flight check for database: {dbName}");
             ProgressPercent = 0;
             IsIndeterminateProgress = true;
@@ -1842,7 +2215,7 @@ namespace CollationModifier.ViewModels
                 token.ThrowIfCancellationRequested();
                 ClearPreflightReport();
 
-                var report = await _databaseService.PreflightCheckAsync(dbName, BackupDirectory, TargetCollation, token);
+                var report = await _databaseService.PreflightCheckAsync(dbName, BackupDirectory, trimmedTargetCollation, token);
                 token.ThrowIfCancellationRequested();
 
                 if (!report.HasValidationErrors && SelectedDatabase != null)
@@ -1909,7 +2282,12 @@ namespace CollationModifier.ViewModels
             var cts = ReplaceCancellationTokenSource();
             var token = cts.Token;
 
-            _logger.LogInfo($"Starting collation change process for database: {SelectedDatabase.Name} to {TargetCollation}");
+            string canonicalCollation = ResolveCanonicalCollationName(TargetCollation);
+            if (!string.Equals(TargetCollation, canonicalCollation, StringComparison.Ordinal))
+            {
+                TargetCollation = canonicalCollation;
+            }
+            _logger.LogInfo($"Starting collation change process for database: {SelectedDatabase.Name} to {canonicalCollation}");
             string? backupFile = null;
 
             ProgressPercent = 0;
@@ -1923,7 +2301,7 @@ namespace CollationModifier.ViewModels
                 // 1. Pre-flight (validates collation against server catalog, user permissions & column scope before SINGLE_USER confirmation)
                 StatusMessage = "Running pre-flight checks...";
                 ClearPreflightReport();
-                var preflightReport = await _databaseService.PreflightCheckAsync(SelectedDatabase.Name, BackupDirectory, TargetCollation, token);
+                var preflightReport = await _databaseService.PreflightCheckAsync(SelectedDatabase.Name, BackupDirectory, canonicalCollation, token);
                 if (!preflightReport.HasValidationErrors)
                 {
                     SelectedDatabase.UserCharacterColumnCount = preflightReport.UserCharacterColumnCount;
@@ -1941,20 +2319,20 @@ namespace CollationModifier.ViewModels
                 int retainedColumns = preflightReport.RetainedColumnCount;
                 _logger.LogInfo(
                     $"Pre-flight check passed for '{SelectedDatabase.Name}': {preflightReport.UserCharacterColumnCount} character column(s) in user tables; " +
-                    $"{retainedColumns} user column(s) differ from target collation '{TargetCollation}' and will retain prior collations.\n" +
+                    $"{retainedColumns} user column(s) differ from target collation '{canonicalCollation}' and will retain prior collations.\n" +
                     preflightReport.GetDiagnosticSummary().TrimEnd());
 
                 token.ThrowIfCancellationRequested();
 
                 // 2. Confirm SINGLE_USER transition & column scope once after pre-flight checks pass
-                string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns);
+                string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, canonicalCollation, retainedColumns);
                 LastConfirmationMessage = confirmationMessage;
 
                 bool confirmed = ConfirmCollationChangeWithScopeHandler != null
-                    ? ConfirmCollationChangeWithScopeHandler(SelectedDatabase.Name, TargetCollation, retainedColumns, confirmationMessage)
+                    ? ConfirmCollationChangeWithScopeHandler(SelectedDatabase.Name, canonicalCollation, retainedColumns, confirmationMessage)
                     : (ConfirmCollationChangeHandler != null
-                        ? ConfirmCollationChangeHandler(SelectedDatabase.Name, TargetCollation)
-                        : DefaultConfirmCollationChange(SelectedDatabase.Name, TargetCollation, retainedColumns));
+                        ? ConfirmCollationChangeHandler(SelectedDatabase.Name, canonicalCollation)
+                        : DefaultConfirmCollationChange(SelectedDatabase.Name, canonicalCollation, retainedColumns));
 
                 if (!confirmed)
                 {
@@ -2002,7 +2380,7 @@ namespace CollationModifier.ViewModels
                 {
                     alterResult = await _databaseService.AlterCollationWithRollbackAsync(
                         SelectedDatabase.Name,
-                        TargetCollation,
+                        canonicalCollation,
                         backupFile,
                         restoreProgress,
                         token);
@@ -2014,14 +2392,14 @@ namespace CollationModifier.ViewModels
 
                 if (alterResult.Succeeded)
                 {
-                    string completionStatus = BuildCompletionStatusMessage(TargetCollation, retainedColumns);
+                    string completionStatus = BuildCompletionStatusMessage(canonicalCollation, retainedColumns);
                     SetStatus(completionStatus);
                     _logger.LogInfo(
-                        $"Collation change process completed successfully for {SelectedDatabase.Name}: database default collation updated to '{TargetCollation}'; " +
+                        $"Collation change process completed successfully for {SelectedDatabase.Name}: database default collation updated to '{canonicalCollation}'; " +
                         $"{retainedColumns} existing user column(s) kept prior collations.");
 
-                    // Update in-memory model directly without calling LoadDatabasesAsync()
-                    SelectedDatabase.Collation = TargetCollation;
+                    // Update in-memory model directly without calling LoadDatabasesAsync(), storing canonical catalog casing
+                    SelectedDatabase.Collation = canonicalCollation;
                 }
                 else if (alterResult.WasCancelled)
                 {
@@ -2143,11 +2521,6 @@ namespace CollationModifier.ViewModels
             }
 
             CancelSelectionScopeInspection();
-
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
 
             if (Volatile.Read(ref _operationGate) == 1 || IsBusy)
             {
