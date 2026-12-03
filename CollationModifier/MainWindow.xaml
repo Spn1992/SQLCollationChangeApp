@@ -268,42 +268,91 @@
                             <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
                             <StackPanel Margin="0,0,0,24">
                                 <StackPanel Margin="0,0,0,16">
-                                    <TextBlock x:Name="TargetCollationLabel" Margin="0,0,0,2">New Collation Name <Run Foreground="{StaticResource StatusErrorBrush}" FontWeight="SemiBold">*</Run></TextBlock>
-                                    <TextBlock x:Name="TargetCollationInstructions"
-                                               Text="Must differ from Database Default Collation. E.g., SQL_Latin1_General_CP1_CI_AS"
-                                               FontSize="12"
-                                               Foreground="{StaticResource CardSecondaryTextBrush}"
-                                               TextWrapping="Wrap"
-                                               Margin="0,0,0,4" />
+                                    <DockPanel Margin="0,0,0,4" LastChildFill="True">
+                                        <TextBlock x:Name="CollationMatchCountText"
+                                                   DockPanel.Dock="Right"
+                                                   Text="{Binding CollationMatchCountText}"
+                                                   Foreground="#475569"
+                                                   FontSize="12"
+                                                   VerticalAlignment="Center"
+                                                   Visibility="{Binding HasSupportedCollations, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                   AutomationProperties.LiveSetting="Polite"
+                                                   AutomationProperties.Name="{Binding CollationMatchCountText}" />
+                                        <TextBlock x:Name="TargetCollationLabel" Text="New Collation Name" />
+                                    </DockPanel>
                                     <ComboBox x:Name="TargetCollationInput"
-                                              ItemsSource="{Binding SupportedCollations}"
-                                              Text="{Binding TargetCollation, UpdateSourceTrigger=PropertyChanged, ValidatesOnNotifyDataErrors=True}"
+                                              ItemsSource="{Binding FilteredCollations}"
+                                              Text="{Binding TargetCollation, UpdateSourceTrigger=PropertyChanged}"
+                                              TextSearch.TextPath="Name"
                                               Loaded="TargetCollationInput_Loaded"
                                               IsEditable="True"
-                                              IsTextSearchEnabled="True"
+                                              IsTextSearchEnabled="False"
+                                              StaysOpenOnEdit="True"
+                                              MaxDropDownHeight="320"
                                               VirtualizingPanel.IsVirtualizing="True"
                                               VirtualizingPanel.VirtualizationMode="Recycling"
                                               ScrollViewer.CanContentScroll="True"
                                               AutomationProperties.LabeledBy="{Binding ElementName=TargetCollationLabel}"
                                               AutomationProperties.Name="New Collation Name"
-                                              AutomationProperties.IsRequiredForForm="True"
-                                              AutomationProperties.HelpText="Must differ from Database Default Collation. E.g., SQL_Latin1_General_CP1_CI_AS"
-                                              ToolTip="Must differ from Database Default Collation. E.g., SQL_Latin1_General_CP1_CI_AS" IsEnabled="{Binding IsNotBusy}">
+                                              AutomationProperties.HelpText="Search collations by name or description (e.g., UTF8, CI_AS, case-insensitive)"
+                                              ToolTip="Search collations by name or description (e.g., UTF8, CI_AS, case-insensitive)" IsEnabled="{Binding IsNotBusy}">
                                         <ComboBox.ItemsPanel>
                                             <ItemsPanelTemplate>
                                                 <VirtualizingStackPanel />
                                             </ItemsPanelTemplate>
                                         </ComboBox.ItemsPanel>
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Margin="2,3" ToolTip="{Binding Description}">
+                                                    <TextBlock Text="{Binding Name}"
+                                                               FontFamily="Consolas, Segoe UI"
+                                                               FontWeight="SemiBold"
+                                                               FontSize="13"
+                                                               Foreground="{StaticResource CardPrimaryTextBrush}" />
+                                                    <TextBlock Text="{Binding Description}"
+                                                               FontSize="11.5"
+                                                               Foreground="#475569"
+                                                               TextWrapping="NoWrap"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               Margin="0,2,0,0"
+                                                               Visibility="{Binding HasDescription, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
                                     </ComboBox>
-                                    <TextBlock x:Name="TargetCollationErrorText"
-                                               Text="{Binding TargetCollationError}"
-                                               Foreground="{StaticResource StatusErrorBrush}"
-                                               FontSize="12"
-                                               TextWrapping="Wrap"
-                                               Margin="0,6,0,0"
-                                               Visibility="{Binding HasTargetCollationError, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                               AutomationProperties.Name="{Binding TargetCollationError}"
-                                               AutomationProperties.LiveSetting="Polite" />
+                                    <Border x:Name="TargetCollationValidationBanner"
+                                            Background="#FEF2F2"
+                                            BorderBrush="#FECACA"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="10,6"
+                                            Margin="0,6,0,0"
+                                            Visibility="{Binding HasTargetCollationValidationError, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <TextBlock x:Name="lblTargetCollationValidation"
+                                                   Text="{Binding TargetCollationValidationMessage}"
+                                                   Foreground="{StaticResource StatusErrorBrush}"
+                                                   FontSize="12"
+                                                   TextWrapping="Wrap"
+                                                   AutomationProperties.LiveSetting="Polite"
+                                                   AutomationProperties.Name="{Binding TargetCollationValidationMessage}" />
+                                    </Border>
+                                    <Border x:Name="TargetCollationValidBanner"
+                                            Background="#ECFDF5"
+                                            BorderBrush="#A7F3D0"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="10,6"
+                                            Margin="0,6,0,0"
+                                            Visibility="{Binding ShowTargetCollationValidConfirmation, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <TextBlock x:Name="lblTargetCollationValid"
+                                                   Text="{Binding TargetCollationValidMessage}"
+                                                   Foreground="{StaticResource StatusSuccessBrush}"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   TextWrapping="Wrap"
+                                                   AutomationProperties.LiveSetting="Polite"
+                                                   AutomationProperties.Name="{Binding TargetCollationValidMessage}" />
+                                    </Border>
                                 </StackPanel>
 
                                 <StackPanel>
