@@ -329,9 +329,42 @@ namespace CollationModifier
             GlobalExceptionHandler.HandleUnobservedTaskException(e.Exception, () => e.SetObserved(), _logger);
         }
 
+        internal static Window? ResolveLoadedOwnerWindow(Window? excludeWindow = null)
+        {
+            var app = Current;
+            if (app?.Dispatcher == null || !app.Dispatcher.CheckAccess())
+            {
+                return null;
+            }
+
+            foreach (Window? candidate in app.Windows)
+            {
+                if (candidate != null &&
+                    !ReferenceEquals(candidate, excludeWindow) &&
+                    candidate.IsLoaded &&
+                    candidate.IsActive)
+                {
+                    return candidate;
+                }
+            }
+
+            var mainWindow = app.MainWindow;
+            if (mainWindow != null &&
+                !ReferenceEquals(mainWindow, excludeWindow) &&
+                mainWindow.IsLoaded)
+            {
+                return mainWindow;
+            }
+
+            return null;
+        }
+
         private static bool DefaultPromptHandler(string message, string caption)
         {
-            var result = MessageBox.Show(message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            var owner = ResolveLoadedOwnerWindow();
+            var result = owner != null
+                ? MessageBox.Show(owner, message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                : MessageBox.Show(message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
             return result == MessageBoxResult.Yes;
         }
     }

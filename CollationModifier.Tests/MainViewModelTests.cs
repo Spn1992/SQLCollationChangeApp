@@ -7476,6 +7476,181 @@ namespace CollationModifier.Tests
                     $"Expected MainViewModel.ConnectAsync to pass trustServerCertificate=false by default, got '{mockDb.LastTrustServerCertificate}'.");
             });
 
+            RunSyncTest("DefaultConfirmCollationChange_RoutesThroughBuildConfirmationMessage_SetsLastConfirmationMessage_AndHonorsPresenter", () =>
+            {
+                var vm = new MainViewModel();
+                string? capturedMessage = null;
+                string? capturedTitle = null;
+                bool presenterResult = false;
+
+                vm.ConfirmationDialogPresenter = (msg, title) =>
+                {
+                    capturedMessage = msg;
+                    capturedTitle = title;
+                    return presenterResult;
+                };
+
+                // 1. Plural retained columns + user declines ("No")
+                bool confirmedNo = vm.DefaultConfirmCollationChange("SalesInventory", "Latin1_General_100_CI_AS", 42);
+                string expectedPlural = MainViewModel.BuildConfirmationMessage("SalesInventory", "Latin1_General_100_CI_AS", 42);
+                Assert(!confirmedNo, "DefaultConfirmCollationChange must return false when presenter returns false (No).");
+                Assert(capturedTitle == "Confirm Collation Change", $"Expected dialog title 'Confirm Collation Change', got '{capturedTitle}'.");
+                Assert(capturedMessage == expectedPlural, "DefaultConfirmCollationChange must pass BuildConfirmationMessage output to presenter.");
+                Assert(vm.LastConfirmationMessage == expectedPlural, "DefaultConfirmCollationChange must store BuildConfirmationMessage output in LastConfirmationMessage.");
+                Assert(capturedMessage!.Contains("42 existing character columns in user tables differ from 'Latin1_General_100_CI_AS' and will retain prior collations."),
+                    "Confirmation message must disclose exact retained column count and scope.");
+
+                // 2. Singular retained column + user accepts ("Yes")
+                presenterResult = true;
+                bool confirmedYes = vm.DefaultConfirmCollationChange("HR_Core", "SQL_Latin1_General_CP1_CS_AS", 1);
+                string expectedSingular = MainViewModel.BuildConfirmationMessage("HR_Core", "SQL_Latin1_General_CP1_CS_AS", 1);
+                Assert(confirmedYes, "DefaultConfirmCollationChange must return true when presenter returns true (Yes).");
+                Assert(capturedMessage == expectedSingular, "DefaultConfirmCollationChange must format singular retained column scope.");
+                Assert(vm.LastConfirmationMessage == expectedSingular, "LastConfirmationMessage must update for singular retained column prompt.");
+                Assert(capturedMessage!.Contains("1 existing character column in user tables differs from 'SQL_Latin1_General_CP1_CS_AS'"),
+                    "Confirmation message must use singular grammar when retainedColumnCount is 1.");
+
+                // 3. Headless net8.0 fallback (presenter == null) still populates LastConfirmationMessage and returns true
+                vm.ConfirmationDialogPresenter = null;
+                bool headlessDefault = vm.DefaultConfirmCollationChange("HeadlessDB", "Latin1_General_100_CI_AS", 7);
+                string expectedHeadless = MainViewModel.BuildConfirmationMessage("HeadlessDB", "Latin1_General_100_CI_AS", 7);
+                Assert(headlessDefault, "Headless #else branch must preserve true return value when ConfirmationDialogPresenter is null.");
+                Assert(vm.LastConfirmationMessage == expectedHeadless, "Headless DefaultConfirmCollationChange must still populate LastConfirmationMessage.");
+            });
+
+            await RunAsyncTest("DefaultConfirmCollationChange_LogsError_AndFailsClosed_BeforeBackupOrSingleUser_WhenPresenterThrows", async () =>
+            {
+                string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"confirm_fail_closed_{Guid.NewGuid():N}.log");
+                try
+                {
+                    using (var logger = new LoggerService(logPath))
+                    {
+                        var initialDb = new DatabaseInfo
+                        {
+                            Name = "SalesInventory",
+                            Collation = "SQL_Latin1_General_CP1_CI_AS",
+                            UserCharacterColumnCount = 42,
+                            RetainedColumnCount = 42
+                        };
+                        var mockService = new MockDatabaseService
+                        {
+                            DatabasesToReturn = new List<DatabaseInfo> { initialDb },
+                            PreflightReportToReturn = new PreflightReport
+                            {
+                                UserCharacterColumnCount = 42,
+                                RetainedColumnCount = 42
+                            }
+                        };
+
+                        using var vm = new MainViewModel(mockService, logger)
+                        {
+                            ConfirmationDialogPresenter = (_, _) => throw new InvalidOperationException("Simulated modal owner handle failure")
+                        };
+
+                        // 1. Direct call fails closed and logs exception
+                        bool directConfirmed = vm.DefaultConfirmCollationChange("SalesInventory", "Latin1_General_100_CI_AS", 42);
+                        Assert(!directConfirmed, "DefaultConfirmCollationChange must fail closed (return false) when dialog presentation throws.");
+                        Assert(vm.LastConfirmationMessage == MainViewModel.BuildConfirmationMessage("SalesInventory", "Latin1_General_100_CI_AS", 42),
+                            "LastConfirmationMessage must still be recorded before dialog presentation throws.");
+
+                        string closePrompt = MainViewModel.BuildCloseWhileBusyMessage("SalesInventory");
+                        bool closeConfirmed = vm.DefaultConfirmCloseWhileBusy(closePrompt);
+                        Assert(!closeConfirmed, "DefaultConfirmCloseWhileBusy must also fail closed (return false) when dialog presentation throws.");
+                        Assert(vm.LastCloseConfirmationMessage == closePrompt,
+                            "LastCloseConfirmationMessage must be recorded before dialog presentation throws.");
+
+                        // 2. ProcessCollationChangeAsync with default handlers aborts before BackupDatabaseAsync or AlterCollationAsync
+                        await vm.LoadDatabasesAsync();
+                        vm.SelectedDatabase = vm.Databases[0];
+                        vm.TargetCollation = "Latin1_General_100_CI_AS";
+                        vm.BackupDirectory = "/tmp";
+
+                        await vm.ProcessCollationChangeAsync();
+
+                        Assert(mockService.PreflightCheckCount == 1, "PreflightCheckAsync should run before confirmation.");
+                        Assert(mockService.BackupCount == 0, "BackupDatabaseAsync must NOT execute when confirmation dialog throws and fails closed.");
+                        Assert(mockService.AlterCollationCount == 0, "AlterCollationAsync must NOT execute or lock database in SINGLE_USER mode when confirmation fails closed.");
+                        Assert(mockService.IsMultiUser, "Database must remain in MULTI_USER mode when confirmation fails closed.");
+                        Assert(vm.SelectedDatabase.Collation == "SQL_Latin1_General_CP1_CI_AS", "SelectedDatabase.Collation must remain unchanged.");
+                        Assert(vm.StatusMessage == "Collation change operation cancelled.",
+                            $"Expected cancellation status when confirmation fails closed, got '{vm.StatusMessage}'.");
+                        Assert(!vm.IsBusy, "IsBusy must reset to false after confirmation failure.");
+
+                        logger.Flush();
+                    }
+
+                    string logContent = System.IO.File.ReadAllText(logPath);
+                    Assert(logContent.Contains("[ERROR]") && logContent.Contains("Failed to display confirmation dialog for database 'SalesInventory'"),
+                        "LoggerService must record an [ERROR] entry when confirmation dialog presentation throws.");
+                    Assert(logContent.Contains("Failed to display window close confirmation dialog"),
+                        "LoggerService must record an [ERROR] entry when close confirmation dialog presentation throws.");
+                    Assert(logContent.Contains("Simulated modal owner handle failure"),
+                        "Logged confirmation error must include the thrown exception message.");
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(logPath))
+                    {
+                        System.IO.File.Delete(logPath);
+                    }
+                }
+            });
+
+            RunSyncTest("WpfModalDialogs_SourceVerification_ScopeFailClosedLoadedOwnerAndNoDefaults", () =>
+            {
+                string vmCode = System.IO.File.ReadAllText(ResolveCollationModifierFilePath(System.IO.Path.Combine("ViewModels", "MainViewModel.cs")));
+                string mainWindowCs = System.IO.File.ReadAllText(ResolveCollationModifierFilePath("MainWindow.xaml.cs"));
+                string errorDetailsCs = System.IO.File.ReadAllText(ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs"));
+
+                // 1. MainWindow.xaml.cs relies on default confirmation handler
+                Assert(!mainWindowCs.Contains("ConfirmCollationChangeHandler") && !mainWindowCs.Contains("ConfirmCollationChangeWithScopeHandler"),
+                    "MainWindow.xaml.cs uses MainViewModel default confirmation handler.");
+
+                // 2. DefaultConfirmCollationChange routes through BuildConfirmationMessage, sets LastConfirmationMessage, binds owner with fallback, defaults to No, and fails closed
+                int confirmIdx = vmCode.IndexOf("internal bool DefaultConfirmCollationChange(string databaseName, string targetCollation, int retainedColumnCount)", StringComparison.Ordinal);
+                Assert(confirmIdx >= 0, "MainViewModel.cs must declare DefaultConfirmCollationChange(string, string, int).");
+                int nextMemberIdx = vmCode.IndexOf("public bool CanCloseWindow()", confirmIdx, StringComparison.Ordinal);
+                string confirmBody = nextMemberIdx > confirmIdx ? vmCode.Substring(confirmIdx, nextMemberIdx - confirmIdx) : vmCode.Substring(confirmIdx);
+
+                Assert(confirmBody.Contains("BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount)"),
+                    "DefaultConfirmCollationChange must call BuildConfirmationMessage with retainedColumnCount.");
+                Assert(confirmBody.Contains("LastConfirmationMessage = message;"),
+                    "DefaultConfirmCollationChange must set LastConfirmationMessage.");
+                Assert(confirmBody.Contains("App.ResolveLoadedOwnerWindow()"),
+                    "DefaultConfirmCollationChange must resolve loaded owner window via App.ResolveLoadedOwnerWindow().");
+                Assert(confirmBody.Contains("System.Windows.MessageBoxResult.No"),
+                    "DefaultConfirmCollationChange must default focus to MessageBoxResult.No.");
+                Assert(confirmBody.Contains("_logger.LogError") && confirmBody.Contains("return false;"),
+                    "DefaultConfirmCollationChange catch block must log via _logger.LogError and return false.");
+
+                int catchIdx = confirmBody.IndexOf("catch", StringComparison.Ordinal);
+                Assert(catchIdx >= 0, "DefaultConfirmCollationChange must contain a catch block.");
+                string catchSlice = confirmBody.Substring(catchIdx);
+                Assert(!catchSlice.Contains("return true;"),
+                    "DefaultConfirmCollationChange catch block must never fail open with return true.");
+
+                // 3. DefaultShowErrorDetails resolves loaded owner (excluding new ErrorDetailsWindow) and binds fallback MessageBox owner safely
+                int errorIdx = vmCode.IndexOf("private void DefaultShowErrorDetails(string errorDetails)", StringComparison.Ordinal);
+                Assert(errorIdx >= 0, "MainViewModel.cs must declare DefaultShowErrorDetails.");
+                int openLogIdx = vmCode.IndexOf("public void OpenLogFile()", errorIdx, StringComparison.Ordinal);
+                string errorBody = openLogIdx > errorIdx ? vmCode.Substring(errorIdx, openLogIdx - errorIdx) : vmCode.Substring(errorIdx);
+
+                Assert(errorBody.Contains("App.ResolveLoadedOwnerWindow(window)"),
+                    "DefaultShowErrorDetails must resolve a loaded owner window excluding the newly created ErrorDetailsWindow.");
+                Assert(errorBody.Contains("if (owner != null)") && errorBody.Contains("window.Owner = owner;"),
+                    "DefaultShowErrorDetails must guard window.Owner assignment on resolved loaded owner != null.");
+                Assert(errorBody.Contains("var fallbackOwner = App.ResolveLoadedOwnerWindow();") &&
+                       errorBody.Contains("MessageBox.Show(fallbackOwner, errorDetails") &&
+                       errorBody.Contains("MessageBox.Show(errorDetails"),
+                    "DefaultShowErrorDetails catch block must pass fallbackOwner when loaded and fall back to ownerless MessageBox.Show.");
+
+                // 4. ErrorDetailsWindow.xaml.cs passes 'this' as owner when IsLoaded is true and falls back when unloaded
+                Assert(errorDetailsCs.Contains("if (IsLoaded)") &&
+                       errorDetailsCs.Contains("MessageBox.Show(this,") &&
+                       errorDetailsCs.Contains("MessageBox.Show(errorMessage,"),
+                    "ErrorDetailsWindow.BtnCopy_Click must pass 'this' when IsLoaded is true and fall back to ownerless MessageBox.Show otherwise.");
+            });
+
             RunSyncTest("RunPreflightCheckCommand_CanExecute_EnabledWhenConnectedIdleAndDatabaseSelected", () =>
             {
                 var mockService = new MockDatabaseService();

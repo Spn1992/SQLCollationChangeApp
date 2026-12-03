@@ -973,27 +973,43 @@ namespace CollationModifier.ViewModels
         private void DefaultShowErrorDetails(string errorDetails)
         {
 #if NETFRAMEWORK || WINDOWS
+            errorDetails = GlobalExceptionHandler.SanitizeExceptionMessage(errorDetails);
             try
             {
                 var previouslyFocused = System.Windows.Input.Keyboard.FocusedElement;
-                var window = new ErrorDetailsWindow(errorDetails)
+                var window = new ErrorDetailsWindow(errorDetails);
+                var owner = App.ResolveLoadedOwnerWindow(window);
+                if (owner != null)
                 {
-                    Owner = System.Windows.Application.Current?.MainWindow
-                };
+                    window.Owner = owner;
+                }
+                else
+                {
+                    window.WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen;
+                }
                 window.ShowDialog();
 
                 if (previouslyFocused != null)
                 {
                     System.Windows.Input.Keyboard.Focus(previouslyFocused);
                 }
-                else if (System.Windows.Application.Current?.MainWindow != null)
+                else if (owner != null)
                 {
-                    System.Windows.Input.Keyboard.Focus(System.Windows.Application.Current.MainWindow);
+                    System.Windows.Input.Keyboard.Focus(owner);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                System.Windows.MessageBox.Show(errorDetails, "Error Details", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+                _logger.LogError("Failed to display error details window.", ex);
+                var fallbackOwner = App.ResolveLoadedOwnerWindow();
+                if (fallbackOwner != null)
+                {
+                    System.Windows.MessageBox.Show(fallbackOwner, errorDetails, "Error Details", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show(errorDetails, "Error Details", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+                }
             }
 #endif
         }
@@ -1339,6 +1355,8 @@ namespace CollationModifier.ViewModels
             return $"Database default collation updated to '{targetCollation}'. {normalizedCount} existing user {columnLabel} kept prior collations.";
         }
 
+        internal Func<string, string, bool>? ConfirmationDialogPresenter { get; set; }
+
         private bool DefaultConfirmCollationChange(string databaseName, string targetCollation)
             => DefaultConfirmCollationChange(databaseName, targetCollation, SelectedDatabase?.RetainedColumnCount ?? 0);
 
@@ -1349,7 +1367,8 @@ namespace CollationModifier.ViewModels
             return ShowYesNoWarningMessageBox(
                 message,
                 "Confirm Collation Change",
-                fallbackResult: true);
+                headlessFallbackResult: true,
+                errorLogMessage: $"Failed to display confirmation dialog for database '{databaseName}'. Aborting collation change to fail closed.");
         }
 
         internal bool DefaultConfirmCloseWhileBusy(string message)
@@ -1358,29 +1377,45 @@ namespace CollationModifier.ViewModels
             return ShowYesNoWarningMessageBox(
                 message,
                 "Database Operation in Progress",
-                fallbackResult: false);
+                headlessFallbackResult: false,
+                errorLogMessage: "Failed to display window close confirmation dialog. Blocking window close to fail closed.");
         }
 
-        private static bool ShowYesNoWarningMessageBox(string message, string title, bool fallbackResult)
+        private bool ShowYesNoWarningMessageBox(string message, string title, bool headlessFallbackResult, string errorLogMessage)
         {
-#if NETFRAMEWORK || WINDOWS
             try
             {
-                var result = System.Windows.MessageBox.Show(
-                    message,
-                    title,
-                    System.Windows.MessageBoxButton.YesNo,
-                    System.Windows.MessageBoxImage.Warning,
-                    System.Windows.MessageBoxResult.No);
+                if (ConfirmationDialogPresenter != null)
+                {
+                    return ConfirmationDialogPresenter(message, title);
+                }
+
+#if NETFRAMEWORK || WINDOWS
+                var owner = App.ResolveLoadedOwnerWindow();
+                var result = owner != null
+                    ? System.Windows.MessageBox.Show(
+                        owner,
+                        message,
+                        title,
+                        System.Windows.MessageBoxButton.YesNo,
+                        System.Windows.MessageBoxImage.Warning,
+                        System.Windows.MessageBoxResult.No)
+                    : System.Windows.MessageBox.Show(
+                        message,
+                        title,
+                        System.Windows.MessageBoxButton.YesNo,
+                        System.Windows.MessageBoxImage.Warning,
+                        System.Windows.MessageBoxResult.No);
                 return result == System.Windows.MessageBoxResult.Yes;
-            }
-            catch
-            {
-                return fallbackResult;
-            }
 #else
-            return fallbackResult;
+                return headlessFallbackResult;
 #endif
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(errorLogMessage, ex);
+                return false;
+            }
         }
 
         public bool CanCloseWindow()
