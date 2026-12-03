@@ -275,6 +275,20 @@ namespace CollationModifier.ViewModels
             }
         }
 
+        private bool _trustServerCertificate;
+        public bool TrustServerCertificate
+        {
+            get => _trustServerCertificate;
+            set
+            {
+                if (SetProperty(ref _trustServerCertificate, value))
+                {
+                    ClearErrorDiagnosticsIfPresent();
+                    InvalidateRequerySuggested();
+                }
+            }
+        }
+
         private void ClearPassword()
         {
             if (!SetProperty(ref _password, string.Empty, nameof(Password)))
@@ -803,7 +817,7 @@ namespace CollationModifier.ViewModels
 
             try
             {
-                _databaseService.SetConnectionString(ServerName, SelectedAuthenticationType, Username, Password);
+                _databaseService.SetConnectionString(ServerName, SelectedAuthenticationType, Username, Password, TrustServerCertificate);
                 var initData = await _databaseService.GetServerInitializationDataAsync(token);
 
                 if (_hasCustomBackupDirectory && !string.IsNullOrWhiteSpace(BackupDirectory))

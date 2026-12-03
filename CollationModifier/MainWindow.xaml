@@ -83,12 +83,28 @@
                                AutomationProperties.Name="{Binding UsernameError}"
                                AutomationProperties.LiveSetting="Polite" />
 
-                    <TextBlock x:Name="PasswordLabel" Text="Password" Margin="0,16,0,4" />
-                    <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,24"
+                    <TextBlock x:Name="PasswordLabel" Text="Password" Margin="0,0,0,4" />
+                    <PasswordBox x:Name="PasswordBoxInput" Margin="0,0,0,16"
                                  AutomationProperties.LabeledBy="{Binding ElementName=PasswordLabel}"
                                  AutomationProperties.Name="Password"
                                  IsEnabled="{Binding CanEditSqlCredentials}"
                                  PasswordChanged="PasswordBox_PasswordChanged" />
+
+                    <CheckBox x:Name="TrustServerCertificateCheckBox"
+                              Content="Trust server certificate"
+                              IsChecked="{Binding TrustServerCertificate, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                              IsEnabled="{Binding CanEditConnectionParameters}"
+                              MinHeight="24"
+                              FontWeight="SemiBold"
+                              AutomationProperties.Name="Trust server certificate"
+                              AutomationProperties.HelpText="Bypasses certificate authority validation while keeping TLS encryption active. Use only for trusted local or internal SQL Server hosts."
+                              ToolTip="Bypasses certificate authority validation while keeping TLS encryption active. Use only for trusted local or internal SQL Server hosts." />
+                    <TextBlock x:Name="TrustServerCertificateHelpText"
+                               Text="Bypasses certificate authority validation while keeping TLS encryption active. Use only for trusted local or internal SQL Server hosts."
+                               Foreground="{StaticResource CardSecondaryTextBrush}"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               Margin="26,4,0,20" />
 
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="btnConnect" Content="{Binding ConnectButtonText}" Command="{Binding ConnectCommand}" IsDefault="{Binding CanEditConnectionParameters}" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" />
