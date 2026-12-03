@@ -118,7 +118,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
         private static bool IsDiagnosticCodeBeforeColon(string line, int codeColon)
         {
             int p = codeColon - 1;
-            if (p < 5)
+            if (p <= 0)
             {
                 return false;
             }
@@ -168,9 +168,9 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
-            // Require whitespace before code and a severity word immediately preceding it
+            // Require whitespace before code and a severity word letter before that whitespace
             int ws = codeStart - 1;
-            if (ws < 0 || !char.IsWhiteSpace(line[ws]))
+            if (ws <= 0 || !char.IsWhiteSpace(line[ws]))
             {
                 return false;
             }

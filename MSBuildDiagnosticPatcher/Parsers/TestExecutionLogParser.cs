@@ -48,12 +48,86 @@ namespace MSBuildDiagnosticPatcher.Parsers
             @"^(?:[A-Za-z_][A-Za-z0-9_.]*Exception\s*:\s*)+(?=Assertion\s+Failed\s*:)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+        internal const int MaxFailureLookaheadLines = 4096;
+
         private enum VstestSection
         {
             None,
             ErrorMessage,
             StackTrace,
             Other
+        }
+
+        private struct LineLookahead
+        {
+            private List<(string Raw, string Clean)>? _buffer;
+            private int _head;
+
+            public bool TryRead(ref PeekableLineReader reader, out string rawLine, out string cleanLine)
+            {
+                if (_buffer != null && _head < _buffer.Count)
+                {
+                    var item = _buffer[_head++];
+                    if (_head >= _buffer.Count)
+                    {
+                        _buffer.Clear();
+                        _head = 0;
+                    }
+
+                    rawLine = item.Raw;
+                    cleanLine = item.Clean;
+                    return true;
+                }
+
+                return reader.TryRead(out rawLine, out cleanLine);
+            }
+
+            public bool TryPeek(ref PeekableLineReader reader, int offset, out string rawLine, out string cleanLine)
+            {
+                if (offset < 0 || offset >= MaxFailureLookaheadLines)
+                {
+                    rawLine = string.Empty;
+                    cleanLine = string.Empty;
+                    return false;
+                }
+
+                _buffer ??= new List<(string Raw, string Clean)>();
+                if (_head >= MaxFailureLookaheadLines)
+                {
+                    _buffer.RemoveRange(0, _head);
+                    _head = 0;
+                }
+
+                while ((_buffer.Count - _head) <= offset)
+                {
+                    if (!reader.TryRead(out string nextRaw, out string nextClean))
+                    {
+                        rawLine = string.Empty;
+                        cleanLine = string.Empty;
+                        return false;
+                    }
+
+                    _buffer.Add((nextRaw, nextClean));
+                }
+
+                var item = _buffer[_head + offset];
+                rawLine = item.Raw;
+                cleanLine = item.Clean;
+                return true;
+            }
+
+            public void ConsumeOne()
+            {
+                if (_buffer != null && _head < _buffer.Count)
+                {
+                    _head++;
+                    if (_head >= _buffer.Count)
+                    {
+                        _buffer.Clear();
+                        _head = 0;
+                    }
+                }
+            }
         }
 
         public List<TestFailure> ParseText(string logContent)
@@ -79,10 +153,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
         internal void ParseFromReader(ref PeekableLineReader lineReader, List<TestFailure> results)
         {
+            var cursor = new LineLookahead();
             bool insidePatcherSummaryBanner = false;
             int bannerDividerCount = 0;
 
-            while (lineReader.TryRead(out string rawLine, out string cleanLine))
+            while (cursor.TryRead(ref lineReader, out string rawLine, out string cleanLine))
             {
                 if (cleanLine.Length == 0)
                 {
@@ -123,7 +198,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
                             : string.Empty;
 
                         var (className, methodName) = SplitTestName(fullName);
-                        var (message, stackTrace) = CollectExceptionMessageAndStackTrace(ref lineReader, details, isUnhandledCrash: false);
+                        var (message, stackTrace) = CollectExceptionMessageAndStackTrace(
+                            ref cursor,
+                            ref lineReader,
+                            details,
+                            isUnhandledCrash: false);
 
                         results.Add(new TestFailure
                         {
@@ -140,7 +219,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 // 2. VSTest / dotnet test pattern: "Failed TestClass.TestMethod [12 ms]" or parameterized / [< 1 ms]
                 if ((firstChar == 'F' || firstChar == 'f') && TryParseDotnetTestFailedHeader(cleanLine, out string vstestFullName))
                 {
-                    var failure = ParseDotnetTestFailure(ref lineReader, rawLine, vstestFullName);
+                    var failure = ParseDotnetTestFailure(ref cursor, ref lineReader, rawLine, vstestFullName);
                     results.Add(failure);
                     continue;
                 }
@@ -155,7 +234,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
                         string details = crashMatch.Groups["details"].Value.Trim();
                         string initialHeader = string.IsNullOrEmpty(details) ? prefix : $"{prefix} {details}";
 
-                        var (message, stackTrace) = CollectExceptionMessageAndStackTrace(ref lineReader, initialHeader, isUnhandledCrash: true);
+                        var (message, stackTrace) = CollectExceptionMessageAndStackTrace(
+                            ref cursor,
+                            ref lineReader,
+                            initialHeader,
+                            isUnhandledCrash: true);
                         var (crashClass, crashMethod) = ResolveCrashOrigin(stackTrace, details);
 
                         results.Add(new TestFailure
@@ -172,15 +255,19 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
         }
 
-        private static TestFailure ParseDotnetTestFailure(ref PeekableLineReader lineReader, string rawHeaderLine, string fullName)
+        private static TestFailure ParseDotnetTestFailure(
+            ref LineLookahead cursor,
+            ref PeekableLineReader lineReader,
+            string rawHeaderLine,
+            string fullName)
         {
             var (className, methodName) = SplitTestName(fullName);
             var errorLines = new List<string>();
             var stackLines = new List<string>();
             VstestSection section = VstestSection.None;
+            int scannedLines = 0;
 
-            int j = 0;
-            while (lineReader.TryPeekAt(j, out _, out string lookAhead))
+            while (scannedLines < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, 0, out _, out string lookAhead))
             {
                 if (IsVstestBlockBoundary(lookAhead))
                 {
@@ -189,40 +276,44 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
                 if (lookAhead.StartsWith("Error Message:", StringComparison.OrdinalIgnoreCase))
                 {
+                    cursor.ConsumeOne();
+                    scannedLines++;
                     section = VstestSection.ErrorMessage;
                     string inlineMsg = lookAhead.Substring("Error Message:".Length).Trim();
                     if (!string.IsNullOrEmpty(inlineMsg))
                     {
                         errorLines.Add(inlineMsg);
                     }
-                    j++;
                     continue;
                 }
 
                 if (lookAhead.StartsWith("Stack Trace:", StringComparison.OrdinalIgnoreCase))
                 {
+                    cursor.ConsumeOne();
+                    scannedLines++;
                     section = VstestSection.StackTrace;
                     string inlineFrame = lookAhead.Substring("Stack Trace:".Length).Trim();
                     if (!string.IsNullOrEmpty(inlineFrame))
                     {
                         stackLines.Add(inlineFrame);
                     }
-                    j++;
                     continue;
                 }
 
                 if (lookAhead.StartsWith("Standard Output Messages:", StringComparison.OrdinalIgnoreCase) ||
                     lookAhead.StartsWith("Standard Error Messages:", StringComparison.OrdinalIgnoreCase))
                 {
+                    cursor.ConsumeOne();
+                    scannedLines++;
                     section = VstestSection.Other;
-                    j++;
                     continue;
                 }
 
                 if (section == VstestSection.ErrorMessage)
                 {
+                    cursor.ConsumeOne();
+                    scannedLines++;
                     errorLines.Add(lookAhead);
-                    j++;
                     continue;
                 }
 
@@ -230,24 +321,26 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 {
                     if (string.IsNullOrWhiteSpace(lookAhead))
                     {
-                        j++;
+                        cursor.ConsumeOne();
+                        scannedLines++;
                         continue;
                     }
 
                     if (IsStackFrameOrBoundaryLine(lookAhead) || IsInnerExceptionHeader(lookAhead))
                     {
+                        cursor.ConsumeOne();
+                        scannedLines++;
                         stackLines.Add(lookAhead);
-                        j++;
                         continue;
                     }
 
                     break;
                 }
 
-                j++;
+                cursor.ConsumeOne();
+                scannedLines++;
             }
 
-            lineReader.Consume(j);
             TrimBlankEdges(errorLines);
             string errorMessage = string.Join("\n", errorLines);
             string stackTrace = string.Join("\n", stackLines);
@@ -263,6 +356,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
         }
 
         private static (string Message, string StackTrace) CollectExceptionMessageAndStackTrace(
+            ref LineLookahead cursor,
             ref PeekableLineReader lineReader,
             string initialDetails,
             bool isUnhandledCrash)
@@ -271,15 +365,15 @@ namespace MSBuildDiagnosticPatcher.Parsers
             var stackLines = new List<string>();
 
             // Look ahead to determine the extent of the candidate block and whether stack/inner markers exist
-            int scanEnd = 0;
+            int scanLen = 0;
             bool blockHasStackOrInnerMarkers = false;
-            while (lineReader.TryPeekAt(scanEnd, out _, out string peek))
+            while (scanLen < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, scanLen, out _, out string peek))
             {
                 if (string.IsNullOrEmpty(peek))
                 {
-                    if (NextNonEmptyContinuesException(ref lineReader, scanEnd + 1))
+                    if (NextNonEmptyContinuesException(ref cursor, ref lineReader, scanLen + 1, out int nextNonEmptyOffset))
                     {
-                        scanEnd++;
+                        scanLen = nextNonEmptyOffset;
                         continue;
                     }
                     break;
@@ -295,7 +389,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     blockHasStackOrInnerMarkers = true;
                 }
 
-                scanEnd++;
+                scanLen++;
             }
 
             if (!string.IsNullOrWhiteSpace(initialDetails))
@@ -308,13 +402,12 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             bool inMessageSection = true;
             int consumed = 0;
-            int next = 0;
-            while (next < scanEnd && lineReader.TryPeekAt(next, out _, out string clean))
+            while (consumed < scanLen && cursor.TryPeek(ref lineReader, 0, out _, out string clean))
             {
                 if (string.IsNullOrEmpty(clean))
                 {
-                    consumed = next + 1;
-                    next++;
+                    cursor.ConsumeOne();
+                    consumed++;
                     continue;
                 }
 
@@ -326,8 +419,8 @@ namespace MSBuildDiagnosticPatcher.Parsers
                         stackLines.Add(clean);
                     }
                     inMessageSection = true;
-                    consumed = next + 1;
-                    next++;
+                    cursor.ConsumeOne();
+                    consumed++;
                     continue;
                 }
 
@@ -335,8 +428,8 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 {
                     inMessageSection = false;
                     stackLines.Add(clean);
-                    consumed = next + 1;
-                    next++;
+                    cursor.ConsumeOne();
+                    consumed++;
                     continue;
                 }
 
@@ -348,16 +441,14 @@ namespace MSBuildDiagnosticPatcher.Parsers
                         LooksLikeAssertionContinuation(clean))
                     {
                         messageLines.Add(clean);
-                        consumed = next + 1;
-                        next++;
+                        cursor.ConsumeOne();
+                        consumed++;
                         continue;
                     }
                 }
 
                 break;
             }
-
-            lineReader.Consume(consumed);
 
             string finalMessage = messageLines.Count > 0
                 ? string.Join("\n", messageLines)
@@ -366,10 +457,14 @@ namespace MSBuildDiagnosticPatcher.Parsers
             return (finalMessage, string.Join("\n", stackLines));
         }
 
-        private static bool NextNonEmptyContinuesException(ref PeekableLineReader lineReader, int startOffset)
+        private static bool NextNonEmptyContinuesException(
+            ref LineLookahead cursor,
+            ref PeekableLineReader lineReader,
+            int startOffset,
+            out int nextNonEmptyOffset)
         {
             int k = startOffset;
-            while (lineReader.TryPeekAt(k, out _, out string peek))
+            while (k < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, k, out _, out string peek))
             {
                 if (string.IsNullOrEmpty(peek))
                 {
@@ -377,9 +472,16 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     continue;
                 }
 
-                return IsStackFrameOrBoundaryLine(peek) || IsInnerExceptionHeader(peek);
+                if (IsStackFrameOrBoundaryLine(peek) || IsInnerExceptionHeader(peek))
+                {
+                    nextNonEmptyOffset = k;
+                    return true;
+                }
+
+                break;
             }
 
+            nextNonEmptyOffset = startOffset;
             return false;
         }
 
@@ -421,11 +523,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             if (RunnerBoundaryRegex.IsMatch(cleanLine) ||
-                CustomRunnerFailRegex.IsMatch(cleanLine) ||
-                UnhandledExceptionRegex.IsMatch(cleanLine) ||
-                TryParseDotnetTestFailedHeader(cleanLine, out _) ||
-                IsVstestSummaryOrOutcomeLine(cleanLine) ||
-                CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine))
+                   CustomRunnerFailRegex.IsMatch(cleanLine) ||
+                   UnhandledExceptionRegex.IsMatch(cleanLine) ||
+                   TryParseDotnetTestFailedHeader(cleanLine, out _) ||
+                   IsVstestSummaryOrOutcomeLine(cleanLine) ||
+                   CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine))
             {
                 return true;
             }
