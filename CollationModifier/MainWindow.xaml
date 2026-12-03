@@ -281,21 +281,36 @@
                                        Foreground="{StaticResource StatusErrorBrush}" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
 
                             <!-- Inline Pre-flight Readiness Card -->
-                            <Border x:Name="PreflightReadinessCard"
-                                    Background="{StaticResource CardBackgroundBrush}"
-                                    BorderBrush="{StaticResource InputRestingBorderBrush}"
-                                    BorderThickness="1"
-                                    CornerRadius="8"
-                                    Padding="20"
-                                    Margin="0,16,0,0"
-                                    Visibility="{Binding HasPreflightReport, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                    AutomationProperties.Name="Pre-flight Readiness"
-                                    AutomationProperties.HeadingLevel="Level2"
-                                    AutomationProperties.LiveSetting="Polite">
+                            <GroupBox x:Name="PreflightReadinessCard"
+                                      Style="{StaticResource CardContainerGroupBox}"
+                                      Background="{StaticResource CardBackgroundBrush}"
+                                      BorderBrush="{StaticResource InputRestingBorderBrush}"
+                                      BorderThickness="1"
+                                      Padding="20"
+                                      Margin="0,16,0,0"
+                                      Visibility="{Binding HasPreflightReport, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                      AutomationProperties.Name="Pre-flight Readiness"
+                                      AutomationProperties.LabeledBy="{Binding ElementName=PreflightCardTitle}"
+                                      AutomationProperties.LiveSetting="Polite">
                                 <StackPanel>
-                                    <DockPanel LastChildFill="True">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <Label x:Name="PreflightCardTitle"
+                                               Grid.Column="0"
+                                               Content="Pre-flight Readiness"
+                                               Style="{StaticResource CardHeader}"
+                                               AutomationProperties.HeadingLevel="Level2"
+                                               Foreground="{StaticResource CardPrimaryTextBrush}"
+                                               Margin="0,0,12,0"
+                                               Padding="0"
+                                               VerticalAlignment="Center" />
+
                                         <Border x:Name="PreflightStatusPill"
-                                                DockPanel.Dock="Right"
+                                                Grid.Column="1"
                                                 CornerRadius="4"
                                                 Padding="10,4"
                                                 VerticalAlignment="Center">
@@ -330,19 +345,11 @@
                                                 </TextBlock.Style>
                                             </TextBlock>
                                         </Border>
-
-                                        <Label x:Name="PreflightCardTitle"
-                                               Content="Pre-flight Readiness"
-                                               Style="{StaticResource CardHeader}"
-                                               AutomationProperties.HeadingLevel="Level2"
-                                               Foreground="{StaticResource CardPrimaryTextBrush}"
-                                               Margin="0"
-                                               Padding="0"
-                                               VerticalAlignment="Center" />
-                                    </DockPanel>
+                                    </Grid>
 
                                     <TextBlock x:Name="PreflightSummaryText"
                                                Text="{Binding CurrentPreflightReport.SummaryMessage}"
+                                               AutomationProperties.Name="{Binding CurrentPreflightReport.SummaryMessage}"
                                                Foreground="{StaticResource CardSecondaryTextBrush}"
                                                TextWrapping="Wrap"
                                                Margin="0,8,0,0"
@@ -352,16 +359,22 @@
                                     <StackPanel x:Name="PreflightPassedSection"
                                                 Margin="0,12,0,0"
                                                 Visibility="{Binding CurrentPreflightReport.IsValid, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                        <ItemsControl x:Name="PassedChecksList" ItemsSource="{Binding CurrentPreflightReport.PassedChecks}">
-                                            <ItemsControl.ItemTemplate>
+                                        <ListBox x:Name="PassedChecksList"
+                                                 Style="{StaticResource ReadOnlyChecklistListBox}"
+                                                 Focusable="False"
+                                                 IsTabStop="False"
+                                                 AutomationProperties.Name="Passed Pre-flight Checks"
+                                                 ItemsSource="{Binding CurrentPreflightReport.PassedChecks}">
+                                            <ListBox.ItemTemplate>
                                                 <DataTemplate>
                                                     <TextBlock Text="{Binding Path=., StringFormat='• {0}'}"
+                                                               AutomationProperties.Name="{Binding Path=.}"
                                                                Foreground="{StaticResource StatusSuccessBrush}"
                                                                TextWrapping="Wrap"
                                                                Margin="4,2,0,2" />
                                                 </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
                                     </StackPanel>
 
                                     <!-- Categorized Blockers -->
@@ -371,80 +384,112 @@
                                         <StackPanel x:Name="ActiveSessionsGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasActiveSessions, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalActiveSessionCount, StringFormat='Active User Sessions ({0})'}"
-                                                       FontWeight="SemiBold"
+                                            <TextBlock x:Name="ActiveSessionsHeader"
+                                                       Text="{Binding CurrentPreflightReport.ActiveSessions.Count, StringFormat='Active User Sessions ({0})'}"
+                                                       Style="{StaticResource CardSubheader}"
+                                                       AutomationProperties.HeadingLevel="Level3"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
-                                            <ItemsControl x:Name="ActiveSessionsList" ItemsSource="{Binding CurrentPreflightReport.ActiveSessions}">
-                                                <ItemsControl.ItemTemplate>
+                                            <ListBox x:Name="ActiveSessionsList"
+                                                     Style="{StaticResource ReadOnlyChecklistListBox}"
+                                                     Focusable="False"
+                                                     IsTabStop="False"
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=ActiveSessionsHeader}"
+                                                     ItemsSource="{Binding CurrentPreflightReport.ActiveSessions}">
+                                                <ListBox.ItemTemplate>
                                                     <DataTemplate>
                                                         <TextBlock Text="{Binding DisplaySummary, StringFormat='• {0}'}"
+                                                                   AutomationProperties.Name="{Binding DisplaySummary}"
                                                                    Foreground="{StaticResource CardSecondaryTextBrush}"
                                                                    TextWrapping="Wrap"
                                                                    Margin="8,2,0,2" />
                                                     </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
                                         </StackPanel>
 
                                         <StackPanel x:Name="SchemaDependenciesGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasSchemaDependencies, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.TotalSchemaDependencyCount, StringFormat='Schema Dependencies ({0})'}"
-                                                       FontWeight="SemiBold"
+                                            <TextBlock x:Name="SchemaDependenciesHeader"
+                                                       Text="{Binding CurrentPreflightReport.SchemaDependencies.Count, StringFormat='Schema Dependencies ({0})'}"
+                                                       Style="{StaticResource CardSubheader}"
+                                                       AutomationProperties.HeadingLevel="Level3"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
-                                            <ItemsControl x:Name="SchemaDependenciesList" ItemsSource="{Binding CurrentPreflightReport.SchemaDependencies}">
-                                                <ItemsControl.ItemTemplate>
+                                            <ListBox x:Name="SchemaDependenciesList"
+                                                     Style="{StaticResource ReadOnlyChecklistListBox}"
+                                                     Focusable="False"
+                                                     IsTabStop="False"
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=SchemaDependenciesHeader}"
+                                                     ItemsSource="{Binding CurrentPreflightReport.SchemaDependencies}">
+                                                <ListBox.ItemTemplate>
                                                     <DataTemplate>
                                                         <TextBlock Text="{Binding DisplaySummary, StringFormat='• {0}'}"
+                                                                   AutomationProperties.Name="{Binding DisplaySummary}"
                                                                    Foreground="{StaticResource CardSecondaryTextBrush}"
                                                                    TextWrapping="Wrap"
                                                                    Margin="8,2,0,2" />
                                                     </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
                                         </StackPanel>
 
                                         <StackPanel x:Name="MissingPermissionsGroup"
                                                     Margin="0,0,0,12"
                                                     Visibility="{Binding CurrentPreflightReport.HasMissingPermissions, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.MissingPermissions.Count, StringFormat='Missing Permissions ({0})'}"
-                                                       FontWeight="SemiBold"
+                                            <TextBlock x:Name="MissingPermissionsHeader"
+                                                       Text="{Binding CurrentPreflightReport.MissingPermissions.Count, StringFormat='Missing Permissions ({0})'}"
+                                                       Style="{StaticResource CardSubheader}"
+                                                       AutomationProperties.HeadingLevel="Level3"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
-                                            <ItemsControl x:Name="MissingPermissionsList" ItemsSource="{Binding CurrentPreflightReport.MissingPermissions}">
-                                                <ItemsControl.ItemTemplate>
+                                            <ListBox x:Name="MissingPermissionsList"
+                                                     Style="{StaticResource ReadOnlyChecklistListBox}"
+                                                     Focusable="False"
+                                                     IsTabStop="False"
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=MissingPermissionsHeader}"
+                                                     ItemsSource="{Binding CurrentPreflightReport.MissingPermissions}">
+                                                <ListBox.ItemTemplate>
                                                     <DataTemplate>
                                                         <TextBlock Text="{Binding Path=., StringFormat='• {0}'}"
+                                                                   AutomationProperties.Name="{Binding Path=.}"
                                                                    Foreground="{StaticResource CardSecondaryTextBrush}"
                                                                    TextWrapping="Wrap"
                                                                    Margin="8,2,0,2" />
                                                     </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
                                         </StackPanel>
 
                                         <StackPanel x:Name="ValidationErrorsGroup"
                                                     Visibility="{Binding CurrentPreflightReport.HasValidationErrors, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding CurrentPreflightReport.ValidationErrors.Count, StringFormat='Validation Errors ({0})'}"
-                                                       FontWeight="SemiBold"
+                                            <TextBlock x:Name="ValidationErrorsHeader"
+                                                       Text="{Binding CurrentPreflightReport.ValidationErrors.Count, StringFormat='Validation Errors ({0})'}"
+                                                       Style="{StaticResource CardSubheader}"
+                                                       AutomationProperties.HeadingLevel="Level3"
                                                        Foreground="{StaticResource StatusErrorBrush}"
                                                        Margin="0,0,0,4" />
-                                            <ItemsControl x:Name="ValidationErrorsList" ItemsSource="{Binding CurrentPreflightReport.ValidationErrors}">
-                                                <ItemsControl.ItemTemplate>
+                                            <ListBox x:Name="ValidationErrorsList"
+                                                     Style="{StaticResource ReadOnlyChecklistListBox}"
+                                                     Focusable="False"
+                                                     IsTabStop="False"
+                                                     AutomationProperties.LabeledBy="{Binding ElementName=ValidationErrorsHeader}"
+                                                     ItemsSource="{Binding CurrentPreflightReport.ValidationErrors}">
+                                                <ListBox.ItemTemplate>
                                                     <DataTemplate>
                                                         <TextBlock Text="{Binding Path=., StringFormat='• {0}'}"
+                                                                   AutomationProperties.Name="{Binding Path=.}"
                                                                    Foreground="{StaticResource CardSecondaryTextBrush}"
                                                                    TextWrapping="Wrap"
                                                                    Margin="8,2,0,2" />
                                                     </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
                                         </StackPanel>
                                     </StackPanel>
                                 </StackPanel>
-                            </Border>
+                            </GroupBox>
                         </StackPanel>
                     </ScrollViewer>
                 </Grid>
