@@ -4,8 +4,11 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PATCHER_DIR="$REPO_ROOT/MSBuildDiagnosticPatcher"
+PATCHER_PROJECT="$PATCHER_DIR/MSBuildDiagnosticPatcher.csproj"
 DEBUG_DLL="$PATCHER_DIR/bin/Debug/net8.0/MSBuildDiagnosticPatcher.dll"
+DEBUG_RUNTIMECONFIG="$PATCHER_DIR/bin/Debug/net8.0/MSBuildDiagnosticPatcher.runtimeconfig.json"
 RELEASE_DLL="$PATCHER_DIR/bin/Release/net8.0/MSBuildDiagnosticPatcher.dll"
+RELEASE_RUNTIMECONFIG="$PATCHER_DIR/bin/Release/net8.0/MSBuildDiagnosticPatcher.runtimeconfig.json"
 
 has_stale_cs_sources() {
   local dir="$1"
@@ -79,7 +82,7 @@ is_candidate_fresh() {
   local config="$2"
   local input
   for input in \
-    "$PATCHER_DIR/MSBuildDiagnosticPatcher.csproj" \
+    "$PATCHER_PROJECT" \
     "$REPO_ROOT/Directory.Build.props" \
     "$REPO_ROOT/Directory.Build.targets"; do
     if [ -f "$input" ] && [ ! "$dll" -nt "$input" ]; then
@@ -98,38 +101,46 @@ is_candidate_fresh() {
   return 0
 }
 
-CANDIDATE_DLL=""
+HAS_DEBUG=0
+if [ -f "$DEBUG_DLL" ] && [ -f "$DEBUG_RUNTIMECONFIG" ]; then
+  HAS_DEBUG=1
+fi
+
+HAS_RELEASE=0
+if [ -f "$RELEASE_DLL" ] && [ -f "$RELEASE_RUNTIMECONFIG" ]; then
+  HAS_RELEASE=1
+fi
+
+PATCHER_DLL=""
 CANDIDATE_CONFIG=""
-if [ -f "$DEBUG_DLL" ] && [ -f "$RELEASE_DLL" ]; then
+if [ "$HAS_DEBUG" -eq 1 ] && [ "$HAS_RELEASE" -eq 1 ]; then
   if [ "$RELEASE_DLL" -nt "$DEBUG_DLL" ]; then
-    CANDIDATE_DLL="$RELEASE_DLL"
+    PATCHER_DLL="$RELEASE_DLL"
     CANDIDATE_CONFIG="Release"
   else
-    CANDIDATE_DLL="$DEBUG_DLL"
+    PATCHER_DLL="$DEBUG_DLL"
     CANDIDATE_CONFIG="Debug"
   fi
-elif [ -f "$DEBUG_DLL" ]; then
-  CANDIDATE_DLL="$DEBUG_DLL"
+elif [ "$HAS_DEBUG" -eq 1 ]; then
+  PATCHER_DLL="$DEBUG_DLL"
   CANDIDATE_CONFIG="Debug"
-elif [ -f "$RELEASE_DLL" ]; then
-  CANDIDATE_DLL="$RELEASE_DLL"
+elif [ "$HAS_RELEASE" -eq 1 ]; then
+  PATCHER_DLL="$RELEASE_DLL"
   CANDIDATE_CONFIG="Release"
 fi
 
-if [ -n "$CANDIDATE_DLL" ] && ! is_candidate_fresh "$CANDIDATE_DLL" "$CANDIDATE_CONFIG"; then
-  CANDIDATE_DLL=""
+if [ -n "$PATCHER_DLL" ] && ! is_candidate_fresh "$PATCHER_DLL" "$CANDIDATE_CONFIG"; then
+  PATCHER_DLL=""
 fi
 
-if [ -n "$CANDIDATE_DLL" ]; then
-  if [ "$#" -eq 0 ]; then
-    exec dotnet "$CANDIDATE_DLL"
-  else
-    exec dotnet "$CANDIDATE_DLL" --project-root "$REPO_ROOT" "$@"
-  fi
+if [ -z "$PATCHER_DLL" ]; then
+  PATCHER_DLL="$DEBUG_DLL"
+  dotnet build "$PATCHER_PROJECT" -c Debug -p:UseSharedCompilation=false --no-incremental --nologo -v quiet >&2
+  touch -c "$PATCHER_DLL"
+fi
+
+if [ "$#" -eq 0 ]; then
+  exec dotnet "$PATCHER_DLL"
 else
-  if [ "$#" -eq 0 ]; then
-    exec dotnet run --project "$REPO_ROOT/MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj" -p:UseSharedCompilation=false --
-  else
-    exec dotnet run --project "$REPO_ROOT/MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj" -p:UseSharedCompilation=false -- --project-root "$REPO_ROOT" "$@"
-  fi
+  exec dotnet "$PATCHER_DLL" --project-root "$REPO_ROOT" "$@"
 fi
