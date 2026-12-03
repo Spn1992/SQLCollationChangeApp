@@ -523,11 +523,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             if (RunnerBoundaryRegex.IsMatch(cleanLine) ||
-                CustomRunnerFailRegex.IsMatch(cleanLine) ||
-                UnhandledExceptionRegex.IsMatch(cleanLine) ||
-                TryParseDotnetTestFailedHeader(cleanLine, out _) ||
-                IsVstestSummaryOrOutcomeLine(cleanLine) ||
-                CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine))
+                   CustomRunnerFailRegex.IsMatch(cleanLine) ||
+                   UnhandledExceptionRegex.IsMatch(cleanLine) ||
+                   TryParseDotnetTestFailedHeader(cleanLine, out _) ||
+                   IsVstestSummaryOrOutcomeLine(cleanLine) ||
+                   CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine))
             {
                 return true;
             }
