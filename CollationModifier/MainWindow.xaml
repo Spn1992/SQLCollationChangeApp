@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:raw="clr-namespace:CollationModifier.Controls"
         mc:Ignorable="d"
         xml:lang="en"
         Language="en-US"
@@ -103,7 +104,7 @@
                             Visibility="{Binding IsCloseConfirmationVisible, Converter={StaticResource BooleanToVisibilityConverter}}"
                             AutomationProperties.Name="{Binding CloseBannerMessage}"
                             AutomationProperties.HelpText="Inline close-protection alert shown when attempting to close the window during an active database operation."
-                            AutomationProperties.LiveSetting="Assertive">
+                            AutomationProperties.LiveSetting="Polite">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
@@ -160,8 +161,7 @@
                                            FontSize="13"
                                            Foreground="{StaticResource CloseBannerBodyBrush}"
                                            TextWrapping="Wrap"
-                                           Margin="0,6,0,12"
-                                           AutomationProperties.LiveSetting="Assertive" />
+                                           Margin="0,6,0,12" />
 
                                 <WrapPanel Orientation="Horizontal">
                                     <Button x:Name="btnKeepRunning"
@@ -276,27 +276,22 @@
                                         </Grid.RowDefinitions>
 
                                         <!-- Labels -->
-                                        <TextBlock x:Name="DatabaseDefaultCollationLabel" Grid.Row="0" Grid.Column="0" Text="Database Default Collation:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="UserCharacterColumnsLabel" Grid.Row="1" Grid.Column="0" Text="User Character Columns:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="CompatibilityLevelLabel" Grid.Row="2" Grid.Column="0" Text="Compatibility Level:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="OwnerLabel" Grid.Row="3" Grid.Column="0" Text="Owner:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="SizeLabel" Grid.Row="4" Grid.Column="0" Text="Size:" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <raw:TextBlock x:Name="DatabaseDefaultCollationLabel" Grid.Row="0" Grid.Column="0" Text="Database Default Collation:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
+                                        <raw:TextBlock x:Name="UserCharacterColumnsLabel" Grid.Row="1" Grid.Column="0" Text="User Character Columns:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
+                                        <raw:TextBlock x:Name="CompatibilityLevelLabel" Grid.Row="2" Grid.Column="0" Text="Compatibility Level:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
+                                        <raw:TextBlock x:Name="OwnerLabel" Grid.Row="3" Grid.Column="0" Text="Owner:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
+                                        <raw:TextBlock x:Name="SizeLabel" Grid.Row="4" Grid.Column="0" Text="Size:" FontWeight="SemiBold" TextWrapping="Wrap" />
 
                                         <!-- Values -->
                                         <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding SelectedDatabase.Collation, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=DatabaseDefaultCollationLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Collation, StringFormat='Database Default Collation: {0}', FallbackValue='Database Default Collation: -', TargetNullValue='Database Default Collation: -'}" />
                                         <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SelectedDatabase.UserCharacterColumns, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=UserCharacterColumnsLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.UserCharacterColumns, StringFormat='User Character Columns: {0}', FallbackValue='User Character Columns: -', TargetNullValue='User Character Columns: -'}" />
                                         <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SelectedDatabase.CompatibilityLevel, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=CompatibilityLevelLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.CompatibilityLevel, StringFormat='Compatibility Level: {0}', FallbackValue='Compatibility Level: -', TargetNullValue='Compatibility Level: -'}" />
                                         <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding SelectedDatabase.Owner, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=OwnerLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Owner, StringFormat='Owner: {0}', FallbackValue='Owner: -', TargetNullValue='Owner: -'}" />
                                         <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding SelectedDatabase.Size, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=SizeLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Size, StringFormat='Size: {0}', FallbackValue='Size: -', TargetNullValue='Size: -'}" />
                                     </Grid>
 
@@ -429,7 +424,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"
@@ -444,9 +439,7 @@
 
                             <TextBlock x:Name="lblWarning"
                                        Text="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
-                                       AutomationProperties.Name="Warning: This operation changes only the database default collation; existing columns in user tables keep their original collations and remain unchanged. Modifying collation will set the database to SINGLE_USER mode briefly and may drop active connections."
                                        AutomationProperties.HelpText="Database default collation scope and single user mode warning message."
-                                       AutomationProperties.LiveSetting="Assertive"
                                        Foreground="{StaticResource StatusErrorBrush}" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
 
                             <!-- Inline Pre-flight Readiness Card -->
@@ -689,11 +682,22 @@
                                TextTrimming="CharacterEllipsis"
                                ToolTip="{Binding EffectiveStatusToolTip}"
                                AutomationProperties.LiveSetting="Polite"
-                               AutomationProperties.Name="Status Message" />
+                               AutomationProperties.Name="{Binding StatusMessage}" />
                     <ProgressBar Grid.Column="1"
                                  Value="{Binding ProgressPercent}" IsIndeterminate="{Binding IsIndeterminateProgress}" Minimum="0" Maximum="100" Width="100" Height="10" Margin="10,0,0,0"
                                  AutomationProperties.Name="Operation Progress"
-                                 Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                 Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}">
+                        <ProgressBar.Style>
+                            <Style TargetType="ProgressBar" BasedOn="{StaticResource {x:Type ProgressBar}}">
+                                <Setter Property="AutomationProperties.ItemStatus" Value="{Binding ProgressPercent, StringFormat='{}{0}%'}" />
+                                <Style.Triggers>
+                                    <Trigger Property="IsIndeterminate" Value="True">
+                                        <Setter Property="AutomationProperties.ItemStatus" Value="Indeterminate" />
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ProgressBar.Style>
+                    </ProgressBar>
                 </Grid>
             </DockPanel>
         </Border>
