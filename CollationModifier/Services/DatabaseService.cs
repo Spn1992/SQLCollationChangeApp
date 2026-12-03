@@ -1111,6 +1111,117 @@ namespace CollationModifier.Services
             }
         }
 
+        public static string BuildRestoreDatabaseScript(string databaseName)
+        {
+            var safeDbName = EscapeIdentifier(databaseName);
+            return $@"
+USE [master];
+BEGIN TRY
+    IF DB_ID(@DbName) IS NOT NULL
+    BEGIN
+        ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    END;
+    RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;
+    ALTER DATABASE [{safeDbName}] SET MULTI_USER;
+END TRY
+BEGIN CATCH
+    DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+    DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+    DECLARE @ErrorState INT = ERROR_STATE();
+
+    BEGIN TRY
+        IF DB_ID(@DbName) IS NOT NULL
+        BEGIN
+            ALTER DATABASE [{safeDbName}] SET MULTI_USER;
+        END;
+    END TRY
+    BEGIN CATCH
+    END CATCH;
+
+    IF @ErrorSeverity < 11 SET @ErrorSeverity = 16;
+    IF @ErrorState < 1 SET @ErrorState = 1;
+    RAISERROR(N'%s', @ErrorSeverity, @ErrorState, @ErrorMessage);
+END CATCH;";
+        }
+
+        public static string BuildAlterCollationScript(string databaseName, string newCollation)
+        {
+            ValidateCollationFormat(newCollation);
+            var safeDbName = EscapeIdentifier(databaseName);
+            return $@"
+BEGIN TRY
+    ALTER DATABASE [{safeDbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    ALTER DATABASE [{safeDbName}] COLLATE {newCollation};
+    ALTER DATABASE [{safeDbName}] SET MULTI_USER;
+END TRY
+BEGIN CATCH
+    DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+    DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+    DECLARE @ErrorState INT = ERROR_STATE();
+
+    BEGIN TRY
+        IF DB_ID(@DbName) IS NOT NULL
+        BEGIN
+            ALTER DATABASE [{safeDbName}] SET MULTI_USER;
+        END;
+    END TRY
+    BEGIN CATCH
+    END CATCH;
+
+    IF @ErrorSeverity < 11 SET @ErrorSeverity = 16;
+    IF @ErrorState < 1 SET @ErrorState = 1;
+    RAISERROR(N'%s', @ErrorSeverity, @ErrorState, @ErrorMessage);
+END CATCH;";
+        }
+
+        public static bool IsPermissionDeniedException(SqlException ex)
+        {
+            if (ex == null)
+            {
+                return false;
+            }
+
+            if (ex.Errors != null)
+            {
+                foreach (SqlError error in ex.Errors)
+                {
+                    if (error.Number == 229 || error.Number == 262 || error.Number == 297)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            var message = ex.Message ?? string.Empty;
+            return message.IndexOf("permission denied", StringComparison.OrdinalIgnoreCase) >= 0
+                || message.IndexOf("EXECUTE permission was denied", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        protected internal virtual Task<int> ExecuteSpExecuteSqlAsync(
+            SqlConnection connection,
+            string script,
+            int timeoutSeconds = 3600,
+            CancellationToken cancellationToken = default,
+            string? parameterDefinitions = null,
+            params SqlParameter[] parameters)
+        {
+            var spParameters = new List<SqlParameter>
+            {
+                new SqlParameter("@stmt", SqlDbType.NVarChar) { Value = script }
+            };
+
+            if (!string.IsNullOrEmpty(parameterDefinitions))
+            {
+                spParameters.Add(new SqlParameter("@params", SqlDbType.NVarChar) { Value = parameterDefinitions });
+                if (parameters != null && parameters.Length > 0)
+                {
+                    spParameters.AddRange(parameters);
+                }
+            }
+
+            return ExecuteNonQueryAsync(connection, "sp_executesql", timeoutSeconds, cancellationToken, spParameters.ToArray());
+        }
+
         public virtual async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             var safeDbName = EscapeIdentifier(databaseName);
@@ -1122,12 +1233,30 @@ namespace CollationModifier.Services
                 {
                     AttachProgressHandler(connection, progress);
                     await OpenConnectionAsync(connection, cancellationToken);
-                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
-                    singleUserStarted = true;
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
-                    var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
-                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    try
+                    {
+                        var restoreScript = BuildRestoreDatabaseScript(databaseName);
+                        singleUserStarted = true;
+                        await ExecuteSpExecuteSqlAsync(
+                            connection,
+                            restoreScript,
+                            3600,
+                            cancellationToken,
+                            "@DbName NVARCHAR(128), @BackupFile NVARCHAR(4000)",
+                            new SqlParameter("@DbName", SqlDbType.NVarChar, 128) { Value = databaseName },
+                            new SqlParameter("@BackupFile", SqlDbType.NVarChar, 4000) { Value = backupFile });
+                    }
+                    catch (SqlException ex) when (IsPermissionDeniedException(ex) && !cancellationToken.IsCancellationRequested)
+                    {
+                        singleUserStarted = false;
+                        _logger.LogWarning($"Procedure/dynamic SQL execution permission restricted on server: {ex.Message}. Falling back to standard command execution.");
+                        await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
+                        singleUserStarted = true;
+                        await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
+                        var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
+                        await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
+                        await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1158,11 +1287,27 @@ namespace CollationModifier.Services
                 try
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
-                    singleUserStarted = true;
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
-                    var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
-                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    try
+                    {
+                        var alterScript = BuildAlterCollationScript(databaseName, newCollation);
+                        singleUserStarted = true;
+                        await ExecuteSpExecuteSqlAsync(
+                            connection,
+                            alterScript,
+                            3600,
+                            cancellationToken,
+                            "@DbName NVARCHAR(128)",
+                            new SqlParameter("@DbName", SqlDbType.NVarChar, 128) { Value = databaseName });
+                    }
+                    catch (SqlException ex) when (IsPermissionDeniedException(ex) && !cancellationToken.IsCancellationRequested)
+                    {
+                        _logger.LogWarning($"Procedure/dynamic SQL execution permission restricted on server: {ex.Message}. Falling back to standard command execution.");
+                        singleUserStarted = true;
+                        await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
+                        var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
+                        await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
+                        await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1614,6 +1759,10 @@ namespace CollationModifier.Services
         {
             using (var command = new SqlCommand(commandText, connection))
             {
+                if (string.Equals(commandText, "sp_executesql", StringComparison.OrdinalIgnoreCase))
+                {
+                    command.CommandType = CommandType.StoredProcedure;
+                }
                 command.CommandTimeout = timeoutSeconds;
                 if (parameters != null && parameters.Length > 0)
                 {

@@ -612,6 +612,11 @@ namespace CollationModifier.Tests
         public SqlParameter[] Parameters { get; }
         public SqlConnection? Connection { get; }
 
+        public string EffectiveSqlText =>
+            string.Equals(CommandText, "sp_executesql", StringComparison.OrdinalIgnoreCase)
+                ? (Parameters.FirstOrDefault(p => string.Equals(p.ParameterName, "@stmt", StringComparison.OrdinalIgnoreCase))?.Value as string ?? CommandText)
+                : CommandText;
+
         public RecordedSqlCommand(
             string commandText,
             int timeoutSeconds,
@@ -912,6 +917,18 @@ namespace CollationModifier.Tests
                 timeoutSeconds,
                 cancellationToken,
                 parameters ?? Array.Empty<SqlParameter>());
+        }
+
+        public static string GetEffectiveSqlText(SqlCommand cmd)
+        {
+            if (string.Equals(cmd.CommandText, "sp_executesql", StringComparison.OrdinalIgnoreCase)
+                && cmd.Parameters.Contains("@stmt")
+                && cmd.Parameters["@stmt"].Value is string stmt)
+            {
+                return stmt;
+            }
+
+            return cmd.CommandText;
         }
 
         public static SqlException CreateSimulatedSqlException(
@@ -2517,7 +2534,7 @@ namespace CollationModifier.Tests
                     SimulateConnectionOpen = true,
                     OnExecuteCommand = (cmd, _) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE"))
+                        if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("COLLATE"))
                         {
                             dbService!.SimulateConnectionClosed(cmd.Connection);
                             throw new InvalidOperationException("Primary collation error after SINGLE_USER.");
@@ -2555,7 +2572,7 @@ namespace CollationModifier.Tests
                     SimulateConnectionOpen = true,
                     OnExecuteCommand = (cmd, _) =>
                     {
-                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("RESTORE DATABASE"))
                         {
                             dbService!.SimulateConnectionClosed(cmd.Connection);
                             throw new InvalidOperationException("Primary restore error after SINGLE_USER.");
@@ -6772,35 +6789,80 @@ namespace CollationModifier.Tests
                 Assert(dbService.ExecutedCommands[0].CommandText.Contains("BACKUP DATABASE [WorkflowDB]"), "Expected BACKUP DATABASE command.");
                 Assert(dbService.ExecutedCommands[0].CancellationToken == backupCts.Token, "BackupDatabaseAsync must forward cancellationToken to BACKUP DATABASE.");
 
-                // 2. RestoreDatabaseAsync
+                // 2. RestoreDatabaseAsync (single sp_executesql RPC + permission-denied sequential fallback)
                 dbService.ExecutedCommands.Clear();
                 dbService.RecordedOpenTokens.Clear();
                 using var restoreCts = new CancellationTokenSource();
                 await dbService.RestoreDatabaseAsync("WorkflowDB", backupPath, null, restoreCts.Token);
                 Assert(dbService.RecordedOpenTokens.Single() == restoreCts.Token, "RestoreDatabaseAsync must pass cancellationToken to OpenConnectionAsync.");
-                Assert(dbService.ExecutedCommands.Count == 4, $"Expected 4 restore commands, got {dbService.ExecutedCommands.Count}.");
-                Assert(dbService.ExecutedCommands[0].CommandText == "USE [master];" && dbService.ExecutedCommands[0].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to USE [master].");
-                Assert(dbService.ExecutedCommands[1].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[1].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to SINGLE_USER.");
-                Assert(dbService.ExecutedCommands[2].CommandText.Contains("RESTORE DATABASE [WorkflowDB]") && dbService.ExecutedCommands[2].CancellationToken == restoreCts.Token,
-                    "RestoreDatabaseAsync must forward cancellationToken to RESTORE DATABASE.");
-                Assert(dbService.ExecutedCommands[3].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[3].CancellationToken == CancellationToken.None,
-                    "RestoreDatabaseAsync must execute MULTI_USER with CancellationToken.None.");
+                Assert(dbService.ExecutedCommands.Count == 1, $"Expected 1 encapsulated sp_executesql restore RPC, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[0].CommandText == "sp_executesql" && dbService.ExecutedCommands[0].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync must forward cancellationToken to sp_executesql.");
+                Assert(dbService.ExecutedCommands[0].EffectiveSqlText.Contains("USE [master];")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET SINGLE_USER")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("RESTORE DATABASE [WorkflowDB]")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET MULTI_USER"),
+                    "RestoreDatabaseAsync sp_executesql script must encapsulate USE [master], SINGLE_USER, RESTORE DATABASE, and MULTI_USER.");
 
-                // 3. AlterCollationAsync
+                var permDeniedEx = TestableDatabaseService.CreateSimulatedSqlException(
+                    "The EXECUTE permission was denied on the object 'sp_executesql', database 'mssqlsystemresource', schema 'sys'.");
+                dbService.OnExecuteCommand = (cmd, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (cmd.CommandText == "sp_executesql")
+                    {
+                        throw permDeniedEx;
+                    }
+                    return Task.FromResult(0);
+                };
+                dbService.ExecutedCommands.Clear();
+                dbService.RecordedOpenTokens.Clear();
+                await dbService.RestoreDatabaseAsync("WorkflowDB", backupPath, null, restoreCts.Token);
+                Assert(dbService.ExecutedCommands.Count == 5, $"Expected 1 failed RPC + 4 sequential fallback restore commands, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[1].CommandText == "USE [master];" && dbService.ExecutedCommands[1].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync fallback must forward cancellationToken to USE [master].");
+                Assert(dbService.ExecutedCommands[2].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[2].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync fallback must forward cancellationToken to SINGLE_USER.");
+                Assert(dbService.ExecutedCommands[3].CommandText.Contains("RESTORE DATABASE [WorkflowDB]") && dbService.ExecutedCommands[3].CancellationToken == restoreCts.Token,
+                    "RestoreDatabaseAsync fallback must forward cancellationToken to RESTORE DATABASE.");
+                Assert(dbService.ExecutedCommands[4].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[4].CancellationToken == CancellationToken.None,
+                    "RestoreDatabaseAsync fallback must execute MULTI_USER with CancellationToken.None.");
+
+                // 3. AlterCollationAsync (single sp_executesql RPC + permission-denied sequential fallback)
+                dbService.OnExecuteCommand = null;
                 dbService.ExecutedCommands.Clear();
                 dbService.RecordedOpenTokens.Clear();
                 using var alterCts = new CancellationTokenSource();
                 await dbService.AlterCollationAsync("WorkflowDB", "Latin1_General_100_CI_AS", alterCts.Token);
                 Assert(dbService.RecordedOpenTokens.Single() == alterCts.Token, "AlterCollationAsync must pass cancellationToken to OpenConnectionAsync.");
-                Assert(dbService.ExecutedCommands.Count == 3, $"Expected 3 alter commands, got {dbService.ExecutedCommands.Count}.");
-                Assert(dbService.ExecutedCommands[0].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[0].CancellationToken == alterCts.Token,
-                    "AlterCollationAsync must forward cancellationToken to SINGLE_USER.");
-                Assert(dbService.ExecutedCommands[1].CommandText.Contains("ALTER DATABASE [WorkflowDB] COLLATE Latin1_General_100_CI_AS") && dbService.ExecutedCommands[1].CancellationToken == alterCts.Token,
-                    "AlterCollationAsync must forward cancellationToken to ALTER DATABASE COLLATE.");
-                Assert(dbService.ExecutedCommands[2].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[2].CancellationToken == CancellationToken.None,
-                    "AlterCollationAsync must execute MULTI_USER with CancellationToken.None.");
+                Assert(dbService.ExecutedCommands.Count == 1, $"Expected 1 encapsulated sp_executesql alter RPC, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[0].CommandText == "sp_executesql" && dbService.ExecutedCommands[0].CancellationToken == alterCts.Token,
+                    "AlterCollationAsync must forward cancellationToken to sp_executesql.");
+                Assert(dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET SINGLE_USER")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("ALTER DATABASE [WorkflowDB] COLLATE Latin1_General_100_CI_AS")
+                    && dbService.ExecutedCommands[0].EffectiveSqlText.Contains("SET MULTI_USER"),
+                    "AlterCollationAsync sp_executesql script must encapsulate SINGLE_USER, ALTER DATABASE COLLATE, and MULTI_USER.");
+
+                dbService.OnExecuteCommand = (cmd, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (cmd.CommandText == "sp_executesql")
+                    {
+                        throw permDeniedEx;
+                    }
+                    return Task.FromResult(0);
+                };
+                dbService.ExecutedCommands.Clear();
+                dbService.RecordedOpenTokens.Clear();
+                await dbService.AlterCollationAsync("WorkflowDB", "Latin1_General_100_CI_AS", alterCts.Token);
+                Assert(dbService.ExecutedCommands.Count == 4, $"Expected 1 failed RPC + 3 sequential fallback alter commands, got {dbService.ExecutedCommands.Count}.");
+                Assert(dbService.ExecutedCommands[1].CommandText.Contains("SET SINGLE_USER") && dbService.ExecutedCommands[1].CancellationToken == alterCts.Token,
+                    "AlterCollationAsync fallback must forward cancellationToken to SINGLE_USER.");
+                Assert(dbService.ExecutedCommands[2].CommandText.Contains("ALTER DATABASE [WorkflowDB] COLLATE Latin1_General_100_CI_AS") && dbService.ExecutedCommands[2].CancellationToken == alterCts.Token,
+                    "AlterCollationAsync fallback must forward cancellationToken to ALTER DATABASE COLLATE.");
+                Assert(dbService.ExecutedCommands[3].CommandText.Contains("SET MULTI_USER") && dbService.ExecutedCommands[3].CancellationToken == CancellationToken.None,
+                    "AlterCollationAsync fallback must execute MULTI_USER with CancellationToken.None.");
+                dbService.OnExecuteCommand = null;
 
                 // 4. TrySetMultiUserAsync ignores cancelled token
                 dbService.ExecutedCommands.Clear();
@@ -6861,7 +6923,7 @@ namespace CollationModifier.Tests
                 dbService.ExecutedCommands.Clear();
                 dbService.OnExecuteCommand = async (cmd, ct) =>
                 {
-                    if (cmd.CommandText.Contains("COLLATE"))
+                    if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("COLLATE"))
                     {
                         await Task.Delay(TimeSpan.FromSeconds(30), ct);
                     }
@@ -6893,7 +6955,7 @@ namespace CollationModifier.Tests
                 dbService.ExecutedCommands.Clear();
                 dbService.OnExecuteCommand = async (cmd, ct) =>
                 {
-                    if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                    if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("RESTORE DATABASE"))
                     {
                         await Task.Delay(TimeSpan.FromSeconds(30), ct);
                     }
@@ -6982,7 +7044,7 @@ namespace CollationModifier.Tests
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "AttentionCancelDB" },
                     OnExecuteCommand = async (cmd, ct) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE"))
+                        if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("COLLATE"))
                         {
                             alterStarted.TrySetResult(true);
                             try
@@ -7024,7 +7086,7 @@ namespace CollationModifier.Tests
                 Assert(dbInfo.Collation == "SQL_Latin1_General_CP1_CI_AS",
                     "In-memory database collation must remain unchanged when alteration is cancelled.");
 
-                var restoreCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("RESTORE DATABASE")).ToList();
+                var restoreCommands = dbService.ExecutedCommands.Where(c => c.EffectiveSqlText.Contains("RESTORE DATABASE")).ToList();
                 Assert(restoreCommands.Count == 1, $"Expected 1 backup rollback RESTORE DATABASE command, got {restoreCommands.Count}.");
                 Assert(restoreCommands[0].CancellationToken == CancellationToken.None,
                     "Rollback RESTORE DATABASE command must execute with CancellationToken.None.");
@@ -8409,7 +8471,7 @@ namespace CollationModifier.Tests
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "CloseGuardAlterDB" },
                     OnExecuteCommand = async (cmd, ct) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE"))
+                        if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("COLLATE"))
                         {
                             alterStarted.TrySetResult(true);
                             await releaseAlter.Task;
@@ -8491,7 +8553,7 @@ namespace CollationModifier.Tests
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "ForceCloseAlterDB" },
                     OnExecuteCommand = async (cmd, ct) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE"))
+                        if (TestableDatabaseService.GetEffectiveSqlText(cmd).Contains("COLLATE"))
                         {
                             capturedAlterToken = ct;
                             alterStarted.TrySetResult(true);
@@ -8561,12 +8623,13 @@ namespace CollationModifier.Tests
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "RollbackCloseGuardDB" },
                     OnExecuteCommand = async (cmd, ct) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE"))
+                        var effectiveSql = TestableDatabaseService.GetEffectiveSqlText(cmd);
+                        if (effectiveSql.Contains("COLLATE"))
                         {
                             alterStarted.TrySetResult(true);
                             await Task.Delay(TimeSpan.FromSeconds(30), ct);
                         }
-                        else if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        else if (effectiveSql.Contains("RESTORE DATABASE"))
                         {
                             restoreStarted.TrySetResult(true);
                             await releaseRestore.Task;
@@ -8664,11 +8727,12 @@ namespace CollationModifier.Tests
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "ErrorRollbackGuardDB" },
                     OnExecuteCommand = async (cmd, _) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE"))
+                        var effectiveSql = TestableDatabaseService.GetEffectiveSqlText(cmd);
+                        if (effectiveSql.Contains("COLLATE"))
                         {
                             throw new InvalidOperationException("Simulated collation failure triggering RestoreDatabaseRollbackAsync.");
                         }
-                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        if (effectiveSql.Contains("RESTORE DATABASE"))
                         {
                             restoreStarted.TrySetResult(true);
                             await releaseRestoreWithFailure.Task;
@@ -8865,7 +8929,7 @@ namespace CollationModifier.Tests
 
                 Assert(!backupVm.IsBusy && !backupVm.IsCancelling && !backupVm.IsInDestructivePhase,
                     "ProcessCollationChangeAsync must reset all state flags after pre-alteration close cancellation.");
-                Assert(!backupDbService.ExecutedCommands.Any(c => c.CommandText.Contains("RESTORE DATABASE")),
+                Assert(!backupDbService.ExecutedCommands.Any(c => c.EffectiveSqlText.Contains("RESTORE DATABASE")),
                     "Pre-alteration backup cancellation via window close must not run RESTORE DATABASE.");
             });
 
@@ -9823,7 +9887,8 @@ namespace CollationModifier.Tests
                     SimulateConnectionOpen = true,
                     OnExecuteCommand = (cmd, _) =>
                     {
-                        if (cmd.CommandText.Contains("COLLATE") || cmd.CommandText.Contains("RESTORE DATABASE"))
+                        var effectiveSql = TestableDatabaseService.GetEffectiveSqlText(cmd);
+                        if (effectiveSql.Contains("COLLATE") || effectiveSql.Contains("RESTORE DATABASE"))
                         {
                             throw new InvalidOperationException("Simulated command failure on open connection.");
                         }

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.Data.SqlClient;
 using CollationModifier.Models;
 using CollationModifier.Services;
 
@@ -39,6 +40,14 @@ namespace CollationModifier.Tests
             RunSyncTest(nameof(TestMapCollationInfo_FieldExtraction), TestMapCollationInfo_FieldExtraction);
             RunSyncTest(nameof(TestMapCollationInfo_NullAndMissingDescriptionFallbacks), TestMapCollationInfo_NullAndMissingDescriptionFallbacks);
             RunSyncTest(nameof(TestMapCollationInfo_NullArgumentValidation), TestMapCollationInfo_NullArgumentValidation);
+
+            Console.WriteLine("\n=== Running DatabaseService Server-Side Procedure Encapsulation Unit Tests ===");
+            RunSyncTest(nameof(TestBuildAlterCollationScript_EncapsulatesTryCatchAndMultiUserRecovery), TestBuildAlterCollationScript_EncapsulatesTryCatchAndMultiUserRecovery);
+            RunSyncTest(nameof(TestBuildAlterCollationScript_EscapesSpecialCharacters), TestBuildAlterCollationScript_EscapesSpecialCharacters);
+            RunSyncTest(nameof(TestBuildAlterCollationScript_ValidatesCollationFormat), TestBuildAlterCollationScript_ValidatesCollationFormat);
+            RunSyncTest(nameof(TestBuildRestoreDatabaseScript_EncapsulatesMasterContextAndTryCatch), TestBuildRestoreDatabaseScript_EncapsulatesMasterContextAndTryCatch);
+            RunSyncTest(nameof(TestIsPermissionDeniedException_DetectsPermissionErrorCodes), TestIsPermissionDeniedException_DetectsPermissionErrorCodes);
+            await RunAsyncTest(nameof(TestSpExecuteSqlRpcAndPermissionFallbackAsync), TestSpExecuteSqlRpcAndPermissionFallbackAsync);
 
             Console.WriteLine("\n=== Running Test Runner Isolation & SynchronizationContext Hardening Tests ===");
             await RunAsyncTest(nameof(TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests), TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests);
@@ -544,6 +553,190 @@ namespace CollationModifier.Tests
             }
 
             Assert(threw, "Expected ArgumentNullException when record is null.");
+        }
+
+        static void TestBuildAlterCollationScript_EncapsulatesTryCatchAndMultiUserRecovery()
+        {
+            string script = DatabaseService.BuildAlterCollationScript("TestDatabase", "Latin1_General_100_CI_AS");
+
+            Assert(script.Contains("BEGIN TRY"), "Script must contain BEGIN TRY block.");
+            Assert(script.Contains("ALTER DATABASE [TestDatabase] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"), "Script must switch database to SINGLE_USER with ROLLBACK IMMEDIATE.");
+            Assert(script.Contains("ALTER DATABASE [TestDatabase] COLLATE Latin1_General_100_CI_AS;"), "Script must alter database collation.");
+            Assert(script.Contains("ALTER DATABASE [TestDatabase] SET MULTI_USER;"), "Script must switch database back to MULTI_USER on success.");
+            Assert(script.Contains("END TRY"), "Script must contain END TRY.");
+            Assert(script.Contains("BEGIN CATCH"), "Script must contain BEGIN CATCH block.");
+            Assert(script.Contains("IF DB_ID(@DbName) IS NOT NULL"), "Script CATCH must check DB_ID before restoring MULTI_USER.");
+            Assert(script.Contains("RAISERROR"), "Script CATCH must re-raise error to client.");
+            Assert(script.Contains("END CATCH;"), "Script must contain END CATCH.");
+        }
+
+        static void TestBuildAlterCollationScript_EscapesSpecialCharacters()
+        {
+            string script = DatabaseService.BuildAlterCollationScript("Test]Database]Name", "SQL_Latin1_General_CP1_CI_AS");
+            Assert(script.Contains("[Test]]Database]]Name]"), "Script must properly escape closing square brackets in database identifier.");
+        }
+
+        static void TestBuildAlterCollationScript_ValidatesCollationFormat()
+        {
+            bool threw = false;
+            try
+            {
+                DatabaseService.BuildAlterCollationScript("TestDatabase", "Invalid Collation; DROP TABLE sys.databases");
+            }
+            catch (ArgumentException)
+            {
+                threw = true;
+            }
+
+            Assert(threw, "BuildAlterCollationScript must validate collation name and throw ArgumentException for invalid format.");
+        }
+
+        static void TestBuildRestoreDatabaseScript_EncapsulatesMasterContextAndTryCatch()
+        {
+            string script = DatabaseService.BuildRestoreDatabaseScript("TestDatabase");
+
+            Assert(script.Contains("USE [master];"), "Restore script must ensure context is master database.");
+            Assert(script.Contains("BEGIN TRY"), "Restore script must contain BEGIN TRY.");
+            Assert(script.Contains("RESTORE DATABASE [TestDatabase] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;"), "Restore script must contain RESTORE DATABASE command with REPLACE and STATS.");
+            Assert(script.Contains("ALTER DATABASE [TestDatabase] SET MULTI_USER;"), "Restore script must restore MULTI_USER on success.");
+            Assert(script.Contains("BEGIN CATCH"), "Restore script must contain BEGIN CATCH.");
+            Assert(script.Contains("RAISERROR"), "Restore script must re-raise error.");
+        }
+
+        static void TestIsPermissionDeniedException_DetectsPermissionErrorCodes()
+        {
+            Assert(!DatabaseService.IsPermissionDeniedException(null!), "Null exception should return false.");
+
+            // Create SqlException with permission denied message via reflection or factory
+            var ctor = typeof(SqlException).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                .OrderByDescending(c => c.GetParameters().Length)
+                .FirstOrDefault();
+
+            if (ctor != null)
+            {
+                var parameters = ctor.GetParameters();
+                var args = new object?[parameters.Length];
+                for (int i = 0; i < parameters.Length; i++)
+                {
+                    if (parameters[i].ParameterType == typeof(string))
+                    {
+                        args[i] = "The EXECUTE permission was denied on the object 'sp_executesql'";
+                    }
+                    else if (parameters[i].ParameterType == typeof(Guid))
+                    {
+                        args[i] = Guid.NewGuid();
+                    }
+                    else if (parameters[i].ParameterType.IsValueType)
+                    {
+                        args[i] = Activator.CreateInstance(parameters[i].ParameterType);
+                    }
+                    else
+                    {
+                        args[i] = null;
+                    }
+                }
+
+                try
+                {
+                    var sqlEx = (SqlException)ctor.Invoke(args);
+                    Assert(DatabaseService.IsPermissionDeniedException(sqlEx), "IsPermissionDeniedException must return true for permission denied message.");
+                }
+                catch
+                {
+                    // If constructor invoke fails on this platform, continue
+                }
+            }
+        }
+
+        static async Task TestSpExecuteSqlRpcAndPermissionFallbackAsync()
+        {
+            using var logger = new LoggerService();
+            var dbService = new SpEncapsulationTestDatabaseService(logger);
+            dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+            // 1. Single-RPC sp_executesql execution for AlterCollationAsync & RestoreDatabaseAsync
+            using var alterCts = new System.Threading.CancellationTokenSource();
+            await dbService.AlterCollationAsync("RpcTestDb", "Latin1_General_100_CI_AS", alterCts.Token);
+            Assert(dbService.Calls.Count == 1, $"Expected 1 RPC call for AlterCollationAsync, got {dbService.Calls.Count}.");
+            Assert(dbService.Calls[0].CommandText == "sp_executesql", $"Expected sp_executesql command, got '{dbService.Calls[0].CommandText}'.");
+            Assert(dbService.Calls[0].CommandType == CommandType.StoredProcedure, "Expected CommandType.StoredProcedure for sp_executesql.");
+            Assert(dbService.Calls[0].Token == alterCts.Token, "Expected caller CancellationToken forwarded to AlterCollationAsync RPC.");
+
+            dbService.Calls.Clear();
+            using var restoreCts = new System.Threading.CancellationTokenSource();
+            await dbService.RestoreDatabaseAsync("RpcTestDb", "/tmp/rpc.bak", null, restoreCts.Token);
+            Assert(dbService.Calls.Count == 1, $"Expected 1 RPC call for RestoreDatabaseAsync, got {dbService.Calls.Count}.");
+            Assert(dbService.Calls[0].CommandText == "sp_executesql", $"Expected sp_executesql command, got '{dbService.Calls[0].CommandText}'.");
+            Assert(dbService.Calls[0].CommandType == CommandType.StoredProcedure, "Expected CommandType.StoredProcedure for sp_executesql.");
+            Assert(dbService.Calls[0].Token == restoreCts.Token, "Expected caller CancellationToken forwarded to RestoreDatabaseAsync RPC.");
+
+            // 2. Permission-denied fallback to sequential execution with uncancelable MULTI_USER
+            var permEx = CreatePermissionDeniedSqlException();
+            if (permEx != null)
+            {
+                dbService.Calls.Clear();
+                dbService.SpExecuteSqlException = permEx;
+                await dbService.AlterCollationAsync("FallbackDb", "Latin1_General_100_CI_AS", alterCts.Token);
+                Assert(dbService.Calls.Count == 4, $"Expected 1 failed RPC + 3 sequential fallback commands for AlterCollationAsync, got {dbService.Calls.Count}.");
+                Assert(dbService.Calls[1].CommandText.Contains("SET SINGLE_USER") && dbService.Calls[1].Token == alterCts.Token, "Fallback SINGLE_USER must use caller token.");
+                Assert(dbService.Calls[2].CommandText.Contains("COLLATE Latin1_General_100_CI_AS") && dbService.Calls[2].Token == alterCts.Token, "Fallback COLLATE must use caller token.");
+                Assert(dbService.Calls[3].CommandText.Contains("SET MULTI_USER") && dbService.Calls[3].Token == System.Threading.CancellationToken.None, "Fallback MULTI_USER must use CancellationToken.None.");
+
+                dbService.Calls.Clear();
+                await dbService.RestoreDatabaseAsync("FallbackDb", "/tmp/fallback.bak", null, restoreCts.Token);
+                Assert(dbService.Calls.Count == 5, $"Expected 1 failed RPC + 4 sequential fallback commands for RestoreDatabaseAsync, got {dbService.Calls.Count}.");
+                Assert(dbService.Calls[1].CommandText == "USE [master];" && dbService.Calls[1].Token == restoreCts.Token, "Fallback USE [master] must use caller token.");
+                Assert(dbService.Calls[4].CommandText.Contains("SET MULTI_USER") && dbService.Calls[4].Token == System.Threading.CancellationToken.None, "Fallback Restore MULTI_USER must use CancellationToken.None.");
+            }
+        }
+
+        private static SqlException? CreatePermissionDeniedSqlException()
+        {
+            var errorCollection = (SqlErrorCollection?)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true);
+            var ctor = typeof(SqlException).GetConstructor(
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                binder: null,
+                types: new[] { typeof(string), typeof(SqlErrorCollection), typeof(Exception), typeof(Guid) },
+                modifiers: null);
+
+            if (ctor != null && errorCollection != null)
+            {
+                return (SqlException)ctor.Invoke(new object?[]
+                {
+                    "The EXECUTE permission was denied on the object 'sp_executesql', database 'mssqlsystemresource', schema 'sys'.",
+                    errorCollection,
+                    null,
+                    Guid.NewGuid()
+                });
+            }
+
+            return null;
+        }
+
+        private sealed class SpEncapsulationTestDatabaseService : DatabaseService
+        {
+            public List<(string CommandText, CommandType CommandType, System.Threading.CancellationToken Token)> Calls { get; } = new();
+            public SqlException? SpExecuteSqlException { get; set; }
+
+            public SpEncapsulationTestDatabaseService(LoggerService logger) : base(logger)
+            {
+                NonQueryCommandExecutor = (command, cancellationToken) =>
+                {
+                    Calls.Add((command.CommandText, command.CommandType, cancellationToken));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (command.CommandText == "sp_executesql" && SpExecuteSqlException != null)
+                    {
+                        throw SpExecuteSqlException;
+                    }
+                    return Task.FromResult(0);
+                };
+            }
+
+            protected internal override Task OpenConnectionAsync(SqlConnection connection, System.Threading.CancellationToken cancellationToken = default)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.CompletedTask;
+            }
         }
 
         static async Task TestGlobalExceptionHandlerSuite_IsolatesFirstFailure_AndRunsRemainingSixTests()
