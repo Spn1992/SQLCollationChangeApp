@@ -76,6 +76,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static ScannedSource Scan(string source)
         {
+            return Scan(source, preserveQuoteDelimiters: true);
+        }
+
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters)
+        {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
@@ -121,16 +126,35 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return Scan(source).CommentStripped;
         }
 
+        private static readonly char[] MaskTriggerChars = new[] { '/', '"', '\'', '\uFEFF' };
+
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            if (string.IsNullOrEmpty(source))
+            {
+                return string.Empty;
+            }
+
+            if (source.IndexOfAny(MaskTriggerChars) < 0)
+            {
+                return source;
+            }
+
+            char[] masked = source.ToCharArray();
+            if (source[0] == '\uFEFF')
+            {
+                masked[0] = ' ';
+            }
+
+            ScanRange(source, stripped: null, masked, literalMask: null, 0, source.Length, preserveQuoteDelimiters);
+            return new string(masked);
         }
 
         private static void ScanRange(
             string src,
-            char[] stripped,
+            char[]? stripped,
             char[] masked,
-            bool[] literalMask,
+            bool[]? literalMask,
             int start,
             int end,
             bool preserveQuoteDelimiters = true)
@@ -310,7 +334,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 {
                     while (i < end && src[i] != '\r' && src[i] != '\n')
                     {
-                        stripped[i] = ' ';
+                        if (stripped != null) stripped[i] = ' ';
                         masked[i] = ' ';
                         i++;
                     }
@@ -320,9 +344,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 // 2. Multi-line block comment /* ... */
                 if (c == '/' && i + 1 < end && src[i + 1] == '*')
                 {
-                    stripped[i] = ' ';
+                    if (stripped != null)
+                    {
+                        stripped[i] = ' ';
+                        stripped[i + 1] = ' ';
+                    }
                     masked[i] = ' ';
-                    stripped[i + 1] = ' ';
                     masked[i + 1] = ' ';
                     i += 2;
 
@@ -330,9 +357,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     {
                         if (src[i] == '*' && i + 1 < end && src[i + 1] == '/')
                         {
-                            stripped[i] = ' ';
+                            if (stripped != null)
+                            {
+                                stripped[i] = ' ';
+                                stripped[i + 1] = ' ';
+                            }
                             masked[i] = ' ';
-                            stripped[i + 1] = ' ';
                             masked[i + 1] = ' ';
                             i += 2;
                             break;
@@ -340,7 +370,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                         if (src[i] != '\r' && src[i] != '\n')
                         {
-                            stripped[i] = ' ';
+                            if (stripped != null) stripped[i] = ' ';
                             masked[i] = ' ';
                         }
                         i++;
@@ -533,7 +563,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private static void MaskLiteralSpan(
             string src,
             char[] masked,
-            bool[] literalMask,
+            bool[]? literalMask,
             int start,
             int endExclusive,
             char delimiter,
@@ -543,7 +573,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             for (int k = start; k < endExclusive; k++)
             {
-                literalMask[k] = true;
+                if (literalMask != null) literalMask[k] = true;
                 if (src[k] != '\r' && src[k] != '\n')
                 {
                     masked[k] = ' ';
