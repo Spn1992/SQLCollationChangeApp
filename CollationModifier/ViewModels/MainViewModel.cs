@@ -4,6 +4,7 @@ using CollationModifier.Models;
 using CollationModifier.Services;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -34,6 +35,14 @@ namespace CollationModifier.ViewModels
 
         private CancellationTokenSource? _cts;
         private CancellationTokenSource? _selectionScopeCts;
+        private readonly List<CollationInfo> _collationCatalog = new List<CollationInfo>();
+        private readonly HashSet<string> _supportedCollationLookup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _collationDescriptionsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private DatabaseInfo? _subscribedDatabase;
+        private bool _selectedDatabaseEvaluated;
+        private bool _targetCollationEvaluated;
+        private bool _suppressDisconnectFieldEvaluation;
+        private bool _hasDiagnosticOrPreflightStatus;
         private int _operationGate;
         private Task? _activeOperationTask;
         private TaskCompletionSource<bool>? _activeOperationTcs;
@@ -61,7 +70,7 @@ namespace CollationModifier.ViewModels
             _refreshDatabasesCommand = new AsyncRelayCommand(RefreshDatabasesAsync, () => IsConnected && !IsBusy);
             _runPreflightCheckCommand = new AsyncRelayCommand(RunPreflightCheckAsync, CanRunPreflightCheck);
             _processCommand = new AsyncRelayCommand(ProcessCollationChangeAsync, CanProcessCollationChange);
-            _cancelCommand = new RelayCommand(_ => Cancel(), _ => IsBusy && !IsCancelling && !IsPendingSafeExit);
+            _cancelCommand = new RelayCommand(_ => Cancel(), _ => CanCancelOperation);
             _openLogCommand = new RelayCommand(_ => OpenLogFile());
             _showErrorDetailsCommand = new RelayCommand(_ => ShowErrorDetails(), _ => HasDetailedError);
             _keepRunningCommand = new RelayCommand(_ => KeepRunning(), _ => CanInteractWithCloseBanner);
@@ -141,6 +150,8 @@ namespace CollationModifier.ViewModels
                     OnPropertyChanged(nameof(IsConnecting));
                     OnPropertyChanged(nameof(CanEditConnectionParameters));
                     OnPropertyChanged(nameof(CanEditSqlCredentials));
+                    OnPropertyChanged(nameof(CanCancelOperation));
+                    OnPropertyChanged(nameof(ShowOperationProgress));
                     InvalidateRequerySuggested();
                 }
             }
@@ -156,10 +167,44 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _isCancelling, value))
                 {
+                    OnPropertyChanged(nameof(CanCancelOperation));
                     InvalidateRequerySuggested();
                 }
             }
         }
+
+        private bool _isRestoring;
+        public bool IsRestoring
+        {
+            get => _isRestoring;
+            private set
+            {
+                if (SetProperty(ref _isRestoring, value))
+                {
+                    OnPropertyChanged(nameof(CanCancelOperation));
+                    InvalidateRequerySuggested();
+                }
+            }
+        }
+
+        private bool _isAwaitingConfirmation;
+        public bool IsAwaitingConfirmation
+        {
+            get => _isAwaitingConfirmation;
+            private set
+            {
+                if (SetProperty(ref _isAwaitingConfirmation, value))
+                {
+                    OnPropertyChanged(nameof(CanCancelOperation));
+                    OnPropertyChanged(nameof(ShowOperationProgress));
+                    InvalidateRequerySuggested();
+                }
+            }
+        }
+
+        public bool CanCancelOperation => IsBusy && !IsCancelling && !IsPendingSafeExit && !IsRestoring && !IsAwaitingConfirmation;
+
+        public bool ShowOperationProgress => IsBusy && !IsAwaitingConfirmation;
 
         private bool _isCloseConfirmationVisible;
         public bool IsCloseConfirmationVisible
@@ -190,6 +235,7 @@ namespace CollationModifier.ViewModels
                     OnPropertyChanged(nameof(CloseBannerTitle));
                     OnPropertyChanged(nameof(CloseBannerBadgeText));
                     OnPropertyChanged(nameof(CloseBannerMessage));
+                    OnPropertyChanged(nameof(CanCancelOperation));
                     InvalidateRequerySuggested();
                 }
             }
@@ -280,17 +326,54 @@ namespace CollationModifier.ViewModels
 
         public void SetStatus(string message, string? toolTip = null, string? detailedError = null)
         {
+            _hasDiagnosticOrPreflightStatus =
+                !string.IsNullOrEmpty(detailedError) ||
+                !string.IsNullOrEmpty(toolTip) ||
+                IsTransientDiagnosticOrPreflightMessage(message);
             StatusMessage = message;
             StatusToolTip = toolTip;
             DetailedError = detailedError;
         }
 
-        private void ClearErrorDiagnosticsIfPresent()
+        private static bool IsTransientDiagnosticOrPreflightMessage(string? message)
         {
-            if (HasDetailedError || !string.IsNullOrEmpty(StatusToolTip))
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return false;
+            }
+
+            return message.StartsWith("Pre-flight check", StringComparison.OrdinalIgnoreCase) ||
+                   message.StartsWith("Unable to", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("blocked", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void ClearInputDiagnostics()
+        {
+            bool shouldResetStatus = !IsBusy && (
+                HasDetailedError ||
+                !string.IsNullOrEmpty(StatusToolTip) ||
+                HasPreflightReport ||
+                _hasDiagnosticOrPreflightStatus ||
+                IsTransientDiagnosticOrPreflightMessage(StatusMessage));
+
+            if (HasDetailedError)
             {
                 DetailedError = null;
+            }
+
+            if (!string.IsNullOrEmpty(StatusToolTip))
+            {
                 StatusToolTip = null;
+            }
+
+            ClearPreflightReport();
+            _hasDiagnosticOrPreflightStatus = false;
+
+            if (shouldResetStatus)
+            {
+                StatusMessage = "Ready";
             }
         }
 
@@ -317,7 +400,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _serverName, value))
                 {
-                    ClearErrorDiagnosticsIfPresent();
+                    ClearInputDiagnostics();
                     ValidateServerName();
                     InvalidateRequerySuggested();
                 }
@@ -344,7 +427,7 @@ namespace CollationModifier.ViewModels
                 string previous = _selectedAuthenticationType;
                 if (SetProperty(ref _selectedAuthenticationType, value))
                 {
-                    ClearErrorDiagnosticsIfPresent();
+                    ClearInputDiagnostics();
                     if (value == "Windows Authentication")
                     {
                         Username = string.Empty;
@@ -379,7 +462,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _username, value))
                 {
-                    ClearErrorDiagnosticsIfPresent();
+                    ClearInputDiagnostics();
                     ValidateUsername();
                     InvalidateRequerySuggested();
                 }
@@ -401,7 +484,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _password, value))
                 {
-                    ClearErrorDiagnosticsIfPresent();
+                    ClearInputDiagnostics();
                 }
             }
         }
@@ -414,7 +497,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _trustServerCertificate, value))
                 {
-                    ClearErrorDiagnosticsIfPresent();
+                    ClearInputDiagnostics();
                     InvalidateRequerySuggested();
                 }
             }
@@ -426,7 +509,7 @@ namespace CollationModifier.ViewModels
             {
                 OnPropertyChanged(nameof(Password));
             }
-            ClearErrorDiagnosticsIfPresent();
+            ClearInputDiagnostics();
         }
 
         private bool _isConnected;
@@ -480,21 +563,19 @@ namespace CollationModifier.ViewModels
             get => _selectedDatabase;
             set
             {
-                var previous = _selectedDatabase;
+                if (!_suppressDisconnectFieldEvaluation)
+                {
+                    _selectedDatabaseEvaluated = true;
+                }
+
                 if (SetProperty(ref _selectedDatabase, value))
                 {
-                    if (previous != null)
-                    {
-                        previous.PropertyChanged -= SelectedDatabase_PropertyChanged;
-                    }
-                    if (value != null)
-                    {
-                        value.PropertyChanged += SelectedDatabase_PropertyChanged;
-                    }
-
+                    UpdateSelectedDatabaseSubscription(value);
                     CancelSelectionScopeInspection();
-                    ClearErrorDiagnosticsIfPresent();
-                    ClearPreflightReport();
+                    ClearInputDiagnostics();
+                    ValidateSelectedDatabase();
+                    ValidateTargetCollation();
+                    NotifyTargetCollationStateChanged();
                     OnPropertyChanged(nameof(HasSelectedDatabase));
                     OnPropertyChanged(nameof(MetadataEmptyStateText));
                     OnPropertyChanged(nameof(CloseBannerMessage));
@@ -538,15 +619,13 @@ namespace CollationModifier.ViewModels
             if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
             {
                 ValidateTargetCollation();
+                NotifyTargetCollationStateChanged();
+                OnPropertyChanged(nameof(CloseBannerMessage));
                 InvalidateRequerySuggested();
             }
-        }
-
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
+            else if (e.PropertyName == nameof(DatabaseInfo.Name))
             {
-                NotifyTargetCollationStateChanged();
+                OnPropertyChanged(nameof(CloseBannerMessage));
                 InvalidateRequerySuggested();
             }
         }
@@ -595,15 +674,6 @@ namespace CollationModifier.ViewModels
             }
         }
 
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (e.PropertyName == nameof(DatabaseInfo.Collation) || e.PropertyName == nameof(DatabaseInfo.Name))
-            {
-                OnPropertyChanged(nameof(CloseBannerMessage));
-                InvalidateRequerySuggested();
-            }
-        }
-
         public bool HasSelectedDatabase => SelectedDatabase != null;
         public bool HasDatabases => Databases != null && Databases.Count > 0;
 
@@ -636,9 +706,9 @@ namespace CollationModifier.ViewModels
 
                 if (SetProperty(ref _targetCollation, value))
                 {
-                    ClearErrorDiagnosticsIfPresent();
-                    ClearPreflightReport();
+                    ClearInputDiagnostics();
                     UpdateFilteredCollations();
+                    ValidateTargetCollation();
                     NotifyTargetCollationStateChanged();
                     InvalidateRequerySuggested();
                 }
@@ -648,6 +718,9 @@ namespace CollationModifier.ViewModels
                 }
             }
         }
+
+        public string TargetCollationError => GetFirstError(nameof(TargetCollation));
+        public bool HasTargetCollationError => !string.IsNullOrEmpty(TargetCollationError);
 
         public bool HasSupportedCollations => SupportedCollations.Count > 0;
 
@@ -912,8 +985,7 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _backupDirectory, value))
                 {
-                    ClearErrorDiagnosticsIfPresent();
-                    ClearPreflightReport();
+                    ClearInputDiagnostics();
                     InvalidateRequerySuggested();
                 }
                 _hasCustomBackupDirectory = !string.IsNullOrWhiteSpace(value);
@@ -928,6 +1000,10 @@ namespace CollationModifier.ViewModels
             {
                 if (SetProperty(ref _currentPreflightReport, value))
                 {
+                    if (value != null)
+                    {
+                        _hasDiagnosticOrPreflightStatus = true;
+                    }
                     OnPropertyChanged(nameof(HasPreflightReport));
                     OnPropertyChanged(nameof(PreflightStatusText));
                 }
@@ -1259,6 +1335,11 @@ namespace CollationModifier.ViewModels
 
         public void Cancel()
         {
+            if (IsRestoring || IsAwaitingConfirmation)
+            {
+                return;
+            }
+
             if (!IsCancelling && _cts != null && !_cts.IsCancellationRequested)
             {
                 try
@@ -1283,6 +1364,8 @@ namespace CollationModifier.ViewModels
                 }
             }
         }
+
+        internal Action<ProcessStartInfo>? ProcessStarter { get; set; }
 
         public Action<string>? ShowErrorDetailsHandler { get; set; }
 
@@ -1349,35 +1432,38 @@ namespace CollationModifier.ViewModels
             try
             {
                 string logPath = _logger.LogFilePath;
+                var startProcess = ProcessStarter ?? (psi => Process.Start(psi));
                 if (File.Exists(logPath))
                 {
-                    Process.Start(new ProcessStartInfo
+                    startProcess(new ProcessStartInfo
                     {
                         FileName = logPath,
                         UseShellExecute = true
                     });
+                    SetStatus($"Opened log file: {Path.GetFileName(logPath)}");
                 }
                 else
                 {
                     string? directory = Path.GetDirectoryName(logPath);
                     if (!string.IsNullOrEmpty(directory) && Directory.Exists(directory))
                     {
-                        Process.Start(new ProcessStartInfo
+                        startProcess(new ProcessStartInfo
                         {
                             FileName = directory,
                             UseShellExecute = true
                         });
+                        SetStatus($"No log file for today yet. Opened log folder: {directory}");
                     }
                     else
                     {
-                        StatusMessage = "Log file does not exist yet.";
+                        SetStatus("No log file exists yet.");
                     }
                 }
             }
             catch (Exception ex)
             {
                 _logger.LogError("Failed to open log file.", ex);
-                StatusMessage = $"Unable to open log file: {ex.Message}";
+                SetStatus($"Unable to open log file: {ex.Message}");
             }
         }
 
@@ -1392,13 +1478,23 @@ namespace CollationModifier.ViewModels
 
             if (IsConnected)
             {
-                IsConnected = false;
-                ClearPassword();
-                TargetCollation = string.Empty;
-                Databases.Clear();
-                _collationDescriptionsByName.Clear();
-                SupportedCollations.Clear();
-                SelectedDatabase = null;
+                _suppressDisconnectFieldEvaluation = true;
+                try
+                {
+                    IsConnected = false;
+                    ClearPassword();
+                    TargetCollation = string.Empty;
+                    Databases.Clear();
+                    _collationDescriptionsByName.Clear();
+                    SupportedCollations.Clear();
+                    SelectedDatabase = null;
+                }
+                finally
+                {
+                    _suppressDisconnectFieldEvaluation = false;
+                }
+                ValidateSelectedDatabase();
+                ValidateTargetCollation();
                 SetStatus("Disconnected from server. Database operations panel locked.");
                 _logger.LogInfo("Disconnected from server.");
             }
@@ -1423,6 +1519,8 @@ namespace CollationModifier.ViewModels
         private async Task ConnectCoreAsync()
         {
             IsCancelling = false;
+            IsRestoring = false;
+            IsAwaitingConfirmation = false;
             IsInDestructivePhase = false;
             IsBusy = true;
             var cts = ReplaceCancellationTokenSource();
@@ -1521,6 +1619,8 @@ namespace CollationModifier.ViewModels
             {
                 ReleaseCancellationTokenSource(cts);
                 IsInDestructivePhase = false;
+                IsAwaitingConfirmation = false;
+                IsRestoring = false;
                 IsCancelling = false;
                 IsBusy = false;
             }
@@ -1539,6 +1639,8 @@ namespace CollationModifier.ViewModels
         private async Task RefreshDatabasesCoreAsync()
         {
             IsCancelling = false;
+            IsRestoring = false;
+            IsAwaitingConfirmation = false;
             IsInDestructivePhase = false;
             IsBusy = true;
             var cts = ReplaceCancellationTokenSource();
@@ -1563,6 +1665,8 @@ namespace CollationModifier.ViewModels
             {
                 ReleaseCancellationTokenSource(cts);
                 IsInDestructivePhase = false;
+                IsAwaitingConfirmation = false;
+                IsRestoring = false;
                 IsCancelling = false;
                 IsBusy = false;
             }
@@ -1803,7 +1907,7 @@ namespace CollationModifier.ViewModels
 
         private bool CanProcessCollationChange()
         {
-            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid)
+            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid || string.IsNullOrWhiteSpace(BackupDirectory))
             {
                 return false;
             }
@@ -1826,6 +1930,8 @@ namespace CollationModifier.ViewModels
             if (SelectedDatabase == null) return;
 
             IsCancelling = false;
+            IsRestoring = false;
+            IsAwaitingConfirmation = false;
             IsInDestructivePhase = false;
             IsBusy = true;
             var cts = ReplaceCancellationTokenSource();
@@ -1884,8 +1990,93 @@ namespace CollationModifier.ViewModels
                 ProgressPercent = 0;
                 IsIndeterminateProgress = true;
                 IsInDestructivePhase = false;
+                IsAwaitingConfirmation = false;
+                IsRestoring = false;
                 IsCancelling = false;
                 IsBusy = false;
+            }
+        }
+
+        private void EnterMandatoryRestorePhase()
+        {
+            IsCancelling = false;
+            IsRestoring = true;
+            ProgressPercent = 0;
+            IsIndeterminateProgress = true;
+            SetStatus("Restoring database from backup...");
+        }
+
+        private void ReportMandatoryRestoreProgress(int percent)
+        {
+            ProgressPercent = percent;
+            IsIndeterminateProgress = false;
+            StatusMessage = $"Restoring database... {percent}%";
+        }
+
+        private void ExitMandatoryRestorePhase()
+        {
+            IsRestoring = false;
+        }
+
+        internal async Task RestoreDatabaseRollbackAsync(string databaseName, string backupFile)
+        {
+            EnterMandatoryRestorePhase();
+            var restoreProgress = new RollbackPhaseProgress(this);
+            bool enteredDestructiveHere = !IsInDestructivePhase;
+            if (enteredDestructiveHere)
+            {
+                IsInDestructivePhase = true;
+            }
+
+            try
+            {
+                await _databaseService.RestoreDatabaseAsync(databaseName, backupFile, restoreProgress, CancellationToken.None);
+            }
+            finally
+            {
+                ExitMandatoryRestorePhase();
+                if (enteredDestructiveHere)
+                {
+                    IsInDestructivePhase = false;
+                }
+            }
+        }
+
+        private sealed class RollbackPhaseProgress : IRollbackPhaseProgress
+        {
+            private readonly MainViewModel _viewModel;
+            private readonly SynchronizationContext? _syncContext;
+
+            public RollbackPhaseProgress(MainViewModel viewModel)
+            {
+                _viewModel = viewModel;
+                _syncContext = SynchronizationContext.Current;
+            }
+
+            public void OnRollbackRestoreStarting()
+            {
+                InvokeSynchronously(_viewModel.EnterMandatoryRestorePhase);
+            }
+
+            public void Report(int value)
+            {
+                InvokeSynchronously(() => _viewModel.ReportMandatoryRestoreProgress(value));
+            }
+
+            public void OnRollbackRestoreCompleted()
+            {
+                InvokeSynchronously(_viewModel.ExitMandatoryRestorePhase);
+            }
+
+            private void InvokeSynchronously(Action action)
+            {
+                if (_syncContext != null && !ReferenceEquals(SynchronizationContext.Current, _syncContext))
+                {
+                    _syncContext.Send(_ => action(), null);
+                    return;
+                }
+
+                action();
             }
         }
 
@@ -1904,6 +2095,8 @@ namespace CollationModifier.ViewModels
             if (SelectedDatabase == null) return;
 
             IsCancelling = false;
+            IsRestoring = false;
+            IsAwaitingConfirmation = false;
             IsInDestructivePhase = false;
             IsBusy = true;
             var cts = ReplaceCancellationTokenSource();
@@ -1950,11 +2143,21 @@ namespace CollationModifier.ViewModels
                 string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns);
                 LastConfirmationMessage = confirmationMessage;
 
-                bool confirmed = ConfirmCollationChangeWithScopeHandler != null
-                    ? ConfirmCollationChangeWithScopeHandler(SelectedDatabase.Name, TargetCollation, retainedColumns, confirmationMessage)
-                    : (ConfirmCollationChangeHandler != null
-                        ? ConfirmCollationChangeHandler(SelectedDatabase.Name, TargetCollation)
-                        : DefaultConfirmCollationChange(SelectedDatabase.Name, TargetCollation, retainedColumns));
+                bool confirmed;
+                IsAwaitingConfirmation = true;
+                SetStatus("Awaiting confirmation to start collation change...");
+                try
+                {
+                    confirmed = ConfirmCollationChangeWithScopeHandler != null
+                        ? ConfirmCollationChangeWithScopeHandler(SelectedDatabase.Name, TargetCollation, retainedColumns, confirmationMessage)
+                        : (ConfirmCollationChangeHandler != null
+                            ? ConfirmCollationChangeHandler(SelectedDatabase.Name, TargetCollation)
+                            : DefaultConfirmCollationChange(SelectedDatabase.Name, TargetCollation, retainedColumns));
+                }
+                finally
+                {
+                    IsAwaitingConfirmation = false;
+                }
 
                 if (!confirmed)
                 {
@@ -1968,7 +2171,7 @@ namespace CollationModifier.ViewModels
                 // 3. Automated Backup
                 if (!IsCancelling && !token.IsCancellationRequested)
                 {
-                    StatusMessage = "Starting automated backup...";
+                    SetStatus("Starting automated backup...");
                 }
                 var backupProgress = new Progress<int>(percent =>
                 {
@@ -1985,16 +2188,11 @@ namespace CollationModifier.ViewModels
                 token.ThrowIfCancellationRequested();
 
                 // 4. Execution Phase (SINGLE_USER, ALTER DATABASE COLLATE, and consolidated rollback if needed)
-                StatusMessage = "Altering database collation... This may take a while.";
+                SetStatus("Altering database collation... This may take a while.");
                 ProgressPercent = 0;
                 IsIndeterminateProgress = true;
 
-                var restoreProgress = new Progress<int>(percent =>
-                {
-                    ProgressPercent = percent;
-                    IsIndeterminateProgress = false;
-                    StatusMessage = $"Restoring database... {percent}%";
-                });
+                var restoreProgress = new RollbackPhaseProgress(this);
 
                 CollationAlterationResult alterResult;
                 IsInDestructivePhase = true;
@@ -2009,6 +2207,7 @@ namespace CollationModifier.ViewModels
                 }
                 finally
                 {
+                    IsRestoring = false;
                     IsInDestructivePhase = false;
                 }
 
@@ -2103,7 +2302,7 @@ namespace CollationModifier.ViewModels
             }
             catch (PreflightValidationException preflightEx)
             {
-                var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(preflightEx, null);
+                var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(preflightEx, null, null);
                 SetStatus(statusText, toolTipText, detailedError);
             }
             catch (Exception ex)
@@ -2119,7 +2318,7 @@ namespace CollationModifier.ViewModels
                 {
                     _logger.LogInfo($"Skipping database restore because collation alteration had not started. Unused backup file retained at: {backupFile}");
                 }
-                var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, null);
+                var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(ex, null, null);
                 SetStatus(statusText, toolTipText, detailedError);
             }
             finally
@@ -2128,6 +2327,8 @@ namespace CollationModifier.ViewModels
                 ProgressPercent = 0;
                 IsIndeterminateProgress = true;
                 IsInDestructivePhase = false;
+                IsAwaitingConfirmation = false;
+                IsRestoring = false;
                 IsCancelling = false;
                 IsBusy = false;
             }
@@ -2137,17 +2338,8 @@ namespace CollationModifier.ViewModels
 
         public void Dispose()
         {
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
-
+            UpdateSelectedDatabaseSubscription(null);
             CancelSelectionScopeInspection();
-
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
 
             if (Volatile.Read(ref _operationGate) == 1 || IsBusy)
             {
