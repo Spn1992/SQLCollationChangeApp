@@ -429,7 +429,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"
@@ -448,6 +448,101 @@
                                        AutomationProperties.HelpText="Database default collation scope and single user mode warning message."
                                        AutomationProperties.LiveSetting="Assertive"
                                        Foreground="{StaticResource StatusErrorBrush}" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap" />
+
+                            <!-- Post-Confirmation Execution Outcome Card -->
+                            <Border x:Name="ExecutionOutcomeCard"
+                                    Background="{StaticResource CardBackgroundBrush}"
+                                    BorderBrush="{StaticResource InputRestingBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="20"
+                                    Margin="0,16,0,0"
+                                    Visibility="{Binding HasExecutionOutcome, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                    AutomationProperties.HeadingLevel="Level2"
+                                    AutomationProperties.Name="Execution Outcome"
+                                    AutomationProperties.LabeledBy="{Binding ElementName=ExecutionOutcomeCardTitle}"
+                                    AutomationProperties.LiveSetting="Polite">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <TextBlock x:Name="ExecutionOutcomeCardTitle"
+                                                   Grid.Column="0"
+                                                   Text="Execution Outcome"
+                                                   FontSize="16"
+                                                   FontWeight="Bold"
+                                                   Foreground="{StaticResource CardPrimaryTextBrush}"
+                                                   Margin="0,0,12,0"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap" />
+
+                                        <Border x:Name="ExecutionOutcomeStatusPill"
+                                                Grid.Column="1"
+                                                CornerRadius="4"
+                                                Padding="10,4"
+                                                VerticalAlignment="Center">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource InputRestingBorderBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding CurrentExecutionOutcome.IsSuccess}" Value="True">
+                                                            <Setter Property="Background" Value="{StaticResource StatusSuccessBrush}" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding CurrentExecutionOutcome.IsError}" Value="True">
+                                                            <Setter Property="Background" Value="{StaticResource StatusErrorBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <TextBlock x:Name="ExecutionOutcomeStatusBadge"
+                                                       Text="{Binding CurrentExecutionOutcome.StatusBadgeText, FallbackValue='COMPLETED'}"
+                                                       Foreground="#FFFFFF"
+                                                       FontWeight="Bold"
+                                                       FontSize="12"
+                                                       AutomationProperties.Name="{Binding CurrentExecutionOutcome.AutomationStatusName, FallbackValue='Execution outcome: COMPLETED'}"
+                                                       AutomationProperties.LiveSetting="Polite" />
+                                        </Border>
+                                    </Grid>
+
+                                    <TextBlock x:Name="ExecutionOutcomeSummaryText"
+                                               Text="{Binding CurrentExecutionOutcome.SummaryMessage}"
+                                               AutomationProperties.Name="{Binding CurrentExecutionOutcome.SummaryMessage}"
+                                               Foreground="{StaticResource CardSecondaryTextBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,8,0,0"
+                                               AutomationProperties.LiveSetting="Polite" />
+
+                                    <WrapPanel x:Name="ExecutionOutcomeActionPanel"
+                                               Orientation="Horizontal"
+                                               HorizontalAlignment="Left"
+                                               Margin="0,12,0,0"
+                                               Visibility="{Binding CurrentExecutionOutcome.IsError, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <Button x:Name="btnRestoreMultiUserAccess"
+                                                Content="Restore Multi-User Access"
+                                                Command="{Binding RestoreMultiUserCommand}"
+                                                Style="{StaticResource PrimaryButton}"
+                                                MinHeight="36"
+                                                Margin="0,0,12,4"
+                                                Visibility="{Binding CurrentExecutionOutcome.CanRestoreMultiUser, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                AutomationProperties.Name="Restore Multi-User Access"
+                                                AutomationProperties.HelpText="Unlock the database from SINGLE_USER mode and restore MULTI_USER client access"
+                                                ToolTip="Unlock the database from SINGLE_USER mode and restore MULTI_USER client access" />
+                                        <Button x:Name="btnOutcomeErrorDetails"
+                                                Content="View Error Details"
+                                                Command="{Binding ShowErrorDetailsCommand}"
+                                                Style="{StaticResource SecondaryButton}"
+                                                MinHeight="36"
+                                                Margin="0,0,0,4"
+                                                Visibility="{Binding HasDetailedError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                AutomationProperties.Name="View Error Details"
+                                                AutomationProperties.HelpText="View full diagnostic error details for the failed operation"
+                                                ToolTip="View full diagnostic error details for the failed operation" />
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
 
                             <!-- Inline Pre-flight Readiness Card -->
                             <GroupBox x:Name="PreflightReadinessCard"
