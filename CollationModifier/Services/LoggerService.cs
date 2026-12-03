@@ -62,12 +62,12 @@ namespace CollationModifier.Services
 
         public void LogInfo(string message)
         {
-            Log("INFO", message);
+            Log("INFO", GlobalExceptionHandler.SanitizeExceptionMessage(message));
         }
 
         public void LogWarning(string message)
         {
-            Log("WARN", message);
+            Log("WARN", GlobalExceptionHandler.SanitizeExceptionMessage(message));
         }
 
         public void LogError(string message, Exception? ex = null)

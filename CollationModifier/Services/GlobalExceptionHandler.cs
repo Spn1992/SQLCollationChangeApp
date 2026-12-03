@@ -7,10 +7,22 @@ namespace CollationModifier.Services
 {
     public static class GlobalExceptionHandler
     {
+        private static readonly char[] RedactionTriggerChars = { '=', ':', '\'', '"' };
+
         internal static readonly TimeSpan RedactionRegexTimeout = TimeSpan.FromMilliseconds(250);
 
         internal static readonly Regex CredentialRedactionRegex = new Regex(
-            @"\b(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^;'""\r\n]+|[^;'""\r\n]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^,\r\n'""]+|[^,\r\n'""]*))",
+            @"(?<![A-Za-z0-9])(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?!\*{8}(?:$|[\s,;.:!?\)\]}'""]))(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^;'""\r\n]+|[^;'""\r\n)]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?!\*{8}(?:$|[\s,;.:!?\)\]}'""]))(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^,\r\n)'""]+|[^\s,)\r\n'""]+))",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            RedactionRegexTimeout);
+
+        private static readonly Regex SqlLoginFailedUserRegex = new Regex(
+            @"(Login\s+failed\s+for\s+user\s+)(?:'(?!\*{8}')[^'\r\n]*'|""(?!\*{8}"")[^""\r\n]*"")",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            RedactionRegexTimeout);
+
+        private static readonly Regex MaskedCredentialMarkerRegex = new Regex(
+            @"(?:(?<![A-Za-z0-9])(?:password|pwd|user\s*id|uid)\s*[=:]\s*\*{8}|Login\s+failed\s+for\s+user\s+['""]\*{8}['""])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
             RedactionRegexTimeout);
 
@@ -18,17 +30,56 @@ namespace CollationModifier.Services
         {
             if (string.IsNullOrEmpty(message)) return string.Empty;
 
+            if (message.IndexOfAny(RedactionTriggerChars) < 0)
+            {
+                return message;
+            }
+
             try
             {
-                return CredentialRedactionRegex.Replace(
+                string sanitized = CredentialRedactionRegex.Replace(
                     message,
                     static match => match.Groups["eqKey"].Success
                         ? $"{match.Groups["eqKey"].Value}=********"
                         : $"{match.Groups["colonKey"].Value}: ********");
+
+                return SqlLoginFailedUserRegex.Replace(sanitized, "${1}'********'");
             }
             catch (RegexMatchTimeoutException)
             {
                 return "[Redacted error message: credential sanitization timed out]";
+            }
+        }
+
+        public static bool ContainsSensitiveCredentials(string? message)
+        {
+            if (string.IsNullOrEmpty(message)) return false;
+
+            if (message.IndexOfAny(RedactionTriggerChars) < 0)
+            {
+                return false;
+            }
+
+            string sanitized = SanitizeExceptionMessage(message);
+            return !string.Equals(sanitized, message, StringComparison.Ordinal);
+        }
+
+        public static bool ContainsCredentialMarkers(string? message)
+        {
+            if (string.IsNullOrEmpty(message)) return false;
+
+            if (ContainsSensitiveCredentials(message))
+            {
+                return true;
+            }
+
+            try
+            {
+                return MaskedCredentialMarkerRegex.IsMatch(message);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return true;
             }
         }
 

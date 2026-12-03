@@ -1619,6 +1619,7 @@ namespace CollationModifier.Services
                 {
                     command.Parameters.AddRange(parameters);
                 }
+
                 try
                 {
                     if (NonQueryCommandExecutor != null)

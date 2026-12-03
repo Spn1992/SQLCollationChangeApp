@@ -243,17 +243,78 @@ namespace CollationModifier.Tests
             string rawMessageWithCredentials =
                 "Connection failed: Server=sql.corp.internal;Database=CustomerDb;User ID=admin_sa;Password=SuperSecretP@ssw0rd!;Timeout=30";
 
+            Assert(GlobalExceptionHandler.ContainsSensitiveCredentials(rawMessageWithCredentials),
+                "ContainsSensitiveCredentials must detect raw SQL User ID and Password values");
+
             string sanitized = GlobalExceptionHandler.SanitizeExceptionMessage(rawMessageWithCredentials);
 
             Assert(!sanitized.Contains("SuperSecretP@ssw0rd!"), "Exception message must NOT leak password in plain text");
+            Assert(!sanitized.Contains("admin_sa"), "Exception message must NOT leak User ID in plain text");
             Assert(sanitized.Contains("Password=********"), "Password must be masked with asterisks");
             Assert(sanitized.Contains("User ID=********"), "User ID credentials must be masked with asterisks");
+            Assert(!GlobalExceptionHandler.ContainsSensitiveCredentials(sanitized),
+                "ContainsSensitiveCredentials must return false once credentials have been masked");
 
-            // Also test key: value format
-            string rawKeyValue = "Failed authentication: Password: TopSecretValue123, User: prod_user";
+            // Test PWD / UID aliases and single/double-quoted values
+            string rawAliasesAndQuotes = "Data Source=10.0.0.5;UID=\"svc_sql_prod\";PWD='Qu0ted!Secret#2026';Application Name=CollationModifier";
+            string sanitizedAliases = GlobalExceptionHandler.SanitizeExceptionMessage(rawAliasesAndQuotes);
+            Assert(!sanitizedAliases.Contains("svc_sql_prod"), "Quoted UID must NOT leak in plain text");
+            Assert(!sanitizedAliases.Contains("Qu0ted!Secret#2026"), "Quoted PWD must NOT leak in plain text");
+            Assert(sanitizedAliases.Contains("UID=********"), "UID alias must be masked with asterisks");
+            Assert(sanitizedAliases.Contains("PWD=********"), "PWD alias must be masked with asterisks");
+
+            // Test key: value format across Password, Pwd, User ID, and Uid
+            string rawKeyValue = "Failed authentication: Password: TopSecretValue123, Pwd: BackupSecret456, User ID: prod_user, Uid: secondary_admin";
             string sanitizedKeyValue = GlobalExceptionHandler.SanitizeExceptionMessage(rawKeyValue);
             Assert(!sanitizedKeyValue.Contains("TopSecretValue123"), "Key-value password must NOT leak in plain text");
+            Assert(!sanitizedKeyValue.Contains("BackupSecret456"), "Key-value pwd must NOT leak in plain text");
+            Assert(!sanitizedKeyValue.Contains("prod_user"), "Key-value User ID must NOT leak in plain text");
+            Assert(!sanitizedKeyValue.Contains("secondary_admin"), "Key-value Uid must NOT leak in plain text");
             Assert(sanitizedKeyValue.Contains("Password: ********"), "Key-value password must be masked");
+            Assert(sanitizedKeyValue.Contains("User ID: ********"), "Key-value User ID must be masked");
+
+            // Test SQL Server Error 18456 'Login failed for user' literal masking
+            string rawLoginFailed = "Login failed for user 'CORP\\sql_migration_admin'. Reason: Password did not match.";
+            Assert(GlobalExceptionHandler.ContainsSensitiveCredentials(rawLoginFailed),
+                "ContainsSensitiveCredentials must detect SQL Server Login failed for user literals");
+            string sanitizedLoginFailed = GlobalExceptionHandler.SanitizeExceptionMessage(rawLoginFailed);
+            Assert(!sanitizedLoginFailed.Contains("sql_migration_admin"), "SQL login username must NOT leak in Login failed message");
+            Assert(sanitizedLoginFailed.Contains("Login failed for user '********'"), "SQL Login failed message must mask user literal");
+
+            // Verify LoggerService masks credentials across info, warning, error, inner exceptions, and AggregateExceptions
+            string logPath = Path.Combine(Path.GetTempPath(), $"test_sanitized_log_{Guid.NewGuid():N}.txt");
+            try
+            {
+                using (var fileLogger = new LoggerService(logPath))
+                {
+                    fileLogger.LogInfo("Connecting with User ID=info_secret_user;Password=InfoSecretPass!");
+                    fileLogger.LogWarning("Retry warning for UID=warn_secret_user;PWD=WarnSecretPass!");
+                    var innerSecretEx = new InvalidOperationException("Login failed for user 'inner_secret_login'.");
+                    var aggSecretEx = new AggregateException(
+                        "Batch failed (Password: AggOuterSecret99)",
+                        innerSecretEx,
+                        new ApplicationException("Connection string: Server=db01;Uid=agg_uid_secret;Pwd=AggPwdSecret88;"));
+                    fileLogger.LogError("Unhandled error with User ID: outer_err_user", aggSecretEx);
+                    fileLogger.Flush();
+                }
+
+                string logContent = File.ReadAllText(logPath);
+                foreach (string leaked in new[]
+                {
+                    "info_secret_user", "InfoSecretPass!",
+                    "warn_secret_user", "WarnSecretPass!",
+                    "inner_secret_login", "AggOuterSecret99",
+                    "agg_uid_secret", "AggPwdSecret88", "outer_err_user"
+                })
+                {
+                    Assert(!logContent.Contains(leaked), $"LoggerService output must NOT contain unredacted secret '{leaked}'");
+                }
+                Assert(logContent.Contains("********"), "LoggerService output must replace sensitive values with ********");
+            }
+            finally
+            {
+                if (File.Exists(logPath)) File.Delete(logPath);
+            }
 
             // Verify dialog prompt text generation also sanitizes credentials
             var ex = new Exception(rawMessageWithCredentials);
@@ -269,6 +330,7 @@ namespace CollationModifier.Tests
                 });
 
             Assert(!capturedPrompt.Contains("SuperSecretP@ssw0rd!"), "Dialog prompt text must NOT contain SQL password");
+            Assert(!capturedPrompt.Contains("admin_sa"), "Dialog prompt text must NOT contain SQL User ID");
             Assert(capturedPrompt.Contains("Password=********"), "Dialog prompt text must contain masked password");
         }
 
