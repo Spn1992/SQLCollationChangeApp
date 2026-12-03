@@ -99,12 +99,17 @@ namespace MSBuildDiagnosticPatcher.Parsers
             while (searchFrom < line.Length)
             {
                 int codeColon = line.IndexOf(':', searchFrom);
-                if (codeColon < 0)
+                if (codeColon < 6)
                 {
-                    return false;
+                    if (codeColon < 0)
+                    {
+                        return false;
+                    }
+                    searchFrom = codeColon + 1;
+                    continue;
                 }
 
-                if (IsDiagnosticCodeBeforeColon(line, codeColon))
+                if (IsMSBuildDiagnosticCodeBeforeColon(line, codeColon))
                 {
                     return true;
                 }
@@ -115,74 +120,56 @@ namespace MSBuildDiagnosticPatcher.Parsers
             return false;
         }
 
-        private static bool IsDiagnosticCodeBeforeColon(string line, int codeColon)
+        private static bool IsMSBuildDiagnosticCodeBeforeColon(string line, int codeColon)
         {
-            int p = codeColon - 1;
-            if (p <= 0)
+            int idx = codeColon - 1;
+
+            // Optional trailing ASCII letter on code (e.g. MSB4018A)
+            if (idx >= 0 && IsAsciiLetter(line[idx]))
             {
-                return false;
+                idx--;
             }
 
-            // Optional trailing letter [a-zA-Z]?
-            if (char.IsLetter(line[p]))
-            {
-                p--;
-            }
-
-            // 4 or 5 digits \d{4,5}
+            // 4 or 5 digits
             int digits = 0;
-            while (p >= 0 && char.IsDigit(line[p]))
+            while (idx >= 0 && line[idx] >= '0' && line[idx] <= '9')
             {
                 digits++;
-                p--;
+                idx--;
             }
 
-            if (digits < 4 || digits > 5 || p < 1)
+            if (digits < 4 || digits > 5)
             {
                 return false;
             }
 
-            // Match CS, BC, FS, MSB, NETSDK, NU, MC, CA, and SYSLIB code prefixes case-insensitively
-            ReadOnlySpan<char> prefixSpan = line.AsSpan(0, p + 1);
-            int codeStart;
-            if (prefixSpan.EndsWith("CS", StringComparison.OrdinalIgnoreCase) ||
-                prefixSpan.EndsWith("BC", StringComparison.OrdinalIgnoreCase) ||
-                prefixSpan.EndsWith("FS", StringComparison.OrdinalIgnoreCase) ||
-                prefixSpan.EndsWith("NU", StringComparison.OrdinalIgnoreCase) ||
-                prefixSpan.EndsWith("MC", StringComparison.OrdinalIgnoreCase) ||
-                prefixSpan.EndsWith("CA", StringComparison.OrdinalIgnoreCase))
+            // Prefix letters (CS, BC, FS, NU, MC, CA, MSB, NETSDK, SYSLIB)
+            int prefixEnd = idx + 1;
+            while (idx >= 0 && IsAsciiLetter(line[idx]))
             {
-                codeStart = p - 1;
+                idx--;
             }
-            else if (prefixSpan.EndsWith("MSB", StringComparison.OrdinalIgnoreCase))
-            {
-                codeStart = p - 2;
-            }
-            else if (prefixSpan.EndsWith("NETSDK", StringComparison.OrdinalIgnoreCase) ||
-                     prefixSpan.EndsWith("SYSLIB", StringComparison.OrdinalIgnoreCase))
-            {
-                codeStart = p - 5;
-            }
-            else
+
+            int prefixStart = idx + 1;
+            int prefixLen = prefixEnd - prefixStart;
+            if (prefixLen < 2 || prefixLen > 6 || idx < 0 || !char.IsWhiteSpace(line[idx]))
             {
                 return false;
             }
 
-            // Require whitespace before code and a severity word letter before that whitespace
-            int ws = codeStart - 1;
-            if (ws <= 0 || !char.IsWhiteSpace(line[ws]))
-            {
-                return false;
-            }
-
-            while (ws >= 0 && char.IsWhiteSpace(line[ws]))
-            {
-                ws--;
-            }
-
-            return ws >= 0 && char.IsLetter(line[ws]);
+            ReadOnlySpan<char> prefix = line.AsSpan(prefixStart, prefixLen);
+            return prefix.Equals("CS", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("BC", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("FS", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("NU", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("MC", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("CA", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("MSB", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("NETSDK", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("SYSLIB", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
         private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)
         {
             string severityStr = match.Groups["severity"].Value.Trim();
