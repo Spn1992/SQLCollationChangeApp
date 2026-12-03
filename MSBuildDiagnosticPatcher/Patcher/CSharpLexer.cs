@@ -67,6 +67,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "readonly", "ref", "unsafe", "partial", "void", "return", "in", "out"
         };
 
+        [ThreadStatic]
+        private static int _scanCount;
+
+        internal static int ScanCount => _scanCount;
+
+        internal static void ResetScanCount() => _scanCount = 0;
+
         public static ScannedSource Scan(string source)
         {
             if (string.IsNullOrEmpty(source))
@@ -74,11 +81,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
+            _scanCount++;
+
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
+            if (source[0] == '\uFEFF')
+            {
+                stripped[0] = ' ';
+                masked[0] = ' ';
+            }
             bool[] literalMask = new bool[source.Length];
 
-            ScanRange(source, stripped, masked, literalMask, 0, source.Length, closingBraceRunRequired: 0, out _);
+            ScanRange(source, stripped, masked, literalMask, 0, source.Length, closingBraceRunRequired: 0, out _, preserveQuoteDelimiters);
 
             return new ScannedSource(source, new string(stripped), new string(masked), literalMask);
         }
@@ -88,9 +102,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return Scan(source).CommentStripped;
         }
 
-        public static string MaskCommentsAndLiterals(string source)
+        public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source).CommentsAndLiteralsMasked;
+            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -101,7 +115,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             int start,
             int end,
             int closingBraceRunRequired,
-            out int nextIndex)
+            out int nextIndex,
+            bool preserveQuoteDelimiters = true)
         {
             int i = start;
             int holeBraceDepth = 0;
@@ -202,7 +217,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '\'');
+                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '\'', preserveQuoteDelimiters);
                     continue;
                 }
 
@@ -227,7 +242,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         if (src[i] == '{')
                         {
-                            ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i);
+                            ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i, preserveQuoteDelimiters);
                             continue;
                         }
                         if (src[i] == '"')
@@ -237,7 +252,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                     continue;
                 }
 
@@ -260,7 +275,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                     continue;
                 }
 
@@ -296,7 +311,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                 if (openBraces >= dollarCount)
                                 {
                                     i += openBraces;
-                                    ScanRange(src, stripped, masked, literalMask, i, end, closingBraceRunRequired: dollarCount, out i);
+                                    ScanRange(src, stripped, masked, literalMask, i, end, closingBraceRunRequired: dollarCount, out i, preserveQuoteDelimiters);
                                     continue;
                                 }
                                 i += openBraces;
@@ -305,7 +320,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                         continue;
                     }
 
@@ -329,7 +344,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             }
                             if (src[i] == '{')
                             {
-                                ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i);
+                                ScanRange(src, stripped, masked, literalMask, i + 1, end, closingBraceRunRequired: 1, out i, preserveQuoteDelimiters);
                                 continue;
                             }
                             if (src[i] == '"')
@@ -339,7 +354,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             }
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                         continue;
                     }
 
@@ -362,7 +377,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             }
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                         continue;
                     }
                 }
@@ -379,7 +394,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             bool[] literalMask,
             int start,
             int endExclusive,
-            char delimiter)
+            char delimiter,
+            bool preserveQuoteDelimiters = true)
         {
             if (endExclusive <= start) return;
 
@@ -392,10 +408,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            masked[start] = delimiter;
-            if (endExclusive - 1 > start && src[endExclusive - 1] != '\r' && src[endExclusive - 1] != '\n')
+            if (preserveQuoteDelimiters)
             {
-                masked[endExclusive - 1] = delimiter;
+                masked[start] = delimiter;
+                if (endExclusive - 1 > start && src[endExclusive - 1] != '\r' && src[endExclusive - 1] != '\n')
+                {
+                    masked[endExclusive - 1] = delimiter;
+                }
             }
         }
 

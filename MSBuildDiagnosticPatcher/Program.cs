@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using MSBuildDiagnosticPatcher.Models;
 using MSBuildDiagnosticPatcher.Parsers;
 using MSBuildDiagnosticPatcher.Patcher;
@@ -143,6 +144,7 @@ namespace MSBuildDiagnosticPatcher
 
                 ApplyAndVerifyCandidates(patchCandidates, applicator, canonicalProjectRoot, autoConfirm);
 
+                reporter.PrintConsoleSummary(report);
                 reporter.WriteReportFiles(report, outputDir);
                 Console.WriteLine("[INFO] Updated diagnostic reports and candidate statuses on disk after patch application.");
             }
@@ -301,7 +303,7 @@ namespace MSBuildDiagnosticPatcher
             string csprojPath,
             string canonicalProjectRoot,
             IReadOnlyDictionary<string, List<PatchCandidate>> appliedByProject,
-            IReadOnlyDictionary<string, byte[]> originalFileBytes)
+            IReadOnlyDictionary<string, (string Content, Encoding Encoding)> originalFileContents)
         {
             if (!appliedByProject.TryGetValue(csprojPath, out var projectPatches))
             {
@@ -318,9 +320,9 @@ namespace MSBuildDiagnosticPatcher
                     PathBoundary.HasExtension(fullTargetPath, ".cs"))
                 {
                     if (restoredFiles.Add(fullTargetPath) &&
-                        originalFileBytes.TryGetValue(fullTargetPath, out byte[]? originalBytes))
+                        originalFileContents.TryGetValue(fullTargetPath, out var originalSnapshot))
                     {
-                        File.WriteAllBytes(fullTargetPath, originalBytes);
+                        File.WriteAllText(fullTargetPath, originalSnapshot.Content, originalSnapshot.Encoding);
                         Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
                     }
                 }

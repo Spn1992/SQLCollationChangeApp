@@ -306,7 +306,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            int closeBrace = CSharpSourceSanitizer.FindMatchingBrace(sanitized, openBrace);
+            int closeBrace = CSharpLexer.FindMatchingBrace(sanitized, openBrace);
             if (closeBrace < 0)
             {
                 closeBrace = sanitized.Length;
