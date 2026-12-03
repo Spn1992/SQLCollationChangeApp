@@ -144,7 +144,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             while (cursor.TryRead(ref lineReader, out string rawLine, out string cleanLine))
             {
-                if (cleanLine.Length == 0)
+                if (cleanLine.Length < 5)
                 {
                     continue;
                 }
@@ -169,10 +169,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     continue;
                 }
 
-                char firstChar = cleanLine[0];
+                bool isBracketFail = cleanLine.StartsWith("[FAIL]", StringComparison.OrdinalIgnoreCase);
+                bool isColonFail = !isBracketFail && cleanLine.StartsWith("FAIL:", StringComparison.OrdinalIgnoreCase);
 
-                // 1. Custom runner pattern: "[FAIL] ..." or "FAIL: ..."
-                if (firstChar == '[' || firstChar == 'F' || firstChar == 'f')
+                // 1. Custom runner pattern: "[FAIL] Class.Method - Details", "[FAIL] Class.Method: Details", "FAIL: Class.Method - Details"
+                if (isBracketFail || isColonFail)
                 {
                     var customMatch = CustomRunnerFailRegex.Match(cleanLine);
                     if (customMatch.Success)
@@ -199,7 +200,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
                         });
                         continue;
                     }
+
+                    continue;
                 }
+
+                char firstChar = cleanLine[0];
 
                 // 2. VSTest / dotnet test pattern: "Failed TestClass.TestMethod [12 ms]" or parameterized / [< 1 ms]
                 if ((firstChar == 'F' || firstChar == 'f') && TryParseDotnetTestFailedHeader(cleanLine, out string vstestFullName))
@@ -374,7 +379,10 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 string normalizedFirst = isUnhandledCrash
                     ? initialDetails.Trim()
                     : NormalizeFirstFailureLine(initialDetails);
-                messageLines.Add(normalizedFirst);
+                if (!string.IsNullOrEmpty(normalizedFirst))
+                {
+                    messageLines.Add(normalizedFirst);
+                }
             }
 
             bool inMessageSection = true;
