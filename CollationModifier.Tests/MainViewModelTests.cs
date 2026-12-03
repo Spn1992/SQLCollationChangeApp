@@ -4948,18 +4948,19 @@ namespace CollationModifier.Tests
                 var blockerHeaderNames = new[]
                 {
                     "ActiveSessionsHeader",
-                    "SchemaDependenciesHeader",
+                    "CollationBlockersHeader",
                     "MissingPermissionsHeader",
-                    "ValidationErrorsHeader"
+                    "ValidationErrorsHeader",
+                    "InformationalSchemaObjectsHeader"
                 };
                 foreach (var headerName in blockerHeaderNames)
                 {
                     var headerTb = card.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == headerName);
                     Assert(headerTb != null, $"PreflightReadinessCard must declare TextBlock '{headerName}'.");
                     Assert(headerTb!.Attribute("Style")?.Value == "{StaticResource CardSubheader}",
-                        $"Blocker header '{headerName}' must apply CardSubheader style.");
+                        $"Section header '{headerName}' must apply CardSubheader style.");
                     Assert(headerTb.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level3",
-                        $"Blocker header '{headerName}' must expose AutomationProperties.HeadingLevel='Level3'.");
+                        $"Section header '{headerName}' must expose AutomationProperties.HeadingLevel='Level3'.");
                 }
 
                 Assert(!card.Descendants().Any(e => e.Name.LocalName == "ItemsControl"),
@@ -4969,9 +4970,10 @@ namespace CollationModifier.Tests
                 {
                     ("PassedChecksList", "{Binding Path=.}"),
                     ("ActiveSessionsList", "{Binding DisplaySummary}"),
-                    ("SchemaDependenciesList", "{Binding DisplaySummary}"),
+                    ("CollationBlockersList", "{Binding DisplaySummary}"),
                     ("MissingPermissionsList", "{Binding Path=.}"),
-                    ("ValidationErrorsList", "{Binding Path=.}")
+                    ("ValidationErrorsList", "{Binding Path=.}"),
+                    ("InformationalSchemaObjectsList", "{Binding DisplaySummary}")
                 };
                 foreach (var (listName, expectedItemAutoName) in expectedLists)
                 {
@@ -6550,7 +6552,8 @@ namespace CollationModifier.Tests
                     "CurrentPreflightReport.SummaryMessage",
                     "CurrentPreflightReport.PassedChecks",
                     "CurrentPreflightReport.ActiveSessions",
-                    "CurrentPreflightReport.SchemaDependencies",
+                    "CurrentPreflightReport.CollationBlockers",
+                    "CurrentPreflightReport.InformationalSchemaObjects",
                     "CurrentPreflightReport.MissingPermissions",
                     "CurrentPreflightReport.ValidationErrors"
                 })
@@ -7168,10 +7171,14 @@ namespace CollationModifier.Tests
                 Assert(report.TotalActiveSessionCount == 140, $"Expected TotalActiveSessionCount 140, got {report.TotalActiveSessionCount}.");
                 Assert(report.ActiveSessions.Count == DatabaseService.MaxPreflightSampleRows,
                     $"Expected sampled ActiveSessions capped at {DatabaseService.MaxPreflightSampleRows}, got {report.ActiveSessions.Count}.");
-                Assert(report.TotalSchemaDependencyCount == 10000,
-                    $"Expected TotalSchemaDependencyCount 10000 across all 4 dependency categories, got {report.TotalSchemaDependencyCount}.");
-                Assert(report.SchemaDependencies.Count == DatabaseService.MaxPreflightSampleRows,
-                    $"Expected sampled SchemaDependencies capped at {DatabaseService.MaxPreflightSampleRows}, got {report.SchemaDependencies.Count}.");
+                Assert(report.TotalCollationBlockerCount == 7500 && report.TotalSchemaDependencyCount == 7500,
+                    $"Expected TotalCollationBlockerCount 7500 across the 3 blocking dependency categories, got {report.TotalCollationBlockerCount}.");
+                Assert(report.CollationBlockers.Count == DatabaseService.MaxPreflightSampleRows,
+                    $"Expected sampled CollationBlockers capped at {DatabaseService.MaxPreflightSampleRows}, got {report.CollationBlockers.Count}.");
+                Assert(report.TotalInformationalSchemaObjectCount == 2500,
+                    $"Expected TotalInformationalSchemaObjectCount 2500 from foreign keys, got {report.TotalInformationalSchemaObjectCount}.");
+                Assert(report.InformationalSchemaObjects.Count == 10,
+                    $"Expected 10 sampled InformationalSchemaObjects from foreign keys, got {report.InformationalSchemaObjects.Count}.");
                 Assert(report.UserCharacterColumnCount == 42 && report.RetainedColumnCount == 18,
                     "Expected column collation scope counts to be populated from result set 5.");
             });
@@ -7217,8 +7224,8 @@ namespace CollationModifier.Tests
                 string summary = cappedReport.GetDiagnosticSummary();
                 Assert(summary.Contains("[Active User Sessions (60)]"), "Summary header must report exact total active sessions.");
                 Assert(summary.Contains("... (35 additional active session(s) omitted)"), "Summary must report omitted active session count.");
-                Assert(summary.Contains("[Schema Dependencies (10000)]"), "Summary header must report exact total schema dependencies.");
-                Assert(summary.Contains("... (9975 additional schema dependency item(s) omitted)"), "Summary must report omitted schema dependency count.");
+                Assert(summary.Contains("[Blocking Collation Dependencies (10000)]"), "Summary header must report exact total blocking collation dependencies.");
+                Assert(summary.Contains("... (9975 additional blocking collation dependency item(s) omitted)"), "Summary must report omitted blocking collation dependency count.");
 
                 int renderedSessionLines = summary.Split('\n').Count(l => l.TrimStart().StartsWith("- Session ID:", StringComparison.Ordinal));
                 int renderedDependencyLines = summary.Split('\n').Count(l => l.TrimStart().StartsWith("- [Check Constraint]", StringComparison.Ordinal));
@@ -7385,9 +7392,9 @@ namespace CollationModifier.Tests
                     Assert(!string.IsNullOrEmpty(detailedError), "DetailedError must be populated on preflight failure.");
                     Assert(CountOccurrences(detailedError!, "Pre-flight Validation Report for Database") == 1,
                         "DetailedError must contain exactly 1 bounded diagnostic report copy.");
-                    Assert(detailedError!.Contains("[Schema Dependencies (10000)]", StringComparison.Ordinal) &&
-                           detailedError.Contains("... (9975 additional schema dependency item(s) omitted)", StringComparison.Ordinal),
-                        "DetailedError must report total schema dependencies (10000) and omitted count (9975).");
+                    Assert(detailedError!.Contains("[Blocking Collation Dependencies (10000)]", StringComparison.Ordinal) &&
+                           detailedError.Contains("... (9975 additional blocking collation dependency item(s) omitted)", StringComparison.Ordinal),
+                        "DetailedError must report total blocking collation dependencies (10000) and omitted count (9975).");
 
                     string logContent = System.IO.File.ReadAllText(logPath);
                     Assert(CountOccurrences(logContent, "[WARN]") == 1,
@@ -7859,7 +7866,7 @@ namespace CollationModifier.Tests
                 Assert(capturedDetails != null, "Details handler must receive diagnostic report text.");
                 Assert(capturedDetails!.Contains("Pre-flight Validation Report for Database 'BlockedAuditDB'"), "Details must contain PreflightReport header.");
                 Assert(capturedDetails.Contains("[Active User Sessions (1)]"), "Details must contain Active User Sessions group.");
-                Assert(capturedDetails.Contains("[Schema Dependencies (1)]"), "Details must contain Schema Dependencies group.");
+                Assert(capturedDetails.Contains("[Blocking Collation Dependencies (1)]"), "Details must contain Blocking Collation Dependencies group.");
                 Assert(capturedDetails.Contains("[Missing Permissions (1)]"), "Details must contain Missing Permissions group.");
                 Assert(capturedDetails.Contains("[Validation Errors (1)]"), "Details must contain Validation Errors group.");
                 Assert(!capturedDetails.Contains("Error Type:"), $"Details must NOT contain 'Error Type:', got:\n{capturedDetails}");
@@ -8186,7 +8193,8 @@ namespace CollationModifier.Tests
                 Assert(cardXml.Contains("CurrentPreflightReport.SummaryMessage"), "Card must bind SummaryMessage.");
                 Assert(cardXml.Contains("CurrentPreflightReport.PassedChecks"), "Card must bind PassedChecks.");
                 Assert(cardXml.Contains("CurrentPreflightReport.ActiveSessions"), "Card must bind ActiveSessions blocker group.");
-                Assert(cardXml.Contains("CurrentPreflightReport.SchemaDependencies"), "Card must bind SchemaDependencies blocker group.");
+                Assert(cardXml.Contains("CurrentPreflightReport.CollationBlockers"), "Card must bind CollationBlockers blocker group.");
+                Assert(cardXml.Contains("CurrentPreflightReport.InformationalSchemaObjects"), "Card must bind InformationalSchemaObjects group.");
                 Assert(cardXml.Contains("CurrentPreflightReport.MissingPermissions"), "Card must bind MissingPermissions blocker group.");
                 Assert(cardXml.Contains("CurrentPreflightReport.ValidationErrors"), "Card must bind ValidationErrors blocker group.");
 
@@ -10162,6 +10170,488 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("PreflightReport_SeparatesCollationBlockersAndInformationalObjects_AndFormatsDistinctDiagnosticHeadings", () =>
+            {
+                var report = new PreflightReport
+                {
+                    DatabaseName = "OrderProcessingDB",
+                    TargetCollation = "Latin1_General_100_CI_AS_SC_UTF8",
+                    PermissionsVerified = true,
+                    ActiveSessionsVerified = true,
+                    CollationBlockersVerified = true,
+                    CollationVerified = true,
+                    BackupDirectoryVerified = true,
+                    BackupDirectory = @"E:\SqlBackups",
+                    UserCharacterColumnCount = 14,
+                    RetainedColumnCount = 14
+                };
+
+                report.InformationalSchemaObjects.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "FK_Orders_Users",
+                    ObjectType = "Foreign Key Constraint",
+                    Details = "Table 'Orders' references 'Users' (non-blocking for database default collation; only affects explicit column collation changes)"
+                });
+                report.InformationalSchemaObjects.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "CK_Orders_TotalPositive",
+                    ObjectType = "Check Constraint",
+                    Details = "Table 'Orders', expression: ([TotalAmount]>=(0))"
+                });
+
+                Assert(report.IsValid, "PreflightReport.IsValid must be true when only InformationalSchemaObjects exist.");
+                Assert(!report.HasBlockingConditions, "HasBlockingConditions must be false when CollationBlockers, ActiveSessions, MissingPermissions, and ValidationErrors are empty.");
+                Assert(!report.HasCollationBlockers && report.TotalCollationBlockerCount == 0, "CollationBlockers must be empty.");
+                Assert(report.HasInformationalSchemaObjects && report.TotalInformationalSchemaObjectCount == 2, "InformationalSchemaObjects must contain 2 non-blocking items.");
+                Assert(report.StatusBadgeText == "PASSED", $"Expected StatusBadgeText 'PASSED', got '{report.StatusBadgeText}'.");
+                Assert(report.PassedChecks.Any(c => c.StartsWith("Blocking Collation Dependencies (0):", StringComparison.Ordinal)),
+                    "PassedChecks must confirm Blocking Collation Dependencies (0) when CollationBlockersVerified is true.");
+
+                string passedSummary = report.GetDiagnosticSummary();
+                Assert(passedSummary.Contains("Status: PASSED", StringComparison.Ordinal), "Diagnostic summary must report Status: PASSED.");
+                Assert(!passedSummary.Contains("[Blocking Collation Dependencies", StringComparison.Ordinal),
+                    "Passed diagnostic summary must omit [Blocking Collation Dependencies] section when empty.");
+                Assert(passedSummary.Contains("[Informational Schema Objects (2) - Not blocking database default collation]", StringComparison.Ordinal),
+                    "Diagnostic summary must include separate Informational Schema Objects heading with count.");
+                Assert(passedSummary.Contains("Existing user table columns retain their current collations", StringComparison.Ordinal),
+                    "Informational section must explain column-only scope impact.");
+
+                report.CollationBlockersVerified = false;
+                report.CollationBlockers.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "CK_Users_StatusCode",
+                    ObjectType = "Check Constraint",
+                    Details = "Table 'Users', expression: ([StatusCode]='ACTIVE' OR [StatusCode]='INACTIVE')"
+                });
+
+                Assert(!report.IsValid && report.HasBlockingConditions, "Adding a CollationBlocker must mark report invalid/blocked.");
+                Assert(report.StatusBadgeText == "BLOCKED", $"Expected StatusBadgeText 'BLOCKED', got '{report.StatusBadgeText}'.");
+
+                var preflightEx = new PreflightValidationException(report);
+                var (statusText, _, detailedError) = ErrorFormattingHelper.FormatProcessError(preflightEx, backupFile: null);
+                Assert(statusText.Contains("1 schema dependency", StringComparison.Ordinal) &&
+                       !statusText.Contains("3 schema dependencies", StringComparison.Ordinal),
+                    $"Single-line failure summary must count only blocking dependencies (1), got '{statusText}'.");
+                Assert(detailedError.Contains("[Blocking Collation Dependencies (1)]", StringComparison.Ordinal),
+                    "Formatted error details must contain [Blocking Collation Dependencies (1)] heading.");
+                Assert(detailedError.Contains("[Informational Schema Objects (2) - Not blocking database default collation]", StringComparison.Ordinal),
+                    "Formatted error details must also contain separate [Informational Schema Objects (2) - Not blocking database default collation] heading.");
+                Assert(!detailedError.Contains("Stack Trace:", StringComparison.Ordinal),
+                    "Formatted pre-flight error details must not expose a CLR stack trace.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_ProceedsWhenOnlyInformationalSchemaObjectsExist_AndHaltsBeforeBackupWhenCollationBlockersExist", async () =>
+            {
+                // Case A: Only informational schema objects exist -> proceeds past pre-flight to confirmation, backup, and alter
+                var infoOnlyReport = new PreflightReport
+                {
+                    DatabaseName = "StandardAppDB",
+                    TargetCollation = "Latin1_General_100_CI_AS",
+                    PermissionsVerified = true,
+                    ActiveSessionsVerified = true,
+                    CollationBlockersVerified = true,
+                    CollationVerified = true,
+                    BackupDirectoryVerified = true,
+                    BackupDirectory = @"C:\SqlBackups",
+                    UserCharacterColumnCount = 12,
+                    RetainedColumnCount = 12
+                };
+                infoOnlyReport.InformationalSchemaObjects.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "FK_Orders_Users",
+                    ObjectType = "Foreign Key Constraint",
+                    Details = "Table 'Orders' references 'Users'"
+                });
+                infoOnlyReport.InformationalSchemaObjects.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "CK_Orders_TotalAmount",
+                    ObjectType = "Check Constraint",
+                    Details = "Table 'Orders', expression: ([TotalAmount]>=(0))"
+                });
+
+                var passMock = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "StandardAppDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    PreflightReportToReturn = infoOnlyReport
+                };
+
+                bool confirmPromptedForInfoOnly = false;
+                using (var passVm = new MainViewModel(passMock))
+                {
+                    passVm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) =>
+                    {
+                        confirmPromptedForInfoOnly = true;
+                        Assert(passVm.CurrentPreflightReport != null &&
+                               passVm.CurrentPreflightReport.IsValid &&
+                               passVm.CurrentPreflightReport.HasInformationalSchemaObjects,
+                            "CurrentPreflightReport must already be bound as PASSED with InformationalSchemaObjects before confirmation.");
+                        return true;
+                    };
+
+                    await passVm.ConnectAsync();
+                    passVm.SelectedDatabase = passVm.Databases[0];
+                    passVm.BackupDirectory = @"C:\SqlBackups";
+                    passVm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    await passVm.ProcessCollationChangeAsync();
+
+                    Assert(confirmPromptedForInfoOnly, "Confirmation prompt must execute when only InformationalSchemaObjects exist.");
+                    Assert(passMock.BackupCount == 1, $"Expected BackupDatabaseAsync to run once when only InformationalSchemaObjects exist, got {passMock.BackupCount}.");
+                    Assert(passMock.AlterCollationCount == 1, $"Expected AlterCollationWithRollbackAsync to run once when only InformationalSchemaObjects exist, got {passMock.AlterCollationCount}.");
+                    Assert(passVm.CurrentPreflightReport != null && passVm.PreflightStatusText == "PASSED",
+                        "CurrentPreflightReport must remain bound with PASSED status after successful collation change.");
+                }
+
+                // Case B: Collation blocker exists alongside informational objects -> halts before confirmation/backup
+                var blockedReport = new PreflightReport
+                {
+                    DatabaseName = "BlockedSchemaDB",
+                    TargetCollation = "Latin1_General_100_CI_AS",
+                    PermissionsVerified = true,
+                    ActiveSessionsVerified = true,
+                    CollationBlockersVerified = false,
+                    CollationVerified = true,
+                    BackupDirectoryVerified = true,
+                    BackupDirectory = @"C:\SqlBackups",
+                    UserCharacterColumnCount = 12,
+                    RetainedColumnCount = 12
+                };
+                blockedReport.CollationBlockers.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "vw_ActiveCustomerNames",
+                    ObjectType = "Schema-Bound Object",
+                    Details = "SQL_VIEW (WITH SCHEMABINDING)"
+                });
+                blockedReport.InformationalSchemaObjects.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "FK_Orders_Customers",
+                    ObjectType = "Foreign Key Constraint",
+                    Details = "Table 'Orders' references 'Customers'"
+                });
+
+                var blockMock = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "BlockedSchemaDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    PreflightReportToReturn = blockedReport
+                };
+
+                bool confirmPromptedWhenBlocked = false;
+                using (var blockVm = new MainViewModel(blockMock))
+                {
+                    blockVm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) =>
+                    {
+                        confirmPromptedWhenBlocked = true;
+                        return true;
+                    };
+
+                    await blockVm.ConnectAsync();
+                    blockVm.SelectedDatabase = blockVm.Databases[0];
+                    blockVm.BackupDirectory = @"C:\SqlBackups";
+                    blockVm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    await blockVm.ProcessCollationChangeAsync();
+
+                    Assert(!confirmPromptedWhenBlocked, "Confirmation prompt must NOT execute when CollationBlockers exist.");
+                    Assert(blockMock.BackupCount == 0, "BackupDatabaseAsync must NOT execute when CollationBlockers exist.");
+                    Assert(blockMock.AlterCollationCount == 0, "AlterCollationWithRollbackAsync must NOT execute when CollationBlockers exist.");
+                    Assert(blockVm.CurrentPreflightReport != null && blockVm.PreflightStatusText == "BLOCKED",
+                        "CurrentPreflightReport must be assigned with BLOCKED status when CollationBlockers exist.");
+                    Assert(blockVm.DetailedError != null &&
+                           blockVm.DetailedError.Contains("[Blocking Collation Dependencies (1)]", StringComparison.Ordinal) &&
+                           blockVm.DetailedError.Contains("[Informational Schema Objects (1) - Not blocking database default collation]", StringComparison.Ordinal),
+                        "DetailedError must render separate Blocking Collation Dependencies and Informational Schema Objects sections.");
+                }
+            });
+
+            await RunAsyncTest("RunPreflightCheckAsync_BindsCurrentPreflightReport_ForBothInformationalOnlyPassAndBlockerFailure", async () =>
+            {
+                var db = new DatabaseInfo { Name = "ReadinessCheckDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var infoOnlyReport = new PreflightReport
+                {
+                    DatabaseName = "ReadinessCheckDB",
+                    TargetCollation = "Latin1_General_100_CI_AS",
+                    PermissionsVerified = true,
+                    ActiveSessionsVerified = true,
+                    CollationBlockersVerified = true,
+                    CollationVerified = true,
+                    BackupDirectoryVerified = true,
+                    BackupDirectory = @"C:\SqlBackups"
+                };
+                infoOnlyReport.InformationalSchemaObjects.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "FK_OrderLines_Orders",
+                    ObjectType = "Foreign Key Constraint",
+                    Details = "Table 'OrderLines' references 'Orders'"
+                });
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    PreflightReportToReturn = infoOnlyReport
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"C:\SqlBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null, "RunPreflightCheckAsync must bind CurrentPreflightReport on pass.");
+                Assert(vm.PreflightStatusText == "PASSED", $"Expected PASSED status when only informational objects exist, got '{vm.PreflightStatusText}'.");
+                Assert(vm.CurrentPreflightReport!.HasInformationalSchemaObjects && !vm.CurrentPreflightReport.HasCollationBlockers,
+                    "Informational-only report must expose HasInformationalSchemaObjects=true and HasCollationBlockers=false.");
+
+                var blockerReport = new PreflightReport
+                {
+                    DatabaseName = "ReadinessCheckDB",
+                    TargetCollation = "Latin1_General_100_CI_AS",
+                    PermissionsVerified = true,
+                    ActiveSessionsVerified = true,
+                    CollationBlockersVerified = false
+                };
+                blockerReport.CollationBlockers.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "fn_CustomerLookup",
+                    ObjectType = "Table-Valued Function",
+                    Details = "SQL_INLINE_TABLE_VALUED_FUNCTION (collation-dependent output or parameters)"
+                });
+                mockService.PreflightReportToReturn = blockerReport;
+
+                await vm.RunPreflightCheckAsync();
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null, "RunPreflightCheckAsync must bind CurrentPreflightReport on failure.");
+                Assert(vm.PreflightStatusText == "BLOCKED", $"Expected BLOCKED status when collation blocker exists, got '{vm.PreflightStatusText}'.");
+                Assert(vm.CurrentPreflightReport!.HasCollationBlockers, "Blocked report must expose HasCollationBlockers=true.");
+            });
+
+            await RunAsyncTest("DatabaseService_BatchedPreflightQueryAndReader_ClassifiesCollationBlockersVsInformationalObjectsInSingleBatch", async () =>
+            {
+                string batchedSql = DatabaseService.BuildPreflightBatchedQuery("EnterpriseOrdersDB");
+
+                // Verify single-batch catalog inspection without extra roundtrips or ALTER COLUMN statements
+                Assert(batchedSql.Contains("sys.sql_expression_dependencies", StringComparison.Ordinal),
+                    "Batched preflight SQL must inspect sys.sql_expression_dependencies for character column references.");
+                Assert(batchedSql.Contains("sys.columns", StringComparison.Ordinal),
+                    "Batched preflight SQL must inspect sys.columns for collation_name IS NOT NULL.");
+                Assert(batchedSql.Contains("sys.parameters", StringComparison.Ordinal),
+                    "Batched preflight SQL must inspect sys.parameters for character parameter dependencies.");
+                Assert(batchedSql.Contains("'TF'", StringComparison.Ordinal) && batchedSql.Contains("'IF'", StringComparison.Ordinal),
+                    "Batched preflight SQL must inspect table-valued functions ('TF', 'IF') alongside schema-bound modules.");
+                Assert(batchedSql.Contains($"SELECT TOP ({PreflightReport.MaxDiagnosticItemsPerSection})", StringComparison.Ordinal) &&
+                       batchedSql.Contains("COUNT(*) OVER () AS total_count", StringComparison.Ordinal),
+                    "Batched preflight SQL must preserve TOP (25) and COUNT(*) OVER () AS total_count.");
+                Assert(!batchedSql.Contains("ALTER COLUMN", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseService must not generate any ALTER COLUMN statements.");
+
+                using var logger = new LoggerService(System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"preflight_classify_{Guid.NewGuid():N}.log"));
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+                dbService.CacheSupportedCollations(new[] { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS_SC_UTF8" });
+
+                dbService.OnExecuteReader = (_, _) =>
+                {
+                    var ds = new System.Data.DataSet();
+
+                    var permTable = new System.Data.DataTable();
+                    permTable.Columns.Add("permission_name", typeof(string));
+                    permTable.Rows.Add("ALTER");
+                    permTable.Rows.Add("BACKUP DATABASE");
+                    ds.Tables.Add(permTable);
+
+                    var sessionTable = new System.Data.DataTable();
+                    sessionTable.Columns.Add("session_id", typeof(int));
+                    sessionTable.Columns.Add("login_name", typeof(string));
+                    sessionTable.Columns.Add("host_name", typeof(string));
+                    sessionTable.Columns.Add("program_name", typeof(string));
+                    sessionTable.Columns.Add("status", typeof(string));
+                    sessionTable.Columns.Add("total_count", typeof(int));
+                    ds.Tables.Add(sessionTable);
+
+                    // 3a. Modules & TVFs: 1 blocking schema-bound view + 1 informational numeric TVF
+                    var modulesTable = new System.Data.DataTable();
+                    modulesTable.Columns.Add("schema_name", typeof(string));
+                    modulesTable.Columns.Add("object_name", typeof(string));
+                    modulesTable.Columns.Add("object_type", typeof(string));
+                    modulesTable.Columns.Add("total_count", typeof(int));
+                    modulesTable.Columns.Add("is_collation_dependent", typeof(int));
+                    modulesTable.Columns.Add("is_schema_bound", typeof(int));
+                    modulesTable.Columns.Add("blocker_count", typeof(int));
+                    modulesTable.Columns.Add("info_count", typeof(int));
+                    modulesTable.Rows.Add("dbo", "vw_CustomerSearch", "SQL_VIEW", 2, 1, 1, 1, 1);
+                    modulesTable.Rows.Add("dbo", "fn_DateRangeBuckets", "SQL_INLINE_TABLE_VALUED_FUNCTION", 2, 0, 0, 1, 1);
+                    ds.Tables.Add(modulesTable);
+
+                    // 3b. Computed columns: 1 blocking character computed column + 1 informational numeric computed column
+                    var computedTable = new System.Data.DataTable();
+                    computedTable.Columns.Add("schema_name", typeof(string));
+                    computedTable.Columns.Add("table_name", typeof(string));
+                    computedTable.Columns.Add("column_name", typeof(string));
+                    computedTable.Columns.Add("expression", typeof(string));
+                    computedTable.Columns.Add("total_count", typeof(int));
+                    computedTable.Columns.Add("is_collation_dependent", typeof(int));
+                    computedTable.Columns.Add("blocker_count", typeof(int));
+                    computedTable.Columns.Add("info_count", typeof(int));
+                    computedTable.Rows.Add("dbo", "Customers", "UpperEmail", "(upper([Email]))", 2, 1, 1, 1);
+                    computedTable.Rows.Add("dbo", "OrderLines", "LineSubtotal", "([Qty]*[UnitPrice])", 2, 0, 1, 1);
+                    ds.Tables.Add(computedTable);
+
+                    // 3c. Foreign keys: unconditionally routed to InformationalSchemaObjects
+                    var fkTable = new System.Data.DataTable();
+                    fkTable.Columns.Add("schema_name", typeof(string));
+                    fkTable.Columns.Add("constraint_name", typeof(string));
+                    fkTable.Columns.Add("parent_table", typeof(string));
+                    fkTable.Columns.Add("referenced_table", typeof(string));
+                    fkTable.Columns.Add("total_count", typeof(int));
+                    fkTable.Columns.Add("is_collation_dependent", typeof(int));
+                    fkTable.Rows.Add("dbo", "FK_OrderLines_Orders", "OrderLines", "Orders", 3, 0);
+                    ds.Tables.Add(fkTable);
+
+                    // 3d. Check constraints: 1 blocking character check + 1 informational numeric check
+                    var checkTable = new System.Data.DataTable();
+                    checkTable.Columns.Add("schema_name", typeof(string));
+                    checkTable.Columns.Add("constraint_name", typeof(string));
+                    checkTable.Columns.Add("table_name", typeof(string));
+                    checkTable.Columns.Add("expression", typeof(string));
+                    checkTable.Columns.Add("total_count", typeof(int));
+                    checkTable.Columns.Add("is_collation_dependent", typeof(int));
+                    checkTable.Columns.Add("blocker_count", typeof(int));
+                    checkTable.Columns.Add("info_count", typeof(int));
+                    checkTable.Rows.Add("dbo", "CK_Customers_Status", "Customers", "([Status]='ACTIVE' OR [Status]='CLOSED')", 2, 1, 1, 1);
+                    checkTable.Rows.Add("dbo", "CK_Orders_TotalPositive", "Orders", "([TotalAmount]>=(0))", 2, 0, 1, 1);
+                    ds.Tables.Add(checkTable);
+
+                    var collationTable = new System.Data.DataTable();
+                    collationTable.Columns.Add("collation_name", typeof(string));
+                    collationTable.Rows.Add("SQL_Latin1_General_CP1_CI_AS");
+                    ds.Tables.Add(collationTable);
+
+                    var auditTable = new System.Data.DataTable();
+                    auditTable.Columns.Add("user_character_column_count", typeof(int));
+                    auditTable.Columns.Add("retained_column_count", typeof(int));
+                    auditTable.Rows.Add(20, 20);
+                    ds.Tables.Add(auditTable);
+
+                    var dirTable = new System.Data.DataTable();
+                    dirTable.Columns.Add("file_exists", typeof(int));
+                    dirTable.Columns.Add("file_is_a_directory", typeof(int));
+                    dirTable.Columns.Add("parent_directory_exists", typeof(int));
+                    dirTable.Rows.Add(1, 1, 1);
+                    ds.Tables.Add(dirTable);
+
+                    return Task.FromResult<System.Data.Common.DbDataReader>(ds.CreateDataReader());
+                };
+
+                var report = await dbService.PreflightCheckAsync("EnterpriseOrdersDB", @"C:\SqlBackups", "Latin1_General_100_CI_AS_SC_UTF8");
+
+                Assert(dbService.ExecutedReaderCommands.Count == 1,
+                    $"PreflightCheckAsync must execute exactly 1 batched SQL reader roundtrip, got {dbService.ExecutedReaderCommands.Count}.");
+                Assert(report.TotalCollationBlockerCount == 3 && report.CollationBlockers.Count == 3,
+                    $"Expected 3 blocking collation dependencies (vw_CustomerSearch, UpperEmail, CK_Customers_Status), got total={report.TotalCollationBlockerCount}, sampled={report.CollationBlockers.Count}.");
+                Assert(report.TotalInformationalSchemaObjectCount == 6 && report.InformationalSchemaObjects.Count == 4,
+                    $"Expected TotalInformationalSchemaObjectCount=6 (1 TVF + 1 numeric computed + 3 FKs + 1 numeric check) and 4 sampled items, got total={report.TotalInformationalSchemaObjectCount}, sampled={report.InformationalSchemaObjects.Count}.");
+                Assert(report.CollationBlockers.Any(b => b.ObjectName == "vw_CustomerSearch") &&
+                       report.CollationBlockers.Any(b => b.ObjectName == "Customers.UpperEmail") &&
+                       report.CollationBlockers.Any(b => b.ObjectName == "CK_Customers_Status"),
+                    "CollationBlockers must contain only collation-dependent schema objects.");
+                Assert(report.InformationalSchemaObjects.Any(i => i.ObjectName == "fn_DateRangeBuckets" && i.ObjectType == "Table-Valued Function") &&
+                       report.InformationalSchemaObjects.Any(i => i.ObjectName == "OrderLines.LineSubtotal") &&
+                       report.InformationalSchemaObjects.Any(i => i.ObjectName == "FK_OrderLines_Orders" && i.ObjectType == "Foreign Key Constraint") &&
+                       report.InformationalSchemaObjects.Any(i => i.ObjectName == "CK_Orders_TotalPositive"),
+                    "InformationalSchemaObjects must contain foreign keys and non-collation-dependent TVFs, computed columns, and check constraints.");
+            });
+
+            RunSyncTest("MainWindowXaml_PreflightReadinessCard_SeparatesBlockersAndCollapsibleInformationalSection_WithWcagAccessibility", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string appXamlContent = System.IO.File.ReadAllText(appXamlPath);
+                var doc = System.Xml.Linq.XDocument.Load(mainWindowXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var scrollViewer = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ScrollViewer" && (string?)e.Attribute(xNs + "Name") == "OperationsScrollViewer");
+                var card = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "GroupBox" && (string?)e.Attribute(xNs + "Name") == "PreflightReadinessCard");
+                var statusBar = doc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && (string?)e.Attribute("Grid.Row") == "2");
+
+                Assert(scrollViewer != null && card != null && statusBar != null,
+                    "MainWindow.xaml must declare OperationsScrollViewer, PreflightReadinessCard, and Grid.Row='2' status bar.");
+                Assert(card!.Ancestors().Contains(scrollViewer!),
+                    "PreflightReadinessCard must reside inside OperationsScrollViewer.");
+
+                var allElements = doc.Descendants().ToList();
+                Assert(allElements.IndexOf(card) < allElements.IndexOf(statusBar!),
+                    "PreflightReadinessCard must appear before the status bar in document/focus order per WCAG 2.4.3.");
+
+                var blockersList = card.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ListBox" && (string?)e.Attribute(xNs + "Name") == "CollationBlockersList");
+                Assert(blockersList != null && (string?)blockersList.Attribute("ItemsSource") == "{Binding CurrentPreflightReport.CollationBlockers}",
+                    "CollationBlockersList must bind ItemsSource to CurrentPreflightReport.CollationBlockers.");
+
+                var infoPanel = card.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "InformationalSchemaObjectsPanel");
+                Assert(infoPanel != null,
+                    "PreflightReadinessCard must declare InformationalSchemaObjectsPanel Border.");
+                Assert((string?)infoPanel!.Attribute("Background") == "{StaticResource InformationalSectionBackgroundBrush}" &&
+                       (string?)infoPanel.Attribute("BorderBrush") == "{StaticResource InputRestingBorderBrush}",
+                    "InformationalSchemaObjectsPanel must reuse App.xaml InformationalSectionBackgroundBrush and InputRestingBorderBrush.");
+                Assert(((string?)infoPanel.Attribute("Visibility"))?.Contains("CurrentPreflightReport.HasInformationalSchemaObjects", StringComparison.Ordinal) == true,
+                    "InformationalSchemaObjectsPanel Visibility must bind to CurrentPreflightReport.HasInformationalSchemaObjects.");
+
+                var expander = infoPanel.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Expander" && (string?)e.Attribute(xNs + "Name") == "InformationalSchemaObjectsExpander");
+                Assert(expander != null,
+                    "InformationalSchemaObjectsPanel must contain collapsible InformationalSchemaObjectsExpander.");
+                Assert((string?)expander!.Attribute("IsExpanded") == "False",
+                    "InformationalSchemaObjectsExpander must start collapsed (IsExpanded='False') for progressive disclosure.");
+                Assert((string?)expander.Attribute("AutomationProperties.Name") == "{Binding CurrentPreflightReport.InformationalSchemaObjectsHeaderText}" &&
+                       (string?)expander.Attribute("AutomationProperties.LiveSetting") == "Polite",
+                    "InformationalSchemaObjectsExpander must configure AutomationProperties.Name and AutomationProperties.LiveSetting='Polite'.");
+
+                var infoHeader = expander.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" && (string?)e.Attribute(xNs + "Name") == "InformationalSchemaObjectsHeader");
+                Assert(infoHeader != null &&
+                       (string?)infoHeader.Attribute("AutomationProperties.HeadingLevel") == "Level3" &&
+                       (string?)infoHeader.Attribute("AutomationProperties.Name") == "{Binding CurrentPreflightReport.InformationalSchemaObjectsHeaderText}",
+                    "InformationalSchemaObjectsHeader must set AutomationProperties.HeadingLevel='Level3' and AutomationProperties.Name.");
+
+                var scopeNote = expander.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" && (string?)e.Attribute(xNs + "Name") == "InformationalSchemaObjectsScopeNoteText");
+                Assert(scopeNote != null &&
+                       (string?)scopeNote.Attribute("Text") == "{Binding CurrentPreflightReport.InformationalSchemaObjectsScopeNote}" &&
+                       (string?)scopeNote.Attribute("AutomationProperties.LiveSetting") == "Polite",
+                    "InformationalSchemaObjectsScopeNoteText must bind InformationalSchemaObjectsScopeNote with polite LiveSetting.");
+
+                var infoList = expander.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ListBox" && (string?)e.Attribute(xNs + "Name") == "InformationalSchemaObjectsList");
+                Assert(infoList != null &&
+                       (string?)infoList.Attribute("ItemsSource") == "{Binding CurrentPreflightReport.InformationalSchemaObjects}" &&
+                       (string?)infoList.Attribute("AutomationProperties.Name") == "Informational Schema Objects",
+                    "InformationalSchemaObjectsList must bind CurrentPreflightReport.InformationalSchemaObjects with accessible Name.");
+
+                Assert(appXamlContent.Contains("x:Key=\"InformationalSectionBackgroundBrush\" Color=\"#F8FAFC\"", StringComparison.Ordinal),
+                    "App.xaml must declare InformationalSectionBackgroundBrush (#F8FAFC).");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

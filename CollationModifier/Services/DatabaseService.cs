@@ -638,62 +638,175 @@ namespace CollationModifier.Services
                           AND s.is_user_process = 1
                         ORDER BY s.session_id;
 
-                        -- 3a. Schema-bound views / modules
+                        -- 3a. Schema-bound views / modules and table-valued functions
                         SELECT TOP ({topLimit})
-                            s.name AS schema_name,
-                            o.name AS object_name,
-                            o.type_desc AS object_type,
-                            COUNT(*) OVER () AS total_count
-                        FROM sys.sql_modules m
-                        JOIN sys.objects o ON m.object_id = o.object_id
-                        JOIN sys.schemas s ON o.schema_id = s.schema_id
-                        WHERE m.is_schema_bound = 1
-                        ORDER BY s.name, o.name;
+                            md.schema_name,
+                            md.object_name,
+                            md.object_type,
+                            COUNT(*) OVER () AS total_count,
+                            md.is_collation_dependent,
+                            md.is_schema_bound,
+                            SUM(CASE WHEN md.is_collation_dependent = 1 THEN 1 ELSE 0 END) OVER () AS blocker_count,
+                            SUM(CASE WHEN md.is_collation_dependent = 0 THEN 1 ELSE 0 END) OVER () AS info_count
+                        FROM (
+                            SELECT
+                                s.name AS schema_name,
+                                o.name AS object_name,
+                                o.type_desc AS object_type,
+                                CAST(m.is_schema_bound AS INT) AS is_schema_bound,
+                                CASE
+                                    WHEN o.type IN ('TF', 'IF') AND EXISTS (
+                                        SELECT 1 FROM sys.columns col
+                                        WHERE col.object_id = o.object_id AND col.collation_name IS NOT NULL
+                                    ) THEN 1
+                                    WHEN m.is_schema_bound = 1 AND (
+                                        EXISTS (
+                                            SELECT 1 FROM sys.columns col
+                                            WHERE col.object_id = o.object_id AND col.collation_name IS NOT NULL
+                                        )
+                                        OR EXISTS (
+                                            SELECT 1 FROM sys.parameters prm
+                                            JOIN sys.types tp ON prm.user_type_id = tp.user_type_id
+                                            WHERE prm.object_id = o.object_id AND tp.collation_name IS NOT NULL
+                                        )
+                                        OR EXISTS (
+                                            SELECT 1 FROM sys.sql_expression_dependencies sed
+                                            JOIN sys.columns rcol ON sed.referenced_id = rcol.object_id AND sed.referenced_minor_id = rcol.column_id
+                                            WHERE sed.referencing_id = o.object_id AND rcol.collation_name IS NOT NULL
+                                        )
+                                        OR EXISTS (
+                                            SELECT 1 FROM sys.sql_expression_dependencies sed
+                                            JOIN sys.objects ro ON sed.referenced_id = ro.object_id
+                                            WHERE sed.referencing_id = o.object_id AND ro.type IN ('FN', 'IF', 'TF', 'FS', 'FT')
+                                        )
+                                        OR CHARINDEX(N'''', ISNULL(m.definition, N'')) > 0
+                                        OR UPPER(ISNULL(m.definition, N'')) LIKE N'%COLLATE%'
+                                    ) THEN 1
+                                    ELSE 0
+                                END AS is_collation_dependent
+                            FROM sys.sql_modules m
+                            JOIN sys.objects o ON m.object_id = o.object_id
+                            JOIN sys.schemas s ON o.schema_id = s.schema_id
+                            WHERE o.is_ms_shipped = 0
+                              AND (m.is_schema_bound = 1 OR o.type IN ('TF', 'IF'))
+                        ) md
+                        ORDER BY md.is_collation_dependent DESC, md.schema_name, md.object_name;
 
                         -- 3b. Computed columns
                         SELECT TOP ({topLimit})
-                            s.name AS schema_name,
-                            t.name AS table_name,
-                            c.name AS column_name,
-                            CASE
-                                WHEN LEN(LEFT(ISNULL(c.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
-                                    THEN LEFT(ISNULL(c.definition, N''), {maxDefLen}) + N'...'
-                                ELSE LEFT(ISNULL(c.definition, N''), {maxDefLen})
-                            END AS expression,
-                            COUNT(*) OVER () AS total_count
-                        FROM sys.computed_columns c
-                        JOIN sys.tables t ON c.object_id = t.object_id
-                        JOIN sys.schemas s ON t.schema_id = s.schema_id
-                        ORDER BY s.name, t.name, c.name;
+                            cc.schema_name,
+                            cc.table_name,
+                            cc.column_name,
+                            cc.expression,
+                            COUNT(*) OVER () AS total_count,
+                            cc.is_collation_dependent,
+                            SUM(CASE WHEN cc.is_collation_dependent = 1 THEN 1 ELSE 0 END) OVER () AS blocker_count,
+                            SUM(CASE WHEN cc.is_collation_dependent = 0 THEN 1 ELSE 0 END) OVER () AS info_count
+                        FROM (
+                            SELECT
+                                s.name AS schema_name,
+                                t.name AS table_name,
+                                c.name AS column_name,
+                                CASE
+                                    WHEN LEN(LEFT(ISNULL(c.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
+                                        THEN LEFT(ISNULL(c.definition, N''), {maxDefLen}) + N'...'
+                                    ELSE LEFT(ISNULL(c.definition, N''), {maxDefLen})
+                                END AS expression,
+                                CASE
+                                    WHEN c.collation_name IS NOT NULL
+                                      OR EXISTS (
+                                          SELECT 1 FROM sys.sql_expression_dependencies sed
+                                          JOIN sys.columns rcol ON sed.referenced_id = rcol.object_id AND sed.referenced_minor_id = rcol.column_id
+                                          WHERE sed.referencing_id = c.object_id
+                                            AND sed.referencing_minor_id = c.column_id
+                                            AND rcol.collation_name IS NOT NULL
+                                      )
+                                      OR EXISTS (
+                                          SELECT 1 FROM sys.sql_expression_dependencies sed
+                                          JOIN sys.parameters prm ON sed.referenced_id = prm.object_id
+                                          JOIN sys.types tp ON prm.user_type_id = tp.user_type_id
+                                          WHERE sed.referencing_id = c.object_id
+                                            AND sed.referencing_minor_id = c.column_id
+                                            AND tp.collation_name IS NOT NULL
+                                      )
+                                      OR CHARINDEX(N'''', ISNULL(c.definition, N'')) > 0
+                                      OR UPPER(ISNULL(c.definition, N'')) LIKE N'%COLLATE%'
+                                    THEN 1
+                                    ELSE 0
+                                END AS is_collation_dependent
+                            FROM sys.computed_columns c
+                            JOIN sys.tables t ON c.object_id = t.object_id
+                            JOIN sys.schemas s ON t.schema_id = s.schema_id
+                            WHERE t.is_ms_shipped = 0
+                        ) cc
+                        ORDER BY cc.is_collation_dependent DESC, cc.schema_name, cc.table_name, cc.column_name;
 
-                        -- 3c. Foreign Keys
+                        -- 3c. Foreign Keys (informational only; existing user columns retain collations)
                         SELECT TOP ({topLimit})
                             s.name AS schema_name,
                             fk.name AS constraint_name,
                             t.name AS parent_table,
                             rt.name AS referenced_table,
-                            COUNT(*) OVER () AS total_count
+                            COUNT(*) OVER () AS total_count,
+                            CAST(0 AS INT) AS is_collation_dependent
                         FROM sys.foreign_keys fk
                         JOIN sys.tables t ON fk.parent_object_id = t.object_id
                         JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
                         JOIN sys.schemas s ON fk.schema_id = s.schema_id
+                        WHERE t.is_ms_shipped = 0
                         ORDER BY s.name, fk.name;
 
                         -- 3d. Check Constraints
                         SELECT TOP ({topLimit})
-                            s.name AS schema_name,
-                            chk.name AS constraint_name,
-                            t.name AS table_name,
-                            CASE
-                                WHEN LEN(LEFT(ISNULL(chk.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
-                                    THEN LEFT(ISNULL(chk.definition, N''), {maxDefLen}) + N'...'
-                                ELSE LEFT(ISNULL(chk.definition, N''), {maxDefLen})
-                            END AS expression,
-                            COUNT(*) OVER () AS total_count
-                        FROM sys.check_constraints chk
-                        JOIN sys.tables t ON chk.parent_object_id = t.object_id
-                        JOIN sys.schemas s ON chk.schema_id = s.schema_id
-                        ORDER BY s.name, chk.name;
+                            ck.schema_name,
+                            ck.constraint_name,
+                            ck.table_name,
+                            ck.expression,
+                            COUNT(*) OVER () AS total_count,
+                            ck.is_collation_dependent,
+                            SUM(CASE WHEN ck.is_collation_dependent = 1 THEN 1 ELSE 0 END) OVER () AS blocker_count,
+                            SUM(CASE WHEN ck.is_collation_dependent = 0 THEN 1 ELSE 0 END) OVER () AS info_count
+                        FROM (
+                            SELECT
+                                s.name AS schema_name,
+                                chk.name AS constraint_name,
+                                t.name AS table_name,
+                                CASE
+                                    WHEN LEN(LEFT(ISNULL(chk.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
+                                        THEN LEFT(ISNULL(chk.definition, N''), {maxDefLen}) + N'...'
+                                    ELSE LEFT(ISNULL(chk.definition, N''), {maxDefLen})
+                                END AS expression,
+                                CASE
+                                    WHEN (chk.parent_column_id > 0 AND EXISTS (
+                                        SELECT 1 FROM sys.columns pcol
+                                        WHERE pcol.object_id = chk.parent_object_id
+                                          AND pcol.column_id = chk.parent_column_id
+                                          AND pcol.collation_name IS NOT NULL
+                                    ))
+                                    OR EXISTS (
+                                        SELECT 1 FROM sys.sql_expression_dependencies sed
+                                        JOIN sys.columns rcol ON sed.referenced_id = rcol.object_id AND sed.referenced_minor_id = rcol.column_id
+                                        WHERE sed.referencing_id = chk.object_id
+                                          AND rcol.collation_name IS NOT NULL
+                                    )
+                                    OR EXISTS (
+                                        SELECT 1 FROM sys.sql_expression_dependencies sed
+                                        JOIN sys.parameters prm ON sed.referenced_id = prm.object_id
+                                        JOIN sys.types tp ON prm.user_type_id = tp.user_type_id
+                                        WHERE sed.referencing_id = chk.object_id
+                                          AND tp.collation_name IS NOT NULL
+                                    )
+                                    OR CHARINDEX(N'''', ISNULL(chk.definition, N'')) > 0
+                                    OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%COLLATE%'
+                                    THEN 1
+                                    ELSE 0
+                                END AS is_collation_dependent
+                            FROM sys.check_constraints chk
+                            JOIN sys.tables t ON chk.parent_object_id = t.object_id
+                            JOIN sys.schemas s ON chk.schema_id = s.schema_id
+                            WHERE t.is_ms_shipped = 0
+                        ) ck
+                        ORDER BY ck.is_collation_dependent DESC, ck.schema_name, ck.constraint_name;
 
                         -- 4. Target database collation
                         SELECT ISNULL(CONVERT(NVARCHAR(128), DATABASEPROPERTYEX(@DbName, 'Collation')), ISNULL((SELECT collation_name FROM sys.databases WHERE name = @DbName), ''));
@@ -768,66 +881,167 @@ namespace CollationModifier.Services
                 report.ActiveSessionsVerified = !report.HasActiveSessions;
             }
 
-            int totalSchemaDependencies = 0;
+            int totalCollationBlockers = 0;
+            int totalInformationalObjects = 0;
 
-            // 3a. Schema-bound views / modules
+            // 3a. Schema-bound views / modules and table-valued functions
             if (await reader.NextResultAsync(cancellationToken))
             {
                 int sectionTotal = 0;
-                int sectionObserved = 0;
+                int sectionBlockerTotal = -1;
+                int sectionInfoTotal = -1;
+                int observedBlockers = 0;
+                int observedInformational = 0;
+
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    sectionObserved++;
                     if (reader.FieldCount > 3 && !reader.IsDBNull(3))
                     {
                         sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(3)));
                     }
 
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    bool isCollationDependent = reader.FieldCount <= 4 || reader.IsDBNull(4) || Convert.ToInt32(reader.GetValue(4)) != 0;
+                    bool isSchemaBound = reader.FieldCount <= 5 || reader.IsDBNull(5) || Convert.ToInt32(reader.GetValue(5)) != 0;
+
+                    if (reader.FieldCount > 6 && !reader.IsDBNull(6))
                     {
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        sectionBlockerTotal = Math.Max(sectionBlockerTotal, Convert.ToInt32(reader.GetValue(6)));
+                    }
+                    if (reader.FieldCount > 7 && !reader.IsDBNull(7))
+                    {
+                        sectionInfoTotal = Math.Max(sectionInfoTotal, Convert.ToInt32(reader.GetValue(7)));
+                    }
+
+                    string rawType = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                    string objectTypeLabel = isSchemaBound ? "Schema-Bound Object" : "Table-Valued Function";
+                    string details = isSchemaBound
+                        ? $"Definition is schema-bound ({rawType})."
+                        : (isCollationDependent
+                            ? $"Return table inherits database default collation ({rawType})."
+                            : $"Return table has no character columns ({rawType}).");
+
+                    var item = new SchemaDependencyInfo
+                    {
+                        SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
+                        ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
+                        ObjectType = objectTypeLabel,
+                        Details = details
+                    };
+
+                    if (isCollationDependent)
+                    {
+                        observedBlockers++;
+                        if (report.CollationBlockers.Count < MaxPreflightSampleRows)
                         {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Schema-Bound Object",
-                            Details = $"Definition is schema-bound ({(!reader.IsDBNull(2) ? reader.GetString(2) : string.Empty)})."
-                        });
+                            report.CollationBlockers.Add(item);
+                        }
+                    }
+                    else
+                    {
+                        observedInformational++;
+                        if (report.InformationalSchemaObjects.Count < MaxPreflightSampleRows)
+                        {
+                            report.InformationalSchemaObjects.Add(item);
+                        }
                     }
                 }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+
+                if (sectionBlockerTotal >= 0 || sectionInfoTotal >= 0)
+                {
+                    totalCollationBlockers += Math.Max(sectionBlockerTotal, observedBlockers);
+                    totalInformationalObjects += Math.Max(sectionInfoTotal, observedInformational);
+                }
+                else if (observedInformational == 0)
+                {
+                    totalCollationBlockers += Math.Max(sectionTotal, observedBlockers);
+                }
+                else if (observedBlockers == 0)
+                {
+                    totalInformationalObjects += Math.Max(sectionTotal, observedInformational);
+                }
+                else
+                {
+                    totalCollationBlockers += observedBlockers;
+                    totalInformationalObjects += observedInformational;
+                }
             }
 
             // 3b. Computed columns
             if (await reader.NextResultAsync(cancellationToken))
             {
                 int sectionTotal = 0;
-                int sectionObserved = 0;
+                int sectionBlockerTotal = -1;
+                int sectionInfoTotal = -1;
+                int observedBlockers = 0;
+                int observedInformational = 0;
+
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    sectionObserved++;
                     if (reader.FieldCount > 4 && !reader.IsDBNull(4))
                     {
                         sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
                     }
 
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    bool isCollationDependent = reader.FieldCount <= 5 || reader.IsDBNull(5) || Convert.ToInt32(reader.GetValue(5)) != 0;
+                    if (reader.FieldCount > 6 && !reader.IsDBNull(6))
                     {
-                        string tableName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
-                        string columnName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        sectionBlockerTotal = Math.Max(sectionBlockerTotal, Convert.ToInt32(reader.GetValue(6)));
+                    }
+                    if (reader.FieldCount > 7 && !reader.IsDBNull(7))
+                    {
+                        sectionInfoTotal = Math.Max(sectionInfoTotal, Convert.ToInt32(reader.GetValue(7)));
+                    }
+
+                    string tableName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
+                    string columnName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                    string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                    var item = new SchemaDependencyInfo
+                    {
+                        SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
+                        ObjectName = $"{tableName}.{columnName}",
+                        ObjectType = "Computed Column",
+                        Details = $"Computed column expression: {expression}"
+                    };
+
+                    if (isCollationDependent)
+                    {
+                        observedBlockers++;
+                        if (report.CollationBlockers.Count < MaxPreflightSampleRows)
                         {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = $"{tableName}.{columnName}",
-                            ObjectType = "Computed Column",
-                            Details = $"Computed column expression: {expression}"
-                        });
+                            report.CollationBlockers.Add(item);
+                        }
+                    }
+                    else
+                    {
+                        observedInformational++;
+                        if (report.InformationalSchemaObjects.Count < MaxPreflightSampleRows)
+                        {
+                            report.InformationalSchemaObjects.Add(item);
+                        }
                     }
                 }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+
+                if (sectionBlockerTotal >= 0 || sectionInfoTotal >= 0)
+                {
+                    totalCollationBlockers += Math.Max(sectionBlockerTotal, observedBlockers);
+                    totalInformationalObjects += Math.Max(sectionInfoTotal, observedInformational);
+                }
+                else if (observedInformational == 0)
+                {
+                    totalCollationBlockers += Math.Max(sectionTotal, observedBlockers);
+                }
+                else if (observedBlockers == 0)
+                {
+                    totalInformationalObjects += Math.Max(sectionTotal, observedInformational);
+                }
+                else
+                {
+                    totalCollationBlockers += observedBlockers;
+                    totalInformationalObjects += observedInformational;
+                }
             }
 
-            // 3c. Foreign Keys
+            // 3c. Foreign Keys (always non-blocking informational inventory for ALTER DATABASE COLLATE)
             if (await reader.NextResultAsync(cancellationToken))
             {
                 int sectionTotal = 0;
@@ -840,11 +1054,11 @@ namespace CollationModifier.Services
                         sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
                     }
 
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    if (report.InformationalSchemaObjects.Count < MaxPreflightSampleRows)
                     {
                         string parentTable = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
                         string referencedTable = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        report.InformationalSchemaObjects.Add(new SchemaDependencyInfo
                         {
                             SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
                             ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
@@ -853,40 +1067,86 @@ namespace CollationModifier.Services
                         });
                     }
                 }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+                totalInformationalObjects += Math.Max(sectionTotal, sectionObserved);
             }
 
             // 3d. Check Constraints
             if (await reader.NextResultAsync(cancellationToken))
             {
                 int sectionTotal = 0;
-                int sectionObserved = 0;
+                int sectionBlockerTotal = -1;
+                int sectionInfoTotal = -1;
+                int observedBlockers = 0;
+                int observedInformational = 0;
+
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    sectionObserved++;
                     if (reader.FieldCount > 4 && !reader.IsDBNull(4))
                     {
                         sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
                     }
 
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    bool isCollationDependent = reader.FieldCount <= 5 || reader.IsDBNull(5) || Convert.ToInt32(reader.GetValue(5)) != 0;
+                    if (reader.FieldCount > 6 && !reader.IsDBNull(6))
                     {
-                        string tableName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        sectionBlockerTotal = Math.Max(sectionBlockerTotal, Convert.ToInt32(reader.GetValue(6)));
+                    }
+                    if (reader.FieldCount > 7 && !reader.IsDBNull(7))
+                    {
+                        sectionInfoTotal = Math.Max(sectionInfoTotal, Convert.ToInt32(reader.GetValue(7)));
+                    }
+
+                    string tableName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                    string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                    var item = new SchemaDependencyInfo
+                    {
+                        SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
+                        ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
+                        ObjectType = "Check Constraint",
+                        Details = $"Check constraint on table '{tableName}': {expression}"
+                    };
+
+                    if (isCollationDependent)
+                    {
+                        observedBlockers++;
+                        if (report.CollationBlockers.Count < MaxPreflightSampleRows)
                         {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Check Constraint",
-                            Details = $"Check constraint on table '{tableName}': {expression}"
-                        });
+                            report.CollationBlockers.Add(item);
+                        }
+                    }
+                    else
+                    {
+                        observedInformational++;
+                        if (report.InformationalSchemaObjects.Count < MaxPreflightSampleRows)
+                        {
+                            report.InformationalSchemaObjects.Add(item);
+                        }
                     }
                 }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+
+                if (sectionBlockerTotal >= 0 || sectionInfoTotal >= 0)
+                {
+                    totalCollationBlockers += Math.Max(sectionBlockerTotal, observedBlockers);
+                    totalInformationalObjects += Math.Max(sectionInfoTotal, observedInformational);
+                }
+                else if (observedInformational == 0)
+                {
+                    totalCollationBlockers += Math.Max(sectionTotal, observedBlockers);
+                }
+                else if (observedBlockers == 0)
+                {
+                    totalInformationalObjects += Math.Max(sectionTotal, observedInformational);
+                }
+                else
+                {
+                    totalCollationBlockers += observedBlockers;
+                    totalInformationalObjects += observedInformational;
+                }
             }
 
-            report.TotalSchemaDependencyCount = Math.Max(totalSchemaDependencies, report.SchemaDependencies.Count);
-            report.SchemaDependenciesVerified = !report.HasSchemaDependencies;
+            report.TotalCollationBlockerCount = Math.Max(totalCollationBlockers, report.CollationBlockers.Count);
+            report.TotalInformationalSchemaObjectCount = Math.Max(totalInformationalObjects, report.InformationalSchemaObjects.Count);
+            report.CollationBlockersVerified = !report.HasCollationBlockers;
 
             // 4. Target database collation
             if (await reader.NextResultAsync(cancellationToken))
