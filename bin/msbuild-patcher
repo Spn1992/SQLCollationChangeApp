@@ -5,18 +5,137 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PATCHER_DIR="$REPO_ROOT/MSBuildDiagnosticPatcher"
 PATCHER_PROJECT="$PATCHER_DIR/MSBuildDiagnosticPatcher.csproj"
-PATCHER_DLL="$PATCHER_DIR/bin/Debug/net8.0/MSBuildDiagnosticPatcher.dll"
-PATCHER_RUNTIMECONFIG="$PATCHER_DIR/bin/Debug/net8.0/MSBuildDiagnosticPatcher.runtimeconfig.json"
+DEBUG_DLL="$PATCHER_DIR/bin/Debug/net8.0/MSBuildDiagnosticPatcher.dll"
+DEBUG_RUNTIMECONFIG="$PATCHER_DIR/bin/Debug/net8.0/MSBuildDiagnosticPatcher.runtimeconfig.json"
+RELEASE_DLL="$PATCHER_DIR/bin/Release/net8.0/MSBuildDiagnosticPatcher.dll"
+RELEASE_RUNTIMECONFIG="$PATCHER_DIR/bin/Release/net8.0/MSBuildDiagnosticPatcher.runtimeconfig.json"
 
-needs_build=0
-if [ ! -f "$PATCHER_DLL" ] || [ ! -f "$PATCHER_RUNTIMECONFIG" ]; then
-  needs_build=1
-elif [ -n "$(find "$PATCHER_DIR" \( -path "$PATCHER_DIR/bin" -o -path "$PATCHER_DIR/obj" \) -prune -o -type f \( -name '*.cs' -o -name '*.csproj' \) -newer "$PATCHER_DLL" -print -quit)" ]; then
-  needs_build=1
+has_stale_cs_sources() {
+  local dir="$1"
+  local dll="$2"
+  local entry name
+  for entry in "$dir"/* "$dir"/.*; do
+    if [ ! -e "$entry" ]; then
+      continue
+    fi
+    name="${entry##*/}"
+    case "$name" in
+      .|..) continue ;;
+    esac
+    if [ -d "$entry" ]; then
+      case "$name" in
+        bin|obj) continue ;;
+      esac
+      if has_stale_cs_sources "$entry" "$dll"; then
+        return 0
+      fi
+    elif [ -f "$entry" ]; then
+      case "$name" in
+        *.cs)
+          if [ ! "$dll" -nt "$entry" ]; then
+            return 0
+          fi
+          ;;
+      esac
+    fi
+  done
+  return 1
+}
+
+has_stale_obj_inputs() {
+  local dir="$1"
+  local dll="$2"
+  if [ ! -d "$dir" ]; then
+    return 1
+  fi
+  local entry name
+  for entry in "$dir"/* "$dir"/.*; do
+    if [ ! -e "$entry" ]; then
+      continue
+    fi
+    name="${entry##*/}"
+    case "$name" in
+      .|..) continue ;;
+    esac
+    if [ -d "$entry" ]; then
+      case "$name" in
+        ref|refint) continue ;;
+      esac
+      if has_stale_obj_inputs "$entry" "$dll"; then
+        return 0
+      fi
+    elif [ -f "$entry" ]; then
+      case "$name" in
+        *Inputs.cache|*.cs)
+          if [ ! "$dll" -nt "$entry" ]; then
+            return 0
+          fi
+          ;;
+      esac
+    fi
+  done
+  return 1
+}
+
+is_candidate_fresh() {
+  local dll="$1"
+  local config="$2"
+  local input
+  for input in \
+    "$PATCHER_PROJECT" \
+    "$REPO_ROOT/Directory.Build.props" \
+    "$REPO_ROOT/Directory.Build.targets"; do
+    if [ -f "$input" ] && [ ! "$dll" -nt "$input" ]; then
+      return 1
+    fi
+  done
+
+  if [ -d "$PATCHER_DIR" ] && has_stale_cs_sources "$PATCHER_DIR" "$dll"; then
+    return 1
+  fi
+
+  if has_stale_obj_inputs "$PATCHER_DIR/obj/$config/net8.0" "$dll"; then
+    return 1
+  fi
+
+  return 0
+}
+
+HAS_DEBUG=0
+if [ -f "$DEBUG_DLL" ] && [ -f "$DEBUG_RUNTIMECONFIG" ]; then
+  HAS_DEBUG=1
 fi
 
-if [ "$needs_build" -eq 1 ]; then
-  dotnet build "$PATCHER_PROJECT" -c Debug -p:UseSharedCompilation=false --nologo -v quiet >&2
+HAS_RELEASE=0
+if [ -f "$RELEASE_DLL" ] && [ -f "$RELEASE_RUNTIMECONFIG" ]; then
+  HAS_RELEASE=1
+fi
+
+PATCHER_DLL=""
+CANDIDATE_CONFIG=""
+if [ "$HAS_DEBUG" -eq 1 ] && [ "$HAS_RELEASE" -eq 1 ]; then
+  if [ "$RELEASE_DLL" -nt "$DEBUG_DLL" ]; then
+    PATCHER_DLL="$RELEASE_DLL"
+    CANDIDATE_CONFIG="Release"
+  else
+    PATCHER_DLL="$DEBUG_DLL"
+    CANDIDATE_CONFIG="Debug"
+  fi
+elif [ "$HAS_DEBUG" -eq 1 ]; then
+  PATCHER_DLL="$DEBUG_DLL"
+  CANDIDATE_CONFIG="Debug"
+elif [ "$HAS_RELEASE" -eq 1 ]; then
+  PATCHER_DLL="$RELEASE_DLL"
+  CANDIDATE_CONFIG="Release"
+fi
+
+if [ -n "$PATCHER_DLL" ] && ! is_candidate_fresh "$PATCHER_DLL" "$CANDIDATE_CONFIG"; then
+  PATCHER_DLL=""
+fi
+
+if [ -z "$PATCHER_DLL" ]; then
+  PATCHER_DLL="$DEBUG_DLL"
+  dotnet build "$PATCHER_PROJECT" -c Debug -p:UseSharedCompilation=false --no-incremental --nologo -v quiet >&2
   touch -c "$PATCHER_DLL"
 fi
 
