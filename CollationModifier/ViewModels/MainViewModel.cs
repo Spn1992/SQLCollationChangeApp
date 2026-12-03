@@ -4,6 +4,7 @@ using CollationModifier.Models;
 using CollationModifier.Services;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -41,6 +42,13 @@ namespace CollationModifier.ViewModels
         private bool _allowImmediateClose;
         private bool _disposeLoggerAfterOperation;
         private bool _lastOperationRecoveryFailed;
+        private readonly List<CollationInfo> _collationCatalog = new();
+        private readonly HashSet<string> _supportedCollationLookup = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _collationDescriptionsByName = new(StringComparer.OrdinalIgnoreCase);
+        private DatabaseInfo? _subscribedDatabase;
+        private bool _selectedDatabaseEvaluated;
+        private bool _targetCollationEvaluated;
+        private bool _suppressDisconnectFieldEvaluation;
 
         public MainViewModel() : this(null, null) { }
 
@@ -535,18 +543,19 @@ namespace CollationModifier.ViewModels
 
         private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
+            bool allProperties = string.IsNullOrEmpty(e.PropertyName);
+            bool collationChanged = allProperties || e.PropertyName == nameof(DatabaseInfo.Collation);
+            bool nameChanged = allProperties || e.PropertyName == nameof(DatabaseInfo.Name);
+
+            if (collationChanged)
             {
                 ValidateTargetCollation();
-                InvalidateRequerySuggested();
-            }
-        }
-
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
-            {
                 NotifyTargetCollationStateChanged();
+            }
+
+            if (collationChanged || nameChanged)
+            {
+                OnPropertyChanged(nameof(CloseBannerMessage));
                 InvalidateRequerySuggested();
             }
         }
@@ -595,15 +604,6 @@ namespace CollationModifier.ViewModels
             }
         }
 
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (e.PropertyName == nameof(DatabaseInfo.Collation) || e.PropertyName == nameof(DatabaseInfo.Name))
-            {
-                OnPropertyChanged(nameof(CloseBannerMessage));
-                InvalidateRequerySuggested();
-            }
-        }
-
         public bool HasSelectedDatabase => SelectedDatabase != null;
         public bool HasDatabases => Databases != null && Databases.Count > 0;
 
@@ -639,6 +639,7 @@ namespace CollationModifier.ViewModels
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
                     UpdateFilteredCollations();
+                    ValidateTargetCollation();
                     NotifyTargetCollationStateChanged();
                     InvalidateRequerySuggested();
                 }
@@ -648,6 +649,9 @@ namespace CollationModifier.ViewModels
                 }
             }
         }
+
+        public string TargetCollationError => GetFirstError(nameof(TargetCollation));
+        public bool HasTargetCollationError => !string.IsNullOrEmpty(TargetCollationError);
 
         public bool HasSupportedCollations => SupportedCollations.Count > 0;
 
@@ -892,6 +896,7 @@ namespace CollationModifier.ViewModels
 
         private void NotifyTargetCollationStateChanged()
         {
+            ValidateTargetCollation();
             OnPropertyChanged(nameof(HasSupportedCollations));
             OnPropertyChanged(nameof(FilteredCollationCount));
             OnPropertyChanged(nameof(TotalCollationCount));
@@ -1442,16 +1447,42 @@ namespace CollationModifier.ViewModels
                 }
                 else if (!string.IsNullOrWhiteSpace(initData.DefaultBackupDirectory))
                 {
-                    if (SetProperty(ref _backupDirectory, initData.DefaultBackupDirectory, nameof(BackupDirectory)))
+                    string candidateBackupDir = initData.DefaultBackupDirectory.Trim();
+                    if (DatabaseService.IsUncPath(candidateBackupDir))
                     {
-                        InvalidateRequerySuggested();
+                        if (string.IsNullOrWhiteSpace(_backupDirectory) &&
+                            SetProperty(ref _backupDirectory, string.Empty, nameof(BackupDirectory)))
+                        {
+                            ClearPreflightReport();
+                            InvalidateRequerySuggested();
+                        }
+                        _logger.LogWarning($"Ignoring remote UNC default backup directory from server: '{candidateBackupDir}'. Leaving backup directory '{BackupDirectory}'.");
                     }
-                    _logger.LogInfo($"Auto-populated backup directory from target SQL Server instance: {initData.DefaultBackupDirectory}");
+                    else if (!DatabaseService.TryValidateBackupDirectoryPath(candidateBackupDir, out string? validationError))
+                    {
+                        if (string.IsNullOrWhiteSpace(_backupDirectory) &&
+                            SetProperty(ref _backupDirectory, string.Empty, nameof(BackupDirectory)))
+                        {
+                            ClearPreflightReport();
+                            InvalidateRequerySuggested();
+                        }
+                        _logger.LogWarning($"Ignoring invalid default backup directory from server '{candidateBackupDir}': {validationError}. Leaving backup directory '{BackupDirectory}'.");
+                    }
+                    else
+                    {
+                        if (SetProperty(ref _backupDirectory, candidateBackupDir, nameof(BackupDirectory)))
+                        {
+                            ClearPreflightReport();
+                            InvalidateRequerySuggested();
+                        }
+                        _logger.LogInfo($"Auto-populated backup directory from target SQL Server instance: {candidateBackupDir}");
+                    }
                 }
                 else
                 {
                     if (SetProperty(ref _backupDirectory, string.Empty, nameof(BackupDirectory)))
                     {
+                        ClearPreflightReport();
                         InvalidateRequerySuggested();
                     }
                     _logger.LogWarning("Could not retrieve default backup path from server. Leaving backup directory blank for explicit server path entry.");
@@ -1672,13 +1703,17 @@ namespace CollationModifier.ViewModels
         public string? LastConfirmationMessage { get; private set; }
         public string? LastCloseConfirmationMessage { get; private set; }
 
-        public static string BuildConfirmationMessage(string databaseName, string targetCollation, int retainedColumnCount)
+        public static string BuildConfirmationMessage(string databaseName, string targetCollation, int retainedColumnCount, string? backupDirectory = null)
         {
             int normalizedCount = Math.Max(0, retainedColumnCount);
             string columnLabel = normalizedCount == 1 ? "column" : "columns";
             string verb = normalizedCount == 1 ? "differs" : "differ";
+            string backupSection = !string.IsNullOrWhiteSpace(backupDirectory)
+                ? $"Backup Directory: '{backupDirectory.Trim()}'\n\n"
+                : string.Empty;
 
             return $"Are you sure you want to change the database default collation of '{databaseName}' to '{targetCollation}'?\n\n" +
+                   backupSection +
                    $"Scope: This operation changes only the database default collation and leaves existing user columns unchanged. " +
                    $"{normalizedCount} existing character {columnLabel} in user tables {verb} from '{targetCollation}' and will retain prior collations.\n\n" +
                    $"WARNING: This process will close all active database connections and force the database into SINGLE_USER mode.";
@@ -1705,11 +1740,17 @@ namespace CollationModifier.ViewModels
         internal Func<string, string, bool>? ConfirmationDialogPresenter { get; set; }
 
         private bool DefaultConfirmCollationChange(string databaseName, string targetCollation)
-            => DefaultConfirmCollationChange(databaseName, targetCollation, SelectedDatabase?.RetainedColumnCount ?? 0);
+            => DefaultConfirmCollationChange(databaseName, targetCollation, SelectedDatabase?.RetainedColumnCount ?? 0, BackupDirectory);
 
         internal bool DefaultConfirmCollationChange(string databaseName, string targetCollation, int retainedColumnCount)
+            => DefaultConfirmCollationChange(databaseName, targetCollation, retainedColumnCount, BackupDirectory);
+
+        internal bool DefaultConfirmCollationChange(string databaseName, string targetCollation, int retainedColumnCount, string? backupDirectory)
         {
-            string message = BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount);
+            string? effectiveBackupDirectory = !string.IsNullOrWhiteSpace(backupDirectory) ? backupDirectory : BackupDirectory;
+            string message = !string.IsNullOrWhiteSpace(effectiveBackupDirectory)
+                ? BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount, effectiveBackupDirectory)
+                : BuildConfirmationMessage(databaseName, targetCollation, retainedColumnCount);
             LastConfirmationMessage = message;
             return ShowYesNoWarningMessageBox(
                 message,
@@ -1803,7 +1844,7 @@ namespace CollationModifier.ViewModels
 
         private bool CanProcessCollationChange()
         {
-            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid)
+            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid || string.IsNullOrWhiteSpace(BackupDirectory))
             {
                 return false;
             }
@@ -1947,14 +1988,14 @@ namespace CollationModifier.ViewModels
                 token.ThrowIfCancellationRequested();
 
                 // 2. Confirm SINGLE_USER transition & column scope once after pre-flight checks pass
-                string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns);
+                string confirmationMessage = BuildConfirmationMessage(SelectedDatabase.Name, TargetCollation, retainedColumns, BackupDirectory);
                 LastConfirmationMessage = confirmationMessage;
 
                 bool confirmed = ConfirmCollationChangeWithScopeHandler != null
                     ? ConfirmCollationChangeWithScopeHandler(SelectedDatabase.Name, TargetCollation, retainedColumns, confirmationMessage)
                     : (ConfirmCollationChangeHandler != null
                         ? ConfirmCollationChangeHandler(SelectedDatabase.Name, TargetCollation)
-                        : DefaultConfirmCollationChange(SelectedDatabase.Name, TargetCollation, retainedColumns));
+                        : DefaultConfirmCollationChange(SelectedDatabase.Name, TargetCollation, retainedColumns, BackupDirectory));
 
                 if (!confirmed)
                 {
