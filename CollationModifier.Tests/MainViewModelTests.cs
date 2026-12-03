@@ -194,6 +194,44 @@ namespace CollationModifier.Tests
             return Task.CompletedTask;
         }
 
+        public int GetDatabaseWritabilityCount { get; private set; }
+        public DatabaseWritabilityInfo? DefaultWritabilityToReturn { get; set; }
+        public Dictionary<string, DatabaseWritabilityInfo> WritabilityByDatabase { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Func<string, CancellationToken, Task<DatabaseWritabilityInfo>>? OnGetDatabaseWritability { get; set; }
+        public string RestoredUserAccessModeToReturn { get; set; } = DatabaseWritabilityInfo.MultiUserMode;
+
+        public Task<DatabaseWritabilityInfo> GetDatabaseWritabilityAsync(
+            string databaseName,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            GetDatabaseWritabilityCount++;
+
+            if (OnGetDatabaseWritability != null)
+            {
+                return OnGetDatabaseWritability(databaseName, cancellationToken);
+            }
+
+            if (!string.IsNullOrWhiteSpace(databaseName) &&
+                WritabilityByDatabase.TryGetValue(databaseName, out var configured))
+            {
+                return Task.FromResult(configured);
+            }
+
+            if (DefaultWritabilityToReturn != null)
+            {
+                return Task.FromResult(DefaultWritabilityToReturn);
+            }
+
+            return Task.FromResult(new DatabaseWritabilityInfo
+            {
+                DatabaseName = databaseName ?? string.Empty,
+                DatabaseFound = true,
+                StateDesc = "ONLINE",
+                UserAccessDesc = DatabaseWritabilityInfo.MultiUserMode
+            });
+        }
+
         public int GetColumnCollationScopeCount { get; private set; }
         public (int UserCharacterColumnCount, int RetainedColumnCount)? ColumnScopeToReturn { get; set; }
         public List<(string DatabaseName, string TargetCollation)> ScopeInspectedCalls { get; } = new();
@@ -251,6 +289,33 @@ namespace CollationModifier.Tests
             PreflightReportToReturn.BackupDirectory = string.IsNullOrWhiteSpace(backupDirectory)
                 ? (DefaultBackupDirectoryToReturn ?? @"C:\SQLBackups")
                 : backupDirectory.Trim();
+
+            DatabaseWritabilityInfo? configuredWritability = null;
+            if (!string.IsNullOrWhiteSpace(databaseName) &&
+                WritabilityByDatabase.TryGetValue(databaseName, out var byDb))
+            {
+                configuredWritability = byDb;
+            }
+            else if (DefaultWritabilityToReturn != null)
+            {
+                configuredWritability = DefaultWritabilityToReturn;
+            }
+
+            if (configuredWritability != null && !configuredWritability.IsWritable)
+            {
+                foreach (var err in configuredWritability.GetValidationErrors())
+                {
+                    if (!PreflightReportToReturn.ValidationErrors.Contains(err))
+                    {
+                        PreflightReportToReturn.ValidationErrors.Add(err);
+                    }
+                }
+
+                if (!configuredWritability.DatabaseFound || !configuredWritability.IsOnline)
+                {
+                    return PreflightReportToReturn;
+                }
+            }
             if (!string.IsNullOrEmpty(targetCollation))
             {
                 try
@@ -434,6 +499,7 @@ namespace CollationModifier.Tests
                     RollbackAttempted = false,
                     RollbackSucceeded = false,
                     MultiUserRestored = true,
+                    RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                     PrimaryException = null,
                     RollbackException = null
                 };
@@ -445,6 +511,7 @@ namespace CollationModifier.Tests
                 Exception primaryEx = (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
                     ? new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", sqlEx, cancellationToken)
                     : ex;
+                ErrorFormattingHelper.SetRestoredUserAccessMode(primaryEx, RestoredUserAccessModeToReturn);
 
                 if (!singleUserStarted)
                 {
@@ -456,6 +523,7 @@ namespace CollationModifier.Tests
                         RollbackAttempted = false,
                         RollbackSucceeded = false,
                         MultiUserRestored = true,
+                        RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                         PrimaryException = primaryEx,
                         RollbackException = null
                     };
@@ -493,6 +561,7 @@ namespace CollationModifier.Tests
                                 RollbackAttempted = true,
                                 RollbackSucceeded = false,
                                 MultiUserRestored = true,
+                                RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                                 PrimaryException = primaryEx,
                                 RollbackException = simulatedRestoreEx
                             };
@@ -501,7 +570,7 @@ namespace CollationModifier.Tests
                         {
                             IsMultiUser = false;
                             var aggEx = new AggregateException(
-                                $"Failed to restore database '{databaseName}' ({simulatedRestoreEx.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                                $"Failed to restore database '{databaseName}' ({simulatedRestoreEx.Message}) and emergency {RestoredUserAccessModeToReturn} reset failed: {resetEx.Message}",
                                 simulatedRestoreEx,
                                 resetEx);
                             return new CollationAlterationResult
@@ -512,6 +581,7 @@ namespace CollationModifier.Tests
                                 RollbackAttempted = true,
                                 RollbackSucceeded = false,
                                 MultiUserRestored = false,
+                                RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                                 PrimaryException = primaryEx,
                                 RollbackException = aggEx
                             };
@@ -529,6 +599,7 @@ namespace CollationModifier.Tests
                             RollbackAttempted = true,
                             RollbackSucceeded = true,
                             MultiUserRestored = true,
+                            RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                             PrimaryException = primaryEx,
                             RollbackException = null
                         };
@@ -539,7 +610,7 @@ namespace CollationModifier.Tests
                         var wrappedMultiUserEx = ErrorFormattingHelper.IsSingleUserLockState(multiUserEx)
                             ? multiUserEx
                             : new InvalidOperationException(
-                                $"Emergency MULTI_USER reset failed after restoring database '{databaseName}': {multiUserEx.Message}",
+                                $"Emergency {RestoredUserAccessModeToReturn} reset failed after restoring database '{databaseName}': {multiUserEx.Message}",
                                 multiUserEx);
                         return new CollationAlterationResult
                         {
@@ -549,6 +620,7 @@ namespace CollationModifier.Tests
                             RollbackAttempted = true,
                             RollbackSucceeded = false,
                             MultiUserRestored = false,
+                            RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                             PrimaryException = primaryEx,
                             RollbackException = wrappedMultiUserEx
                         };
@@ -566,6 +638,7 @@ namespace CollationModifier.Tests
                         RollbackAttempted = false,
                         RollbackSucceeded = false,
                         MultiUserRestored = true,
+                        RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                         PrimaryException = primaryEx,
                         RollbackException = null
                     };
@@ -576,7 +649,7 @@ namespace CollationModifier.Tests
                     var wrappedResetEx = ErrorFormattingHelper.IsSingleUserLockState(resetEx)
                         ? resetEx
                         : new InvalidOperationException(
-                            $"Emergency MULTI_USER reset failed for database '{databaseName}': {resetEx.Message}",
+                            $"Emergency {RestoredUserAccessModeToReturn} reset failed for database '{databaseName}': {resetEx.Message}",
                             resetEx);
                     return new CollationAlterationResult
                     {
@@ -586,6 +659,7 @@ namespace CollationModifier.Tests
                         RollbackAttempted = false,
                         RollbackSucceeded = false,
                         MultiUserRestored = false,
+                        RestoredUserAccessMode = RestoredUserAccessModeToReturn,
                         PrimaryException = primaryEx,
                         RollbackException = wrappedResetEx
                     };
@@ -648,12 +722,15 @@ namespace CollationModifier.Tests
         public Func<SqlConnection, CancellationToken, Task>? OnOpenConnection { get; set; }
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
         public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecuteReader { get; set; }
+        public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecuteWritabilityReader { get; set; }
+        public DatabaseWritabilityInfo? WritabilityToReturn { get; set; }
         public PreflightReport? SimulatedPreflightReport { get; set; }
         public List<CancellationToken> RecordedOpenTokens { get; } = new List<CancellationToken>();
         public List<SqlConnection> OpenedConnections { get; } = new List<SqlConnection>();
         public List<string> OpenedConnectionStrings { get; } = new List<string>();
         public List<RecordedSqlCommand> ExecutedCommands { get; } = new List<RecordedSqlCommand>();
         public List<RecordedSqlCommand> ExecutedReaderCommands { get; } = new List<RecordedSqlCommand>();
+        public List<RecordedSqlCommand> ExecutedWritabilityCommands { get; } = new List<RecordedSqlCommand>();
 
         public TestableDatabaseService(LoggerService logger) : base(logger) { }
 
@@ -735,6 +812,25 @@ namespace CollationModifier.Tests
             return base.PreflightCheckAsync(databaseName, backupDirectory, targetCollation, cancellationToken);
         }
 
+        public override Task<DatabaseWritabilityInfo> GetDatabaseWritabilityAsync(
+            string databaseName,
+            CancellationToken cancellationToken = default)
+        {
+            if (SimulatedPreflightReport != null && WritabilityToReturn == null && OnExecuteWritabilityReader == null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.FromResult(new DatabaseWritabilityInfo
+                {
+                    DatabaseName = databaseName ?? string.Empty,
+                    DatabaseFound = true,
+                    StateDesc = "ONLINE",
+                    UserAccessDesc = DatabaseWritabilityInfo.MultiUserMode
+                });
+            }
+
+            return base.GetDatabaseWritabilityAsync(databaseName, cancellationToken);
+        }
+
         public override Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(
             string databaseName,
             string targetCollation = "",
@@ -764,7 +860,7 @@ namespace CollationModifier.Tests
                 return;
             }
 
-            if (SimulateConnectionOpen || OnExecuteCommand != null || OnExecuteReader != null)
+            if (SimulateConnectionOpen || OnExecuteCommand != null || OnExecuteReader != null || OnExecuteWritabilityReader != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 MarkConnectionOpen(connection);
@@ -772,6 +868,94 @@ namespace CollationModifier.Tests
             }
 
             await base.OpenConnectionAsync(connection, cancellationToken);
+        }
+
+        protected internal override async Task<DatabaseWritabilityInfo> QueryDatabaseWritabilityAsync(
+            SqlConnection connection,
+            string databaseName,
+            CancellationToken cancellationToken = default)
+        {
+            if (OnExecuteWritabilityReader != null)
+            {
+                return await base.QueryDatabaseWritabilityAsync(connection, databaseName, cancellationToken);
+            }
+
+            if (WritabilityToReturn != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return WritabilityToReturn;
+            }
+
+            if (SimulateConnectionOpen || OnOpenConnection != null || OnExecuteCommand != null || OnExecuteReader != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return new DatabaseWritabilityInfo
+                {
+                    DatabaseName = databaseName ?? string.Empty,
+                    DatabaseFound = true,
+                    StateDesc = "ONLINE",
+                    UserAccessDesc = DatabaseWritabilityInfo.MultiUserMode
+                };
+            }
+
+            return await base.QueryDatabaseWritabilityAsync(connection, databaseName, cancellationToken);
+        }
+
+        protected internal override async Task<System.Data.Common.DbDataReader> ExecuteWritabilityReaderAsync(
+            SqlCommand command,
+            CancellationToken cancellationToken = default)
+        {
+            var recordedParams = new SqlParameter[command.Parameters.Count];
+            for (int i = 0; i < command.Parameters.Count; i++)
+            {
+                recordedParams[i] = command.Parameters[i];
+            }
+
+            ExecutedWritabilityCommands.Add(new RecordedSqlCommand(
+                command.CommandText,
+                command.CommandTimeout,
+                cancellationToken,
+                recordedParams,
+                command.Connection));
+
+            if (OnExecuteWritabilityReader != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return await OnExecuteWritabilityReader(command, cancellationToken);
+            }
+
+            return await base.ExecuteWritabilityReaderAsync(command, cancellationToken);
+        }
+
+        public static System.Data.Common.DbDataReader CreateWritabilityDataReader(
+            string stateDesc = "ONLINE",
+            string userAccessDesc = "MULTI_USER",
+            bool isReadOnly = false,
+            int? sourceDatabaseId = null,
+            Guid? replicaId = null,
+            Guid? mirroringGuid = null,
+            bool includeRow = true)
+        {
+            var table = new DataTable("DatabaseWritability");
+            table.Columns.Add("state_desc", typeof(string));
+            table.Columns.Add("user_access_desc", typeof(string));
+            table.Columns.Add("is_read_only", typeof(bool));
+            table.Columns.Add("source_database_id", typeof(int));
+            table.Columns.Add("replica_id", typeof(Guid));
+            table.Columns.Add("mirroring_guid", typeof(Guid));
+
+            if (includeRow)
+            {
+                table.Rows.Add(
+                    stateDesc,
+                    userAccessDesc,
+                    isReadOnly,
+                    sourceDatabaseId.HasValue ? (object)sourceDatabaseId.Value : DBNull.Value,
+                    replicaId.HasValue ? (object)replicaId.Value : DBNull.Value,
+                    mirroringGuid.HasValue ? (object)mirroringGuid.Value : DBNull.Value);
+            }
+
+            return table.CreateDataReader();
         }
 
         protected internal override async Task<System.Data.Common.DbDataReader> ExecuteReaderAsync(
@@ -1114,6 +1298,25 @@ namespace CollationModifier.Tests
                 }
 
                 return base.OpenConnectionAsync(connection, cancellationToken);
+            }
+
+            protected internal override Task<DatabaseWritabilityInfo> QueryDatabaseWritabilityAsync(
+                SqlConnection connection,
+                string databaseName,
+                CancellationToken cancellationToken = default)
+            {
+                if (SimulateOpenSuccess)
+                {
+                    return Task.FromResult(new DatabaseWritabilityInfo
+                    {
+                        DatabaseName = databaseName,
+                        DatabaseFound = true,
+                        StateDesc = "ONLINE",
+                        UserAccessDesc = DatabaseWritabilityInfo.MultiUserMode
+                    });
+                }
+
+                return base.QueryDatabaseWritabilityAsync(connection, databaseName, cancellationToken);
             }
 
             protected internal override async Task<int> ExecuteNonQueryAsync(
@@ -10162,6 +10365,465 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("WritabilityGate_Requirement1_CatalogQueryAndMetadataGridRemainUnchanged", () =>
+            {
+                string catalogQuery = DatabaseService.DatabaseCatalogQuery;
+                Assert(!catalogQuery.Contains("state_desc", StringComparison.OrdinalIgnoreCase) &&
+                       !catalogQuery.Contains("user_access_desc", StringComparison.OrdinalIgnoreCase) &&
+                       !catalogQuery.Contains("is_read_only", StringComparison.OrdinalIgnoreCase) &&
+                       !catalogQuery.Contains("source_database_id", StringComparison.OrdinalIgnoreCase) &&
+                       !catalogQuery.Contains("replica_id", StringComparison.OrdinalIgnoreCase) &&
+                       !catalogQuery.Contains("mirroring_guid", StringComparison.OrdinalIgnoreCase),
+                    "DatabaseCatalogQuery must remain unchanged and must NOT fetch writability columns upfront during Connect or Refresh.");
+
+                string writabilityQuery = DatabaseService.DatabaseWritabilityQuery;
+                Assert(writabilityQuery.Contains("d.state_desc", StringComparison.Ordinal) &&
+                       writabilityQuery.Contains("d.user_access_desc", StringComparison.Ordinal) &&
+                       writabilityQuery.Contains("d.is_read_only", StringComparison.Ordinal) &&
+                       writabilityQuery.Contains("d.source_database_id", StringComparison.Ordinal) &&
+                       writabilityQuery.Contains("d.replica_id", StringComparison.Ordinal) &&
+                       writabilityQuery.Contains("dm.mirroring_guid", StringComparison.Ordinal) &&
+                       writabilityQuery.Contains("FROM master.sys.databases d", StringComparison.Ordinal) &&
+                       writabilityQuery.Contains("LEFT JOIN master.sys.database_mirroring dm", StringComparison.Ordinal),
+                    "DatabaseWritabilityQuery must inspect all 6 writability columns in master before running USE.");
+
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var metadataGrid = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Grid" &&
+                                         (string?)e.Attribute(xNs + "Name") == "MetadataPropertyGrid");
+                Assert(metadataGrid != null, "MainWindow.xaml must define MetadataPropertyGrid.");
+                var metadataTextBlocks = metadataGrid!.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
+                Assert(metadataTextBlocks.Count == 10,
+                    $"MetadataPropertyGrid must retain its exact 5 rows / 10 TextBlock elements, got {metadataTextBlocks.Count}.");
+
+                var selectDbCombo = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ComboBox" &&
+                                         (string?)e.Attribute(xNs + "Name") == "SelectDatabaseInput");
+                Assert(selectDbCombo != null && (string?)selectDbCombo.Attribute("DisplayMemberPath") == "Name",
+                    "SelectDatabaseInput must remain bound to DisplayMemberPath='Name' without upfront state badges.");
+            });
+
+            RunSyncTest("MainWindowXaml_DatabaseWritabilityBanner_AboveTargetConfiguration_PreservesHeadingAndLiveRegionContracts", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var banner = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Border" &&
+                                         (string?)e.Attribute(xNs + "Name") == "DatabaseWritabilityBanner");
+                Assert(banner != null, "MainWindow.xaml must declare DatabaseWritabilityBanner Border.");
+                Assert(((string?)banner!.Attribute("BorderBrush"))?.Contains("StatusErrorBrush", StringComparison.Ordinal) == true,
+                    "DatabaseWritabilityBanner must use StatusErrorBrush.");
+                Assert((string?)banner.Attribute("AutomationProperties.LiveSetting") == "Polite",
+                    "DatabaseWritabilityBanner must configure AutomationProperties.LiveSetting='Polite'.");
+                Assert(((string?)banner.Attribute("Visibility"))?.Contains("HasWritabilityWarning", StringComparison.Ordinal) == true,
+                    "DatabaseWritabilityBanner Visibility must bind to HasWritabilityWarning.");
+
+                var warningText = banner.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" &&
+                                         (string?)e.Attribute(xNs + "Name") == "lblDatabaseWritabilityWarning");
+                Assert(warningText != null &&
+                       ((string?)warningText.Attribute("Text"))?.Contains("SelectedDatabaseWritabilityWarning", StringComparison.Ordinal) == true &&
+                       (string?)warningText.Attribute("AutomationProperties.LiveSetting") == "Polite",
+                    "DatabaseWritabilityBanner must contain lblDatabaseWritabilityWarning bound to SelectedDatabaseWritabilityWarning with Polite LiveSetting.");
+
+                var targetConfigHeading = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Label" &&
+                                         (string?)e.Attribute("Content") == "Target Configuration");
+                Assert(targetConfigHeading != null, "Target Configuration Label heading must exist.");
+                Assert(banner.Parent == targetConfigHeading!.Parent,
+                    "DatabaseWritabilityBanner must share the parent container with Target Configuration.");
+                var siblings = banner.Parent!.Elements().ToList();
+                Assert(siblings.IndexOf(banner) < siblings.IndexOf(targetConfigHeading),
+                    "DatabaseWritabilityBanner must render directly above Target Configuration.");
+
+                var headingLabels = doc.Descendants()
+                    .Where(e => e.Name.LocalName == "Label" && e.Attribute("AutomationProperties.HeadingLevel") != null)
+                    .ToList();
+                Assert(headingLabels.Count == 5,
+                    $"MainWindow.xaml must preserve the exact 5-heading Label hierarchy without adding Label headings inside DatabaseWritabilityBanner, got {headingLabels.Count}.");
+            });
+
+            await RunAsyncTest("DatabaseService_GetColumnCollationScopeAsync_QueriesMasterWritabilityBeforeUse_AndSkipsUseWhenNotOnline", async () =>
+            {
+                using var logger = new LoggerService();
+
+                foreach (string nonOnlineState in new[] { "OFFLINE", "RESTORING" })
+                {
+                    bool scopeReaderCalled = false;
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        OnExecuteWritabilityReader = (_, _) => Task.FromResult(TestableDatabaseService.CreateWritabilityDataReader(
+                            stateDesc: nonOnlineState,
+                            userAccessDesc: "MULTI_USER",
+                            isReadOnly: false)),
+                        OnExecuteReader = (_, _) =>
+                        {
+                            scopeReaderCalled = true;
+                            throw new InvalidOperationException("USE must never run when database is not ONLINE.");
+                        }
+                    };
+                    dbService.SetConnectionString("sql-host", "Windows Authentication", "", "");
+
+                    var (total, retained) = await dbService.GetColumnCollationScopeAsync("ArchiveDB", "Latin1_General_100_CI_AS");
+                    Assert(total == 0 && retained == 0, $"Expected (0, 0) for {nonOnlineState} database, got ({total}, {retained}).");
+                    Assert(dbService.ExecutedWritabilityCommands.Count == 1, $"Expected 1 master writability query for {nonOnlineState}.");
+                    Assert(!scopeReaderCalled && dbService.ExecutedReaderCommands.Count == 0,
+                        $"GetColumnCollationScopeAsync must skip USE completely when database state is {nonOnlineState}.");
+                }
+
+                // Online READ_ONLY AG replica runs USE to populate column count while writability metadata identifies blockers
+                var replicaGuid = Guid.NewGuid();
+                var onlineReadOnlyService = new TestableDatabaseService(logger)
+                {
+                    OnExecuteWritabilityReader = (_, _) => Task.FromResult(TestableDatabaseService.CreateWritabilityDataReader(
+                        stateDesc: "ONLINE",
+                        userAccessDesc: "RESTRICTED_USER",
+                        isReadOnly: true,
+                        replicaId: replicaGuid)),
+                    OnExecuteReader = (_, _) =>
+                    {
+                        var dt = new DataTable();
+                        dt.Columns.Add("user_character_column_count", typeof(int));
+                        dt.Columns.Add("retained_column_count", typeof(int));
+                        dt.Rows.Add(48, 31);
+                        return Task.FromResult<System.Data.Common.DbDataReader>(dt.CreateDataReader());
+                    }
+                };
+                onlineReadOnlyService.SetConnectionString("sql-host", "Windows Authentication", "", "");
+
+                var (onlineTotal, onlineRetained) = await onlineReadOnlyService.GetColumnCollationScopeAsync("ReportingReplicaDB", "Latin1_General_100_CI_AS");
+                Assert(onlineTotal == 48 && onlineRetained == 31,
+                    $"Expected online READ_ONLY database column counts (48, 31), got ({onlineTotal}, {onlineRetained}).");
+                Assert(onlineReadOnlyService.ExecutedWritabilityCommands.Count == 1 && onlineReadOnlyService.ExecutedReaderCommands.Count == 1,
+                    "Online database must query master writability first and then inspect column collation scope.");
+            });
+
+            await RunAsyncTest("MainViewModel_SelectionWritabilityBanner_DisablesProcessWhileKeepingPreflightEnabled_AndSkipsUseWhenOffline", async () =>
+            {
+                var offlineDb = new DatabaseInfo { Name = "OfflineVaultDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var replicaDb = new DatabaseInfo { Name = "ReportingReplicaDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var writableDb = new DatabaseInfo { Name = "OrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { offlineDb, replicaDb, writableDb },
+                    OnGetColumnCollationScope = (dbName, _, _) =>
+                    {
+                        if (dbName == "OfflineVaultDB")
+                        {
+                            throw new InvalidOperationException("GetColumnCollationScopeAsync must not be called when database is OFFLINE.");
+                        }
+                        return Task.FromResult((48, 48));
+                    }
+                };
+                mockService.WritabilityByDatabase["OfflineVaultDB"] = new DatabaseWritabilityInfo
+                {
+                    DatabaseName = "OfflineVaultDB",
+                    StateDesc = "OFFLINE",
+                    UserAccessDesc = "MULTI_USER"
+                };
+                mockService.WritabilityByDatabase["ReportingReplicaDB"] = new DatabaseWritabilityInfo
+                {
+                    DatabaseName = "ReportingReplicaDB",
+                    StateDesc = "ONLINE",
+                    UserAccessDesc = "RESTRICTED_USER",
+                    IsReadOnly = true,
+                    ReplicaId = Guid.NewGuid()
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                Assert(mockService.GetDatabaseWritabilityCount == 0,
+                    "ConnectAsync must not query per-database writability upfront.");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"D:\SQLBackups";
+
+                // 1. Select OFFLINE database -> skips GetColumnCollationScopeAsync, sets warning, disables ProcessCommand, keeps RunPreflightCheckCommand enabled
+                vm.SelectedDatabase = offlineDb;
+                Assert(vm.HasWritabilityWarning, "Selecting OFFLINE database must set HasWritabilityWarning = true.");
+                Assert(vm.SelectedDatabaseWritabilityWarning.Contains("OfflineVaultDB is OFFLINE", StringComparison.Ordinal),
+                    $"Unexpected offline warning copy: '{vm.SelectedDatabaseWritabilityWarning}'.");
+                Assert(offlineDb.UserCharacterColumns == "Unknown",
+                    $"Offline database UserCharacterColumns must remain 'Unknown', got '{offlineDb.UserCharacterColumns}'.");
+                Assert(mockService.GetColumnCollationScopeCount == 0,
+                    "InspectSelectedDatabaseScopeAsync must skip GetColumnCollationScopeAsync when database is OFFLINE.");
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must be disabled when HasWritabilityWarning is true.");
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null),
+                    "RunPreflightCheckCommand must remain enabled when HasWritabilityWarning is true.");
+
+                // 2. Select ONLINE + READ_ONLY + AG replica + RESTRICTED_USER -> populates 48 columns, renders exact warning copy, disables ProcessCommand
+                vm.SelectedDatabase = replicaDb;
+                Assert(vm.HasWritabilityWarning, "Selecting READ_ONLY AG replica must set HasWritabilityWarning = true.");
+                Assert(vm.SelectedDatabaseWritabilityWarning ==
+                       "ReportingReplicaDB is READ_ONLY and joined to an Always On availability group (current access: RESTRICTED_USER). Collation changes are disabled until writability blockers are resolved.",
+                    $"Unexpected replica warning copy: '{vm.SelectedDatabaseWritabilityWarning}'.");
+                Assert(replicaDb.UserCharacterColumns == "48" && replicaDb.UserCharacterColumnCount == 48,
+                    $"Online READ_ONLY replica should still display 48 character columns, got '{replicaDb.UserCharacterColumns}'.");
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must remain disabled for READ_ONLY AG replica.");
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null),
+                    "RunPreflightCheckCommand must remain enabled for READ_ONLY AG replica.");
+
+                // 3. Switch to writable database -> clears warning and re-enables ProcessCommand
+                vm.SelectedDatabase = writableDb;
+                Assert(!vm.HasWritabilityWarning && string.IsNullOrEmpty(vm.SelectedDatabaseWritabilityWarning),
+                    "Selecting a writable database must clear SelectedDatabaseWritabilityWarning.");
+                Assert(vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must re-enable when switching back to a writable database.");
+
+                // 4. Select non-writable database then Disconnect -> clears warning
+                vm.SelectedDatabase = replicaDb;
+                Assert(vm.HasWritabilityWarning, "Expected warning before Disconnect.");
+                vm.Disconnect();
+                Assert(!vm.HasWritabilityWarning && string.IsNullOrEmpty(vm.SelectedDatabaseWritabilityWarning),
+                    "Disconnect must clear SelectedDatabaseWritabilityWarning.");
+            });
+
+            await RunAsyncTest("DatabaseService_PreflightCheckAsync_BlocksAllSixNonWritableStates_AndNeverExecutesUseWhenNotOnline", async () =>
+            {
+                using var logger = new LoggerService();
+
+                var scenarios = new (string Name, DatabaseWritabilityInfo Writability, bool ExpectSkipUse, string ExpectedErrorSubstring)[]
+                {
+                    ("OfflineDB", new DatabaseWritabilityInfo { DatabaseName = "OfflineDB", StateDesc = "OFFLINE", UserAccessDesc = "MULTI_USER" }, true, "is OFFLINE and cannot be accessed or modified"),
+                    ("RestoringDB", new DatabaseWritabilityInfo { DatabaseName = "RestoringDB", StateDesc = "RESTORING", UserAccessDesc = "MULTI_USER" }, true, "is RESTORING and rejects ALTER DATABASE COLLATE"),
+                    ("ReadOnlyDB", new DatabaseWritabilityInfo { DatabaseName = "ReadOnlyDB", StateDesc = "ONLINE", IsReadOnly = true, UserAccessDesc = "MULTI_USER" }, false, "is READ_ONLY. Set the database to READ_WRITE"),
+                    ("SnapshotDB", new DatabaseWritabilityInfo { DatabaseName = "SnapshotDB", StateDesc = "ONLINE", IsReadOnly = true, SourceDatabaseId = 9, UserAccessDesc = "MULTI_USER" }, false, "is a database snapshot (source_database_id = 9)"),
+                    ("MirroredDB", new DatabaseWritabilityInfo { DatabaseName = "MirroredDB", StateDesc = "ONLINE", MirroringGuid = Guid.NewGuid(), UserAccessDesc = "MULTI_USER" }, false, "participates in database mirroring"),
+                    ("ReplicaDB", new DatabaseWritabilityInfo { DatabaseName = "ReplicaDB", StateDesc = "ONLINE", ReplicaId = Guid.NewGuid(), UserAccessDesc = "RESTRICTED_USER" }, false, "belongs to an Always On availability group replica")
+                };
+
+                foreach (var scenario in scenarios)
+                {
+                    bool batchedUseQueryExecuted = false;
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        OnExecuteWritabilityReader = (_, _) => Task.FromResult(TestableDatabaseService.CreateWritabilityDataReader(
+                            stateDesc: scenario.Writability.StateDesc,
+                            userAccessDesc: scenario.Writability.UserAccessDesc,
+                            isReadOnly: scenario.Writability.IsReadOnly,
+                            sourceDatabaseId: scenario.Writability.SourceDatabaseId,
+                            replicaId: scenario.Writability.ReplicaId,
+                            mirroringGuid: scenario.Writability.MirroringGuid)),
+                        OnExecuteReader = (_, _) =>
+                        {
+                            batchedUseQueryExecuted = true;
+                            if (scenario.ExpectSkipUse)
+                            {
+                                throw new InvalidOperationException($"USE [{scenario.Name}] must NOT run when state is {scenario.Writability.StateDesc}!");
+                            }
+                            return Task.FromResult(TestableDatabaseService.CreatePreflightDataReader(
+                                permissions: new[] { "ALTER", "BACKUP DATABASE" },
+                                currentCollation: "SQL_Latin1_General_CP1_CI_AS",
+                                userCharacterColumnCount: 14,
+                                retainedColumnCount: 14,
+                                fileExists: 1,
+                                fileIsDirectory: 1));
+                        }
+                    };
+                    dbService.SetConnectionString("sql-prod-01", "Windows Authentication", "", "");
+
+                    var report = await dbService.PreflightCheckAsync(scenario.Name, @"D:\SQLBackups", "Latin1_General_100_CI_AS");
+                    Assert(report.HasBlockingConditions && report.StatusBadgeText == "BLOCKED",
+                        $"Expected BLOCKED pre-flight report for {scenario.Name}, got '{report.StatusBadgeText}'.");
+                    Assert(report.ValidationErrors.Any(e => e.Contains(scenario.ExpectedErrorSubstring, StringComparison.Ordinal)),
+                        $"Expected validation error containing '{scenario.ExpectedErrorSubstring}' for {scenario.Name}, got: {string.Join(" | ", report.ValidationErrors)}");
+                    Assert(!report.ValidationErrors.Any(e => e.Contains("Database connection or pre-flight query error", StringComparison.Ordinal)),
+                        $"Pre-flight for {scenario.Name} must never fail with a raw SQL USE error.");
+
+                    if (scenario.ExpectSkipUse)
+                    {
+                        Assert(!batchedUseQueryExecuted && dbService.ExecutedReaderCommands.Count == 0,
+                            $"PreflightCheckAsync must return immediately before USE when {scenario.Name} is {scenario.Writability.StateDesc}.");
+                    }
+                    else
+                    {
+                        Assert(batchedUseQueryExecuted && dbService.ExecutedReaderCommands.Count == 1,
+                            $"Online non-writable database {scenario.Name} should still run batched diagnostics in addition to writability errors.");
+                    }
+                }
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_WhenDatabaseBecomesNonWritableBeforeExecution_HaltsBeforeConfirmationBackupAndRestore", async () =>
+            {
+                var db = new DatabaseInfo { Name = "SnapshotTargetDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                bool confirmationPrompted = false;
+                vm.ConfirmCollationChangeHandler = (_, _) => { confirmationPrompted = true; return true; };
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => { confirmationPrompted = true; return true; };
+
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = db;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"D:\SQLBackups";
+
+                // Simulate database becoming RESTORING or READ_ONLY right before ProcessCollationChangeAsync runs
+                mockService.WritabilityByDatabase["SnapshotTargetDB"] = new DatabaseWritabilityInfo
+                {
+                    DatabaseName = "SnapshotTargetDB",
+                    StateDesc = "RESTORING",
+                    UserAccessDesc = "MULTI_USER"
+                };
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(!confirmationPrompted, "ProcessCollationChangeAsync must halt before confirmation dialog when pre-flight detects non-writable database.");
+                Assert(mockService.BackupCount == 0, "BackupDatabaseAsync must NOT execute when pre-flight blocks writability.");
+                Assert(mockService.AlterCollationWithRollbackCount == 0 && mockService.RestoreCount == 0,
+                    "AlterCollationWithRollbackAsync and RestoreDatabaseAsync must NOT execute when pre-flight blocks writability.");
+                Assert(vm.HasPreflightReport && vm.PreflightStatusText == "BLOCKED",
+                    "ProcessCollationChangeAsync must surface BLOCKED pre-flight report inline.");
+                Assert(vm.CurrentPreflightReport!.ValidationErrors.Any(e => e.Contains("RESTORING", StringComparison.Ordinal)),
+                    "Pre-flight report must include specific RESTORING validation error.");
+            });
+
+            await RunAsyncTest("DatabaseService_PreservesRestrictedUserAndMultiUserModes_WithUncancelableRecoveryTokens", async () =>
+            {
+                using var logger = new LoggerService();
+
+                // 1. AlterCollationAsync on RESTRICTED_USER database restores RESTRICTED_USER with CancellationToken.None
+                var restrictedAlterService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteWritabilityReader = (_, _) => Task.FromResult(TestableDatabaseService.CreateWritabilityDataReader(
+                        stateDesc: "ONLINE",
+                        userAccessDesc: "RESTRICTED_USER",
+                        isReadOnly: false))
+                };
+                restrictedAlterService.SetConnectionString("sql-prod-01", "Windows Authentication", "", "");
+
+                using var alterCts = new CancellationTokenSource();
+                await restrictedAlterService.AlterCollationAsync("RestrictedFinanceDB", "Latin1_General_100_CI_AS", alterCts.Token);
+
+                Assert(restrictedAlterService.ExecutedWritabilityCommands.Count == 1, "AlterCollationAsync must query pre-operation user_access_desc.");
+                Assert(restrictedAlterService.ExecutedCommands.Count == 3, $"Expected 3 non-query commands, got {restrictedAlterService.ExecutedCommands.Count}.");
+                Assert(restrictedAlterService.ExecutedCommands[0].CommandText.Contains("SET SINGLE_USER WITH ROLLBACK IMMEDIATE", StringComparison.Ordinal) &&
+                       restrictedAlterService.ExecutedCommands[0].CancellationToken == alterCts.Token,
+                    "First command must set SINGLE_USER with caller token.");
+                Assert(restrictedAlterService.ExecutedCommands[2].CommandText == "ALTER DATABASE [RestrictedFinanceDB] SET RESTRICTED_USER;" &&
+                       restrictedAlterService.ExecutedCommands[2].CancellationToken == CancellationToken.None &&
+                       !restrictedAlterService.ExecutedCommands[2].CanBeCanceled,
+                    $"Final command must restore RESTRICTED_USER with CancellationToken.None, got '{restrictedAlterService.ExecutedCommands[2].CommandText}'.");
+
+                // 2. RestoreDatabaseAsync on RESTRICTED_USER database restores RESTRICTED_USER with CancellationToken.None
+                var restrictedRestoreService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteWritabilityReader = (_, _) => Task.FromResult(TestableDatabaseService.CreateWritabilityDataReader(
+                        stateDesc: "ONLINE",
+                        userAccessDesc: "RESTRICTED_USER",
+                        isReadOnly: false))
+                };
+                restrictedRestoreService.SetConnectionString("sql-prod-01", "Windows Authentication", "", "");
+
+                using var restoreCts = new CancellationTokenSource();
+                await restrictedRestoreService.RestoreDatabaseAsync("RestrictedFinanceDB", @"D:\Backups\RestrictedFinanceDB.bak", null, restoreCts.Token);
+
+                Assert(restrictedRestoreService.ExecutedWritabilityCommands.Count == 1, "RestoreDatabaseAsync must query pre-operation user_access_desc.");
+                Assert(restrictedRestoreService.ExecutedCommands.Count == 4, $"Expected 4 non-query commands in RestoreDatabaseAsync, got {restrictedRestoreService.ExecutedCommands.Count}.");
+                Assert(restrictedRestoreService.ExecutedCommands[3].CommandText == "ALTER DATABASE [RestrictedFinanceDB] SET RESTRICTED_USER;" &&
+                       restrictedRestoreService.ExecutedCommands[3].CancellationToken == CancellationToken.None,
+                    $"RestoreDatabaseAsync must restore RESTRICTED_USER with CancellationToken.None, got '{restrictedRestoreService.ExecutedCommands[3].CommandText}'.");
+
+                // 3. AlterCollationWithRollbackAsync on RESTRICTED_USER database restores RESTRICTED_USER after rollback AND populates RestoredUserAccessMode
+                var restrictedRollbackService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteWritabilityReader = (_, _) => Task.FromResult(TestableDatabaseService.CreateWritabilityDataReader(
+                        stateDesc: "ONLINE",
+                        userAccessDesc: "RESTRICTED_USER",
+                        isReadOnly: false)),
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE", StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException("Simulated collation failure on RESTRICTED_USER database");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                restrictedRollbackService.SetConnectionString("sql-prod-01", "Windows Authentication", "", "");
+
+                var rollbackResult = await restrictedRollbackService.AlterCollationWithRollbackAsync(
+                    "RestrictedFinanceDB",
+                    "Latin1_General_100_CI_AS",
+                    @"D:\Backups\RestrictedFinanceDB.bak");
+
+                Assert(!rollbackResult.Succeeded && rollbackResult.RollbackAttempted && rollbackResult.RollbackSucceeded && rollbackResult.MultiUserRestored,
+                    "Expected rollback to succeed and restore access mode.");
+                Assert(rollbackResult.RestoredUserAccessMode == "RESTRICTED_USER",
+                    $"Expected RestoredUserAccessMode 'RESTRICTED_USER', got '{rollbackResult.RestoredUserAccessMode}'.");
+                var lastRollbackCmd = restrictedRollbackService.ExecutedCommands.Last();
+                Assert(lastRollbackCmd.CommandText == "ALTER DATABASE [RestrictedFinanceDB] SET RESTRICTED_USER;" &&
+                       lastRollbackCmd.CancellationToken == CancellationToken.None,
+                    $"Rollback must restore RESTRICTED_USER with CancellationToken.None, got '{lastRollbackCmd.CommandText}'.");
+
+                var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(
+                    rollbackResult.PrimaryException!,
+                    @"D:\Backups\RestrictedFinanceDB.bak",
+                    rollbackResult.RollbackException);
+                Assert(statusText == "Process failed: Simulated collation failure on RESTRICTED_USER database. Database restored to RESTRICTED_USER mode successfully.",
+                    $"Expected RESTRICTED_USER rollback status message, got '{statusText}'.");
+                Assert(toolTipText.Contains("Database restored to RESTRICTED_USER mode successfully", StringComparison.Ordinal) &&
+                       detailedError.Contains("Database was restored to RESTRICTED_USER mode successfully", StringComparison.Ordinal),
+                    "FormatProcessError tooltip and details must dynamically name RESTRICTED_USER.");
+
+                // 4. Emergency RESTRICTED_USER reset failure surfaces SINGLE_USER lock warning naming RESTRICTED_USER
+                var failedResetService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteWritabilityReader = (_, _) => Task.FromResult(TestableDatabaseService.CreateWritabilityDataReader(
+                        stateDesc: "ONLINE",
+                        userAccessDesc: "RESTRICTED_USER",
+                        isReadOnly: false)),
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE", StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException("Collation error");
+                        }
+                        if (cmd.CommandText.Contains("SET RESTRICTED_USER", StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException("Cannot set RESTRICTED_USER due to dropped connection.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                failedResetService.SetConnectionString("sql-prod-01", "Windows Authentication", "", "");
+
+                var failedResetResult = await failedResetService.AlterCollationWithRollbackAsync(
+                    "RestrictedFinanceDB",
+                    "Latin1_General_100_CI_AS",
+                    backupFile: @"D:\Backups\RestrictedFinanceDB.bak");
+
+                Assert(!failedResetResult.MultiUserRestored && failedResetResult.RestoredUserAccessMode == "RESTRICTED_USER",
+                    "Failed emergency reset must record MultiUserRestored = false and RestoredUserAccessMode = RESTRICTED_USER.");
+                Assert(ErrorFormattingHelper.IsSingleUserLockState(failedResetResult.RollbackException),
+                    "IsSingleUserLockState must recognize emergency RESTRICTED_USER reset failures.");
+                var (lockStatus, _, lockDetails) = ErrorFormattingHelper.FormatProcessError(
+                    failedResetResult.PrimaryException!,
+                    @"D:\Backups\RestrictedFinanceDB.bak",
+                    failedResetResult.RollbackException);
+                Assert(lockStatus.Contains("WARNING: Database remains locked in SINGLE_USER mode.", StringComparison.Ordinal) &&
+                       lockStatus.Contains("Emergency RESTRICTED_USER reset failed", StringComparison.Ordinal),
+                    $"Unexpected lock status text: '{lockStatus}'.");
+                Assert(lockDetails.Contains("SINGLE_USER", StringComparison.Ordinal) &&
+                       lockDetails.Contains("RESTRICTED_USER", StringComparison.Ordinal),
+                    "Detailed error for failed emergency RESTRICTED_USER reset must mention SINGLE_USER and RESTRICTED_USER.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

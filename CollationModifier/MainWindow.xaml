@@ -322,6 +322,58 @@
                                 </Grid>
                             </Border>
 
+                            <!-- Inline Database Writability Warning Banner -->
+                            <Border x:Name="DatabaseWritabilityBanner"
+                                    Background="{StaticResource CardBackgroundBrush}"
+                                    BorderBrush="{StaticResource StatusErrorBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="16"
+                                    Margin="0,0,0,24"
+                                    Visibility="{Binding HasWritabilityWarning, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                    AutomationProperties.Name="{Binding SelectedDatabaseWritabilityWarning}"
+                                    AutomationProperties.HelpText="Inline database writability alert shown when the selected database cannot accept collation changes."
+                                    AutomationProperties.LiveSetting="Polite">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Grid.Column="0"
+                                            Width="22"
+                                            Height="22"
+                                            CornerRadius="11"
+                                            Margin="0,1,12,0"
+                                            VerticalAlignment="Top"
+                                            BorderBrush="{StaticResource StatusErrorBrush}"
+                                            BorderThickness="1.5">
+                                        <TextBlock Text="!"
+                                                   FontSize="13"
+                                                   FontWeight="Bold"
+                                                   Foreground="{StaticResource StatusErrorBrush}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
+                                    </Border>
+                                    <StackPanel Grid.Column="1">
+                                        <TextBlock x:Name="lblDatabaseWritabilityTitle"
+                                                   Text="Selected database is not writable"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource StatusErrorBrush}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,0,0,4" />
+                                        <TextBlock x:Name="lblDatabaseWritabilityWarning"
+                                                   Text="{Binding SelectedDatabaseWritabilityWarning}"
+                                                   FontSize="13"
+                                                   Foreground="{StaticResource CardPrimaryTextBrush}"
+                                                   TextWrapping="Wrap"
+                                                   AutomationProperties.Name="{Binding SelectedDatabaseWritabilityWarning}"
+                                                   AutomationProperties.LiveSetting="Polite" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
                             <!-- Target Configuration -->
                             <Label Content="Target Configuration" Style="{StaticResource CardHeader}" AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,8" />
                             <StackPanel Margin="0,0,0,24">
@@ -429,7 +481,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"
