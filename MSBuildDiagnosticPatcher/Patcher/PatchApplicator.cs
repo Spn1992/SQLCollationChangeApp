@@ -67,8 +67,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public IReadOnlyList<BuildVerificationInvocation> ExecutedBuilds => _executedBuilds;
 
-        internal Func<IReadOnlyList<string>, (int ExitCode, string Output)>? BuildProcessOverride { get; set; }
-
         public void ClearDirectoryCache()
         {
             _enclosingProjectDirectoryCache.Clear();
@@ -817,15 +815,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             try
             {
                 IReadOnlyList<string> buildArgs = BuildVerifyArguments(confinedProjectPath, out bool useNoRestore, _projectRoot);
-
-                if (BuildProcessOverride != null)
-                {
-                    var (exitCode, overriddenOutput) = BuildProcessOverride(buildArgs);
-                    buildOutput = overriddenOutput ?? string.Empty;
-                    bool ok = exitCode == 0;
-                    _executedBuilds.Add(new BuildVerificationInvocation(confinedProjectPath, buildArgs, useNoRestore, ok));
-                    return ok;
-                }
 
                 var psi = new ProcessStartInfo
                 {

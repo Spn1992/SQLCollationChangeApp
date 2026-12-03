@@ -64,7 +64,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal sealed class ProjectMetadata
         {
-            public string ProjectPath { get; }
             public string ProjectDirectory { get; }
             public bool Exists { get; }
             public bool ParseSucceeded { get; }
@@ -76,7 +75,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             public bool HasUnresolvedIntermediateMacros { get; }
 
             public ProjectMetadata(
-                string projectPath,
                 string projectDirectory,
                 bool exists,
                 bool parseSucceeded,
@@ -87,7 +85,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string intermediateOutputDirectory,
                 bool hasUnresolvedIntermediateMacros)
             {
-                ProjectPath = projectPath;
                 ProjectDirectory = projectDirectory;
                 Exists = exists;
                 ParseSucceeded = parseSucceeded;
@@ -290,13 +287,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            // Discover full transitive ProjectReference graph starting from all patched projects
-            var allReachableProjects = new HashSet<string>(PathComparer);
-            foreach (string proj in orderedPatchedProjects)
-            {
-                CollectReachableProjects(proj, metadataCache, allReachableProjects);
-            }
-
             // Compute transitive reference closure for every patched project
             var transitiveRefsByProject = new Dictionary<string, IReadOnlySet<string>>(PathComparer);
             foreach (string proj in orderedPatchedProjects)
@@ -329,7 +319,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             // 1. U does not require standalone verification (#if guards or conditional platform item rules), AND
             // 2. There is another patched project D (not forming a mutual cycle that leaves both without a root) that transitively builds U across compatible TFMs.
             // Sort projects so downstream dependents are considered as roots before upstream dependencies.
-            var patchedSet = new HashSet<string>(orderedPatchedProjects, PathComparer);
             var topoUpstreamFirst = TopologicalSortUpstreamFirst(orderedPatchedProjects, transitiveRefsByProject);
 
             // Process from most-downstream to most-upstream so maximal roots remain unpruned and cover the entire chain beneath them.
@@ -1087,26 +1076,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return result;
         }
 
-        private static void CollectReachableProjects(
-            string projectPath,
-            Dictionary<string, ProjectMetadata> metadataCache,
-            HashSet<string> visited)
-        {
-            if (!visited.Add(projectPath))
-            {
-                return;
-            }
-
-            ProjectMetadata meta = GetOrLoadMetadata(projectPath, metadataCache);
-            foreach (var edge in meta.ProjectReferences)
-            {
-                if (edge.BuildReference && !string.IsNullOrEmpty(edge.TargetProjectPath))
-                {
-                    CollectReachableProjects(edge.TargetProjectPath, metadataCache, visited);
-                }
-            }
-        }
-
         private static void CollectTransitiveReferences(
             string projectPath,
             Dictionary<string, ProjectMetadata> metadataCache,
@@ -1150,7 +1119,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             if (!File.Exists(normalizedProjectPath))
             {
                 return new ProjectMetadata(
-                    normalizedProjectPath,
                     projectDir,
                     exists: false,
                     parseSucceeded: false,
@@ -1302,7 +1270,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 return new ProjectMetadata(
-                    normalizedProjectPath,
                     projectDir,
                     exists: true,
                     parseSucceeded: true,
@@ -1316,7 +1283,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             catch
             {
                 return new ProjectMetadata(
-                    normalizedProjectPath,
                     projectDir,
                     exists: true,
                     parseSucceeded: false,

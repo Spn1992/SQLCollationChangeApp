@@ -217,7 +217,6 @@ namespace MSBuildDiagnosticPatcher
 
             ProjectVerificationPlan plan = ProjectBuildGraph.BuildVerificationPlan(appliedByProject);
             var evaluatedProjects = new HashSet<string>(pathComparer);
-            var rolledBackProjects = new HashSet<string>(pathComparer);
 
             foreach (string rootCsproj in plan.RootProjects)
             {
@@ -250,7 +249,6 @@ namespace MSBuildDiagnosticPatcher
                     Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
                     RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
                     evaluatedProjects.Add(rootCsproj);
-                    rolledBackProjects.Add(rootCsproj);
                     continue;
                 }
 
@@ -276,7 +274,6 @@ namespace MSBuildDiagnosticPatcher
                             Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
                             RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
                             evaluatedProjects.Add(rootCsproj);
-                            rolledBackProjects.Add(rootCsproj);
                             continue;
                         }
                     }
@@ -292,7 +289,6 @@ namespace MSBuildDiagnosticPatcher
                         Console.WriteLine($"[ERROR] Build verification failed for '{subProject}'. Rolling back applied patches...");
                         RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileBytes);
                         evaluatedProjects.Add(subProject);
-                        rolledBackProjects.Add(subProject);
                         rolledBackDuringSubgraph.Add(subProject);
                     }
                 }
