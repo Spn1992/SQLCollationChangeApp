@@ -2154,11 +2154,6 @@ namespace CollationModifier.ViewModels
             UpdateSelectedDatabaseSubscription(null);
             CancelSelectionScopeInspection();
 
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
-
             if (Volatile.Read(ref _operationGate) == 1 || IsBusy)
             {
                 _disposeLoggerAfterOperation = true;

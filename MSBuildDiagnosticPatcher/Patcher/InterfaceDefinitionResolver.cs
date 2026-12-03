@@ -38,10 +38,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
         internal const int MaxTupleNestingDepth = 64;
 
         private readonly object _cacheLock = new object();
-        private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, Dictionary<string, string>> _rootFileIndexCache = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, ScannedSource> _scannedFileCache = new Dictionary<string, ScannedSource>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string?> _filePathCache = new Dictionary<string, string?>(PathBoundary.PathComparer);
+        private readonly Dictionary<string, Dictionary<string, string>> _rootFileIndexCache = new Dictionary<string, Dictionary<string, string>>(PathBoundary.PathComparer);
+        private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(PathBoundary.PathComparer);
+        private readonly Dictionary<string, ScannedSource> _scannedFileCache = new Dictionary<string, ScannedSource>(PathBoundary.PathComparer);
 
         public void ClearCache()
         {
@@ -198,7 +198,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
                 PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
-                var contextScanned = GetOrScanFileContent(contextFilePath);
+                var contextScanned = GetOrScanFileContent(confinedContextPath);
                 if (contextScanned != null && ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
                 {
                     var contextMember = ExtractMemberFromScannedSource(contextScanned.Value, interfaceName, memberName, expectedParamTypes);
@@ -300,8 +300,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
                 PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
-                var contextScanned = GetOrScanFileContent(contextFilePath);
-                string? contextContent = GetOrReadFileContent(contextFilePath);
+                var contextScanned = GetOrScanFileContent(confinedContextPath);
+                string? contextContent = GetOrReadFileContent(confinedContextPath);
                 if (contextScanned != null &&
                     contextContent != null &&
                     ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
