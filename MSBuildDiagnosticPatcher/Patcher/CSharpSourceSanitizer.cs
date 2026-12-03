@@ -26,6 +26,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
             ["Void"] = "void"
         };
 
+        public static string SanitizePreserveLength(string source)
+        {
+            return CSharpLexer.MaskCommentsAndLiterals(source, preserveQuoteDelimiters: false);
+        }
+
         public static int FindMatchingParen(string sanitized, int openParenIndex)
         {
             if (openParenIndex < 0 || openParenIndex >= sanitized.Length || sanitized[openParenIndex] != '(')

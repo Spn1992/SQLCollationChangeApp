@@ -99,48 +99,48 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return ApplyPatches(new[] { candidate }, requireConfirmation) > 0;
         }
 
-            if (!_hasValidRoot || string.IsNullOrEmpty(_projectRoot))
-            {
-                Console.WriteLine("[ERROR] Invalid project root configured for PatchApplicator.");
-                return false;
-            }
+        public int ApplyPatches(
+            IEnumerable<PatchCandidate> candidates,
+            bool requireConfirmation = true,
+            IDictionary<string, (string Content, Encoding Encoding)>? originalFileSnapshots = null)
+        {
+            if (candidates == null) throw new ArgumentNullException(nameof(candidates));
 
-            if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
-                !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs") ||
-                !PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot, out string confinedTargetPath) ||
-                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
-            {
-                Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
-                return false;
-            }
-
-            if (!File.Exists(confinedTargetPath))
-            {
-                Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
-                return false;
-            }
-
+            var pathComparer = PathBoundary.PathComparer;
             var groupedIndices = new Dictionary<string, int>(pathComparer);
-            var fileGroups = new List<(string FullPath, List<PatchCandidate> Candidates)>();
+            var fileGroups = new List<(string ConfinedPath, List<PatchCandidate> Candidates)>();
 
             foreach (var candidate in candidates)
             {
-                Console.Write($"Apply patch to '{confinedTargetPath}'? [y/N]: ");
-                string? response = Console.ReadLine()?.Trim().ToLowerInvariant();
-                if (response != "y" && response != "yes")
+                if (candidate == null)
                 {
                     throw new ArgumentNullException(nameof(candidates), "Patch candidate cannot be null.");
                 }
 
-                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) || !File.Exists(candidate.TargetFilePath))
+                if (!_hasValidRoot || string.IsNullOrEmpty(_projectRoot))
                 {
-                    Console.WriteLine($"[ERROR] Target file not found: {candidate.TargetFilePath}");
+                    Console.WriteLine("[ERROR] Invalid project root configured for PatchApplicator.");
+                    return 0;
+                }
+
+                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
+                    !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs") ||
+                    !PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot, out string confinedTargetPath) ||
+                    !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+                {
+                    Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
+                    continue;
+                }
+
+                if (!File.Exists(confinedTargetPath))
+                {
+                    Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
                     continue;
                 }
 
                 if (requireConfirmation)
                 {
-                    Console.Write($"Apply patch to '{candidate.TargetFilePath}'? [y/N]: ");
+                    Console.Write($"Apply patch to '{confinedTargetPath}'? [y/N]: ");
                     string? response = Console.ReadLine()?.Trim().ToLowerInvariant();
                     if (response != "y" && response != "yes")
                     {
@@ -149,38 +149,36 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-                string fullPath = Path.GetFullPath(candidate.TargetFilePath);
-                if (!groupedIndices.TryGetValue(fullPath, out int groupIdx))
+                if (!groupedIndices.TryGetValue(confinedTargetPath, out int groupIdx))
                 {
                     groupIdx = fileGroups.Count;
-                    groupedIndices[fullPath] = groupIdx;
-                    fileGroups.Add((fullPath, new List<PatchCandidate>()));
+                    groupedIndices[confinedTargetPath] = groupIdx;
+                    fileGroups.Add((confinedTargetPath, new List<PatchCandidate>()));
                 }
 
                 fileGroups[groupIdx].Candidates.Add(candidate);
             }
 
             int totalApplied = 0;
-            foreach (var (fullPath, confirmedCandidates) in fileGroups)
+            foreach (var (confinedPath, confirmedCandidates) in fileGroups)
             {
-                totalApplied += ApplyConfirmedGroupToFile(fullPath, confirmedCandidates, originalFileSnapshots);
+                totalApplied += ApplyConfirmedGroupToFile(confinedPath, confirmedCandidates, originalFileSnapshots);
             }
 
             return totalApplied;
         }
 
         private static int ApplyConfirmedGroupToFile(
-            string fullPath,
+            string confinedPath,
             List<PatchCandidate> confirmedCandidates,
             IDictionary<string, (string Content, Encoding Encoding)>? originalFileSnapshots)
         {
-            var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(fullPath);
-            if (originalFileSnapshots != null && !originalFileSnapshots.ContainsKey(fullPath))
+            var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(confinedPath);
+            if (originalFileSnapshots != null && !originalFileSnapshots.ContainsKey(confinedPath))
             {
-                originalFileSnapshots[fullPath] = (source, encoding);
+                originalFileSnapshots[confinedPath] = (source, encoding);
             }
 
-            var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(confinedTargetPath);
             string newline = PatchGenerator.DetectNewline(source);
             var scanned = CSharpLexer.Scan(source);
             string masked = scanned.CommentsAndLiteralsMasked;
@@ -195,14 +193,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string typeKey = candidate.TargetTypeName?.Trim() ?? string.Empty;
                 if (!scopeCache.TryGetValue(typeKey, out var cachedScope))
                 {
-                    bool foundScope = CSharpLexer.TryFindTypeScopeFromMasked(masked, typeKey, out var scopeInfo);
+                    bool isValidType = !string.IsNullOrWhiteSpace(typeKey) && PathBoundary.IsValidTypeOrInterfaceName(typeKey);
+                    TypeScopeInfo scopeInfo = default;
+                    bool foundScope = isValidType && CSharpLexer.TryFindTypeScopeFromMasked(masked, typeKey, out scopeInfo);
                     ExistingClassMembers existingMembers = foundScope && scopeInfo.CloseBraceIndex > scopeInfo.OpenBraceIndex
                         ? ExtractExistingMembersFromMaskedRange(masked, scopeInfo.OpenBraceIndex + 1, scopeInfo.CloseBraceIndex)
                         : new ExistingClassMembers();
 
-                    int insertPos = string.IsNullOrWhiteSpace(typeKey)
-                        ? PatchGenerator.FindClassInsertionPointFromMasked(source, masked, typeKey)
-                        : (foundScope ? PatchGenerator.ResolveScopeInsertionPoint(source, scopeInfo) : -1);
+                    int insertPos = foundScope
+                        ? PatchGenerator.ResolveScopeInsertionPoint(source, scopeInfo)
+                        : -1;
 
                     cachedScope = new CachedTypeScope(foundScope, scopeInfo, existingMembers, insertPos);
                     scopeCache[typeKey] = cachedScope;
@@ -220,7 +220,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 if (missingAgainstFile.Count == 0)
                 {
-                    Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {candidate.TargetFilePath}");
+                    Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedPath}");
                     candidate.IsApplied = true;
                     appliedInFile++;
                     continue;
@@ -228,7 +228,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 if (cachedScope.InsertPos < 0)
                 {
-                    Console.WriteLine($"[ERROR] Could not find class '{candidate.TargetTypeName}' insertion point in {candidate.TargetFilePath}");
+                    Console.WriteLine($"[ERROR] Could not find class '{candidate.TargetTypeName}' insertion point in {confinedPath}");
                     continue;
                 }
 
@@ -252,13 +252,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     if (!IsMemberTrackedInBatch(entry, normalizedCode, offsetGroup.QueuedMembers))
                     {
                         TrackMemberInBatch(entry, normalizedCode, offsetGroup.QueuedMembers);
+                        TrackMemberInBatch(entry, normalizedCode, cachedScope.ExistingMembers);
                         offsetGroup.NormalizedStubs.Add(normalizedCode);
                     }
                 }
 
                 if (!hasNonWhitespaceCodeInCandidate)
                 {
-                    Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {candidate.TargetFilePath}");
+                    Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedPath}");
                     candidate.IsApplied = true;
                     appliedInFile++;
                     continue;
@@ -277,7 +278,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 {
                     foreach (var cand in group.Candidates)
                     {
-                        Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {cand.TargetFilePath}");
+                        Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedPath}");
                         cand.IsApplied = true;
                         appliedInFile++;
                     }
@@ -292,23 +293,29 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             if (activeSplices.Count == 0)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                return appliedInFile;
             }
 
-            // Sort in descending order of insertion offsets so earlier offsets remain valid
+            // Sort in descending order of insertion offsets and splice via pre-sized StringBuilder
             activeSplices.Sort(static (a, b) => b.InsertPos.CompareTo(a.InsertPos));
 
             string updatedSource = SpliceInDescendingOrder(source, activeSplices, totalInsertedChars);
-            string writePath = confirmedCandidates[0].TargetFilePath;
-            File.WriteAllText(writePath, updatedSource, encoding);
+            File.WriteAllText(confinedPath, updatedSource, encoding);
 
             // Preserve candidate order when logging and marking applied candidates
             foreach (var group in spliceGroups)
             {
-                Console.WriteLine($"[ERROR] Could not find class '{candidate.TargetTypeName}' insertion point in {confinedTargetPath}");
-                return false;
+                if (group.NormalizedStubs.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (var candidate in group.Candidates)
+                {
+                    candidate.IsApplied = true;
+                    appliedInFile++;
+                    Console.WriteLine($"[SUCCESS] Successfully applied patch to '{confinedPath}'.");
+                }
             }
 
             return appliedInFile;
@@ -319,19 +326,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
             List<(int InsertPos, string InsertionText, List<PatchCandidate> Candidates)> descendingSplices,
             int totalInsertedChars)
         {
-            if (descendingSplices.Count == 1)
+            var sb = new StringBuilder(checked(source.Length + totalInsertedChars));
+            int prevPos = 0;
+            for (int i = descendingSplices.Count - 1; i >= 0; i--)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                var splice = descendingSplices[i];
+                if (splice.InsertPos > prevPos)
+                {
+                    sb.Append(source.AsSpan(prevPos, splice.InsertPos - prevPos));
+                }
+                sb.Append(splice.InsertionText);
+                prevPos = splice.InsertPos;
             }
 
-            string updatedSource = PatchGenerator.SpliceCodeAtInsertionPoint(source, insertPos, normalizedStubs, newline);
-            File.WriteAllText(confinedTargetPath, updatedSource, encoding);
+            if (prevPos < source.Length)
+            {
+                sb.Append(source.AsSpan(prevPos, source.Length - prevPos));
+            }
 
-            candidate.IsApplied = true;
-            Console.WriteLine($"[SUCCESS] Successfully applied patch to '{confinedTargetPath}'.");
-            return true;
+            return sb.ToString();
         }
 
         private static List<PatchMemberEntry> ResolveCandidateMembers(PatchCandidate candidate)
@@ -372,26 +385,41 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegion);
-
-            if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
+            string? collapsedSig = !string.IsNullOrWhiteSpace(entry.MemberSignature)
+                ? PatchGenerator.CollapseWhitespace(entry.MemberSignature)
+                : null;
+            if (!string.IsNullOrWhiteSpace(collapsedSig) &&
+                cachedScope.ExistingMembers.CollapsedSnippets.Contains(collapsedSig))
             {
-                string collapsedSig = PatchGenerator.CollapseWhitespace(entry.MemberSignature);
-                if (!string.IsNullOrWhiteSpace(collapsedSig) &&
-                    collapsedRegion.Contains(collapsedSig, StringComparison.Ordinal))
-                {
-                    return true;
-                }
+                return true;
             }
 
-            if (!string.IsNullOrWhiteSpace(entry.GeneratedCode))
+            string? collapsedCode = !string.IsNullOrWhiteSpace(entry.GeneratedCode)
+                ? PatchGenerator.CollapseWhitespace(entry.GeneratedCode)
+                : null;
+            if (!string.IsNullOrWhiteSpace(collapsedCode) &&
+                cachedScope.ExistingMembers.CollapsedSnippets.Contains(collapsedCode))
             {
-                string collapsedCode = PatchGenerator.CollapseWhitespace(entry.GeneratedCode);
-                if (!string.IsNullOrWhiteSpace(collapsedCode) &&
-                    collapsedRegion.Contains(collapsedCode, StringComparison.Ordinal))
-                {
-                    return true;
-                }
+                return true;
+            }
+
+            // Fallback checks scoped to the target type body (collapsed lazily at most once per class)
+            string collapsedRegion = cachedScope.GetOrComputeCollapsedRegion(rawSource);
+            if (string.IsNullOrEmpty(collapsedRegion))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(collapsedSig) &&
+                collapsedRegion.Contains(collapsedSig, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(collapsedCode) &&
+                collapsedRegion.Contains(collapsedCode, StringComparison.Ordinal))
+            {
+                return true;
             }
 
             return false;
