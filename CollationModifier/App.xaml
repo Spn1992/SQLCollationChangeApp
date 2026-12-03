@@ -17,9 +17,12 @@
         <SolidColorBrush x:Key="SecondaryButtonHoverBackgroundBrush" Color="#1E40AF" />
         <SolidColorBrush x:Key="SecondaryButtonHoverBrush" Color="#1E40AF" />
         <SolidColorBrush x:Key="SuccessForegroundBrush" Color="#15803D" />
+        <SolidColorBrush x:Key="StatusIdleBrush" Color="#334155" />
+        <SolidColorBrush x:Key="StatusBusyBrush" Color="#1E40AF" />
+        <SolidColorBrush x:Key="StatusWarningBrush" Color="#92400E" />
+        <SolidColorBrush x:Key="StatusErrorBrush" Color="#B91C1C" />
         <SolidColorBrush x:Key="OverlayBackgroundBrush" Color="#E6F8FAFC" />
         <SolidColorBrush x:Key="OverlayForegroundBrush" Color="#334155" />
-        <SolidColorBrush x:Key="StatusErrorBrush" Color="#B91C1C" />
         <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF" />
         <SolidColorBrush x:Key="CardPrimaryTextBrush" Color="#1E293B" />
         <SolidColorBrush x:Key="CardSecondaryTextBrush" Color="#334155" />
@@ -50,16 +53,19 @@
             <Setter Property="Background" Value="#F8FAFC" />
             <Setter Property="FontFamily" Value="Segoe UI" />
             <Setter Property="FontSize" Value="14" />
+            <Setter Property="ToolTipService.ShowDuration" Value="60000" />
         </Style>
 
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="#334155" />
             <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="ToolTipService.ShowDuration" Value="60000" />
         </Style>
 
         <!-- Implicit Default Button Style -->
         <Style TargetType="Button">
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="ToolTipService.ShowDuration" Value="60000" />
         </Style>
 
         <Style TargetType="TextBox">
@@ -69,6 +75,7 @@
             <Setter Property="Background" Value="White" />
             <Setter Property="Foreground" Value="#0F172A" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="ToolTipService.ShowDuration" Value="60000" />
             <Setter Property="Validation.ErrorTemplate" Value="{x:Null}" />
             <Style.Resources>
                 <Style TargetType="Border">
@@ -97,6 +104,7 @@
             <Setter Property="Background" Value="White" />
             <Setter Property="Foreground" Value="#0F172A" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="ToolTipService.ShowDuration" Value="60000" />
             <Style.Resources>
                 <Style TargetType="Border">
                     <Setter Property="CornerRadius" Value="4" />
@@ -220,6 +228,7 @@
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Background" Value="White" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="ToolTipService.ShowDuration" Value="60000" />
             <Setter Property="Validation.ErrorTemplate" Value="{x:Null}" />
             <Setter Property="local:App.TrackEditableFocus" Value="True" />
             <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True" />
@@ -355,6 +364,7 @@
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FocusVisualStyle}" />
+            <Setter Property="ToolTipService.ShowDuration" Value="60000" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -493,6 +503,111 @@
 
         <Style TargetType="Label" x:Key="CardHeaderLevel1" BasedOn="{StaticResource CardHeader}">
             <Setter Property="AutomationProperties.HeadingLevel" Value="Level1" />
+        </Style>
+
+        <Style TargetType="TextBlock" x:Key="CardSubheader" BasedOn="{StaticResource HeadingLevel3}">
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="Foreground" Value="{StaticResource CardPrimaryTextBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Margin" Value="0,0,0,4" />
+            <Setter Property="AutomationProperties.HeadingLevel" Value="Level3" />
+        </Style>
+
+        <!-- Semantic Card Container & Read-Only Checklist Styles (WCAG 2.2 SC 1.3.1 / 4.1.2) -->
+        <Style x:Key="CardContainerGroupBox" TargetType="GroupBox">
+            <Setter Property="Background" Value="{StaticResource CardBackgroundBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource InputRestingBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="20" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="GroupBox">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                CornerRadius="8"
+                                SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}">
+                            <ContentPresenter ContentSource="Content"
+                                              RecognizesAccessKey="True"
+                                              SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ReadOnlyChecklistListBox" TargetType="ListBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="KeyboardNavigation.TabNavigation" Value="None" />
+            <Setter Property="KeyboardNavigation.DirectionalNavigation" Value="None" />
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="ItemsPanel">
+                <Setter.Value>
+                    <ItemsPanelTemplate>
+                        <StackPanel />
+                    </ItemsPanelTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Background" Value="Transparent" />
+                        <Setter Property="BorderBrush" Value="Transparent" />
+                        <Setter Property="BorderThickness" Value="0" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0" />
+                        <Setter Property="Focusable" Value="False" />
+                        <Setter Property="IsTabStop" Value="False" />
+                        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="AutomationProperties.Name">
+                            <Setter.Value>
+                                <Binding Mode="OneWay" StringFormat="{}{0}" />
+                            </Setter.Value>
+                        </Setter>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <Border Background="{TemplateBinding Background}"
+                                            BorderBrush="{TemplateBinding BorderBrush}"
+                                            BorderThickness="{TemplateBinding BorderThickness}"
+                                            Padding="{TemplateBinding Padding}"
+                                            SnapsToDevicePixels="True">
+                                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                                          SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                                    </Border>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBox">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ItemsPresenter SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <!-- Target-bound Form Field Label Style with zero padding and pointer click-to-focus -->

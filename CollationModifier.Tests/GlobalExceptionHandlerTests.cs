@@ -373,9 +373,45 @@ namespace CollationModifier.Tests
                 "DefaultPromptHandler must only continue session when user explicitly selects MessageBoxResult.Yes");
         }
 
+        private static void Test_QuotedCredentialsWithSemicolons_AreSanitized()
+        {
+            string singleQuoted =
+                "Connection failed: Server=sql.corp.internal;User ID='admin;ops';Password='p@ss;word!''123;tail';Database=SalesDb;Encrypt=True";
+            string sanitizedSingle = GlobalExceptionHandler.SanitizeExceptionMessage(singleQuoted);
+            Assert(!sanitizedSingle.Contains("admin;ops") && !sanitizedSingle.Contains("ops"), $"Single-quoted User ID with semicolon leaked: {sanitizedSingle}");
+            Assert(!sanitizedSingle.Contains("p@ss;word") && !sanitizedSingle.Contains("tail"), $"Single-quoted Password with semicolon leaked: {sanitizedSingle}");
+            Assert(sanitizedSingle.Contains("User ID=********"), $"Expected masked User ID, got: {sanitizedSingle}");
+            Assert(sanitizedSingle.Contains("Password=********"), $"Expected masked Password, got: {sanitizedSingle}");
+            Assert(sanitizedSingle.Contains("Database=SalesDb;Encrypt=True"), $"Non-secret connection parameters should remain intact: {sanitizedSingle}");
+
+            string doubleQuoted =
+                "Auth error: Data Source=tcp:10.0.0.5,1433;UID=\"sa;cluster\"\"01\";PWD=\"Sec;ret\"\"Val;99\";TrustServerCertificate=True";
+            string sanitizedDouble = GlobalExceptionHandler.SanitizeExceptionMessage(doubleQuoted);
+            Assert(!sanitizedDouble.Contains("sa;cluster") && !sanitizedDouble.Contains("01"), $"Double-quoted UID with semicolon leaked: {sanitizedDouble}");
+            Assert(!sanitizedDouble.Contains("Sec;ret") && !sanitizedDouble.Contains("Val;99"), $"Double-quoted PWD with semicolon leaked: {sanitizedDouble}");
+            Assert(sanitizedDouble.Contains("UID=********"), $"Expected masked UID, got: {sanitizedDouble}");
+            Assert(sanitizedDouble.Contains("PWD=********"), $"Expected masked PWD, got: {sanitizedDouble}");
+            Assert(sanitizedDouble.Contains("TrustServerCertificate=True"), $"Non-secret parameters should remain intact: {sanitizedDouble}");
+
+            string colonQuoted = "Login failed -> Password: 'key;value,with;delims', Host: sql01";
+            string sanitizedColon = GlobalExceptionHandler.SanitizeExceptionMessage(colonQuoted);
+            Assert(!sanitizedColon.Contains("key;value") && !sanitizedColon.Contains("delims"), $"Colon-formatted quoted password leaked: {sanitizedColon}");
+            Assert(sanitizedColon.Contains("Password: ********"), $"Expected masked colon password, got: {sanitizedColon}");
+            Assert(sanitizedColon.Contains("Host: sql01"), $"Expected Host parameter intact, got: {sanitizedColon}");
+
+            string truncatedQuoted = "Truncated error: Password='unclosed;secret_tail";
+            string sanitizedTruncated = GlobalExceptionHandler.SanitizeExceptionMessage(truncatedQuoted);
+            Assert(!sanitizedTruncated.Contains("unclosed") && !sanitizedTruncated.Contains("secret_tail"), $"Truncated quoted password leaked: {sanitizedTruncated}");
+            Assert(sanitizedTruncated.Contains("Password=********"), $"Expected masked truncated password, got: {sanitizedTruncated}");
+        }
+
         private static async Task<int> RunCredentialRedactionTestsAsync()
         {
             int failed = 0;
+
+            RunSyncTest(
+                nameof(Test_QuotedCredentialsWithSemicolons_AreSanitized),
+                Test_QuotedCredentialsWithSemicolons_AreSanitized);
 
             RunSyncTest(
                 nameof(Test_SanitizeExceptionMessage_MasksQuotedDelimiterAndEscapedCredentials),
@@ -658,8 +694,8 @@ namespace CollationModifier.Tests
 
             var (statusText, toolTipText, detailedError) = CollationModifier.ErrorFormattingHelper.FormatConnectionError(connectionEx);
 
-            Assert(statusText == "Connection error occurred.", $"Unexpected status text: {statusText}");
-            foreach (string surface in new[] { toolTipText, detailedError })
+            Assert(statusText.StartsWith("Connection error: ", StringComparison.Ordinal), $"Unexpected status text: {statusText}");
+            foreach (string surface in new[] { statusText, toolTipText, detailedError })
             {
                 Assert(!surface.Contains(outerPass, StringComparison.Ordinal), $"Surface leaked outer password: {surface}");
                 Assert(!surface.Contains(innerPass, StringComparison.Ordinal), $"Surface leaked inner password: {surface}");

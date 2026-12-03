@@ -679,6 +679,7 @@ namespace CollationModifier.Tests
             public string GetString(int i) => (string)_values[i]!;
             public byte GetByte(int i) => (byte)_values[i]!;
             public long GetInt64(int i) => (long)_values[i]!;
+            public int GetInt32(int i) => (int)_values[i]!;
 
             public int FieldCount => _values.Length;
             public string GetName(int i) => throw new NotImplementedException();
@@ -688,7 +689,6 @@ namespace CollationModifier.Tests
             public char GetChar(int i) => throw new NotImplementedException();
             public Guid GetGuid(int i) => throw new NotImplementedException();
             public short GetInt16(int i) => throw new NotImplementedException();
-            public int GetInt32(int i) => throw new NotImplementedException();
             public float GetFloat(int i) => throw new NotImplementedException();
             public double GetDouble(int i) => throw new NotImplementedException();
             public decimal GetDecimal(int i) => throw new NotImplementedException();

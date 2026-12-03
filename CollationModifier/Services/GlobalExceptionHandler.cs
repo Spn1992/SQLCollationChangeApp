@@ -10,7 +10,7 @@ namespace CollationModifier.Services
         internal static readonly TimeSpan RedactionRegexTimeout = TimeSpan.FromMilliseconds(250);
 
         internal static readonly Regex CredentialRedactionRegex = new Regex(
-            @"\b(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^;'""\r\n]+|[^;'""\r\n]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^,\r\n'""]+|[^,\r\n'""]*))",
+            @"\b(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?:""(?:""""|[^""\r\n]|""(?![""\r\n;]|(?=\s*(?:[;\r\n]|$))))*(?:""|(?=\r|\n|$))|'(?:''|[^'\r\n]|'(?!['\r\n;]|(?=\s*(?:[;\r\n]|$))))*(?:'|(?=\r|\n|$))|[^;'""\r\n]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?:""(?:""""|[^""\r\n]|""(?![""\r\n,;]|(?=\s*(?:[,;\r\n]|$))))*(?:""|(?=\r|\n|$))|'(?:''|[^'\r\n]|'(?!['\r\n,;]|(?=\s*(?:[,;\r\n]|$))))*(?:'|(?=\r|\n|$))|[^,\r\n'""]*))",
             RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
             RedactionRegexTimeout);
 

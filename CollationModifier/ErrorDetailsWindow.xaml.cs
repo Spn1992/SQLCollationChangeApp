@@ -1,7 +1,7 @@
+using CollationModifier.Services;
 using System;
 using System.Windows;
 using System.Windows.Automation.Peers;
-using CollationModifier.Services;
 
 namespace CollationModifier
 {
@@ -19,6 +19,7 @@ namespace CollationModifier
 
         private void BtnCopy_Click(object sender, RoutedEventArgs e)
         {
+            lblCopiedStatus.Visibility = Visibility.Collapsed;
             try
             {
                 Clipboard.SetText(GlobalExceptionHandler.SanitizeExceptionMessage(txtErrorDetails.Text));
@@ -28,6 +29,7 @@ namespace CollationModifier
             }
             catch (Exception ex)
             {
+                lblCopiedStatus.Visibility = Visibility.Collapsed;
                 string errorMessage = $"Could not copy to clipboard: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}";
                 if (IsLoaded)
                 {

@@ -934,6 +934,89 @@ namespace CollationModifier.Tests
             throw new InvalidOperationException("Unable to construct simulated SqlException via reflection.");
         }
 
+        public static SqlException CreateSimulatedSqlException(int errorNumber, string message, byte errorClass = 16)
+        {
+            var errorCollection = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true)!;
+
+            SqlError? sqlError = null;
+            foreach (var errCtor in typeof(SqlError).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+            {
+                var parameters = errCtor.GetParameters();
+                if (parameters.Length == 0 || parameters[0].ParameterType != typeof(int))
+                {
+                    continue;
+                }
+
+                var args = new object?[parameters.Length];
+                args[0] = errorNumber;
+                for (int i = 1; i < parameters.Length; i++)
+                {
+                    var pType = parameters[i].ParameterType;
+                    var pName = parameters[i].Name ?? string.Empty;
+                    if (pType == typeof(byte))
+                    {
+                        args[i] = pName.IndexOf("class", StringComparison.OrdinalIgnoreCase) >= 0 ? errorClass : (byte)1;
+                    }
+                    else if (pType == typeof(string))
+                    {
+                        args[i] = pName.IndexOf("errorMessage", StringComparison.OrdinalIgnoreCase) >= 0 || pName.IndexOf("message", StringComparison.OrdinalIgnoreCase) >= 0
+                            ? message
+                            : "localhost";
+                    }
+                    else if (pType == typeof(int))
+                    {
+                        args[i] = 1;
+                    }
+                    else if (pType == typeof(uint))
+                    {
+                        args[i] = 0u;
+                    }
+                    else if (pType == typeof(bool))
+                    {
+                        args[i] = false;
+                    }
+                    else
+                    {
+                        args[i] = null;
+                    }
+                }
+
+                try
+                {
+                    sqlError = (SqlError)errCtor.Invoke(args);
+                    break;
+                }
+                catch
+                {
+                    // Try next constructor signature
+                }
+            }
+
+            if (sqlError != null)
+            {
+                var addMethod = typeof(SqlErrorCollection).GetMethod(
+                    "Add",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                    binder: null,
+                    types: new[] { typeof(SqlError) },
+                    modifiers: null);
+                addMethod?.Invoke(errorCollection, new object[] { sqlError });
+            }
+
+            var ctor = typeof(SqlException).GetConstructor(
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                binder: null,
+                types: new[] { typeof(string), typeof(SqlErrorCollection), typeof(Exception), typeof(Guid) },
+                modifiers: null);
+
+            if (ctor != null)
+            {
+                return (SqlException)ctor.Invoke(new object?[] { message, errorCollection, null, Guid.NewGuid() });
+            }
+
+            throw new InvalidOperationException("Unable to construct numbered simulated SqlException via reflection.");
+        }
+
         public static void RaiseSimulatedInfoMessage(SqlConnection connection, string message)
         {
             var sqlEx = CreateSimulatedSqlException(message);
@@ -4530,7 +4613,7 @@ namespace CollationModifier.Tests
                 var cancelEx = new OperationCanceledException("The operation was canceled.");
                 var resetEx = new Exception("Emergency MULTI_USER reset failed");
                 var (preBackupStatus, preBackupToolTip, preBackupDetailed) = ErrorFormattingHelper.FormatProcessError(cancelEx, null, resetEx);
-                Assert(preBackupStatus == "Process failed before backup: The operation was canceled.. WARNING: Database remains locked in SINGLE_USER mode.",
+                Assert(preBackupStatus == "WARNING: Database remains locked in SINGLE_USER mode. Process failed before backup: The operation was canceled..",
                     $"Unexpected pre-backup cancellation recovery status: '{preBackupStatus}'");
                 Assert(preBackupToolTip == preBackupStatus, "Pre-backup tooltip should match status.");
                 Assert(preBackupDetailed.Contains("Process failed before backup: The operation was canceled.") &&
@@ -4549,7 +4632,7 @@ namespace CollationModifier.Tests
                 // 3. SINGLE_USER lock warning selected over restore message when backupFile != null and restoreEx == null
                 var lockedPrimaryEx = new Exception("Failed while database remained in SINGLE_USER mode");
                 var (lockedStatus, lockedToolTip, lockedDetailed) = ErrorFormattingHelper.FormatProcessError(lockedPrimaryEx, "C:\\backup.bak", restoreEx: null);
-                Assert(lockedStatus == "Process failed: Failed while database remained in SINGLE_USER mode. WARNING: Database remains locked in SINGLE_USER mode.",
+                Assert(lockedStatus == "WARNING: Database remains locked in SINGLE_USER mode. Process failed: Failed while database remained in SINGLE_USER mode.",
                     $"Expected SINGLE_USER lock warning status over restore message, got: '{lockedStatus}'");
                 Assert(lockedToolTip == lockedStatus, "Locked tooltip should match status.");
                 Assert(lockedDetailed.Contains("WARNING: Database remains locked in SINGLE_USER mode.") &&
@@ -6920,6 +7003,26 @@ namespace CollationModifier.Tests
                 }
             });
 
+            RunSyncTest("MainWindowXaml_CancelButton_PreservesContentAndAutomationName", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                Assert(System.IO.File.Exists(mainWindowXamlPath), $"MainWindow.xaml file should exist at path {mainWindowXamlPath}");
+
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                var buttons = doc.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+                var btnCancel = buttons.FirstOrDefault(b => b.Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == "btnCancel"));
+
+                Assert(btnCancel != null, "MainWindow.xaml must declare btnCancel Button.");
+                var cancelContent = btnCancel!.Attribute("Content")?.Value;
+                var cancelAutomationName = btnCancel.Attributes().FirstOrDefault(a => (a.Name.LocalName == "Name" && a.Name.NamespaceName.Contains("AutomationProperties")) || a.Name.ToString().Contains("AutomationProperties.Name"))?.Value;
+                var cancelCommand = btnCancel.Attribute("Command")?.Value;
+
+                Assert(cancelContent == "Cancel", $"btnCancel Content must remain 'Cancel', got '{cancelContent}'.");
+                Assert(cancelAutomationName == "Cancel Operation", $"btnCancel AutomationProperties.Name must remain 'Cancel Operation', got '{cancelAutomationName}'.");
+                Assert(cancelCommand != null && cancelCommand.Contains("CancelCommand"), $"btnCancel Command must bind to CancelCommand, got '{cancelCommand}'.");
+            });
+
             await RunAsyncTest("ProcessCollationChangeAsync_WithTestableDatabaseService_CancelsSlowBackup_WithoutRestore_AndUnlocksUI", async () =>
             {
                 using var logger = new LoggerService();
@@ -9285,6 +9388,599 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
+            RunSyncTest("MainViewModel_StatusSeverity_ExposesIconsPrefixesAndTransitions", () =>
+            {
+                var vm = new MainViewModel(new MockDatabaseService());
+                Assert(vm.StatusSeverity == StatusSeverity.Idle, $"Initial StatusSeverity must be Idle, got {vm.StatusSeverity}");
+                Assert(vm.StatusPrefix == "READY", $"Initial StatusPrefix must be READY, got {vm.StatusPrefix}");
+                Assert(vm.StatusIcon == "\u25CF", $"Initial StatusIcon must be filled circle, got {vm.StatusIcon}");
+
+                var notified = new List<string>();
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName != null) notified.Add(e.PropertyName);
+                };
+
+                var expectedStates = new (StatusSeverity Severity, string Icon, string Prefix)[]
+                {
+                    (StatusSeverity.Busy, "\u25CC", "BUSY"),
+                    (StatusSeverity.Success, "\u2713", "SUCCESS"),
+                    (StatusSeverity.Warning, "\u26A0", "WARNING"),
+                    (StatusSeverity.Error, "\u2715", "ERROR"),
+                    (StatusSeverity.Idle, "\u25CF", "READY")
+                };
+
+                foreach (var (severity, icon, prefix) in expectedStates)
+                {
+                    notified.Clear();
+                    vm.SetStatus($"State {severity}", severity: severity);
+                    Assert(vm.StatusSeverity == severity, $"Expected StatusSeverity {severity}, got {vm.StatusSeverity}");
+                    Assert(vm.StatusIcon == icon, $"Expected StatusIcon '{icon}' for {severity}, got '{vm.StatusIcon}'");
+                    Assert(vm.StatusPrefix == prefix, $"Expected StatusPrefix '{prefix}' for {severity}, got '{vm.StatusPrefix}'");
+                    Assert(notified.Contains(nameof(MainViewModel.StatusSeverity)), $"Expected PropertyChanged for StatusSeverity on {severity}");
+                    Assert(notified.Contains(nameof(MainViewModel.StatusIcon)), $"Expected PropertyChanged for StatusIcon on {severity}");
+                    Assert(notified.Contains(nameof(MainViewModel.StatusPrefix)), $"Expected PropertyChanged for StatusPrefix on {severity}");
+                }
+
+                // Verify distinctness across all 5 states
+                Assert(expectedStates.Select(s => s.Icon).Distinct().Count() == 5, "All 5 StatusSeverity states must expose distinct icons.");
+                Assert(expectedStates.Select(s => s.Prefix).Distinct().Count() == 5, "All 5 StatusSeverity states must expose distinct text prefixes.");
+            });
+
+            RunSyncTest("MainWindowXaml_StatusBarSeverity_BindsDistinctIconsPrefixesAndHighContrastBrushes", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var xKey = System.Xml.Linq.XName.Get("Key", "http://schemas.microsoft.com/winfx/2006/xaml");
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+
+                var brushElements = appDoc.Descendants()
+                    .Where(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xKey) != null)
+                    .ToDictionary(e => e.Attribute(xKey)!.Value, e => e.Attribute("Color")?.Value ?? string.Empty);
+
+                var requiredSeverityBrushes = new Dictionary<string, string>
+                {
+                    ["Idle"] = "StatusIdleBrush",
+                    ["Busy"] = "StatusBusyBrush",
+                    ["Success"] = "StatusSuccessBrush",
+                    ["Warning"] = "StatusWarningBrush",
+                    ["Error"] = "StatusErrorBrush"
+                };
+
+                static double ComputeRelativeLuminance(string hex)
+                {
+                    string h = hex.TrimStart('#');
+                    if (h.Length == 8) h = h.Substring(2);
+                    double r = Convert.ToInt32(h.Substring(0, 2), 16) / 255.0;
+                    double g = Convert.ToInt32(h.Substring(2, 2), 16) / 255.0;
+                    double b = Convert.ToInt32(h.Substring(4, 2), 16) / 255.0;
+                    double rLin = r <= 0.04045 ? r / 12.92 : Math.Pow((r + 0.055) / 1.055, 2.4);
+                    double gLin = g <= 0.04045 ? g / 12.92 : Math.Pow((g + 0.055) / 1.055, 2.4);
+                    double bLin = b <= 0.04045 ? b / 12.92 : Math.Pow((b + 0.055) / 1.055, 2.4);
+                    return 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
+                }
+
+                static double ContrastRatio(string hex1, string hex2)
+                {
+                    double l1 = ComputeRelativeLuminance(hex1);
+                    double l2 = ComputeRelativeLuminance(hex2);
+                    double lighter = Math.Max(l1, l2);
+                    double darker = Math.Min(l1, l2);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                foreach (var kvp in requiredSeverityBrushes)
+                {
+                    Assert(brushElements.TryGetValue(kvp.Value, out string? hex) && !string.IsNullOrEmpty(hex),
+                        $"App.xaml must declare {kvp.Value} for {kvp.Key}");
+                    double ratioOnWhite = ContrastRatio(brushElements[kvp.Value], "#FFFFFF");
+                    Assert(ratioOnWhite >= 4.5,
+                        $"{kvp.Value} ({brushElements[kvp.Value]}) must achieve >= 4.5:1 contrast against #FFFFFF, got {ratioOnWhite:F2}:1");
+                }
+
+                var badge = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusSeverityBadge");
+                var iconBlock = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusSeverityIcon");
+                var prefixBlock = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusSeverityPrefix");
+                var statusSurface = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusMessageSurface");
+                var statusTextBlock = mainDoc.Descendants().FirstOrDefault(e => e.Attribute(xName)?.Value == "StatusTextBlock");
+
+                Assert(badge != null, "MainWindow.xaml must define StatusSeverityBadge");
+                Assert(iconBlock != null, "MainWindow.xaml must define StatusSeverityIcon");
+                Assert(prefixBlock != null && prefixBlock.Attribute("Text")?.Value == "{Binding StatusPrefix}",
+                    "StatusSeverityPrefix must bind Text to StatusPrefix");
+                Assert(statusSurface != null && statusSurface.Attribute("Background")?.Value == "#FFFFFF",
+                    "StatusMessageSurface must provide #FFFFFF high-contrast surface");
+                Assert(statusTextBlock != null, "MainWindow.xaml must define StatusTextBlock");
+
+                var iconValues = new HashSet<string>();
+                foreach (var kvp in requiredSeverityBrushes)
+                {
+                    var badgeTrigger = badge!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "DataTrigger" &&
+                        e.Attribute("Binding")?.Value == "{Binding StatusSeverity}" &&
+                        e.Attribute("Value")?.Value == kvp.Key);
+                    Assert(badgeTrigger != null, $"StatusSeverityBadge must declare DataTrigger for {kvp.Key}");
+
+                    var iconTrigger = iconBlock!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "DataTrigger" &&
+                        e.Attribute("Binding")?.Value == "{Binding StatusSeverity}" &&
+                        e.Attribute("Value")?.Value == kvp.Key);
+                    Assert(iconTrigger != null, $"StatusSeverityIcon must declare DataTrigger for {kvp.Key}");
+                    var iconSetterVal = iconTrigger!.Elements().FirstOrDefault(s => s.Attribute("Property")?.Value == "Text")?.Attribute("Value")?.Value;
+                    Assert(!string.IsNullOrEmpty(iconSetterVal), $"StatusSeverityIcon DataTrigger for {kvp.Key} must set non-empty Text");
+                    iconValues.Add(iconSetterVal!);
+
+                    var fgTrigger = statusTextBlock!.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "DataTrigger" &&
+                        e.Attribute("Binding")?.Value == "{Binding StatusSeverity}" &&
+                        e.Attribute("Value")?.Value == kvp.Key);
+                    Assert(fgTrigger != null, $"StatusTextBlock must declare DataTrigger for {kvp.Key}");
+                    var fgSetterVal = fgTrigger!.Elements().FirstOrDefault(s => s.Attribute("Property")?.Value == "Foreground")?.Attribute("Value")?.Value;
+                    Assert(fgSetterVal == $"{{StaticResource {kvp.Value}}}",
+                        $"StatusTextBlock {kvp.Key} trigger must bind {kvp.Value}, got '{fgSetterVal}'");
+                }
+
+                Assert(iconValues.Count == 5, $"StatusSeverityIcon must map 5 distinct glyphs across states, got {iconValues.Count}");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_FormatProcessError_FrontLoadsSingleUserWarningAtIndexZero", () =>
+            {
+                const string lockPrefix = "WARNING: Database remains locked in SINGLE_USER mode.";
+                var lockEx = new InvalidOperationException("Alter failed; emergency MULTI_USER reset failed.");
+                var restoreEx = new InvalidOperationException("Restore failed leaving database in SINGLE_USER mode.");
+                var normalEx = new InvalidOperationException("Disk quota exceeded.");
+
+                // 1. Pre-backup with lock state
+                var (status1, tip1, detail1) = ErrorFormattingHelper.FormatProcessError(lockEx, null);
+                Assert(status1.StartsWith(lockPrefix, StringComparison.Ordinal),
+                    $"Pre-backup locked StatusText must start with SINGLE_USER warning at index 0, got: '{status1}'");
+                Assert(tip1.StartsWith(lockPrefix, StringComparison.Ordinal), "ToolTipText must also front-load lock warning.");
+                Assert(detail1.StartsWith(lockPrefix, StringComparison.Ordinal), "DetailedError must also front-load lock warning.");
+
+                // 2. Post-backup auto-restore failed with lock state
+                var (status3, _, detail3) = ErrorFormattingHelper.FormatProcessError(normalEx, @"D:\SQLBackups\db.bak", restoreEx);
+                Assert(status3.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Auto-restore-failed locked StatusText must start at index 0 with lock warning, got: '{status3}'");
+                Assert(detail3.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Auto-restore-failed locked DetailedError must start at index 0 with lock warning, got: '{detail3}'");
+
+                // 3. Post-backup auto-restore completed while primary error reported lock state
+                var (status4, _, detail4) = ErrorFormattingHelper.FormatProcessError(lockEx, @"D:\SQLBackups\db.bak", restoreEx: null);
+                Assert(status4.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Auto-restore-with-lock StatusText must start at index 0 with lock warning, got: '{status4}'");
+                Assert(detail4.IndexOf(lockPrefix, StringComparison.Ordinal) == 0,
+                    $"Auto-restore-with-lock DetailedError must start at index 0 with lock warning, got: '{detail4}'");
+
+                // 4. Non-locked failure must not prepend SINGLE_USER warning
+                var (statusNormal, _, _) = ErrorFormattingHelper.FormatProcessError(normalEx, null);
+                Assert(!statusNormal.Contains(lockPrefix, StringComparison.Ordinal),
+                    $"Non-locked error should not contain SINGLE_USER warning, got: '{statusNormal}'");
+            });
+
+            RunSyncTest("ViewModelBase_INotifyDataErrorInfo_ManagesPropertyErrorsDeduplicatesAndNotifies", () =>
+            {
+                var mockService = new MockDatabaseService();
+                using var vm = new MainViewModel(mockService);
+
+                INotifyDataErrorInfo errorInfo = vm;
+                Assert(!errorInfo.HasErrors, "Fresh MainViewModel must start with HasErrors == false.");
+                Assert(!errorInfo.GetErrors(null).Cast<object>().Any(), "GetErrors(null) must be empty when no errors exist.");
+                Assert(!errorInfo.GetErrors(string.Empty).Cast<object>().Any(), "GetErrors(\"\") must be empty when no errors exist.");
+                Assert(!errorInfo.GetErrors(nameof(MainViewModel.ServerName)).Cast<object>().Any(), "ServerName errors must start empty.");
+                Assert(!errorInfo.GetErrors(nameof(MainViewModel.Username)).Cast<object>().Any(), "Username errors must start empty.");
+                Assert(!errorInfo.GetErrors(nameof(MainViewModel.SelectedDatabase)).Cast<object>().Any(), "SelectedDatabase errors must start empty.");
+                Assert(!errorInfo.GetErrors(nameof(MainViewModel.TargetCollation)).Cast<object>().Any(), "TargetCollation errors must start empty.");
+
+                var errorsChangedProperties = new List<string?>();
+                var propertyChangedNames = new List<string?>();
+                errorInfo.ErrorsChanged += (_, e) => errorsChangedProperties.Add(e.PropertyName);
+                vm.PropertyChanged += (_, e) => propertyChangedNames.Add(e.PropertyName);
+
+                vm.ServerName = string.Empty;
+
+                Assert(vm.HasErrors, "Blank ServerName must set HasErrors == true.");
+                Assert(vm.HasServerNameError, "Blank ServerName must set HasServerNameError == true.");
+                Assert(vm.ServerNameError == "Server Name is required.",
+                    $"Expected ServerNameError 'Server Name is required.', got '{vm.ServerNameError}'.");
+                var serverErrors = errorInfo.GetErrors(nameof(MainViewModel.ServerName)).Cast<string>().ToList();
+                Assert(serverErrors.Count == 1 && serverErrors[0] == "Server Name is required.",
+                    "GetErrors(ServerName) must return the exact ServerName error message.");
+                var allErrors = errorInfo.GetErrors(null).Cast<string>().ToList();
+                Assert(allErrors.Contains("Server Name is required."),
+                    "GetErrors(null) must include active property errors.");
+                Assert(errorsChangedProperties.Count == 1 && errorsChangedProperties[0] == nameof(MainViewModel.ServerName),
+                    "ErrorsChanged must fire once for ServerName when transitioning from valid to invalid.");
+                Assert(propertyChangedNames.Contains(nameof(INotifyDataErrorInfo.HasErrors)),
+                    "PropertyChanged must notify HasErrors when transitioning from clean to errored.");
+                Assert(propertyChangedNames.Contains(nameof(MainViewModel.ServerNameError)) &&
+                       propertyChangedNames.Contains(nameof(MainViewModel.HasServerNameError)),
+                    "PropertyChanged must notify ServerNameError and HasServerNameError.");
+
+                // Setting another whitespace value keeps the same error message without duplicate ErrorsChanged notifications
+                errorsChangedProperties.Clear();
+                vm.ServerName = "   ";
+                Assert(errorsChangedProperties.Count == 0,
+                    "Setting whitespace ServerName with unchanged error message must not emit duplicate ErrorsChanged.");
+                Assert(vm.HasServerNameError, "Whitespace ServerName must remain invalid.");
+
+                // Restoring valid ServerName clears errors and notifies
+                propertyChangedNames.Clear();
+                vm.ServerName = "sql-prod-01";
+                Assert(!vm.HasErrors, "Valid ServerName must restore HasErrors == false.");
+                Assert(!vm.HasServerNameError && string.IsNullOrEmpty(vm.ServerNameError),
+                    "Valid ServerName must clear ServerNameError and HasServerNameError.");
+                Assert(!errorInfo.GetErrors(nameof(MainViewModel.ServerName)).Cast<object>().Any(),
+                    "GetErrors(ServerName) must be empty after clearing error.");
+                Assert(errorsChangedProperties.Count == 1 && errorsChangedProperties[0] == nameof(MainViewModel.ServerName),
+                    "ErrorsChanged must fire when ServerName error clears.");
+                Assert(propertyChangedNames.Contains(nameof(INotifyDataErrorInfo.HasErrors)),
+                    "PropertyChanged must notify HasErrors when last error clears.");
+            });
+
+            RunSyncTest("Validation_AuthenticationFields_ServerNameAndUsernameAcrossAuthModeSwitches", () =>
+            {
+                var mockService = new MockDatabaseService();
+                using var vm = new MainViewModel(mockService);
+
+                Assert(vm.SelectedAuthenticationType == "Windows Authentication", "Default authentication should be Windows Authentication.");
+                Assert(!vm.IsSqlServerAuth, "IsSqlServerAuth must be false in Windows Authentication.");
+                Assert(!vm.HasUsernameError && string.IsNullOrEmpty(vm.UsernameError), "Windows Authentication must not report Username error.");
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand should be enabled with default localhost and Windows Auth.");
+
+                // Blank ServerName disables ConnectCommand and exposes inline error
+                vm.ServerName = " \t ";
+                Assert(vm.HasServerNameError && vm.ServerNameError == "Server Name is required.",
+                    "Whitespace ServerName must emit 'Server Name is required.'.");
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must be disabled when ServerName is whitespace.");
+
+                vm.ServerName = "localhost";
+                Assert(!vm.HasServerNameError, "Non-empty ServerName must clear ServerNameError.");
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand must re-enable once ServerName is restored.");
+
+                // Switching to SQL Server Authentication with blank Username immediately validates Username
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                Assert(vm.IsSqlServerAuth, "IsSqlServerAuth must be true in SQL Server Authentication.");
+                Assert(vm.HasUsernameError, "Blank Username in SQL Server Authentication must set HasUsernameError == true.");
+                Assert(vm.UsernameError == "Username is required for SQL Server Authentication.",
+                    $"Unexpected UsernameError: '{vm.UsernameError}'.");
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must be disabled when SQL Auth Username is blank.");
+
+                vm.Username = "   ";
+                Assert(vm.HasUsernameError, "Whitespace Username in SQL Server Authentication must remain invalid.");
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must remain disabled when SQL Auth Username is whitespace.");
+
+                vm.Username = "sa";
+                Assert(!vm.HasUsernameError && string.IsNullOrEmpty(vm.UsernameError),
+                    "Non-empty Username in SQL Server Authentication must clear UsernameError.");
+                Assert(!vm.HasErrors, "Valid ServerName and Username must leave HasErrors == false.");
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand must be enabled when ServerName and SQL Auth Username are valid.");
+
+                // Clearing Username triggers error; switching back to Windows Authentication clears Username and its validation error
+                vm.Username = string.Empty;
+                Assert(vm.HasUsernameError, "Clearing Username under SQL Server Authentication must re-emit UsernameError.");
+
+                vm.SelectedAuthenticationType = "Windows Authentication";
+                Assert(!vm.IsSqlServerAuth, "IsSqlServerAuth must be false after switching back to Windows Authentication.");
+                Assert(string.IsNullOrEmpty(vm.Username), "Switching to Windows Authentication must clear Username.");
+                Assert(!vm.HasUsernameError && string.IsNullOrEmpty(vm.UsernameError),
+                    "Switching to Windows Authentication must clear Username validation error.");
+                Assert(!vm.HasErrors, "HasErrors must be false after switching back to Windows Authentication with valid ServerName.");
+                Assert(vm.ConnectCommand.CanExecute(null), "ConnectCommand must be enabled in Windows Authentication with valid ServerName.");
+            });
+
+            await RunAsyncTest("Validation_DatabaseOperations_SelectedDatabaseAndTargetCollation_LifecycleAndInequality", async () =>
+            {
+                var salesDb = new DatabaseInfo { Name = "SalesDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var analyticsDb = new DatabaseInfo { Name = "AnalyticsDB", Collation = "Latin1_General_100_CI_AS" };
+                var emptyCollationDb = new DatabaseInfo { Name = "UnknownCollationDB", Collation = string.Empty };
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { salesDb, analyticsDb, emptyCollationDb },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "Latin1_General_100_CI_AS",
+                        "Latin1_General_100_BIN2"
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                Assert(!vm.HasSelectedDatabaseError && !vm.HasTargetCollationError,
+                    "Disconnected initial ViewModel must not pre-populate database operation errors.");
+
+                await vm.ConnectAsync();
+                Assert(vm.IsConnected, "Expected connected state.");
+                Assert(vm.HasSelectedDatabaseError, "Connected state with unselected database must flag SelectedDatabase.");
+                Assert(vm.SelectedDatabaseError == "Select Database is required. Choose a database to continue.",
+                    $"Unexpected SelectedDatabaseError: '{vm.SelectedDatabaseError}'.");
+                Assert(vm.HasTargetCollationError, "Connected state with blank TargetCollation must flag TargetCollation.");
+                Assert(vm.TargetCollationError == "New Collation Name is required.",
+                    $"Unexpected TargetCollationError: '{vm.TargetCollationError}'.");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must be disabled while mandatory fields are missing.");
+
+                // Selecting SalesDB clears SelectedDatabaseError while keeping blank TargetCollationError
+                vm.SelectedDatabase = vm.Databases[0];
+                Assert(!vm.HasSelectedDatabaseError && string.IsNullOrEmpty(vm.SelectedDatabaseError),
+                    "Selecting a database must clear SelectedDatabaseError.");
+                Assert(vm.HasTargetCollationError && vm.TargetCollationError == "New Collation Name is required.",
+                    "Blank TargetCollation must continue reporting 'New Collation Name is required.'.");
+
+                // Exact match against SelectedDatabase.Collation
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CI_AS";
+                Assert(vm.HasTargetCollationError, "Exact match with Database Default Collation must set HasTargetCollationError.");
+                Assert(vm.TargetCollationError == "New Collation Name matches Database Default Collation (SQL_Latin1_General_CP1_CI_AS). Choose a different collation.",
+                    $"Unexpected exact-match TargetCollationError: '{vm.TargetCollationError}'.");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must be disabled when TargetCollation matches current collation.");
+
+                // Case-insensitive and whitespace-padded match against SelectedDatabase.Collation
+                vm.TargetCollation = "  sql_latin1_general_cp1_ci_as  ";
+                Assert(vm.HasTargetCollationError, "Case-insensitive trimmed match must set HasTargetCollationError.");
+                Assert(vm.TargetCollationError == "New Collation Name matches Database Default Collation (SQL_Latin1_General_CP1_CI_AS). Choose a different collation.",
+                    $"Unexpected case-insensitive TargetCollationError: '{vm.TargetCollationError}'.");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must be disabled on case-insensitive trimmed collation match.");
+
+                // Distinct TargetCollation clears error and enables ProcessCommand
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                Assert(!vm.HasTargetCollationError && string.IsNullOrEmpty(vm.TargetCollationError),
+                    "Distinct TargetCollation must clear TargetCollationError.");
+                Assert(!vm.HasErrors, "Valid connected configuration must have HasErrors == false.");
+                Assert(vm.ProcessCommand.CanExecute(null), "ProcessCommand must be enabled when database and distinct TargetCollation are set.");
+
+                // Switching SelectedDatabase to AnalyticsDB (whose collation matches TargetCollation) re-evaluates inequality immediately
+                vm.SelectedDatabase = vm.Databases[1];
+                Assert(vm.HasTargetCollationError,
+                    "Switching to a database whose default collation matches TargetCollation must flag TargetCollation.");
+                Assert(vm.TargetCollationError == "New Collation Name matches Database Default Collation (Latin1_General_100_CI_AS). Choose a different collation.",
+                    $"Unexpected TargetCollationError after database switch: '{vm.TargetCollationError}'.");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must be disabled when newly selected database matches TargetCollation.");
+
+                // Database with empty/unknown default collation does not falsely trigger equality error
+                vm.SelectedDatabase = vm.Databases[2];
+                Assert(!vm.HasTargetCollationError,
+                    "Database with empty Collation metadata must not report a false collation match error.");
+
+                // In-place SelectedDatabase.Collation update (e.g., after alteration completes) triggers re-validation via PropertyChanged
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_BIN2";
+                Assert(!vm.HasTargetCollationError && vm.ProcessCommand.CanExecute(null),
+                    "Distinct TargetCollation before in-place collation update must be valid.");
+                salesDb.Collation = "Latin1_General_100_BIN2";
+                Assert(vm.HasTargetCollationError &&
+                       vm.TargetCollationError == "New Collation Name matches Database Default Collation (Latin1_General_100_BIN2). Choose a different collation.",
+                    "In-place DatabaseInfo.Collation update matching TargetCollation must immediately flag TargetCollationError.");
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must disable after in-place DatabaseInfo.Collation matches TargetCollation.");
+
+                // Disconnect clears session-scoped database & collation errors cleanly
+                vm.Disconnect();
+                Assert(!vm.IsConnected, "Expected disconnected state.");
+                Assert(!vm.HasSelectedDatabaseError && !vm.HasTargetCollationError && !vm.HasErrors,
+                    "Disconnect must clear SelectedDatabase and TargetCollation validation errors.");
+            });
+
+            RunSyncTest("AppXaml_ValidationErrorTriggers_ApplyStatusErrorBrushWithoutLayoutShift", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string appContent = File.ReadAllText(appXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(appContent);
+
+                Assert(appContent.Contains("x:Key=\"StatusErrorBrush\" Color=\"#B91C1C\"", StringComparison.Ordinal),
+                    "App.xaml must define StatusErrorBrush with #B91C1C.");
+
+                // Verify WCAG 2.2 contrast for #B91C1C against #FFFFFF (input surface) and #F8FAFC (window background)
+                double errR = 185.0 / 255.0, errG = 28.0 / 255.0, errB = 28.0 / 255.0;
+                double errRLin = errR <= 0.04045 ? errR / 12.92 : Math.Pow((errR + 0.055) / 1.055, 2.4);
+                double errGLin = errG <= 0.04045 ? errG / 12.92 : Math.Pow((errG + 0.055) / 1.055, 2.4);
+                double errBLin = errB <= 0.04045 ? errB / 12.92 : Math.Pow((errB + 0.055) / 1.055, 2.4);
+                double errLum = 0.2126 * errRLin + 0.7152 * errGLin + 0.0722 * errBLin;
+
+                double bgR = 248.0 / 255.0, bgG = 250.0 / 255.0, bgB = 252.0 / 255.0;
+                double bgRLin = bgR <= 0.04045 ? bgR / 12.92 : Math.Pow((bgR + 0.055) / 1.055, 2.4);
+                double bgGLin = bgG <= 0.04045 ? bgG / 12.92 : Math.Pow((bgG + 0.055) / 1.055, 2.4);
+                double bgBLin = bgB <= 0.04045 ? bgB / 12.92 : Math.Pow((bgB + 0.055) / 1.055, 2.4);
+                double slateLum = 0.2126 * bgRLin + 0.7152 * bgGLin + 0.0722 * bgBLin;
+
+                double contrastOnWhite = (1.0 + 0.05) / (errLum + 0.05);
+                double contrastOnSlate = (slateLum + 0.05) / (errLum + 0.05);
+                Assert(contrastOnWhite >= 4.5 && contrastOnSlate >= 4.5,
+                    $"StatusErrorBrush (#B91C1C) must satisfy WCAG 1.4.3 (>= 4.5:1) and 1.4.11 (>= 3.0:1), got {contrastOnWhite:F2}:1 on white and {contrastOnSlate:F2}:1 on #F8FAFC.");
+
+                foreach (string targetType in new[] { "TextBox", "ComboBox" })
+                {
+                    var style = doc.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Style" &&
+                        e.Attribute("TargetType")?.Value == targetType &&
+                        e.Attributes().All(a => a.Name.LocalName != "Key"));
+                    Assert(style != null, $"App.xaml must define an implicit <Style TargetType=\"{targetType}\">.");
+
+                    var setters = style!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                    Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderThickness" && s.Attribute("Value")?.Value == "1"),
+                        $"{targetType} style must keep BorderThickness=\"1\".");
+                    Assert(setters.Any(s => s.Attribute("Property")?.Value == "Validation.ErrorTemplate" && s.Attribute("Value")?.Value == "{x:Null}"),
+                        $"{targetType} style must suppress WPF's clipped default red adorner via Validation.ErrorTemplate=\"{{x:Null}}\".");
+
+                    var triggersElement = style.Elements().FirstOrDefault(e => e.Name.LocalName == "Style.Triggers");
+                    Assert(triggersElement != null, $"{targetType} style must define Style.Triggers.");
+                    var triggers = triggersElement!.Elements().Where(e => e.Name.LocalName == "Trigger").ToList();
+
+                    int validationTriggerIdx = triggers.FindIndex(t =>
+                        t.Attribute("Property")?.Value == "Validation.HasError" &&
+                        t.Attribute("Value")?.Value == "True");
+                    int disabledTriggerIdx = triggers.FindIndex(t =>
+                        t.Attribute("Property")?.Value == "IsEnabled" &&
+                        t.Attribute("Value")?.Value == "False");
+
+                    Assert(validationTriggerIdx >= 0,
+                        $"{targetType} style must declare <Trigger Property=\"Validation.HasError\" Value=\"True\">.");
+                    Assert(disabledTriggerIdx > validationTriggerIdx,
+                        $"{targetType} Validation.HasError trigger must precede IsEnabled=\"False\" trigger so disabled controls retain muted border styling.");
+
+                    var validationSetters = triggers[validationTriggerIdx].Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                    Assert(validationSetters.Any(s =>
+                        s.Attribute("Property")?.Value == "BorderBrush" &&
+                        s.Attribute("Value")?.Value == "{StaticResource StatusErrorBrush}"),
+                        $"{targetType} Validation.HasError trigger must set BorderBrush to {{StaticResource StatusErrorBrush}}.");
+                    Assert(!triggers.SelectMany(t => t.Elements()).Any(s => s.Attribute("Property")?.Value == "BorderThickness"),
+                        $"{targetType} triggers must not alter BorderThickness.");
+                }
+            });
+
+            RunSyncTest("MainWindowXamlAndCodeBehind_MandatoryLegendsRequiredStatesInstructionsAndPoliteErrors_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string xamlContent = File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(xamlContent);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                System.Xml.Linq.XElement? FindByName(string name) =>
+                    doc.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == name);
+
+                // 1. Section-level '* Required field' legends in Authentication and Database Operations headers
+                foreach (string legendName in new[] { "AuthRequiredLegend", "DatabaseOperationsRequiredLegend" })
+                {
+                    var legend = FindByName(legendName);
+                    Assert(legend != null && legend.Name.LocalName == "TextBlock",
+                        $"MainWindow.xaml must define TextBlock x:Name=\"{legendName}\".");
+                    Assert(legend!.Value.Trim() == "* Required field",
+                        $"{legendName} must display '* Required field', got '{legend.Value.Trim()}'.");
+                    var legendAsteriskRun = legend.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Run" &&
+                        e.Value.Trim() == "*" &&
+                        e.Attribute("Foreground")?.Value == "{StaticResource StatusErrorBrush}");
+                    Assert(legendAsteriskRun != null,
+                        $"{legendName} must style the '*' legend marker with StatusErrorBrush.");
+                }
+
+                // 2. Mandatory field labels carry visible StatusErrorBrush '*' Run, omit HeadingLevel, and align input AutomationProperties.Name (WCAG 2.5.3)
+                var expectedLabels = new (string LabelName, string InputName, string ExpectedName)[]
+                {
+                    ("ServerNameLabel", "ServerNameInput", "Server Name"),
+                    ("UsernameLabel", "UsernameInput", "Username"),
+                    ("SelectDatabaseLabel", "SelectDatabaseInput", "Select Database"),
+                    ("TargetCollationLabel", "TargetCollationInput", "New Collation Name")
+                };
+
+                foreach (var (labelName, inputName, expectedName) in expectedLabels)
+                {
+                    var label = FindByName(labelName);
+                    var input = FindByName(inputName);
+                    Assert(label != null && label.Name.LocalName == "TextBlock",
+                        $"MainWindow.xaml must contain TextBlock x:Name=\"{labelName}\".");
+                    Assert(label!.Attribute("AutomationProperties.HeadingLevel") == null,
+                        $"{labelName} must not set AutomationProperties.HeadingLevel.");
+
+                    var asteriskRun = label.Descendants().FirstOrDefault(e =>
+                        e.Name.LocalName == "Run" &&
+                        e.Value.Trim() == "*" &&
+                        e.Attribute("Foreground")?.Value == "{StaticResource StatusErrorBrush}");
+                    Assert(asteriskRun != null,
+                        $"{labelName} must include a visible '*' <Run Foreground=\"{{StaticResource StatusErrorBrush}}\"> marker.");
+                    Assert(label.Value.Contains(expectedName, StringComparison.Ordinal),
+                        $"{labelName} visible text must include '{expectedName}'.");
+
+                    Assert(input != null, $"MainWindow.xaml must contain input x:Name=\"{inputName}\".");
+                    Assert(input!.Attribute("AutomationProperties.LabeledBy")?.Value == $"{{Binding ElementName={labelName}}}",
+                        $"{inputName} must bind AutomationProperties.LabeledBy to {labelName}.");
+                    Assert(input.Attribute("AutomationProperties.Name")?.Value == expectedName,
+                        $"{inputName} must set AutomationProperties.Name=\"{expectedName}\" for WCAG 2.5.3 Label in Name alignment.");
+                }
+
+                // 3. Programmatic AutomationProperties.IsRequiredForForm and ValidatesOnNotifyDataErrors=True on mandatory inputs
+                var serverInput = FindByName("ServerNameInput");
+                var usernameInput = FindByName("UsernameInput");
+                var selectDbInput = FindByName("SelectDatabaseInput");
+                var targetCollationInput = FindByName("TargetCollationInput");
+
+                Assert(serverInput != null && serverInput.Attribute("AutomationProperties.IsRequiredForForm")?.Value == "True",
+                    "ServerNameInput must set AutomationProperties.IsRequiredForForm=\"True\".");
+                Assert(usernameInput != null && usernameInput.Attribute("AutomationProperties.IsRequiredForForm")?.Value == "{Binding IsSqlServerAuth}",
+                    "UsernameInput must bind AutomationProperties.IsRequiredForForm=\"{Binding IsSqlServerAuth}\".");
+                Assert(selectDbInput != null && selectDbInput.Attribute("AutomationProperties.IsRequiredForForm")?.Value == "True",
+                    "SelectDatabaseInput must set AutomationProperties.IsRequiredForForm=\"True\".");
+                Assert(targetCollationInput != null && targetCollationInput.Attribute("AutomationProperties.IsRequiredForForm")?.Value == "True",
+                    "TargetCollationInput must set AutomationProperties.IsRequiredForForm=\"True\".");
+
+                Assert(serverInput!.Attribute("Text")?.Value.Contains("ValidatesOnNotifyDataErrors=True", StringComparison.Ordinal) == true,
+                    "ServerNameInput Text binding must enable ValidatesOnNotifyDataErrors=True.");
+                Assert(usernameInput!.Attribute("Text")?.Value.Contains("ValidatesOnNotifyDataErrors=True", StringComparison.Ordinal) == true,
+                    "UsernameInput Text binding must enable ValidatesOnNotifyDataErrors=True.");
+                Assert(selectDbInput!.Attribute("SelectedItem")?.Value.Contains("ValidatesOnNotifyDataErrors=True", StringComparison.Ordinal) == true,
+                    "SelectDatabaseInput SelectedItem binding must enable ValidatesOnNotifyDataErrors=True.");
+                Assert(targetCollationInput!.Attribute("Text")?.Value.Contains("ValidatesOnNotifyDataErrors=True", StringComparison.Ordinal) == true,
+                    "TargetCollationInput Text binding must enable ValidatesOnNotifyDataErrors=True.");
+
+                // 4. Persistent collation inequality helper instruction & HelpText/ToolTip
+                var collationInstructions = FindByName("TargetCollationInstructions");
+                Assert(collationInstructions != null &&
+                       collationInstructions.Attribute("Text")?.Value == "Must differ from Database Default Collation. E.g., SQL_Latin1_General_CP1_CI_AS",
+                    "TargetCollationInstructions must display persistent inequality guidance and format example.");
+                Assert(targetCollationInput.Attribute("AutomationProperties.HelpText")?.Value.Contains("Must differ from Database Default Collation", StringComparison.Ordinal) == true,
+                    "TargetCollationInput AutomationProperties.HelpText must describe collation inequality requirement.");
+                Assert(targetCollationInput.Attribute("ToolTip")?.Value.Contains("Must differ from Database Default Collation", StringComparison.Ordinal) == true,
+                    "TargetCollationInput ToolTip must describe collation inequality requirement.");
+
+                // 5. Polite inline error captions beneath each invalid field
+                var expectedErrorBlocks = new (string ElementName, string ErrorProp, string HasErrorProp)[]
+                {
+                    ("ServerNameErrorText", "ServerNameError", "HasServerNameError"),
+                    ("UsernameErrorText", "UsernameError", "HasUsernameError"),
+                    ("SelectDatabaseErrorText", "SelectedDatabaseError", "HasSelectedDatabaseError"),
+                    ("TargetCollationErrorText", "TargetCollationError", "HasTargetCollationError")
+                };
+
+                foreach (var (elementName, errorProp, hasErrorProp) in expectedErrorBlocks)
+                {
+                    var errorBlock = FindByName(elementName);
+                    Assert(errorBlock != null && errorBlock.Name.LocalName == "TextBlock",
+                        $"MainWindow.xaml must contain inline error TextBlock x:Name=\"{elementName}\".");
+                    Assert(errorBlock!.Attribute("Text")?.Value == $"{{Binding {errorProp}}}",
+                        $"{elementName} must bind Text to {errorProp}.");
+                    Assert(errorBlock.Attribute("Visibility")?.Value == $"{{Binding {hasErrorProp}, Converter={{StaticResource BooleanToVisibilityConverter}}}}",
+                        $"{elementName} must bind Visibility to {hasErrorProp} via BooleanToVisibilityConverter.");
+                    Assert(errorBlock.Attribute("Foreground")?.Value == "{StaticResource StatusErrorBrush}",
+                        $"{elementName} must set Foreground to {{StaticResource StatusErrorBrush}}.");
+                    Assert(errorBlock.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                        $"{elementName} must set AutomationProperties.LiveSetting=\"Polite\" per WCAG 4.1.3 / ARIA19.");
+                    Assert(errorBlock.Attribute("TextWrapping")?.Value == "Wrap",
+                        $"{elementName} must enable TextWrapping=\"Wrap\".");
+                }
+
+                // 6. Code-behind forwards IsRequiredForForm to PART_EditableTextBox and raises LiveRegionChanged on ErrorsChanged
+                string codeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string codeBehind = File.ReadAllText(codeBehindPath);
+                int loadedIdx = codeBehind.IndexOf("private void TargetCollationInput_Loaded", StringComparison.Ordinal);
+                Assert(loadedIdx >= 0, "MainWindow.xaml.cs must define TargetCollationInput_Loaded.");
+                string loadedSection = codeBehind.Substring(loadedIdx);
+                Assert(loadedSection.Contains("AutomationProperties.SetIsRequiredForForm(textBox, AutomationProperties.GetIsRequiredForForm(TargetCollationInput));", StringComparison.Ordinal),
+                    "TargetCollationInput_Loaded must forward AutomationProperties.IsRequiredForForm onto PART_EditableTextBox.");
+                Assert(codeBehind.Contains("ErrorsChanged += ViewModel_ErrorsChanged;", StringComparison.Ordinal) &&
+                       codeBehind.Contains("ErrorsChanged -= ViewModel_ErrorsChanged;", StringComparison.Ordinal) &&
+                       codeBehind.Contains("AutomationEvents.LiveRegionChanged", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must manage ErrorsChanged subscriptions and raise AutomationEvents.LiveRegionChanged for polite inline error regions.");
+
+                // 7. Inspect compiled net8.0-windows PE metadata when built on disk
+                string collationModifierDir = Path.GetDirectoryName(ResolveCollationModifierFilePath("CollationModifier.csproj"))!;
+                string winDebugDll = Path.Combine(collationModifierDir, "bin", "Debug", "net8.0-windows", "CollationModifier.dll");
+                string winReleaseDll = Path.Combine(collationModifierDir, "bin", "Release", "net8.0-windows", "CollationModifier.dll");
+                string? winDllPath = File.Exists(winDebugDll) ? winDebugDll : (File.Exists(winReleaseDll) ? winReleaseDll : null);
+                if (winDllPath != null)
+                {
+                    using var stream = File.OpenRead(winDllPath);
+                    using var peReader = new System.Reflection.PortableExecutable.PEReader(stream);
+                    var metadataReader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(peReader);
+                    var memberRefs = metadataReader.MemberReferences
+                        .Select(h => metadataReader.GetString(metadataReader.GetMemberReference(h).Name))
+                        .ToHashSet(StringComparer.Ordinal);
+
+                    Assert(memberRefs.Contains("SetIsRequiredForForm") && memberRefs.Contains("GetIsRequiredForForm"),
+                        "net8.0-windows CollationModifier.dll must compile AutomationProperties.SetIsRequiredForForm and GetIsRequiredForForm calls.");
+                }
+            });
+
             RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>
             {
                 string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
@@ -10162,6 +10858,283 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            await RunAsyncTest("MainViewModel_AllStatusTransitions_RouteThroughSetStatusAndClearStaleDiagnostics", async () =>
+            {
+                // 1. Static source verification: StatusMessage = must only appear inside SetStatus
+                string vmPath = ResolveCollationModifierFilePath(System.IO.Path.Combine("ViewModels", "MainViewModel.cs"));
+                string vmSource = System.IO.File.ReadAllText(vmPath);
+                var directAssignments = System.Text.RegularExpressions.Regex.Matches(vmSource, @"\bStatusMessage\s*=\s*[^=]");
+                Assert(directAssignments.Count == 1,
+                    $"MainViewModel.cs must assign StatusMessage only inside SetStatus (expected 1 occurrence, found {directAssignments.Count}).");
+
+                // 2. Behavioral verification across status update paths
+                string nonExistentLogPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"missing_dir_{Guid.NewGuid():N}", "app.log");
+                using var customLogger = new LoggerService(nonExistentLogPath);
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "SalesDb", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                var vm = new MainViewModel(mockService, customLogger);
+
+                void SeedStaleError()
+                {
+                    vm.SetStatus("Connection error: Boom", "Stale tooltip", "Stale stack trace", StatusSeverity.Error);
+                    Assert(vm.HasDetailedError && vm.StatusToolTip == "Stale tooltip" && vm.StatusSeverity == StatusSeverity.Error,
+                        "Failed to seed stale error diagnostics.");
+                }
+
+                // Auth type change
+                SeedStaleError();
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Idle,
+                    "Auth change to SQL Server Auth must clear HasDetailedError and StatusToolTip via SetStatus.");
+
+                SeedStaleError();
+                vm.SelectedAuthenticationType = "Windows Authentication";
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Idle,
+                    "Auth change to Windows Auth must clear HasDetailedError and StatusToolTip via SetStatus.");
+
+                // OpenLogFile missing log directory
+                SeedStaleError();
+                vm.OpenLogFile();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Warning,
+                    "OpenLogFile missing log warning must clear HasDetailedError and StatusToolTip.");
+
+                // Connect -> Refresh -> Disconnect
+                SeedStaleError();
+                await vm.ConnectAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "ConnectAsync success must clear stale error diagnostics and set Success severity.");
+
+                SeedStaleError();
+                await vm.RefreshDatabasesAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "RefreshDatabasesAsync must clear stale error diagnostics and set Success severity.");
+
+                // Standalone preflight pass
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                SeedStaleError();
+                await vm.RunPreflightCheckAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "RunPreflightCheckAsync pass must clear stale error diagnostics and set Success severity.");
+
+                // Process confirmation decline
+                SeedStaleError();
+                vm.ConfirmCollationChangeHandler = (_, _) => false;
+                await vm.ProcessCollationChangeAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Warning,
+                    "Declining confirmation must clear stale error diagnostics and set Warning severity.");
+
+                // Backup progress & full process completion
+                bool checkedDuringBackupProgress = false;
+                mockService.BackupProgressSimulator = progress =>
+                {
+                    SeedStaleError();
+                    progress?.Report(50);
+                    checkedDuringBackupProgress = !vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Busy;
+                };
+                vm.ConfirmCollationChangeHandler = (_, _) => true;
+                await vm.ProcessCollationChangeAsync();
+                Assert(checkedDuringBackupProgress, "Backup progress callback must route through SetStatus and clear stale diagnostics.");
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Success,
+                    "ProcessCollationChangeAsync success must clear stale diagnostics and set Success severity.");
+
+                // Cancellation clears stale diagnostics
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CI_AS";
+                mockService.BackupProgressSimulator = null;
+                mockService.OnAlterCollation = async ct =>
+                {
+                    SeedStaleError();
+                    vm.Cancel();
+                    Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Busy,
+                        "Cancel() must clear stale diagnostics and set Busy severity.");
+                    ct.ThrowIfCancellationRequested();
+                    await Task.CompletedTask;
+                };
+                await vm.ProcessCollationChangeAsync();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Warning,
+                    "Completed cancellation must clear stale diagnostics and set Warning severity.");
+
+                // Disconnect clears stale diagnostics
+                SeedStaleError();
+                vm.Disconnect();
+                Assert(!vm.HasDetailedError && vm.StatusToolTip == null && vm.StatusSeverity == StatusSeverity.Idle,
+                    "Disconnect() must clear stale diagnostics and set Idle severity.");
+            });
+
+            await RunAsyncTest("MainWindowXaml_And_MainViewModel_PersistentHelperCaptions_TooltipShowDuration_AndEmptyInitialBackupDirectory", async () =>
+            {
+                // 1. Initial BackupDirectory must be empty (not MyDocuments\SQLBackups) and track custom edits
+                var mockService = new MockDatabaseService
+                {
+                    DefaultBackupDirectoryToReturn = @"D:\SQLBackups\ServerDefault",
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "Db1" } }
+                };
+                var vm = new MainViewModel(mockService);
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"Initial BackupDirectory must be string.Empty, got '{vm.BackupDirectory}'");
+                Assert(!vm.BackupDirectory.Contains("SQLBackups", StringComparison.OrdinalIgnoreCase),
+                    "Initial BackupDirectory must not default to client MyDocuments\\SQLBackups.");
+
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"D:\SQLBackups\ServerDefault",
+                    $"ConnectAsync must auto-populate server default backup directory when empty, got '{vm.BackupDirectory}'");
+
+                vm.Disconnect();
+                vm.BackupDirectory = @"E:\CustomServerPath\Backups";
+                mockService.DefaultBackupDirectoryToReturn = @"F:\OtherServerDefault";
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"E:\CustomServerPath\Backups",
+                    "User-edited BackupDirectory must set _hasCustomBackupDirectory and persist across ConnectAsync.");
+
+                vm.Disconnect();
+                vm.BackupDirectory = string.Empty;
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"F:\OtherServerDefault",
+                    "Clearing BackupDirectory must reset _hasCustomBackupDirectory and re-populate from server on ConnectAsync.");
+
+                // 2. Persistent helper captions in MainWindow.xaml
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var xName = System.Xml.Linq.XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+
+                var collationHint = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" && e.Attribute(xName)?.Value == "TargetCollationInstructions");
+                var backupHint = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "TextBlock" && e.Attribute(xName)?.Value == "BackupDirectoryHintText");
+
+                Assert(collationHint != null, "MainWindow.xaml must render persistent TargetCollationInstructions TextBlock for TargetCollationInput.");
+                Assert(collationHint!.Attribute("Visibility") == null, "TargetCollationInstructions must remain persistently visible.");
+                Assert(collationHint.Attribute("Text")?.Value.Contains("SQL_Latin1_General_CP1_CI_AS") == true,
+                    "TargetCollationInstructions must display collation format example.");
+
+                Assert(backupHint != null, "MainWindow.xaml must render persistent BackupDirectoryHintText TextBlock under BackupDirectory.");
+                Assert(backupHint!.Attribute("Visibility") == null, "BackupDirectoryHintText must remain persistently visible.");
+                Assert(backupHint.Attribute("Text")?.Value.Contains("SQL Server host filesystem") == true,
+                    "BackupDirectoryHintText must explain SQL Server host filesystem evaluation.");
+
+                // 3. ToolTipService.ShowDuration="60000" in App.xaml
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var stylesWithShowDuration = appDoc.Descendants()
+                    .Where(e => e.Name.LocalName == "Setter" &&
+                                e.Attribute("Property")?.Value == "ToolTipService.ShowDuration" &&
+                                e.Attribute("Value")?.Value == "60000")
+                    .ToList();
+                Assert(stylesWithShowDuration.Count >= 6,
+                    $"App.xaml must configure ToolTipService.ShowDuration=\"60000\" across shared control styles (found {stylesWithShowDuration.Count}).");
+            });
+
+            await RunAsyncTest("ConnectAsync_ClassifiesSqlLoginNumbers4060And4064AndTransportAndArgumentException_AsConnectionErrorsWithSanitizedCause", async () =>
+            {
+                var sql4060 = TestableDatabaseService.CreateSimulatedSqlException(
+                    4060,
+                    "Cannot open database \"SalesDb\" requested by the login. The login failed. User ID='admin;ops';Password='sec;ret4060'");
+                var sql4064 = TestableDatabaseService.CreateSimulatedSqlException(
+                    4064,
+                    "Cannot open user default database. Login failed. UID=\"sa;ops\";PWD=\"sec;ret4064\"");
+                var sql18456 = TestableDatabaseService.CreateSimulatedSqlException(
+                    18456,
+                    "Login failed for user 'sa'. Password='sec;ret18456'");
+                var sqlTransport53 = TestableDatabaseService.CreateSimulatedSqlException(
+                    53,
+                    "A network-related or instance-specific error occurred while establishing a connection to SQL Server (database=master;Password='sec;ret53').");
+                var argEx = new ArgumentException(
+                    "Format of the initialization string does not conform to specification starting at index 0; database=master;Password='sec;retArg'");
+
+                Assert(sql4060.Number == 4060, $"Expected simulated SqlException.Number == 4060, got {sql4060.Number}");
+                Assert(sql4064.Number == 4064, $"Expected simulated SqlException.Number == 4064, got {sql4064.Number}");
+                Assert(sql18456.Number == 18456, $"Expected simulated SqlException.Number == 18456, got {sql18456.Number}");
+                Assert(sqlTransport53.Number == 53, $"Expected simulated SqlException.Number == 53, got {sqlTransport53.Number}");
+
+                var connectionErrors = new (Exception Ex, string SecretProbe)[]
+                {
+                    (sql4060, "ret4060"),
+                    (sql4064, "ret4064"),
+                    (sql18456, "ret18456"),
+                    (sqlTransport53, "ret53"),
+                    (argEx, "retArg")
+                };
+
+                foreach (var (connEx, secretProbe) in connectionErrors)
+                {
+                    var mockService = new MockDatabaseService
+                    {
+                        GetServerInitializationDataExceptionToThrow = connEx
+                    };
+                    var vm = new MainViewModel(mockService);
+                    await vm.ConnectAsync();
+
+                    Assert(!vm.IsConnected, $"IsConnected must remain false on {connEx.GetType().Name}");
+                    Assert(vm.StatusSeverity == StatusSeverity.Error, $"StatusSeverity must be Error on {connEx.GetType().Name}");
+                    Assert(vm.StatusMessage.StartsWith("Connection error: ", StringComparison.Ordinal),
+                        $"Expected FormatConnectionError ('Connection error: ...') for '{connEx.Message}', got '{vm.StatusMessage}'");
+                    Assert(!vm.StatusMessage.StartsWith("Failed to load databases", StringComparison.Ordinal),
+                        $"Login/connection error must NOT be misclassified as catalog load error: '{vm.StatusMessage}'");
+                    Assert(!vm.StatusMessage.Contains(secretProbe, StringComparison.OrdinalIgnoreCase) &&
+                           !(vm.StatusToolTip ?? string.Empty).Contains(secretProbe, StringComparison.OrdinalIgnoreCase) &&
+                           !(vm.DetailedError ?? string.Empty).Contains(secretProbe, StringComparison.OrdinalIgnoreCase),
+                        $"Credential fragment '{secretProbe}' leaked in ConnectAsync error outputs!");
+                }
+
+                // Non-login catalog query permission error (SQL 229) should still classify as FormatLoadDatabasesError with cause in StatusMessage
+                var catalogSql229 = TestableDatabaseService.CreateSimulatedSqlException(
+                    229,
+                    "The SELECT permission was denied on the object 'databases', database 'master', schema 'sys'. Password='sec;ret229'");
+                var catalogMock = new MockDatabaseService { GetServerInitializationDataExceptionToThrow = catalogSql229 };
+                var catalogVm = new MainViewModel(catalogMock);
+                await catalogVm.ConnectAsync();
+                Assert(catalogVm.StatusMessage.StartsWith("Failed to load databases: The SELECT permission was denied", StringComparison.Ordinal),
+                    $"Catalog query failure should format via FormatLoadDatabasesError with cause in StatusText, got '{catalogVm.StatusMessage}'");
+                Assert(!catalogVm.StatusMessage.Contains("ret229", StringComparison.OrdinalIgnoreCase),
+                    "Catalog error output must also sanitize credentials.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_SanitizesQuotedCredentialsWithSemicolons_AcrossAllFormatMethods_AndErrorDetailsWindowResetsCopiedLabel", () =>
+            {
+                var leakedPrimary = new InvalidOperationException("Primary failure with User ID='db;ownerToken';Password='pri;priSecretTail''99'");
+                var leakedRestore = new InvalidOperationException("SINGLE_USER lock; UID=\"re;restoreUidToken\";PWD=\"res;resSecretTail\"\"88\"");
+                string backupWithCred = @"\\fileshare\backups;Password='bak;bakSecretTail'\db.bak";
+
+                var (connStatus, connTip, connDetail) = ErrorFormattingHelper.FormatConnectionError(leakedPrimary);
+                Assert(connStatus.Contains("Connection error: Primary failure") && !connStatus.Contains("priSecretTail") && !connStatus.Contains("ownerToken") && !connDetail.Contains("priSecretTail"),
+                    $"FormatConnectionError failed to sanitize quoted semicolon credentials: {connStatus}");
+                Assert(connTip == connStatus, "FormatConnectionError ToolTipText should match sanitized StatusText.");
+
+                var (loadStatus, _, loadDetail) = ErrorFormattingHelper.FormatLoadDatabasesError(leakedPrimary);
+                Assert(loadStatus.Contains("Failed to load databases: Primary failure") && !loadStatus.Contains("priSecretTail") && !loadDetail.Contains("priSecretTail"),
+                    $"FormatLoadDatabasesError failed to sanitize quoted semicolon credentials: {loadStatus}");
+
+                var (procStatus, _, procDetail) = ErrorFormattingHelper.FormatProcessError(leakedPrimary, backupWithCred, leakedRestore);
+                Assert(procStatus.IndexOf(ErrorFormattingHelper.SingleUserLockWarning, StringComparison.Ordinal) == 0,
+                    $"Expected front-loaded lock warning, got: {procStatus}");
+                Assert(!procStatus.Contains("priSecretTail") && !procStatus.Contains("resSecretTail") && !procStatus.Contains("bakSecretTail") && !procStatus.Contains("restoreUidToken"),
+                    $"FormatProcessError StatusText leaked credentials: {procStatus}");
+                Assert(!procDetail.Contains("priSecretTail") && !procDetail.Contains("resSecretTail") && !procDetail.Contains("bakSecretTail") && !procDetail.Contains("restoreUidToken"),
+                    $"FormatProcessError DetailedError leaked credentials: {procDetail}");
+
+                // Verify ErrorDetailsWindow.xaml.cs collapses lblCopiedStatus both before Clipboard.SetText and inside catch
+                string errorDetailsCsPath = ResolveCollationModifierFilePath("ErrorDetailsWindow.xaml.cs");
+                string errorDetailsCs = System.IO.File.ReadAllText(errorDetailsCsPath);
+                int btnCopyIdx = errorDetailsCs.IndexOf("BtnCopy_Click", StringComparison.Ordinal);
+                int setTextIdx = errorDetailsCs.IndexOf("Clipboard.SetText", btnCopyIdx, StringComparison.Ordinal);
+                int catchIdx = errorDetailsCs.IndexOf("catch", setTextIdx, StringComparison.Ordinal);
+                int btnCloseIdx = errorDetailsCs.IndexOf("BtnClose_Click", catchIdx, StringComparison.Ordinal);
+
+                Assert(btnCopyIdx >= 0 && setTextIdx > btnCopyIdx && catchIdx > setTextIdx, "Expected BtnCopy_Click try/catch structure in ErrorDetailsWindow.xaml.cs");
+                string beforeTrySlice = errorDetailsCs.Substring(btnCopyIdx, setTextIdx - btnCopyIdx);
+                string catchSlice = errorDetailsCs.Substring(catchIdx, btnCloseIdx - catchIdx);
+
+                Assert(beforeTrySlice.Contains("lblCopiedStatus.Visibility = Visibility.Collapsed;"),
+                    "BtnCopy_Click must collapse lblCopiedStatus before calling Clipboard.SetText.");
+                Assert(catchSlice.Contains("lblCopiedStatus.Visibility = Visibility.Collapsed;"),
+                    "BtnCopy_Click must collapse lblCopiedStatus inside catch block when Clipboard.SetText throws.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

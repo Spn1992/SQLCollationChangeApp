@@ -34,6 +34,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private string? _projectRoot;
         private bool _hasValidRoot;
         private readonly bool _hasExplicitRoot;
+        private bool _isRootBound;
 
         private readonly Dictionary<string, string?> _enclosingProjectDirectoryCache =
             new Dictionary<string, string?>(ProjectBuildGraph.PathComparer);
@@ -44,6 +45,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         public PatchApplicator(string? projectRoot = null)
         {
             _hasExplicitRoot = !string.IsNullOrWhiteSpace(projectRoot);
+            _isRootBound = projectRoot != null;
             _hasValidRoot = PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot);
             _projectRoot = _hasValidRoot ? canonicalRoot : null;
         }
@@ -54,6 +56,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         {
             if (!_hasExplicitRoot && PathBoundary.TryNormalizeProjectRoot(canonicalProjectRoot, out string normalized))
             {
+                _isRootBound = true;
                 if (!string.Equals(_projectRoot, normalized, PathBoundary.PathComparison))
                 {
                     _projectRoot = normalized;
@@ -99,48 +102,62 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return ApplyPatches(new[] { candidate }, requireConfirmation) > 0;
         }
 
-            if (!_hasValidRoot || string.IsNullOrEmpty(_projectRoot))
+        public int ApplyPatches(
+            IEnumerable<PatchCandidate> candidates,
+            bool requireConfirmation = true,
+            IDictionary<string, (string Content, Encoding Encoding)>? originalFileSnapshots = null)
+        {
+            if (candidates == null) throw new ArgumentNullException(nameof(candidates));
+
+            if (!_hasValidRoot || (_isRootBound && string.IsNullOrEmpty(_projectRoot)))
             {
                 Console.WriteLine("[ERROR] Invalid project root configured for PatchApplicator.");
-                return false;
+                return 0;
             }
 
-            if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
-                !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs") ||
-                !PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot, out string confinedTargetPath) ||
-                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
-            {
-                Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
-                return false;
-            }
-
-            if (!File.Exists(confinedTargetPath))
-            {
-                Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
-                return false;
-            }
-
+            var pathComparer = ProjectBuildGraph.PathComparer;
             var groupedIndices = new Dictionary<string, int>(pathComparer);
             var fileGroups = new List<(string FullPath, List<PatchCandidate> Candidates)>();
 
             foreach (var candidate in candidates)
             {
-                Console.Write($"Apply patch to '{confinedTargetPath}'? [y/N]: ");
-                string? response = Console.ReadLine()?.Trim().ToLowerInvariant();
-                if (response != "y" && response != "yes")
+                if (candidate == null)
                 {
                     throw new ArgumentNullException(nameof(candidates), "Patch candidate cannot be null.");
                 }
 
-                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) || !File.Exists(candidate.TargetFilePath))
+                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
+                    !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs"))
                 {
-                    Console.WriteLine($"[ERROR] Target file not found: {candidate.TargetFilePath}");
+                    Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
+                    continue;
+                }
+
+                string confinedTargetPath;
+                if (_isRootBound)
+                {
+                    if (!PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot!, out confinedTargetPath) ||
+                        !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+                    {
+                        Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
+                        continue;
+                    }
+                }
+                else
+                {
+                    confinedTargetPath = Path.GetFullPath(candidate.TargetFilePath);
+                }
+
+                if (!File.Exists(confinedTargetPath))
+                {
+                    Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
                     continue;
                 }
 
                 if (requireConfirmation)
                 {
-                    Console.Write($"Apply patch to '{candidate.TargetFilePath}'? [y/N]: ");
+                    string displayPath = _isRootBound ? confinedTargetPath : candidate.TargetFilePath;
+                    Console.Write($"Apply patch to '{displayPath}'? [y/N]: ");
                     string? response = Console.ReadLine()?.Trim().ToLowerInvariant();
                     if (response != "y" && response != "yes")
                     {
@@ -149,12 +166,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-                string fullPath = Path.GetFullPath(candidate.TargetFilePath);
-                if (!groupedIndices.TryGetValue(fullPath, out int groupIdx))
+                if (!groupedIndices.TryGetValue(confinedTargetPath, out int groupIdx))
                 {
                     groupIdx = fileGroups.Count;
-                    groupedIndices[fullPath] = groupIdx;
-                    fileGroups.Add((fullPath, new List<PatchCandidate>()));
+                    groupedIndices[confinedTargetPath] = groupIdx;
+                    fileGroups.Add((confinedTargetPath, new List<PatchCandidate>()));
                 }
 
                 fileGroups[groupIdx].Candidates.Add(candidate);
@@ -180,7 +196,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 originalFileSnapshots[fullPath] = (source, encoding);
             }
 
-            var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(confinedTargetPath);
             string newline = PatchGenerator.DetectNewline(source);
             var scanned = CSharpLexer.Scan(source);
             string masked = scanned.CommentsAndLiteralsMasked;
@@ -292,27 +307,37 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             if (activeSplices.Count == 0)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                return appliedInFile;
             }
 
             // Sort in descending order of insertion offsets so earlier offsets remain valid
             activeSplices.Sort(static (a, b) => b.InsertPos.CompareTo(a.InsertPos));
 
             string updatedSource = SpliceInDescendingOrder(source, activeSplices, totalInsertedChars);
-            string writePath = confirmedCandidates[0].TargetFilePath;
-            File.WriteAllText(writePath, updatedSource, encoding);
+            File.WriteAllText(fullPath, updatedSource, encoding);
 
             // Preserve candidate order when logging and marking applied candidates
             foreach (var group in spliceGroups)
             {
-                Console.WriteLine($"[ERROR] Could not find class '{candidate.TargetTypeName}' insertion point in {confinedTargetPath}");
-                return false;
+                if (group.NormalizedStubs.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (var candidate in group.Candidates)
+                {
+                    candidate.IsApplied = true;
+                    appliedInFile++;
+                    string displayPath = _isRootBoundCandidatePath(candidate.TargetFilePath, fullPath);
+                    Console.WriteLine($"[SUCCESS] Successfully applied patch to '{displayPath}'.");
+                }
             }
 
             return appliedInFile;
         }
+
+        private static string _isRootBoundCandidatePath(string candidateTargetFilePath, string fullPath) =>
+            string.IsNullOrWhiteSpace(candidateTargetFilePath) ? fullPath : candidateTargetFilePath;
 
         private static string SpliceInDescendingOrder(
             string source,
@@ -321,17 +346,38 @@ namespace MSBuildDiagnosticPatcher.Patcher
         {
             if (descendingSplices.Count == 1)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                var single = descendingSplices[0];
+                return source.Insert(single.InsertPos, single.InsertionText);
             }
 
-            string updatedSource = PatchGenerator.SpliceCodeAtInsertionPoint(source, insertPos, normalizedStubs, newline);
-            File.WriteAllText(confinedTargetPath, updatedSource, encoding);
+            int finalLength = checked(source.Length + totalInsertedChars);
+            return string.Create(finalLength, (Source: source, Splices: descendingSplices), static (dest, state) =>
+            {
+                ReadOnlySpan<char> src = state.Source.AsSpan();
+                int writePos = dest.Length;
+                int readEnd = src.Length;
 
-            candidate.IsApplied = true;
-            Console.WriteLine($"[SUCCESS] Successfully applied patch to '{confinedTargetPath}'.");
-            return true;
+                foreach (var splice in state.Splices)
+                {
+                    int tailLen = readEnd - splice.InsertPos;
+                    if (tailLen > 0)
+                    {
+                        writePos -= tailLen;
+                        src.Slice(splice.InsertPos, tailLen).CopyTo(dest.Slice(writePos, tailLen));
+                    }
+
+                    ReadOnlySpan<char> ins = splice.InsertionText.AsSpan();
+                    writePos -= ins.Length;
+                    ins.CopyTo(dest.Slice(writePos, ins.Length));
+
+                    readEnd = splice.InsertPos;
+                }
+
+                if (readEnd > 0)
+                {
+                    src.Slice(0, readEnd).CopyTo(dest.Slice(0, readEnd));
+                }
+            });
         }
 
         private static List<PatchMemberEntry> ResolveCandidateMembers(PatchCandidate candidate)
@@ -372,7 +418,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegion);
+            string collapsedRegion = cachedScope.GetOrComputeCollapsedRegion(rawSource);
+            if (string.IsNullOrEmpty(collapsedRegion))
+            {
+                return false;
+            }
 
             if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
             {
@@ -800,23 +850,49 @@ namespace MSBuildDiagnosticPatcher.Patcher
         public bool VerifyProjectBuild(string projectFilePath, out string buildOutput)
         {
             buildOutput = string.Empty;
-            if (!_hasValidRoot || string.IsNullOrEmpty(_projectRoot))
+            if (!_hasValidRoot || (_isRootBound && string.IsNullOrEmpty(_projectRoot)))
             {
                 return false;
             }
 
             if (string.IsNullOrWhiteSpace(projectFilePath) ||
-                !PathBoundary.HasExtension(projectFilePath, ".csproj") ||
-                !PathBoundary.TryResolveConfinedPath(projectFilePath, _projectRoot, out string confinedProjectPath) ||
-                !PathBoundary.HasExtension(confinedProjectPath, ".csproj") ||
-                !File.Exists(confinedProjectPath))
+                !PathBoundary.HasExtension(projectFilePath, ".csproj"))
             {
                 return false;
             }
 
+            string confinedProjectPath;
+            if (_isRootBound)
+            {
+                if (!PathBoundary.TryResolveConfinedPath(projectFilePath, _projectRoot!, out confinedProjectPath) ||
+                    !PathBoundary.HasExtension(confinedProjectPath, ".csproj") ||
+                    !File.Exists(confinedProjectPath))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                try
+                {
+                    confinedProjectPath = Path.GetFullPath(projectFilePath.Trim());
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (!PathBoundary.HasExtension(confinedProjectPath, ".csproj") ||
+                    !File.Exists(confinedProjectPath))
+                {
+                    return false;
+                }
+            }
+
             try
             {
-                IReadOnlyList<string> buildArgs = BuildVerifyArguments(confinedProjectPath, out bool useNoRestore, _projectRoot);
+                string? canonicalRootForRestore = _isRootBound ? _projectRoot : null;
+                IReadOnlyList<string> buildArgs = BuildVerifyArguments(confinedProjectPath, out bool useNoRestore, canonicalRootForRestore);
 
                 if (BuildProcessOverride != null)
                 {
