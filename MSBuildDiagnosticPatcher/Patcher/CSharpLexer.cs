@@ -75,7 +75,28 @@ namespace MSBuildDiagnosticPatcher.Patcher
             Raw
         }
 
-        public static ScannedSource Scan(string source, bool maskPreprocessorDirectives = true)
+        [ThreadStatic]
+        private static int _scanCount;
+
+        internal static int ScanCount => _scanCount;
+
+        internal static void ResetScanCount() => _scanCount = 0;
+
+        public static ScannedSource Scan(string source)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
+            }
+
+            _scanCount++;
+            return ScanWithOptions(source, preserveQuoteDelimiters: true, maskPreprocessorDirectives: true);
+        }
+
+        internal static ScannedSource ScanWithOptions(
+            string source,
+            bool preserveQuoteDelimiters = true,
+            bool maskPreprocessorDirectives = true)
         {
             if (string.IsNullOrEmpty(source))
             {
@@ -84,6 +105,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
+            if (source[0] == '\uFEFF')
+            {
+                stripped[0] = ' ';
+                masked[0] = ' ';
+            }
             bool[] literalMask = new bool[source.Length];
 
             ScanRange(
@@ -97,7 +123,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 InterpolationKind.None,
                 rawQuoteCount: 0,
                 maskPreprocessorDirectives,
-                out _);
+                out _,
+                preserveQuoteDelimiters);
 
             return new ScannedSource(source, new string(stripped), new string(masked), literalMask);
         }
@@ -107,9 +134,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return Scan(source).CommentStripped;
         }
 
-        public static string MaskCommentsAndLiterals(string source, bool maskPreprocessorDirectives = true)
+        public static string MaskCommentsAndLiterals(
+            string source,
+            bool preserveQuoteDelimiters = true,
+            bool maskPreprocessorDirectives = true)
         {
-            return Scan(source, maskPreprocessorDirectives).CommentsAndLiteralsMasked;
+            return ScanWithOptions(source, preserveQuoteDelimiters, maskPreprocessorDirectives).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -123,7 +153,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             InterpolationKind interpolationKind,
             int rawQuoteCount,
             bool maskPreprocessorDirectives,
-            out int nextIndex)
+            out int nextIndex,
+            bool preserveQuoteDelimiters = true)
         {
             int i = start;
             int holeBraceDepth = 0;
@@ -353,7 +384,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '\'');
+                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '\'', preserveQuoteDelimiters);
                     continue;
                 }
 
@@ -389,7 +420,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                 InterpolationKind.Verbatim,
                                 rawQuoteCount: 0,
                                 maskPreprocessorDirectives,
-                                out i);
+                                out i,
+                                preserveQuoteDelimiters);
                             continue;
                         }
                         if (src[i] == '"')
@@ -399,7 +431,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                     continue;
                 }
 
@@ -422,7 +454,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         }
                         i++;
                     }
-                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                    MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                     continue;
                 }
 
@@ -469,7 +501,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                         InterpolationKind.Raw,
                                         rawQuoteCount: quoteCount,
                                         maskPreprocessorDirectives,
-                                        out i);
+                                        out i,
+                                        preserveQuoteDelimiters);
                                     continue;
                                 }
                                 i += openBraces;
@@ -478,7 +511,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                         continue;
                     }
 
@@ -513,7 +546,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                     InterpolationKind.Regular,
                                     rawQuoteCount: 0,
                                     maskPreprocessorDirectives,
-                                    out i);
+                                    out i,
+                                    preserveQuoteDelimiters);
                                 continue;
                             }
                             if (src[i] == '"')
@@ -523,7 +557,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             }
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                         continue;
                     }
 
@@ -546,7 +580,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                             }
                             i++;
                         }
-                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"');
+                        MaskLiteralSpan(src, masked, literalMask, litStart, i, '"', preserveQuoteDelimiters);
                         continue;
                     }
                 }
@@ -580,7 +614,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             bool[] literalMask,
             int start,
             int endExclusive,
-            char delimiter)
+            char delimiter,
+            bool preserveQuoteDelimiters = true)
         {
             if (endExclusive <= start) return;
 
@@ -593,10 +628,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            masked[start] = delimiter;
-            if (endExclusive - 1 > start && src[endExclusive - 1] != '\r' && src[endExclusive - 1] != '\n')
+            if (preserveQuoteDelimiters)
             {
-                masked[endExclusive - 1] = delimiter;
+                masked[start] = delimiter;
+                if (endExclusive - 1 > start && src[endExclusive - 1] != '\r' && src[endExclusive - 1] != '\n')
+                {
+                    masked[endExclusive - 1] = delimiter;
+                }
             }
         }
 
@@ -640,13 +678,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static List<string> SplitTopLevelCommas(string text)
         {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return new List<string>();
+            }
+
+            string masked = MaskCommentsAndLiterals(text);
+            return SplitTopLevelCommasFromMasked(text, masked);
+        }
+
+        internal static List<string> SplitTopLevelCommasFromMasked(string text, string masked)
+        {
             var result = new List<string>();
             if (string.IsNullOrWhiteSpace(text))
             {
                 return result;
             }
 
-            string masked = MaskCommentsAndLiterals(text);
             int angleDepth = 0;
             int bracketDepth = 0;
             int parenDepth = 0;

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -71,6 +72,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline_PreservesAllFrames", Test_TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline);
             RunTest("TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces", Test_TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces);
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
+            RunTest("LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures", Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures);
+            RunTest("LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader", Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader);
 
             // 3. InterfaceDefinitionResolver Tests
             RunTest("InterfaceDefinitionResolver_ParseCs0535Message_ExtractsComponents", Test_InterfaceDefinitionResolver_ParseCs0535Message);
@@ -113,9 +116,17 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("PatchApplicator_ApplyPatch_GuardsAgainstDuplicateApplication", Test_PatchApplicator_GuardsDuplicate);
             RunTest("PatchApplicator_ApplyPatch_PreservesBomAndNativeLineEndings", Test_PatchApplicator_PreservesBomAndNativeLineEndings);
             RunTest("PatchApplicator_ApplyPatch_MultiMemberDuplicateGuardFiltersExistingMembers", Test_PatchApplicator_MultiMemberDuplicateGuardFiltersExistingMembers);
+            RunTest("PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults", Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults);
+            RunTest("PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults", Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults);
             RunTest("PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun", Test_PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun);
             RunTest("PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards", Test_PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards);
             RunTest("PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets", Test_PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets);
+            RunTest("PatchGenerator_PreScannedInsertionHelpers_ZeroAdditionalLexerScans", Test_PatchGenerator_PreScannedInsertionHelpers_ZeroAdditionalLexerScans);
+            RunTest("PatchApplicator_ApplyPatches_BatchesMultiTypeInSingleReadScanAndWrite", Test_PatchApplicator_ApplyPatches_BatchesMultiTypeInSingleReadScanAndWrite);
+            RunTest("PatchApplicator_ApplyPatches_PromptsInOrderAndSkipsReadWhenAllDeclined", Test_PatchApplicator_ApplyPatches_PromptsInOrderAndSkipsReadWhenAllDeclined);
+            RunTest("PatchApplicator_ApplyPatches_CombinesSameOffsetDeduplicatesAndSkipsNoOpWrite", Test_PatchApplicator_ApplyPatches_CombinesSameOffsetDeduplicatesAndSkipsNoOpWrite);
+            RunTest("PatchApplicator_RollbackSharesSnapshotAndPreservesUtf8Bom", Test_PatchApplicator_RollbackSharesSnapshotAndPreservesUtf8Bom);
+            RunTest("PatchApplicator_ApplyPatches_LargeFileSingleScanAndBoundedAllocations", Test_PatchApplicator_ApplyPatches_LargeFileSingleScanAndBoundedAllocations);
 
             // 6. ReportGenerator Tests
             RunTest("ReportGenerator_GenerateMarkdownReport_ProducesFormattedMarkdown", Test_ReportGenerator_Markdown);
@@ -156,9 +167,12 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject", Test_Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject);
             RunTest("Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream", Test_Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream);
 
-            // 9. CI Workflow & VSTest Target Configuration Tests
+            // 9. CI Workflow, Root Solution, Prebuilt Launcher & VSTest Target Configuration Tests
             RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
             RunTest("Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix", Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix);
+            RunTest("Solution_RootSln_ClassicFormatIncludesAllFourProjects", Test_Solution_RootSln_ClassicFormatIncludesAllFourProjects);
+            RunTest("Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms", Test_Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms);
+            RunTest("Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled", Test_Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled);
             RunTest("Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles", Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
@@ -1291,6 +1305,176 @@ TEST SUITE FAILED with 2 failures.
             Console.WriteLine($"    TestExecutionLogParser parsed {lines.Count} lines in {sw.ElapsedMilliseconds} ms (Extracted {failures.Count} failures).");
             Assert(sw.Elapsed.TotalSeconds < 10.0, $"Expected parse duration under 10 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
             Assert(failures.Count == 40, $"Expected 40 failures, got {failures.Count}.");
+        }
+
+        private sealed class SinglePassTrackingReader : TextReader
+        {
+            private readonly StringReader _inner;
+            public int ReadLineCalls { get; private set; }
+            public bool ReachedEof { get; private set; }
+
+            public SinglePassTrackingReader(string content)
+            {
+                _inner = new StringReader(content);
+            }
+
+            public override string? ReadLine()
+            {
+                ReadLineCalls++;
+                string? line = _inner.ReadLine();
+                if (line == null)
+                {
+                    ReachedEof = true;
+                }
+                return line;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _inner.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        static void Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures()
+        {
+            var msbuildParser = new MSBuildLogParser();
+            var testParser = new TestExecutionLogParser();
+
+            string inlineAnsiWarning = "  ViewModels\\MainViewModel.cs(45,9): \u001b[33mwarning CS0219\u001b[0m: The variable 'flag' is assigned but its value is never used [C:\\Repo\\CollationModifier\\CollationModifier.csproj]";
+            string summaryPlainWarning = "    ViewModels/MainViewModel.cs(45,9): warning CS0219: The variable 'flag' is assigned but its value is never used [C:/Repo/CollationModifier/CollationModifier.csproj]";
+            string inlineAnsiError = "  Services\\DatabaseService.cs(11,36): \u001b[31;1merror CS0535\u001b[0m: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [C:\\Repo\\CollationModifier\\CollationModifier.csproj]";
+            string summaryAnsiError = "    \u001b[31;1mServices/DatabaseService.cs(11,36): error cs0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [C:/Repo/CollationModifier/CollationModifier.csproj]\u001b[0m";
+            string runnerError = "/app/SQLCollationChangeApp/Directory.ConsoleTestRunner.targets(22,5): error MSB3073: Console test runner 'CollationModifier.Tests' failed with exit code 1. [/app/SQLCollationChangeApp/CollationModifier.Tests/CollationModifier.Tests.csproj]";
+
+            string[] logLines =
+            {
+                "   \u001b[36m\u001b[0m   ",
+                inlineAnsiWarning,
+                inlineAnsiError,
+                "Starting test execution, please wait...",
+                "  \u001b[31mFailed\u001b[0m MainViewModelTests.ProcessCollationChangeAsync [45 ms]",
+                "  Error Message:",
+                "   Assertion Failed: Expected status ready",
+                "   Expected: Ready",
+                "   Actual:   Busy",
+                "  Stack Trace:",
+                "     at CollationModifier.Tests.MainViewModelTests.ProcessCollationChangeAsync() in /app/Tests.cs:line 80",
+                "     at CollationModifier.Tests.MainViewModelTests.RunAsync() in /app/Tests.cs:line 120",
+                "  [FAIL] DatabaseServiceTests.ConnectAsync - System.InvalidOperationException: Connection workflow failed",
+                " ---> System.Data.Common.DbException: Login failed for user 'sa'.",
+                "   at CollationModifier.Services.DatabaseService.OpenAsync() in /app/DatabaseService.cs:line 42",
+                "   --- End of inner exception stack trace ---",
+                "   at CollationModifier.Tests.DatabaseServiceTests.ConnectAsync() in /app/DatabaseServiceTests.cs:line 99",
+                runnerError,
+                "Build FAILED.",
+                summaryPlainWarning,
+                summaryAnsiError,
+                "  " + runnerError
+            };
+
+            string combinedLog = string.Join("\n", logLines);
+            using var trackingReader = new SinglePassTrackingReader(combinedLog);
+
+            var (diagnostics, testFailures) = LogStreamParser.Parse(trackingReader, msbuildParser, testParser);
+
+            Assert(trackingReader.ReachedEof, "Expected LogStreamParser.Parse to read through end of stream.");
+            Assert(trackingReader.ReadLineCalls == logLines.Length + 1,
+                $"Expected single-pass ReadLine call count {logLines.Length + 1}, got {trackingReader.ReadLineCalls}.");
+
+            Assert(diagnostics.Count == 3, $"Expected 3 deduplicated diagnostics, got {diagnostics.Count}.");
+            Assert(diagnostics[0].Code == "CS0219" && diagnostics[0].Severity == DiagnosticSeverity.Warning && diagnostics[0].RawLine == inlineAnsiWarning,
+                "Expected first warning occurrence and RawLine to be preserved.");
+            Assert(diagnostics[1].Code == "CS0535" && diagnostics[1].Severity == DiagnosticSeverity.Error && diagnostics[1].RawLine == inlineAnsiError,
+                "Expected first CS0535 error occurrence and RawLine to be preserved.");
+            Assert(diagnostics[2].Code == "MSB3073" && diagnostics[2].Severity == DiagnosticSeverity.Error && diagnostics[2].RawLine == runnerError,
+                "Expected first MSB3073 occurrence to terminate preceding failure block and deduplicate summary copy.");
+
+            Assert(testFailures.Count == 2, $"Expected 2 multi-line test failures, got {testFailures.Count}.");
+            Assert(testFailures[0].TestClass == "MainViewModelTests" && testFailures[0].TestMethod == "ProcessCollationChangeAsync",
+                $"Unexpected first failure target: {testFailures[0].TestClass}.{testFailures[0].TestMethod}");
+            Assert(testFailures[0].AssertionFailureMessage.Contains("Expected: Ready") && testFailures[0].AssertionFailureMessage.Contains("Actual:   Busy"),
+                "Expected full multi-line VSTest Error Message.");
+            Assert(testFailures[0].StackTrace.Contains("ProcessCollationChangeAsync") && testFailures[0].StackTrace.Contains("RunAsync"),
+                "Expected full multi-line VSTest Stack Trace.");
+
+            Assert(testFailures[1].TestClass == "DatabaseServiceTests" && testFailures[1].TestMethod == "ConnectAsync",
+                $"Unexpected second failure target: {testFailures[1].TestClass}.{testFailures[1].TestMethod}");
+            Assert(testFailures[1].AssertionFailureMessage.Contains("Connection workflow failed") &&
+                   testFailures[1].AssertionFailureMessage.Contains("---> System.Data.Common.DbException: Login failed for user 'sa'."),
+                "Expected custom runner failure message and inner exception chain.");
+            Assert(testFailures[1].StackTrace.Contains("OpenAsync") && testFailures[1].StackTrace.Contains("DatabaseServiceTests.ConnectAsync"),
+                "Expected custom runner inner and outer stack frames.");
+        }
+
+        static void Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader()
+        {
+            var msbuildParser = new MSBuildLogParser();
+            var testParser = new TestExecutionLogParser();
+
+            string diag1 = "Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member 'IDatabaseService.BackupDatabaseAsync()' [CollationModifier.csproj]";
+            string diag2 = "Program.cs(10,5): warning CS0168: The variable 'ex' is declared but never used [CollationModifier.csproj]";
+            string sampleLog = string.Join("\n", new[]
+            {
+                "",
+                "   ",
+                "\u001b[31m\u001b[0m",
+                diag1,
+                "  [FAIL] SuiteTests.SampleCheck: Expected true",
+                "   at CollationModifier.Tests.SuiteTests.SampleCheck() in /app/SuiteTests.cs:line 15",
+                diag2,
+                "  " + diag1
+            });
+
+            // testParser == null still drains the entire stream and collects deduplicated diagnostics
+            using (var diagOnlyReader = new SinglePassTrackingReader(sampleLog))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(diagOnlyReader, msbuildParser, testParser: null);
+                Assert(diagOnlyReader.ReachedEof, "Expected null testParser drain loop to consume stream to EOF.");
+                Assert(diagnostics.Count == 2, $"Expected 2 deduplicated diagnostics when testParser is null, got {diagnostics.Count}.");
+                Assert(testFailures.Count == 0, $"Expected 0 test failures when testParser is null, got {testFailures.Count}.");
+            }
+
+            // msbuildParser == null collects test failures while leaving diagnostics empty
+            using (var testOnlyReader = new SinglePassTrackingReader(sampleLog))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(testOnlyReader, msbuildParser: null, testParser);
+                Assert(testOnlyReader.ReachedEof, "Expected testParser to consume stream to EOF when msbuildParser is null.");
+                Assert(diagnostics.Count == 0, $"Expected 0 diagnostics when msbuildParser is null, got {diagnostics.Count}.");
+                Assert(testFailures.Count == 1 && testFailures[0].TestClass == "SuiteTests" && testFailures[0].TestMethod == "SampleCheck",
+                    "Expected test failure to be parsed when msbuildParser is null.");
+            }
+
+            // Both parsers null still drains stream cleanly to EOF
+            using (var drainOnlyReader = new SinglePassTrackingReader("\u001b[0m\n   \n"))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(drainOnlyReader, msbuildParser: null, testParser: null);
+                Assert(drainOnlyReader.ReachedEof, "Expected stream to reach EOF when both parsers are null.");
+                Assert(diagnostics.Count == 0 && testFailures.Count == 0, "Expected empty results for ANSI/whitespace stream.");
+            }
+
+            // Empty stream immediately hits ReadLine() == null at EOF
+            using (var emptyReader = new SinglePassTrackingReader(string.Empty))
+            {
+                var (diagnostics, testFailures) = LogStreamParser.Parse(emptyReader, msbuildParser, testParser);
+                Assert(emptyReader.ReachedEof && emptyReader.ReadLineCalls == 1, "Expected single EOF ReadLine call on empty stream.");
+                Assert(diagnostics.Count == 0 && testFailures.Count == 0, "Expected empty results on empty stream.");
+            }
+
+            // Null reader throws ArgumentNullException
+            bool threwArgNull = false;
+            try
+            {
+                LogStreamParser.Parse(null!, msbuildParser, testParser);
+            }
+            catch (ArgumentNullException ex) when (ex.ParamName == "reader")
+            {
+                threwArgNull = true;
+            }
+            Assert(threwArgNull, "Expected LogStreamParser.Parse(null, ...) to throw ArgumentNullException for 'reader'.");
         }
 
         // 3. InterfaceDefinitionResolver Tests
@@ -3072,6 +3256,939 @@ public class SyncService : ISyncService
             }
         }
 
+        private static readonly Type CSharpLexerReflectedType =
+            typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.CSharpLexer", throwOnError: true)!;
+
+        private static readonly Type TypeScopeInfoReflectedType =
+            typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.TypeScopeInfo", throwOnError: true)!;
+
+        private static readonly PropertyInfo LexerScanCountProp =
+            CSharpLexerReflectedType.GetProperty("ScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+
+        private static readonly MethodInfo LexerResetScanCountMethod =
+            CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+
+        private static readonly MethodInfo LexerScanMethod =
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+
+        private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
+            CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+
+        private static readonly MethodInfo FindInsertionFromMaskedMethod =
+            typeof(PatchGenerator).GetMethod("FindClassInsertionPointFromMasked", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        private static readonly MethodInfo ResolveScopeInsertionPointMethod =
+            typeof(PatchGenerator).GetMethod("ResolveScopeInsertionPoint", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        private static void ResetLexerScanCount() => LexerResetScanCountMethod.Invoke(null, null);
+
+        private static int GetLexerScanCount() => (int)LexerScanCountProp.GetValue(null)!;
+
+        static void Test_PatchGenerator_PreScannedInsertionHelpers_ZeroAdditionalLexerScans()
+        {
+            string source =
+                "namespace Sample\r\n" +
+                "{\r\n" +
+                "    // class FakeComment { }\r\n" +
+                "    public class OuterHost\r\n" +
+                "    {\r\n" +
+                "        private string _decoy = \"class InnerTarget { }\";\r\n" +
+                "        public sealed class InnerTarget\r\n" +
+                "        {\r\n" +
+                "            public void Ping() { }\r\n" +
+                "        }\r\n" +
+                "    }\r\n" +
+                "\r\n" +
+                "    public class SingleLineHost { }\r\n" +
+                "}\r\n";
+
+            ResetLexerScanCount();
+            object scanned = LexerScanMethod.Invoke(null, new object[] { source })!;
+            Assert(GetLexerScanCount() == 1, $"Expected 1 lexer scan for pre-scanning, got {GetLexerScanCount()}");
+
+            string masked = (string)scanned.GetType()
+                .GetProperty("CommentsAndLiteralsMasked", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(scanned)!;
+
+            // 1. Pre-scanned helpers must execute zero additional CSharpLexer.Scan calls
+            ResetLexerScanCount();
+            int innerFromMasked = (int)FindInsertionFromMaskedMethod.Invoke(null, new object?[] { source, masked, "OuterHost.InnerTarget" })!;
+            int singleFromMasked = (int)FindInsertionFromMaskedMethod.Invoke(null, new object?[] { source, masked, "SingleLineHost" })!;
+            int fallbackFromMasked = (int)FindInsertionFromMaskedMethod.Invoke(null, new object?[] { source, masked, "" })!;
+
+            object?[] scopeArgs = new object?[] { masked, "OuterHost.InnerTarget", Activator.CreateInstance(TypeScopeInfoReflectedType) };
+            bool foundScope = (bool)LexerTryFindTypeScopeFromMaskedMethod.Invoke(null, scopeArgs)!;
+            Assert(foundScope, "Expected TryFindTypeScopeFromMasked to resolve OuterHost.InnerTarget.");
+            int innerFromScope = (int)ResolveScopeInsertionPointMethod.Invoke(null, new object[] { source, scopeArgs[2]! })!;
+
+            Assert(GetLexerScanCount() == 0, $"Expected 0 additional lexer scans from pre-scanned helpers, got {GetLexerScanCount()}");
+            Assert(innerFromMasked > 0 && innerFromMasked == innerFromScope,
+                $"Expected ResolveScopeInsertionPoint ({innerFromScope}) to match FindClassInsertionPointFromMasked ({innerFromMasked}).");
+
+            // 2. Public FindClassInsertionPoint delegates to pre-scanned helper after exactly 1 scan per call with identical offsets
+            ResetLexerScanCount();
+            int innerPublic = PatchGenerator.FindClassInsertionPoint(source, "OuterHost.InnerTarget");
+            Assert(GetLexerScanCount() == 1, $"Expected FindClassInsertionPoint to scan once, got {GetLexerScanCount()}");
+            Assert(innerPublic == innerFromMasked, $"Expected inner insertion point {innerFromMasked}, got {innerPublic}");
+
+            ResetLexerScanCount();
+            int singlePublic = PatchGenerator.FindClassInsertionPoint(source, "SingleLineHost");
+            Assert(GetLexerScanCount() == 1, $"Expected FindClassInsertionPoint to scan once for SingleLineHost, got {GetLexerScanCount()}");
+            Assert(singlePublic == singleFromMasked && source[singlePublic] == '}',
+                $"Expected single-line class insertion point at '}}', got {singlePublic}");
+
+            int fallbackPublic = PatchGenerator.FindClassInsertionPoint(source, "");
+            Assert(fallbackPublic == fallbackFromMasked, $"Expected empty-class fallback {fallbackFromMasked}, got {fallbackPublic}");
+        }
+
+        static void Test_PatchApplicator_ApplyPatches_BatchesMultiTypeInSingleReadScanAndWrite()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_batch_multi_{Guid.NewGuid():N}");
+            string subDir = Path.Combine(tempDir, "nested");
+            Directory.CreateDirectory(subDir);
+
+            TextWriter savedOut = Console.Out;
+            try
+            {
+                using var capturedOut = new StringWriter();
+                Console.SetOut(capturedOut);
+
+                string targetFile = Path.Combine(tempDir, "MultiTargets.cs");
+                string relativeAliasPath = Path.Combine(subDir, "..", "MultiTargets.cs");
+                string initialSource = @"using System;
+
+namespace BatchDemo
+{
+    /* Decoy comment: public class BetaWorker { } */
+    public class AlphaService : IAlpha
+    {
+        public string ExistingAlpha() => ""class GammaStruct { }"";
+    }
+
+    public sealed class BetaWorker : IBeta
+    {
+    }
+
+    public struct GammaStruct : IGamma
+    {
+    }
+
+    public class OuterContainer
+    {
+        public class DeltaNested : IDelta
+        {
+        }
+    }
+
+    public class EpsilonSingle : IEpsilon { }
+}
+";
+                File.WriteAllText(targetFile, initialSource);
+
+                var applicator = new PatchApplicator();
+
+                // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
+                string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
+                File.WriteAllText(singleFile, "public class SingleTarget : ISingle\n{\n}\n");
+                var singleCandidate = new PatchCandidate
+                {
+                    TargetFilePath = singleFile,
+                    TargetTypeName = "SingleTarget",
+                    MemberSignature = "public virtual void RunSingle()",
+                    GeneratedCode = "    public virtual void RunSingle()\n    {\n        throw new NotImplementedException();\n    }"
+                };
+                ResetLexerScanCount();
+                Assert(applicator.ApplyPatch(singleCandidate, requireConfirmation: false) && singleCandidate.IsApplied,
+                    "Expected single-candidate ApplyPatch to succeed.");
+                Assert(GetLexerScanCount() == 1, $"Expected single-candidate ApplyPatch to scan once, got {GetLexerScanCount()}");
+
+                // Batch 5 candidates across the same file (mixing canonical and non-canonical relative paths, ascending & descending class order)
+                var candidates = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = targetFile,
+                        TargetTypeName = "OuterContainer.DeltaNested",
+                        MemberSignature = "public virtual int ComputeDelta(int x)",
+                        GeneratedCode = "            public virtual int ComputeDelta(int x)\n            {\n                throw new NotImplementedException();\n            }"
+                    },
+                    new PatchCandidate
+                    {
+                        TargetFilePath = relativeAliasPath,
+                        TargetTypeName = "AlphaService",
+                        MemberSignature = "public virtual void ExecuteAlpha()",
+                        GeneratedCode = "        public virtual void ExecuteAlpha()\n        {\n            throw new NotImplementedException();\n        }"
+                    },
+                    new PatchCandidate
+                    {
+                        TargetFilePath = targetFile,
+                        TargetTypeName = "EpsilonSingle",
+                        MemberSignature = "public virtual bool CheckEpsilon()",
+                        GeneratedCode = "        public virtual bool CheckEpsilon() => throw new NotImplementedException();"
+                    },
+                    new PatchCandidate
+                    {
+                        TargetFilePath = relativeAliasPath,
+                        TargetTypeName = "BetaWorker",
+                        MemberSignature = "public string FetchBeta()",
+                        GeneratedCode = "        public string FetchBeta()\n        {\n            throw new NotImplementedException();\n        }"
+                    },
+                    new PatchCandidate
+                    {
+                        TargetFilePath = targetFile,
+                        TargetTypeName = "GammaStruct",
+                        MemberSignature = "public void ApplyGamma()",
+                        GeneratedCode = "        public void ApplyGamma()\n        {\n            throw new NotImplementedException();\n        }"
+                    }
+                };
+
+                var snapshots = new Dictionary<string, (string Content, Encoding Encoding)>(
+                    OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+                ResetLexerScanCount();
+                int appliedCount = applicator.ApplyPatches(candidates, requireConfirmation: false, snapshots);
+                int scans = GetLexerScanCount();
+
+                Assert(appliedCount == 5, $"Expected 5 applied candidates, got {appliedCount}");
+                Assert(scans == 1, $"Expected exactly 1 CSharpLexer.Scan for 5 batched candidates in the same file, got {scans}");
+                Assert(candidates.All(c => c.IsApplied), "Expected IsApplied == true on all 5 candidates.");
+                Assert(snapshots.Count == 1 && snapshots.ContainsKey(Path.GetFullPath(targetFile)),
+                    $"Expected 1 decoded file snapshot keyed by full path, got {snapshots.Count}");
+                Assert(snapshots[Path.GetFullPath(targetFile)].Content == initialSource,
+                    "Expected snapshot content to equal original pre-patch file content.");
+
+                string patched = File.ReadAllText(targetFile);
+                Assert(patched.Contains("/* Decoy comment: public class BetaWorker { } */"), "Expected block comment preserved.");
+                Assert(patched.Contains("\"class GammaStruct { }\""), "Expected string literal preserved.");
+                Assert(patched.Contains("ExecuteAlpha()"), "Expected AlphaService stub.");
+                Assert(patched.Contains("FetchBeta()"), "Expected BetaWorker stub.");
+                Assert(patched.Contains("ApplyGamma()"), "Expected GammaStruct stub.");
+                Assert(patched.Contains("ComputeDelta(int x)"), "Expected DeltaNested stub.");
+                Assert(patched.Contains("CheckEpsilon()"), "Expected EpsilonSingle stub.");
+
+                // Verify each stub landed inside its own target type scope
+                object postScanned = LexerScanMethod.Invoke(null, new object[] { patched })!;
+                string postMasked = (string)postScanned.GetType()
+                    .GetProperty("CommentsAndLiteralsMasked", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(postScanned)!;
+
+                foreach (var (typeName, expectedToken) in new[]
+                {
+                    ("AlphaService", "ExecuteAlpha"),
+                    ("BetaWorker", "FetchBeta"),
+                    ("GammaStruct", "ApplyGamma"),
+                    ("OuterContainer.DeltaNested", "ComputeDelta"),
+                    ("EpsilonSingle", "CheckEpsilon")
+                })
+                {
+                    object?[] args = new object?[] { postMasked, typeName, Activator.CreateInstance(TypeScopeInfoReflectedType) };
+                    Assert((bool)LexerTryFindTypeScopeFromMaskedMethod.Invoke(null, args)!, $"Expected scope for {typeName} after splice.");
+                    int openIdx = (int)TypeScopeInfoReflectedType.GetProperty("OpenBraceIndex")!.GetValue(args[2])!;
+                    int closeIdx = (int)TypeScopeInfoReflectedType.GetProperty("CloseBraceIndex")!.GetValue(args[2])!;
+                    string slice = patched.Substring(openIdx, closeIdx - openIdx + 1);
+                    Assert(slice.Contains(expectedToken, StringComparison.Ordinal),
+                        $"Expected '{expectedToken}' inside '{typeName}' body, got:\n{slice}");
+                }
+            }
+            finally
+            {
+                Console.SetOut(savedOut);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchApplicator_ApplyPatches_PromptsInOrderAndSkipsReadWhenAllDeclined()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_prompts_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            TextReader savedIn = Console.In;
+            TextWriter savedOut = Console.Out;
+            try
+            {
+                string fileA = Path.Combine(tempDir, "PromptTarget.cs");
+                string originalA = "public class FirstType { }\npublic class SecondType { }\npublic class ThirdType { }\n";
+                File.WriteAllText(fileA, originalA);
+
+                var batchA = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = fileA,
+                        TargetTypeName = "FirstType",
+                        MemberSignature = "public virtual void FirstOp()",
+                        GeneratedCode = "    public virtual void FirstOp() => throw new System.NotImplementedException();"
+                    },
+                    new PatchCandidate
+                    {
+                        TargetFilePath = fileA,
+                        TargetTypeName = "SecondType",
+                        MemberSignature = "public virtual void SecondOp()",
+                        GeneratedCode = "    public virtual void SecondOp() => throw new System.NotImplementedException();"
+                    },
+                    new PatchCandidate
+                    {
+                        TargetFilePath = fileA,
+                        TargetTypeName = "ThirdType",
+                        MemberSignature = "public virtual void ThirdOp()",
+                        GeneratedCode = "    public virtual void ThirdOp() => throw new System.NotImplementedException();"
+                    }
+                };
+
+                var applicator = new PatchApplicator();
+                using (var reader = new StringReader("y\nn\nyes\n"))
+                using (var writer = new StringWriter())
+                {
+                    Console.SetIn(reader);
+                    Console.SetOut(writer);
+
+                    ResetLexerScanCount();
+                    int applied = applicator.ApplyPatches(batchA, requireConfirmation: true);
+                    Assert(applied == 2, $"Expected 2 confirmed patches applied, got {applied}");
+                    Assert(GetLexerScanCount() == 1, $"Expected 1 lexer scan for confirmed subset, got {GetLexerScanCount()}");
+                    Assert(batchA[0].IsApplied && !batchA[1].IsApplied && batchA[2].IsApplied,
+                        "Expected IsApplied flags [true, false, true] matching [y, n, yes] responses.");
+
+                    string consoleText = writer.ToString();
+                    int promptCount = Regex.Matches(consoleText, @"Apply patch to '.*?'?\? \[y/N\]: ").Count;
+                    Assert(promptCount == 3, $"Expected 3 interactive prompts, got {promptCount}:\n{consoleText}");
+                }
+
+                string updatedA = File.ReadAllText(fileA);
+                Assert(updatedA.Contains("FirstOp()") && !updatedA.Contains("SecondOp()") && updatedA.Contains("ThirdOp()"),
+                    $"Expected only confirmed FirstOp and ThirdOp in file, got:\n{updatedA}");
+
+                // Declining all candidates for a file must skip disk reads entirely
+                string declinedFile = Path.Combine(tempDir, "DeclinedOnly.cs");
+                File.WriteAllText(declinedFile, "public class DeclinedService { }\n");
+                var declinedBatch = new List<PatchCandidate>
+                {
+                    new PatchCandidate
+                    {
+                        TargetFilePath = declinedFile,
+                        TargetTypeName = "DeclinedService",
+                        MemberSignature = "public virtual void NeverRead1()",
+                        GeneratedCode = "    public virtual void NeverRead1() { }"
+                    },
+                    new PatchCandidate
+                    {
+                        TargetFilePath = declinedFile,
+                        TargetTypeName = "DeclinedService",
+                        MemberSignature = "public virtual void NeverRead2()",
+                        GeneratedCode = "    public virtual void NeverRead2() { }"
+                    }
+                };
+
+                var declinedSnapshots = new Dictionary<string, (string Content, Encoding Encoding)>();
+                FileStream? exclusiveWindowsLock = null;
+                bool unixChmodApplied = false;
+                try
+                {
+                    if (OperatingSystem.IsWindows())
+                    {
+                        exclusiveWindowsLock = new FileStream(declinedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    }
+                    else if (!string.Equals(Environment.UserName, "root", StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.SetUnixFileMode(declinedFile, UnixFileMode.None);
+                        unixChmodApplied = true;
+                    }
+
+                    using var declineIn = new StringReader("n\n\n");
+                    using var declineOut = new StringWriter();
+                    Console.SetIn(declineIn);
+                    Console.SetOut(declineOut);
+
+                    ResetLexerScanCount();
+                    int declinedApplied = applicator.ApplyPatches(declinedBatch, requireConfirmation: true, declinedSnapshots);
+                    Assert(declinedApplied == 0, $"Expected 0 applied when all candidates declined, got {declinedApplied}");
+                    Assert(GetLexerScanCount() == 0, $"Expected 0 scans when all candidates declined, got {GetLexerScanCount()}");
+                    Assert(declinedSnapshots.Count == 0, "Expected 0 file snapshots recorded when all candidates declined.");
+                    Assert(declinedBatch.All(c => !c.IsApplied), "Expected IsApplied == false on declined candidates.");
+                }
+                finally
+                {
+                    exclusiveWindowsLock?.Dispose();
+                    if (unixChmodApplied && !OperatingSystem.IsWindows())
+                    {
+                        File.SetUnixFileMode(declinedFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    }
+                }
+            }
+            finally
+            {
+                Console.SetIn(savedIn);
+                Console.SetOut(savedOut);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchApplicator_ApplyPatches_CombinesSameOffsetDeduplicatesAndSkipsNoOpWrite()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_same_offset_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            TextWriter savedOut = Console.Out;
+            try
+            {
+                using var capturedOut = new StringWriter();
+                Console.SetOut(capturedOut);
+
+                string classFile = Path.Combine(tempDir, "UnifiedHub.cs");
+                File.WriteAllText(classFile, @"using System;
+
+public class UnifiedHub : IHubA, IHubB
+{
+    public void ExistingOp(int code)
+    {
+    }
+}
+");
+
+                // Three candidates targeting the SAME class (same insertion offset) with overlapping members
+                var cand1 = new PatchCandidate
+                {
+                    TargetFilePath = classFile,
+                    TargetTypeName = "UnifiedHub",
+                    Members = new List<PatchMemberEntry>
+                    {
+                        new PatchMemberEntry
+                        {
+                            MemberName = "ExistingOp",
+                            ReturnType = "void",
+                            ParameterList = "int code",
+                            ParameterTypes = new List<string> { "int" },
+                            MemberSignature = "public virtual void ExistingOp(int code)",
+                            GeneratedCode = "    public virtual void ExistingOp(int code)\n    {\n        throw new NotImplementedException();\n    }"
+                        },
+                        new PatchMemberEntry
+                        {
+                            MemberName = "FirstAdded",
+                            ReturnType = "string",
+                            ParameterList = "string key",
+                            ParameterTypes = new List<string> { "string" },
+                            MemberSignature = "public virtual string FirstAdded(string key)",
+                            GeneratedCode = "    public virtual string FirstAdded(string key)\n    {\n        throw new NotImplementedException();\n    }"
+                        },
+                        new PatchMemberEntry
+                        {
+                            MemberName = "HubName",
+                            ReturnType = "string",
+                            IsProperty = true,
+                            MemberSignature = "public virtual string HubName { get; }",
+                            GeneratedCode = "    public virtual string HubName => throw new NotImplementedException();"
+                        }
+                    }
+                };
+
+                var cand2 = new PatchCandidate
+                {
+                    TargetFilePath = classFile,
+                    TargetTypeName = "UnifiedHub",
+                    Members = new List<PatchMemberEntry>
+                    {
+                        // Overlaps FirstAdded and HubName from cand1
+                        new PatchMemberEntry
+                        {
+                            MemberName = "FirstAdded",
+                            ReturnType = "string",
+                            ParameterList = "string label",
+                            ParameterTypes = new List<string> { "string" },
+                            MemberSignature = "public virtual string FirstAdded(string label)",
+                            GeneratedCode = "    public virtual string FirstAdded(string label)\n    {\n        throw new NotImplementedException();\n    }"
+                        },
+                        new PatchMemberEntry
+                        {
+                            MemberName = "HubName",
+                            ReturnType = "string",
+                            IsProperty = true,
+                            MemberSignature = "public virtual string HubName { get; }",
+                            GeneratedCode = "    public virtual string HubName => throw new NotImplementedException();"
+                        },
+                        new PatchMemberEntry
+                        {
+                            MemberName = "SecondAdded",
+                            ReturnType = "int",
+                            ParameterList = "",
+                            ParameterTypes = new List<string>(),
+                            MemberSignature = "public virtual int SecondAdded()",
+                            GeneratedCode = "    public virtual int SecondAdded()\n    {\n        throw new NotImplementedException();\n    }"
+                        }
+                    }
+                };
+
+                // Manual fallback candidate (Members empty) overlapping SecondAdded and adding ThirdAdded
+                var cand3 = new PatchCandidate
+                {
+                    TargetFilePath = classFile,
+                    TargetTypeName = "UnifiedHub",
+                    GeneratedCode =
+                        "    public virtual int SecondAdded()\n    {\n        throw new NotImplementedException();\n    }\n\n" +
+                        "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
+                };
+
+                var applicator = new PatchApplicator();
+                ResetLexerScanCount();
+                int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
+
+                Assert(applied == 3, $"Expected all 3 same-offset candidates reported applied, got {applied}");
+                Assert(GetLexerScanCount() == 1, $"Expected 1 lexer scan for same-offset batch, got {GetLexerScanCount()}");
+                Assert(cand1.IsApplied && cand2.IsApplied && cand3.IsApplied, "Expected IsApplied == true on all 3 candidates.");
+
+                string patched = File.ReadAllText(classFile);
+                Assert(Regex.Matches(patched, @"\bExistingOp\s*\(").Count == 1, $"Expected 1 ExistingOp, got:\n{patched}");
+                Assert(Regex.Matches(patched, @"\bFirstAdded\s*\(").Count == 1, $"Expected deduplicated FirstAdded (1), got:\n{patched}");
+                Assert(Regex.Matches(patched, @"\bHubName\b").Count == 1, $"Expected deduplicated HubName (1), got:\n{patched}");
+                Assert(Regex.Matches(patched, @"\bSecondAdded\s*\(").Count == 1, $"Expected deduplicated SecondAdded (1), got:\n{patched}");
+                Assert(Regex.Matches(patched, @"\bThirdAdded\s*\(").Count == 1, $"Expected ThirdAdded (1), got:\n{patched}");
+
+                // Verify candidate ordering at the shared insertion offset: FirstAdded -> HubName -> SecondAdded -> ThirdAdded
+                int idxFirst = patched.IndexOf("FirstAdded", StringComparison.Ordinal);
+                int idxHub = patched.IndexOf("HubName", StringComparison.Ordinal);
+                int idxSecond = patched.IndexOf("SecondAdded", StringComparison.Ordinal);
+                int idxThird = patched.IndexOf("ThirdAdded", StringComparison.Ordinal);
+                Assert(idxFirst > 0 && idxFirst < idxHub && idxHub < idxSecond && idxSecond < idxThird,
+                    $"Expected members spliced in candidate order (FirstAdded < HubName < SecondAdded < ThirdAdded), got indices {idxFirst}, {idxHub}, {idxSecond}, {idxThird}");
+
+                // Re-running when all members already exist must skip disk writes (preserving LastWriteTimeUtc)
+                DateTime sentinelWriteTimeUtc = new DateTime(2024, 6, 15, 12, 30, 0, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(classFile, sentinelWriteTimeUtc);
+                cand1.IsApplied = false;
+                cand2.IsApplied = false;
+                cand3.IsApplied = false;
+
+                ResetLexerScanCount();
+                int reapplied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
+                Assert(reapplied == 3 && cand1.IsApplied && cand2.IsApplied && cand3.IsApplied,
+                    "Expected no-op re-apply to mark all candidates IsApplied == true.");
+                Assert(GetLexerScanCount() == 1, $"Expected 1 scan during duplicate check, got {GetLexerScanCount()}");
+                Assert(File.GetLastWriteTimeUtc(classFile) == sentinelWriteTimeUtc,
+                    $"Expected disk write to be skipped when all members already exist (expected {sentinelWriteTimeUtc:O}, got {File.GetLastWriteTimeUtc(classFile):O}).");
+            }
+            finally
+            {
+                Console.SetOut(savedOut);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchApplicator_RollbackSharesSnapshotAndPreservesUtf8Bom()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_bom_rollback_{Guid.NewGuid():N}");
+            string outDir = Path.Combine(tempDir, "diag-out");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "BomRollbackSample.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+                string ifacePath = Path.Combine(tempDir, "ILocalPing.cs");
+                File.WriteAllText(ifacePath, "namespace RollbackDemo\r\n{\r\n    public interface ILocalPing\r\n    {\r\n        string Ping();\r\n    }\r\n}\r\n", new UTF8Encoding(true));
+
+                // Target file encoded with UTF-8 BOM + CRLF containing two classes patched in one batch;
+                // BrokenRecord triggers an uncompilable fallback signature (UnresolvedType parameter) so VerifyProjectBuild fails and rolls back.
+                string targetPath = Path.Combine(tempDir, "BomMultiImpl.cs");
+                string originalSourceCrlf =
+                    "namespace RollbackDemo\r\n" +
+                    "{\r\n" +
+                    "    public class ValidPingImpl : ILocalPing\r\n" +
+                    "    {\r\n" +
+                    "    }\r\n" +
+                    "\r\n" +
+                    "    public class BrokenRecordImpl\r\n" +
+                    "    {\r\n" +
+                    "    }\r\n" +
+                    "}\r\n";
+                var utf8WithBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+                File.WriteAllText(targetPath, originalSourceCrlf, utf8WithBom);
+                byte[] expectedOriginalBytes = File.ReadAllBytes(targetPath);
+                Assert(expectedOriginalBytes.Length >= 3 &&
+                       expectedOriginalBytes[0] == 0xEF &&
+                       expectedOriginalBytes[1] == 0xBB &&
+                       expectedOriginalBytes[2] == 0xBF,
+                    "Precondition: expected UTF-8 BOM on target file.");
+
+                string logPath = Path.Combine(tempDir, "msbuild.log");
+                File.WriteAllText(logPath,
+                    $"{targetPath}(3,18): error CS0535: 'ValidPingImpl' does not implement interface member 'ILocalPing.Ping()' [{csprojPath}]\r\n" +
+                    $"{targetPath}(7,18): error CS0535: 'BrokenRecordImpl' does not implement interface member 'IMissingExternalContract.Transform(NonExistentExternalPayload)' [{csprojPath}]\r\n");
+
+                int exitCode = InvokePatcherMain(
+                    new[] { logPath, "-p", tempDir, "-o", outDir, "-a", "-y" },
+                    out string stdout,
+                    out _);
+
+                Assert(exitCode == 1, $"Expected exit code 1 after failed VerifyProjectBuild rollback, got {exitCode}.\nOutput:\n{stdout}");
+                Assert(stdout.Contains("Rolling back applied patches", StringComparison.Ordinal),
+                    $"Expected rollback log message in stdout:\n{stdout}");
+
+                byte[] restoredBytes = File.ReadAllBytes(targetPath);
+                Assert(restoredBytes.SequenceEqual(expectedOriginalBytes),
+                    "Expected rollback to restore byte-identical original file including UTF-8 BOM (EF BB BF) and CRLF newlines.");
+
+                string reportJson = File.ReadAllText(Path.Combine(outDir, "diagnostic-report.json"));
+                Assert(!reportJson.Contains("\"IsApplied\": true", StringComparison.OrdinalIgnoreCase),
+                    $"Expected all rolled-back patches to have IsApplied == false in diagnostic-report.json:\n{reportJson}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        private static string FindMainViewModelTestsPath()
+        {
+            foreach (string startDir in new[] { Directory.GetCurrentDirectory(), AppDomain.CurrentDomain.BaseDirectory })
+            {
+                string? dir = startDir;
+                while (!string.IsNullOrEmpty(dir))
+                {
+                    string candidate = Path.Combine(dir, "CollationModifier.Tests", "MainViewModelTests.cs");
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                    dir = Directory.GetParent(dir)?.FullName;
+                }
+            }
+            throw new FileNotFoundException("CollationModifier.Tests/MainViewModelTests.cs could not be located.");
+        }
+
+        static void Test_PatchApplicator_ApplyPatches_LargeFileSingleScanAndBoundedAllocations()
+        {
+            string sourceTestsPath = FindMainViewModelTestsPath();
+            string baseLargeSource = File.ReadAllText(sourceTestsPath);
+            string newline = baseLargeSource.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+
+            // Append 3 small mock classes so the ~5,600+ line file exposes 10 distinct target classes
+            string tenClassSource = baseLargeSource + newline +
+                "namespace CollationModifier.Tests" + newline +
+                "{" + newline +
+                "    public class BenchmarkExtraServiceA { }" + newline +
+                "    public class BenchmarkExtraServiceB { }" + newline +
+                "    public class BenchmarkExtraServiceC { }" + newline +
+                "}" + newline;
+
+            string[] tenTargetTypes =
+            {
+                "MockDatabaseService",
+                "FailingMockDatabaseService",
+                "RecordedSqlCommand",
+                "TestableDatabaseService",
+                "MainViewModelTestsRunner.EmergencyRecoveryTestDatabaseService",
+                "SynchronousSynchronizationContext",
+                "MainViewModelTestsRunner",
+                "BenchmarkExtraServiceA",
+                "BenchmarkExtraServiceB",
+                "BenchmarkExtraServiceC"
+            };
+
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_large_bench_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            TextWriter savedOut = Console.Out;
+            double oneTypeMs;
+            long oneTypeBytes;
+            int oneTypeScans;
+            double tenTypeMs;
+            long tenTypeBytes;
+            int tenTypeScans;
+
+            try
+            {
+                using var quietOut = new StringWriter();
+                Console.SetOut(quietOut);
+
+                string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
+                var applicator = new PatchApplicator();
+
+                static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
+                {
+                    var list = new List<PatchCandidate>();
+                    int idx = 0;
+                    foreach (string typeName in typeNames)
+                    {
+                        idx++;
+                        string methodName = $"GeneratedBenchProbe_{idx}";
+                        list.Add(new PatchCandidate
+                        {
+                            TargetFilePath = path,
+                            TargetTypeName = typeName,
+                            Members = new List<PatchMemberEntry>
+                            {
+                                new PatchMemberEntry
+                                {
+                                    MemberName = methodName,
+                                    ReturnType = "void",
+                                    ParameterList = "int token",
+                                    ParameterTypes = new List<string> { "int" },
+                                    MemberSignature = $"public void {methodName}(int token)",
+                                    GeneratedCode = $"        public void {methodName}(int token)\n        {{\n            throw new System.NotImplementedException();\n        }}"
+                                }
+                            },
+                            MemberSignature = $"public void {methodName}(int token)",
+                            GeneratedCode = $"        public void {methodName}(int token)\n        {{\n            throw new System.NotImplementedException();\n        }}"
+                        });
+                    }
+                    return list;
+                }
+
+                // Warm up JIT tiers for both 1-type and 10-type paths
+                for (int w = 0; w < 2; w++)
+                {
+                    File.WriteAllText(targetPath, tenClassSource);
+                    applicator.ApplyPatches(BuildCandidates(targetPath, tenTargetTypes), requireConfirmation: false);
+                }
+
+                // 1. Measure 1-type ApplyPatch
+                File.WriteAllText(targetPath, tenClassSource);
+                var singleCandidate = BuildCandidates(targetPath, tenTargetTypes.Take(1))[0];
+                ResetLexerScanCount();
+                long allocBefore1 = GC.GetAllocatedBytesForCurrentThread();
+                var sw1 = Stopwatch.StartNew();
+                bool applied1 = applicator.ApplyPatch(singleCandidate, requireConfirmation: false);
+                sw1.Stop();
+                oneTypeBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore1;
+                oneTypeMs = sw1.Elapsed.TotalMilliseconds;
+                oneTypeScans = GetLexerScanCount();
+
+                Assert(applied1 && singleCandidate.IsApplied, "Expected 1-type benchmark patch to apply.");
+                Assert(oneTypeScans == 1, $"Expected 1 CSharpLexer.Scan for 1-type ApplyPatch, got {oneTypeScans}");
+
+                // 2. Measure 10-type ApplyPatches
+                File.WriteAllText(targetPath, tenClassSource);
+                var tenCandidates = BuildCandidates(targetPath, tenTargetTypes);
+                var sharedSnapshots = new Dictionary<string, (string Content, Encoding Encoding)>();
+                ResetLexerScanCount();
+                long allocBefore10 = GC.GetAllocatedBytesForCurrentThread();
+                var sw10 = Stopwatch.StartNew();
+                int applied10 = applicator.ApplyPatches(tenCandidates, requireConfirmation: false, sharedSnapshots);
+                sw10.Stop();
+                tenTypeBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore10;
+                tenTypeMs = sw10.Elapsed.TotalMilliseconds;
+                tenTypeScans = GetLexerScanCount();
+
+                Assert(applied10 == 10 && tenCandidates.All(c => c.IsApplied),
+                    $"Expected all 10 benchmark candidates applied, got {applied10}");
+                Assert(tenTypeScans == 1, $"Expected exactly 1 CSharpLexer.Scan for 10-type ApplyPatches (down from 20), got {tenTypeScans}");
+                Assert(sharedSnapshots.Count == 1, $"Expected 1 shared rollback snapshot, got {sharedSnapshots.Count}");
+                Assert(tenTypeBytes < 20_000_000L,
+                    $"Expected 10-type ApplyPatches allocations < 20 MB (legacy was 86.25 MB across 20 scans), got {tenTypeBytes:N0} bytes");
+
+                string finalPatched = File.ReadAllText(targetPath);
+                for (int i = 1; i <= 10; i++)
+                {
+                    Assert(finalPatched.Contains($"GeneratedBenchProbe_{i}(int token)", StringComparison.Ordinal),
+                        $"Expected GeneratedBenchProbe_{i} in patched MainViewModelTests copy.");
+                }
+            }
+            finally
+            {
+                Console.SetOut(savedOut);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+
+            Console.WriteLine($"    [Perf] MainViewModelTests 1-type: {oneTypeMs:F3} ms, {oneTypeBytes:N0} bytes, {oneTypeScans} scan(s); 10-type: {tenTypeMs:F3} ms, {tenTypeBytes:N0} bytes, {tenTypeScans} scan(s)");
+        }
+
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
         private static void RunGitCommand(string workingDirectory, string arguments)
         {
             var psi = new ProcessStartInfo("git", arguments)
@@ -3898,7 +5015,7 @@ Time Elapsed 00:00:01.42
             }
         }
 
-        // 9. CI Workflow Configuration Tests
+        // 9. CI Workflow, Root Solution & Prebuilt Launcher Configuration Tests
         static void Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload()
         {
             string workflowPath = FindWorkflowPath();
@@ -3907,7 +5024,7 @@ Time Elapsed 00:00:01.42
             // Guardrail: Keep workflow restricted to post-merge push and workflow_dispatch (no pull_request gate)
             Assert(!content.Contains("pull_request"), "Post-merge workflow must not trigger on pull_request");
 
-            // Requirement 1: Create build-diagnostics/ first and pipe all build/test output to build-diagnostics/build-and-test.log in order
+            // Requirement 1: Create build-diagnostics/ first and pipe single solution restore/build/test output to build-diagnostics/build-and-test.log in order
             string mkdirCmd = "mkdir -p build-diagnostics";
             string restoreCmd = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
             string buildCmd = "dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log";
@@ -3919,6 +5036,16 @@ Time Elapsed 00:00:01.42
             Assert(content.Contains(testCmd), "Workflow must append solution test output to build-diagnostics/build-and-test.log");
             Assert(!content.Contains("/tmp/build-and-test.log"), "Workflow must not reference /tmp/build-and-test.log");
 
+            int restoreCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+restore\b").Count;
+            int buildCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+build\b").Count;
+            int runCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+run\b").Count;
+            int vstestCount = Regex.Matches(content, @"(?m)^\s*(?:run:\s*)?dotnet\s+test\b").Count;
+
+            Assert(restoreCount == 1, $"Workflow must run exactly 1 'dotnet restore' command, found {restoreCount}");
+            Assert(buildCount == 1, $"Workflow must run exactly 1 'dotnet build' command, found {buildCount}");
+            Assert(runCount == 0, $"Workflow must not invoke 'dotnet run', found {runCount}");
+            Assert(vstestCount == 1, $"Workflow must run exactly 1 '--no-build' 'dotnet test' command, found {vstestCount}");
+
             int mkdirIndex = content.IndexOf(mkdirCmd, StringComparison.Ordinal);
             int restoreIndex = content.IndexOf(restoreCmd, StringComparison.Ordinal);
             int buildIndex = content.IndexOf(buildCmd, StringComparison.Ordinal);
@@ -3927,21 +5054,26 @@ Time Elapsed 00:00:01.42
                    mkdirIndex < restoreIndex && restoreIndex < buildIndex && buildIndex < testIndex,
                 "Workflow must create build-diagnostics/ first and run solution restore, build, and test steps in order");
 
-            // Launcher requirement: Disable shared Roslyn compilation
+            // Launcher requirements: Prebuilt fast path + fallback rebuild with -p:UseSharedCompilation=false
             string launcherPath = FindLauncherScriptPath();
             string launcherContent = File.ReadAllText(launcherPath);
-            Assert(launcherContent.Contains("-p:UseSharedCompilation=false"), "Launcher script bin/msbuild-patcher must pass -p:UseSharedCompilation=false to dotnet run");
+            Assert(launcherContent.Contains("MSBuildDiagnosticPatcher.dll"), "Launcher script bin/msbuild-patcher must execute prebuilt MSBuildDiagnosticPatcher.dll");
+            Assert(launcherContent.Contains("-p:UseSharedCompilation=false"), "Launcher script bin/msbuild-patcher must pass -p:UseSharedCompilation=false on fallback build");
+            Assert(!Regex.IsMatch(launcherContent, @"\bdotnet\s+run\b"), "Launcher script bin/msbuild-patcher must not invoke dotnet run");
 
             string cmdLauncherPath = FindLauncherCmdPath();
             string cmdLauncherContent = File.ReadAllText(cmdLauncherPath);
-            Assert(cmdLauncherContent.Contains("-p:UseSharedCompilation=false"), "Launcher script bin/msbuild-patcher.cmd must pass -p:UseSharedCompilation=false to dotnet run");
+            Assert(cmdLauncherContent.Contains("MSBuildDiagnosticPatcher.dll"), "Launcher script bin/msbuild-patcher.cmd must execute prebuilt MSBuildDiagnosticPatcher.dll");
+            Assert(cmdLauncherContent.Contains("-p:UseSharedCompilation=false"), "Launcher script bin/msbuild-patcher.cmd must pass -p:UseSharedCompilation=false on fallback build");
+            Assert(!Regex.IsMatch(cmdLauncherContent, @"\bdotnet\s+run\b"), "Launcher script bin/msbuild-patcher.cmd must not invoke dotnet run");
 
             // Requirement 2: Invoke bin/msbuild-patcher on build-diagnostics/build-and-test.log under if: failure()
             Assert(content.Contains("bin/msbuild-patcher build-diagnostics/build-and-test.log"), "Workflow must invoke bin/msbuild-patcher build-diagnostics/build-and-test.log");
             Assert(content.Contains("if: failure()"), "Diagnostic reporting steps must run under if: failure()");
 
-            // Verify diagnostic-report.md exists before writing to $GITHUB_STEP_SUMMARY
+            // Verify diagnostic-report.md exists and 1048576-byte truncation is preserved before writing to $GITHUB_STEP_SUMMARY
             Assert(content.Contains("build-diagnostics/diagnostic-report.md"), "Workflow must reference build-diagnostics/diagnostic-report.md");
+            Assert(content.Contains("1048576"), "Workflow must preserve 1048576-byte truncation for $GITHUB_STEP_SUMMARY");
             Assert(content.Contains("$GITHUB_STEP_SUMMARY"), "Workflow must write to $GITHUB_STEP_SUMMARY");
             Assert(content.Contains("-f \"build-diagnostics/diagnostic-report.md\"") || content.Contains("-f build-diagnostics/diagnostic-report.md"), "Workflow must verify diagnostic-report.md exists before appending");
 
@@ -3953,7 +5085,6 @@ Time Elapsed 00:00:01.42
             Assert(!content.Contains("if-no-files-found: ignore"), "Workflow artifact upload must not set if-no-files-found: ignore");
         }
 
-
         static void Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix()
         {
             string workflowPath = FindWorkflowPath();
@@ -3963,13 +5094,304 @@ Time Elapsed 00:00:01.42
             Assert(content.Contains("windows-latest"), "Workflow matrix must include windows-latest");
             Assert(content.Contains("runs-on: ${{ matrix.os }}"), "Workflow must run across ${{ matrix.os }}");
             Assert(content.Contains("shell: bash"), "Workflow must set shell: bash so pipefail propagates non-zero exit codes across Linux and Windows");
-            Assert(content.Contains("dotnet build CollationModifier/CollationModifier.csproj -f net8.0-windows -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log"),
-                "Workflow must explicitly verify net8.0-windows compilation and redirect output to build-diagnostics/build-and-test.log");
+            Assert(content.Contains("dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log"),
+                "Workflow must build SQLCollationChangeApp.sln (which includes net8.0-windows via CollationModifier.csproj) and redirect output to build-diagnostics/build-and-test.log");
 
-            int patcherBuildIndex = content.IndexOf("dotnet build MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj", StringComparison.Ordinal);
-            int windowsBuildIndex = content.IndexOf("dotnet build CollationModifier/CollationModifier.csproj -f net8.0-windows", StringComparison.Ordinal);
-            Assert(patcherBuildIndex != -1 && windowsBuildIndex != -1 && patcherBuildIndex < windowsBuildIndex,
-                "Workflow must build MSBuildDiagnosticPatcher before net8.0-windows verification step");
+            string repoRoot = FindRepoRootPath();
+            string slnContent = File.ReadAllText(Path.Combine(repoRoot, "SQLCollationChangeApp.sln"));
+            int patcherSlnIdx = slnContent.IndexOf("MSBuildDiagnosticPatcher\\MSBuildDiagnosticPatcher.csproj", StringComparison.Ordinal);
+            int collationSlnIdx = slnContent.IndexOf("CollationModifier\\CollationModifier.csproj", StringComparison.Ordinal);
+            Assert(patcherSlnIdx != -1 && collationSlnIdx != -1 && patcherSlnIdx < collationSlnIdx,
+                "SQLCollationChangeApp.sln must list MSBuildDiagnosticPatcher before CollationModifier so MSBuildDiagnosticPatcher compiles even if CollationModifier fails");
+
+            string collationCsproj = File.ReadAllText(Path.Combine(repoRoot, "CollationModifier", "CollationModifier.csproj"));
+            Assert(collationCsproj.Contains("net8.0;net8.0-windows"), "CollationModifier.csproj must multi-target net8.0;net8.0-windows");
+            Assert(collationCsproj.Contains("<EnableWindowsTargeting>true</EnableWindowsTargeting>"), "CollationModifier.csproj must set EnableWindowsTargeting=true");
+        }
+
+        static void Test_Solution_RootSln_ClassicFormatIncludesAllFourProjects()
+        {
+            string repoRoot = FindRepoRootPath();
+            string slnPath = Path.Combine(repoRoot, "SQLCollationChangeApp.sln");
+            Assert(File.Exists(slnPath), $"Expected root solution file at {slnPath}");
+            Assert(!File.Exists(Path.Combine(repoRoot, "SQLCollationChangeApp.slnx")), "Solution must use classic .sln format, not .slnx");
+
+            string slnContent = File.ReadAllText(slnPath);
+            Assert(slnContent.Contains("Microsoft Visual Studio Solution File, Format Version 12.00"),
+                "SQLCollationChangeApp.sln must use classic Format Version 12.00 header for .NET 8 and .NET 10 compatibility");
+
+            string[] requiredProjects =
+            {
+                "MSBuildDiagnosticPatcher\\MSBuildDiagnosticPatcher.csproj",
+                "CollationModifier\\CollationModifier.csproj",
+                "CollationModifier.Tests\\CollationModifier.Tests.csproj",
+                "MSBuildDiagnosticPatcher.Tests\\MSBuildDiagnosticPatcher.Tests.csproj"
+            };
+
+            foreach (string projectRelPath in requiredProjects)
+            {
+                Assert(slnContent.Contains($"\"{projectRelPath}\""),
+                    $"SQLCollationChangeApp.sln must include project '{projectRelPath}'");
+            }
+        }
+
+        static void Test_Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms()
+        {
+            string repoRoot = FindRepoRootPath();
+            string patcherDll = Path.Combine(repoRoot, "MSBuildDiagnosticPatcher", "bin", "Debug", "net8.0", "MSBuildDiagnosticPatcher.dll");
+            Assert(File.Exists(patcherDll), $"Expected prebuilt {patcherDll} to exist during test execution");
+
+            // Ensure DLL timestamp is strictly newer than all source inputs before measuring fast path
+            File.SetLastWriteTimeUtc(patcherDll, DateTime.UtcNow);
+
+            string tempDir = Path.Combine(Path.GetTempPath(), $"launcher_fastpath_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var logBuilder = new StringBuilder(32768);
+                for (int i = 1; i <= 499; i++)
+                {
+                    logBuilder.Append("  Compiling item ").Append(i).AppendLine(" of 500...");
+                }
+                logBuilder.AppendLine("Build succeeded. 0 Warning(s) 0 Error(s)");
+
+                string logFile = Path.Combine(tempDir, "build-500.log");
+                File.WriteAllText(logFile, logBuilder.ToString());
+
+                string shimDir = Path.Combine(tempDir, "shim");
+                string invocationLog = Path.Combine(tempDir, "dotnet-invocations.log");
+                CreateDotnetRecordingShim(shimDir, invocationLog);
+
+                string warmOut = Path.Combine(tempDir, "warm-out");
+                RunLauncherProcess(repoRoot, shimDir, new[] { logFile, "-o", warmOut });
+                if (File.Exists(invocationLog)) File.Delete(invocationLog);
+
+                string measuredOut = Path.Combine(tempDir, "measured-out");
+                var sw = Stopwatch.StartNew();
+                var (exitCode, stdout, stderr) = RunLauncherProcess(repoRoot, shimDir, new[] { logFile, "-o", measuredOut });
+                sw.Stop();
+
+                Assert(exitCode == 0, $"Expected exit code 0 for clean 500-line log, got {exitCode}. Stdout: {stdout}\nStderr: {stderr}");
+                Assert(File.Exists(Path.Combine(measuredOut, "diagnostic-report.md")), "Expected diagnostic-report.md to be generated");
+                Assert(sw.Elapsed.TotalMilliseconds < 800.0,
+                    $"Expected up-to-date prebuilt launcher to finish in < 800 ms on 500-line log, took {sw.Elapsed.TotalMilliseconds:F1} ms");
+
+                string recordedCalls = File.Exists(invocationLog) ? File.ReadAllText(invocationLog) : string.Empty;
+                var callLines = recordedCalls.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                Assert(callLines.Length == 1, $"Expected exactly 1 dotnet invocation on fast path, got {callLines.Length}:\n{recordedCalls}");
+                Assert(callLines[0].Contains("MSBuildDiagnosticPatcher.dll"), $"Expected direct MSBuildDiagnosticPatcher.dll execution, got: {callLines[0]}");
+                Assert(!callLines[0].StartsWith("build ", StringComparison.OrdinalIgnoreCase) && !callLines[0].StartsWith("run ", StringComparison.OrdinalIgnoreCase),
+                    $"Fast path must skip dotnet build/run, got: {callLines[0]}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled()
+        {
+            string repoRoot = FindRepoRootPath();
+            string tempRepo = Path.Combine(Path.GetTempPath(), $"launcher_fallback_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempRepo);
+            try
+            {
+                // Copy bin/ launchers and MSBuildDiagnosticPatcher/ source inputs (excluding bin/ and obj/)
+                string destBin = Path.Combine(tempRepo, "bin");
+                Directory.CreateDirectory(destBin);
+                File.Copy(Path.Combine(repoRoot, "bin", "msbuild-patcher"), Path.Combine(destBin, "msbuild-patcher"));
+                File.Copy(Path.Combine(repoRoot, "bin", "msbuild-patcher.cmd"), Path.Combine(destBin, "msbuild-patcher.cmd"));
+                if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                {
+                    File.SetUnixFileMode(
+                        Path.Combine(destBin, "msbuild-patcher"),
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                }
+
+                string srcPatcherDir = Path.Combine(repoRoot, "MSBuildDiagnosticPatcher");
+                string destPatcherDir = Path.Combine(tempRepo, "MSBuildDiagnosticPatcher");
+                CopyDirectoryExcludingBinObj(srcPatcherDir, destPatcherDir);
+
+                string logFile = Path.Combine(tempRepo, "sample-error.log");
+                File.WriteAllText(logFile, "CollationModifier/ViewModels/MainViewModel.cs(10,5): error CS1002: ; expected [CollationModifier/CollationModifier.csproj]\n");
+
+                string shimDir = Path.Combine(tempRepo, "shim");
+                string invocationLog = Path.Combine(tempRepo, "dotnet-invocations.log");
+                CreateDotnetRecordingShim(shimDir, invocationLog);
+
+                string builtDll = Path.Combine(destPatcherDir, "bin", "Debug", "net8.0", "MSBuildDiagnosticPatcher.dll");
+                Assert(!File.Exists(builtDll), "Precondition: MSBuildDiagnosticPatcher.dll must not exist in isolated temp repo");
+
+                // 1. Missing binary -> rebuilds with -p:UseSharedCompilation=false and writes diagnostic-report.md
+                string outMissing = Path.Combine(tempRepo, "out-missing");
+                var (missingExit, missingOut, missingErr) = RunLauncherProcess(tempRepo, shimDir, new[] { logFile, "-o", outMissing });
+                Assert(missingExit == 1, $"Expected exit code 1 when log has compiler error, got {missingExit}. Out: {missingOut}\nErr: {missingErr}");
+                Assert(File.Exists(builtDll), "Fallback path must compile MSBuildDiagnosticPatcher.dll when missing");
+                Assert(File.Exists(Path.Combine(outMissing, "diagnostic-report.md")), "Fallback path must produce diagnostic-report.md");
+
+                var missingCalls = File.ReadAllLines(invocationLog).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+                Assert(missingCalls.Length == 2, $"Expected 2 dotnet calls (build + dll exec) when binary missing, got {missingCalls.Length}:\n{string.Join("\n", missingCalls)}");
+                Assert(missingCalls[0].Contains("build") && missingCalls[0].Contains("-p:UseSharedCompilation=false"),
+                    $"Fallback build must pass -p:UseSharedCompilation=false, got: {missingCalls[0]}");
+                Assert(missingCalls[1].Contains("MSBuildDiagnosticPatcher.dll") && missingCalls[1].Contains("--project-root"),
+                    $"Launcher must execute compiled MSBuildDiagnosticPatcher.dll with --project-root, got: {missingCalls[1]}");
+
+                // 2. Up-to-date binary -> skips MSBuild
+                File.Delete(invocationLog);
+                string outUpToDate = Path.Combine(tempRepo, "out-uptodate");
+                var (upExit, _, _) = RunLauncherProcess(tempRepo, shimDir, new[] { logFile, "-o", outUpToDate });
+                Assert(upExit == 1, $"Expected exit code 1 for error log on up-to-date binary, got {upExit}");
+                var upToDateCalls = File.ReadAllLines(invocationLog).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+                Assert(upToDateCalls.Length == 1 && !upToDateCalls[0].Contains("build "),
+                    $"Up-to-date run must skip dotnet build, got:\n{string.Join("\n", upToDateCalls)}");
+
+                // 3. Stale binary (.cs newer than .dll) -> rebuilds with -p:UseSharedCompilation=false and refreshes DLL mtime
+                File.Delete(invocationLog);
+                DateTime nowUtc = DateTime.UtcNow;
+                File.SetLastWriteTimeUtc(builtDll, nowUtc.AddSeconds(-15));
+                File.SetLastWriteTimeUtc(Path.Combine(destPatcherDir, "Program.cs"), nowUtc.AddSeconds(-3));
+
+                string outStale = Path.Combine(tempRepo, "out-stale");
+                var (staleExit, staleOut, staleErr) = RunLauncherProcess(tempRepo, shimDir, new[] { logFile, "-o", outStale });
+                Assert(staleExit == 1, $"Expected exit code 1 on stale rebuild run, got {staleExit}. Out: {staleOut}\nErr: {staleErr}");
+                var staleCalls = File.ReadAllLines(invocationLog).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+                Assert(staleCalls.Length == 2 && staleCalls[0].Contains("build") && staleCalls[0].Contains("-p:UseSharedCompilation=false"),
+                    $"Stale source input must trigger rebuild with -p:UseSharedCompilation=false, got:\n{string.Join("\n", staleCalls)}");
+                Assert(File.GetLastWriteTimeUtc(builtDll) >= File.GetLastWriteTimeUtc(Path.Combine(destPatcherDir, "Program.cs")),
+                    "Launcher must refresh MSBuildDiagnosticPatcher.dll mtime so subsequent runs do not rebuild repeatedly");
+
+                // 4. Verify Windows .cmd launcher parity
+                string cmdContent = File.ReadAllText(Path.Combine(destBin, "msbuild-patcher.cmd"));
+                Assert(cmdContent.Contains("if not exist \"%PATCHER_DLL%\" goto :build_patcher"), "msbuild-patcher.cmd must rebuild when PATCHER_DLL is missing");
+                Assert(cmdContent.Contains("EnumerateFiles"), "msbuild-patcher.cmd must check .cs and .csproj timestamps against PATCHER_DLL");
+                Assert(cmdContent.Contains("dotnet build \"%PATCHER_PROJECT%\" -c Debug -p:UseSharedCompilation=false"), "msbuild-patcher.cmd must rebuild with -p:UseSharedCompilation=false");
+                Assert(cmdContent.Contains("dotnet \"%PATCHER_DLL%\" --project-root \"%REPO_ROOT%\" %*"), "msbuild-patcher.cmd must forward --project-root and CLI arguments to PATCHER_DLL");
+            }
+            finally
+            {
+                if (Directory.Exists(tempRepo)) Directory.Delete(tempRepo, true);
+            }
+        }
+
+        private static string FindRepoRootPath()
+        {
+            string workflowPath = FindWorkflowPath();
+            return Directory.GetParent(Directory.GetParent(Path.GetDirectoryName(workflowPath)!)!.FullName)!.FullName;
+        }
+
+        private static void CopyDirectoryExcludingBinObj(string sourceDir, string destDir)
+        {
+            Directory.CreateDirectory(destDir);
+            foreach (string file in Directory.GetFiles(sourceDir))
+            {
+                File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), overwrite: true);
+            }
+            foreach (string subDir in Directory.GetDirectories(sourceDir))
+            {
+                string name = Path.GetFileName(subDir);
+                if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("obj", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                CopyDirectoryExcludingBinObj(subDir, Path.Combine(destDir, name));
+            }
+        }
+
+        private static string ResolveDotnetExecutablePath()
+        {
+            string? processPath = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(processPath) &&
+                Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(processPath))
+            {
+                return processPath;
+            }
+
+            string exeName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "dotnet.exe" : "dotnet";
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string candidate = Path.Combine(dir, exeName);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return exeName;
+        }
+
+        private static void CreateDotnetRecordingShim(string shimDir, string invocationLogPath)
+        {
+            Directory.CreateDirectory(shimDir);
+            string realDotnet = ResolveDotnetExecutablePath();
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                string cmdShim = Path.Combine(shimDir, "dotnet.cmd");
+                File.WriteAllText(cmdShim,
+                    $"@echo off\r\necho %*>>\"{invocationLogPath}\"\r\n\"{realDotnet}\" %*\r\nexit /b %ERRORLEVEL%\r\n");
+            }
+            else
+            {
+                string shShim = Path.Combine(shimDir, "dotnet");
+                File.WriteAllText(shShim,
+                    $"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{invocationLogPath}\"\nexec \"{realDotnet}\" \"$@\"\n");
+                File.SetUnixFileMode(
+                    shShim,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+        }
+
+        private static (int ExitCode, string Stdout, string Stderr) RunLauncherProcess(
+            string targetRepoRoot,
+            string shimDir,
+            string[] args)
+        {
+            ProcessStartInfo psi;
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                psi = new ProcessStartInfo("cmd.exe")
+                {
+                    WorkingDirectory = targetRepoRoot,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add("/c");
+                psi.ArgumentList.Add(Path.Combine(targetRepoRoot, "bin", "msbuild-patcher.cmd"));
+            }
+            else
+            {
+                psi = new ProcessStartInfo(Path.Combine(targetRepoRoot, "bin", "msbuild-patcher"))
+                {
+                    WorkingDirectory = targetRepoRoot,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+            }
+
+            foreach (string arg in args)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            string existingPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            psi.Environment["PATH"] = $"{shimDir}{Path.PathSeparator}{existingPath}";
+
+            using var proc = Process.Start(psi)!;
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> errTask = proc.StandardError.ReadToEndAsync();
+            proc.WaitForExit();
+            return (proc.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
         }
 
         static void Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles()
@@ -4071,39 +5493,37 @@ Time Elapsed 00:00:01.42
                 }
             }
 
-            // Verify all three workflow restore commands pass --locked-mode and log to build-diagnostics/build-and-test.log
+            // Verify single root solution restore command passes --locked-mode and logs to build-diagnostics/build-and-test.log
             string slnRestore = "dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
-            string patcherRestore = "dotnet restore MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
-            string patcherTestsRestore = "dotnet restore MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log";
 
             Assert(workflow.Contains(slnRestore), "Workflow must run locked restore on SQLCollationChangeApp.sln");
-            Assert(workflow.Contains(patcherRestore), "Workflow must run locked restore on MSBuildDiagnosticPatcher.csproj");
-            Assert(workflow.Contains(patcherTestsRestore), "Workflow must run locked restore on MSBuildDiagnosticPatcher.Tests.csproj");
 
+            int lockedRestoreCmdCount = 0;
             foreach (string rawLine in workflow.Split('\n'))
             {
                 string trimmed = rawLine.Trim();
                 if (trimmed.StartsWith("run: dotnet restore", StringComparison.Ordinal) ||
                     trimmed.StartsWith("dotnet restore", StringComparison.Ordinal))
                 {
+                    lockedRestoreCmdCount++;
                     Assert(trimmed.Contains("--locked-mode", StringComparison.Ordinal),
                         $"Every dotnet restore command in workflow must pass --locked-mode, found: '{trimmed}'");
                     Assert(trimmed.Contains("build-diagnostics/build-and-test.log", StringComparison.Ordinal),
                         $"Every dotnet restore command in workflow must redirect output to build-diagnostics/build-and-test.log, found: '{trimmed}'");
                 }
             }
+            Assert(lockedRestoreCmdCount == 1, $"Workflow must execute a single root solution locked restore command, found {lockedRestoreCmdCount}");
 
-            // Verify pre-restore and post-restore checks surround the restore steps and log NU1004 to build-diagnostics/build-and-test.log
+            // Verify pre-restore and post-restore checks surround the restore step and log NU1004 to build-diagnostics/build-and-test.log
             int preCheckIdx = workflow.IndexOf("Verify NuGet lockfiles exist before restore", StringComparison.Ordinal);
             int firstRestoreIdx = workflow.IndexOf(slnRestore, StringComparison.Ordinal);
-            int lastRestoreIdx = workflow.IndexOf(patcherTestsRestore, StringComparison.Ordinal);
             int postCheckIdx = workflow.IndexOf("Verify lockfiles remain clean after restore", StringComparison.Ordinal);
             int slnBuildIdx = workflow.IndexOf("dotnet build SQLCollationChangeApp.sln --no-restore", StringComparison.Ordinal);
 
             Assert(preCheckIdx != -1 && preCheckIdx < firstRestoreIdx,
-                "Pre-restore lockfile existence check must run before the first dotnet restore step");
-            Assert(postCheckIdx != -1 && lastRestoreIdx < postCheckIdx && postCheckIdx < slnBuildIdx,
-                "Post-restore git status check must run after all dotnet restore steps and before solution build");
+                "Pre-restore lockfile existence check must run before the solution dotnet restore step");
+            Assert(postCheckIdx != -1 && firstRestoreIdx < postCheckIdx && postCheckIdx < slnBuildIdx,
+                "Post-restore git status check must run after solution dotnet restore and before solution build");
             Assert(workflow.Contains("git status --porcelain"),
                 "Post-restore check must inspect git status --porcelain for dirty or untracked lockfiles");
             Assert(workflow.Contains("error NU1004:"),

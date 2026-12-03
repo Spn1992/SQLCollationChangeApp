@@ -117,6 +117,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 .GroupBy(g => g.Key.FileKey)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
+            var scannedFileCache = new Dictionary<string, (string ContentWithoutBom, bool HasUtf8Bom, string Newline, ScannedSource Scanned)>(StringComparer.Ordinal);
+
             foreach (var group in groupedByFileAndType)
             {
                 var first = group.First();
@@ -131,8 +133,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string normalizedTargetPath = Path.GetFullPath(targetFilePath);
                 patchedClasses.Add($"{normalizedTargetPath}|{targetClassName}");
 
-                var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(targetFilePath);
-                string newline = DetectNewline(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(group.Key.FileKey, out var cachedFile))
+                {
+                    var (readContent, _, readBom) = ReadFileWithEncoding(targetFilePath);
+                    string readNewline = DetectNewline(readContent);
+                    var readScanned = CSharpLexer.Scan(readContent);
+                    cachedFile = (readContent, readBom, readNewline, readScanned);
+                    scannedFileCache[group.Key.FileKey] = cachedFile;
+                }
+
+                string contentWithoutBom = cachedFile.ContentWithoutBom;
+                bool hasUtf8Bom = cachedFile.HasUtf8Bom;
+                string newline = cachedFile.Newline;
+                ScannedSource scanned = cachedFile.Scanned;
 
                 var memberInfos = new List<InterfaceMemberInfo>();
                 var seenMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -228,11 +241,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                bool omitVirtual = ShouldOmitVirtual(contentWithoutBom, targetClassName);
+                bool omitVirtual = false;
+                if (CSharpLexer.TryFindTypeScopeFromMasked(scanned.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
+                {
+                    omitVirtual = targetScope.IsSealed || targetScope.IsStruct;
+                }
+
+                var overloadCache = new Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>(StringComparer.Ordinal);
                 var memberEntries = new List<PatchMemberEntry>(memberInfos.Count);
                 foreach (var member in memberInfos)
                 {
-                    string rawStub = GenerateMemberStub(member, contentWithoutBom, targetClassName).Trim('\r', '\n');
+                    string rawStub = GenerateMemberStubFromScanned(member, scanned, targetClassName, overloadCache).Trim('\r', '\n');
                     string normalizedStub = NormalizeNewlines(rawStub, newline);
                     string signature = BuildMemberSignature(member, omitVirtual);
 
@@ -254,9 +273,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
                 string patchFileName = BuildUniquePatchFileName(targetFilePath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
+                var patchCandidate = CreatePatchForFileCore(
                     targetFilePath,
                     diffSourceContent,
+                    hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
+                    checkDiskBom: false,
                     stubsCode,
                     targetClassName,
                     interfaceSummary,
@@ -369,7 +390,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(contentWithoutBom);
+                string sanitized = CSharpLexer.MaskCommentsAndLiterals(contentWithoutBom, preserveQuoteDelimiters: false);
                 var discoveredClasses = FindClassesImplementingInterfaces(contentWithoutBom, sanitized, interfaceMembersMap.Keys);
 
                 foreach (var cls in discoveredClasses)
@@ -627,7 +648,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                int closeBrace = CSharpSourceSanitizer.FindMatchingBrace(sanitized, openBrace);
+                int closeBrace = CSharpLexer.FindMatchingBrace(sanitized, openBrace);
                 if (closeBrace < 0)
                 {
                     continue;
@@ -904,12 +925,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public string GenerateMemberStub(InterfaceMemberInfo member, string classSource, string? targetClassName = null)
         {
+            var scanned = CSharpLexer.Scan(classSource);
+            return GenerateMemberStubFromScanned(member, scanned, targetClassName, overloadCache: null);
+        }
+
+        private static string GenerateMemberStubFromScanned(
+            InterfaceMemberInfo member,
+            ScannedSource scanned,
+            string? targetClassName,
+            Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>? overloadCache)
+        {
             var sb = new StringBuilder();
 
             bool omitVirtual = false;
-            string searchScopeSource = CSharpLexer.StripComments(classSource);
+            string searchScopeSource = scanned.CommentStripped;
 
-            if (CSharpLexer.TryFindTypeScope(classSource, targetClassName, out var scope))
+            if (CSharpLexer.TryFindTypeScopeFromMasked(scanned.CommentsAndLiteralsMasked, targetClassName, out var scope))
             {
                 omitVirtual = scope.IsSealed || scope.IsStruct;
                 if (!string.IsNullOrWhiteSpace(targetClassName) && scope.CloseBraceIndex > scope.OpenBraceIndex)
@@ -938,7 +969,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return sb.ToString();
             }
 
-            string? delegationCall = FindDelegationCall(member, searchScopeSource);
+            // Check if target class has an existing overload of the same method
+            string? delegationCall = FindDelegationCall(member, searchScopeSource, overloadCache);
 
             sb.AppendLine($"        {modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})");
             sb.AppendLine("        {");
@@ -973,29 +1005,45 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return $"{modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})";
         }
 
-        private static string? FindDelegationCall(InterfaceMemberInfo member, string strippedClassSource)
+        private static string? FindDelegationCall(
+            InterfaceMemberInfo member,
+            string strippedClassSource,
+            Dictionary<string, List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>>? overloadCache = null)
         {
             if (string.IsNullOrWhiteSpace(member.MemberName) || string.IsNullOrEmpty(strippedClassSource))
             {
                 return null;
             }
 
-            var pattern = new Regex(
-                $@"\b(?:public|protected|internal|private)?\s*(?:async\s+)?(?:virtual\s+)?[\w\<\>\?,\.\s\[\]\(\)]+\s+{Regex.Escape(member.MemberName)}\s*\((?<params>[^;{{}}]*?)\)\s*(?:\{{|=>)");
+            List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>? overloads;
+            if (overloadCache == null || !overloadCache.TryGetValue(member.MemberName, out overloads))
+            {
+                var pattern = new Regex(
+                    $@"\b(?:public|protected|internal|private)?\s*(?:async\s+)?(?:virtual\s+)?[\w\<\>\?,\.\s\[\]\(\)]+\s+{Regex.Escape(member.MemberName)}\s*\((?<params>[^;{{}}]*?)\)\s*(?:\{{|=>)");
 
-            var matches = pattern.Matches(strippedClassSource);
-            if (matches.Count == 0)
+                var matches = pattern.Matches(strippedClassSource);
+                overloads = new List<List<(string Type, string Name, bool HasDefault, string DefaultValue)>>(matches.Count);
+                foreach (Match match in matches)
+                {
+                    string existingParamList = match.Groups["params"].Value.Trim();
+                    overloads.Add(ParseParameters(existingParamList));
+                }
+
+                if (overloadCache != null)
+                {
+                    overloadCache[member.MemberName] = overloads;
+                }
+            }
+
+            if (overloads.Count == 0)
             {
                 return null;
             }
 
             var myParamNames = ExtractParameterNames(member.ParameterList);
 
-            foreach (Match match in matches)
+            foreach (var existingParams in overloads)
             {
-                string existingParamList = match.Groups["params"].Value.Trim();
-                var existingParams = ParseParameters(existingParamList);
-
                 // If existing method has strictly more parameters than the missing member
                 if (existingParams.Count > myParamNames.Count)
                 {
@@ -1075,12 +1123,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 if (idStart >= 0 && idStart < end)
                 {
+                    string rawType = clean.Substring(0, idStart + 1);
                     string name = clean.Substring(idStart + 1).Trim();
-                    string rawType = clean.Substring(0, idStart + 1).Trim();
-                    if (!string.IsNullOrWhiteSpace(rawType) && !string.IsNullOrWhiteSpace(name))
+                    string type = CollapseWhitespace(rawType);
+                    if (!string.IsNullOrEmpty(type) && !string.IsNullOrEmpty(name))
                     {
-                        string collapsedType = CollapseWhitespace(rawType);
-                        result.Add((collapsedType, name, hasDefault, defVal));
+                        result.Add((type, name, hasDefault, defVal));
                     }
                 }
             }
@@ -1090,10 +1138,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static string StripTopLevelDefaultValue(string paramText, out bool hasDefault, out string defaultValue)
         {
+            string masked = CSharpLexer.MaskCommentsAndLiterals(paramText);
+            return StripTopLevelDefaultValueCore(paramText, masked, out hasDefault, out defaultValue);
+        }
+
+        private static string StripTopLevelDefaultValueCore(string paramText, string masked, out bool hasDefault, out string defaultValue)
+        {
             hasDefault = false;
             defaultValue = string.Empty;
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(paramText);
             int angle = 0;
             int bracket = 0;
             int paren = 0;
@@ -1128,14 +1181,46 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
+            return CreatePatchForFileCore(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride)
+        {
             string effectiveOriginal = originalContent;
-            if (!effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath))
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath))
             {
                 effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
             }
 
             // Find insertion point before class closing brace
-            int insertPos = FindClassInsertionPoint(effectiveOriginal, className);
+            int insertPos = effectiveMasked != null
+                ? FindClassInsertionPointFromMasked(effectiveOriginal, effectiveMasked, className)
+                : FindClassInsertionPoint(effectiveOriginal, className);
             if (insertPos < 0)
             {
                 return null;
@@ -1209,26 +1294,43 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return -1;
             }
 
-            string scanInput = source[0] == '\uFEFF' ? " " + source.Substring(1) : source;
-            var scanned = CSharpLexer.Scan(scanInput);
-            string masked = scanned.CommentsAndLiteralsMasked;
+            var scanned = CSharpLexer.Scan(source);
+            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, className);
+        }
+
+        internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return -1;
+            }
 
             if (string.IsNullOrWhiteSpace(className))
             {
                 int fallbackBrace = masked.LastIndexOf('}');
                 if (fallbackBrace < 0)
                 {
-                    return source.LastIndexOf('}');
+                    return -1;
                 }
                 return ResolveClosingBraceInsertionIndex(source, -1, fallbackBrace);
             }
 
             if (CSharpLexer.TryFindTypeScopeFromMasked(masked, className, out var scope))
             {
-                return ResolveClosingBraceInsertionIndex(source, scope.OpenBraceIndex, scope.CloseBraceIndex);
+                return ResolveScopeInsertionPoint(source, scope);
             }
 
             return -1;
+        }
+
+        internal static int ResolveScopeInsertionPoint(string source, TypeScopeInfo scope)
+        {
+            if (string.IsNullOrEmpty(source) || scope.CloseBraceIndex < 0 || scope.CloseBraceIndex >= source.Length)
+            {
+                return -1;
+            }
+
+            return ResolveClosingBraceInsertionIndex(source, scope.OpenBraceIndex, scope.CloseBraceIndex);
         }
 
         internal static int FindMatchingClosingBrace(string maskedSource, int openBrace)
@@ -1556,301 +1658,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Replaces characters inside C# comments, character literals, and string literals
-        /// (including verbatim, raw, and interpolated strings) with spaces while preserving
-        /// exact string length and line terminators (\r and \n).
-        /// </summary>
-        internal static string MaskCommentsAndStrings(string source)
-        {
-            if (string.IsNullOrEmpty(source))
-            {
-                return source;
-            }
-
-            char[] chars = source.ToCharArray();
-            int n = source.Length;
-            var interpolationStack = new Stack<(bool IsVerbatim, int BraceDepth)>();
-
-            int i = 0;
-            while (i < n)
-            {
-                if (interpolationStack.Count > 0 && interpolationStack.Peek().BraceDepth == 0)
-                {
-                    bool isVerbatim = interpolationStack.Peek().IsVerbatim;
-                    char ch = source[i];
-
-                    if (!isVerbatim && ch == '\\' && i + 1 < n)
-                    {
-                        MaskChar(chars, i);
-                        MaskChar(chars, i + 1);
-                        i += 2;
-                        continue;
-                    }
-
-                    if (isVerbatim && ch == '"' && i + 1 < n && source[i + 1] == '"')
-                    {
-                        chars[i] = ' ';
-                        chars[i + 1] = ' ';
-                        i += 2;
-                        continue;
-                    }
-
-                    if ((ch == '{' && i + 1 < n && source[i + 1] == '{') ||
-                        (ch == '}' && i + 1 < n && source[i + 1] == '}'))
-                    {
-                        chars[i] = ' ';
-                        chars[i + 1] = ' ';
-                        i += 2;
-                        continue;
-                    }
-
-                    if (ch == '{')
-                    {
-                        chars[i] = ' ';
-                        var top = interpolationStack.Pop();
-                        interpolationStack.Push((top.IsVerbatim, 1));
-                        i++;
-                        continue;
-                    }
-
-                    if (ch == '"' || (!isVerbatim && (ch == '\r' || ch == '\n')))
-                    {
-                        MaskChar(chars, i);
-                        interpolationStack.Pop();
-                        i++;
-                        continue;
-                    }
-
-                    MaskChar(chars, i);
-                    i++;
-                    continue;
-                }
-
-                char c = source[i];
-
-                if (interpolationStack.Count > 0 && interpolationStack.Peek().BraceDepth > 0)
-                {
-                    if (c == '{')
-                    {
-                        chars[i] = ' ';
-                        var top = interpolationStack.Pop();
-                        interpolationStack.Push((top.IsVerbatim, top.BraceDepth + 1));
-                        i++;
-                        continue;
-                    }
-                    if (c == '}')
-                    {
-                        chars[i] = ' ';
-                        var top = interpolationStack.Pop();
-                        interpolationStack.Push((top.IsVerbatim, top.BraceDepth - 1));
-                        i++;
-                        continue;
-                    }
-                }
-
-                // Single-line comment //
-                if (c == '/' && i + 1 < n && source[i + 1] == '/')
-                {
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    i += 2;
-                    while (i < n && source[i] != '\r' && source[i] != '\n')
-                    {
-                        chars[i] = ' ';
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Multi-line block comment /* ... */
-                if (c == '/' && i + 1 < n && source[i + 1] == '*')
-                {
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    i += 2;
-                    while (i < n)
-                    {
-                        if (source[i] == '*' && i + 1 < n && source[i + 1] == '/')
-                        {
-                            chars[i] = ' ';
-                            chars[i + 1] = ' ';
-                            i += 2;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Character literal '...'
-                if (c == '\'')
-                {
-                    chars[i] = ' ';
-                    i++;
-                    while (i < n && source[i] != '\r' && source[i] != '\n')
-                    {
-                        if (source[i] == '\\' && i + 1 < n)
-                        {
-                            MaskChar(chars, i);
-                            MaskChar(chars, i + 1);
-                            i += 2;
-                            continue;
-                        }
-                        if (source[i] == '\'')
-                        {
-                            chars[i] = ' ';
-                            i++;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Interpolated verbatim string $@"..." or @$"..."
-                if ((c == '$' && i + 2 < n && source[i + 1] == '@' && source[i + 2] == '"') ||
-                    (c == '@' && i + 2 < n && source[i + 1] == '$' && source[i + 2] == '"'))
-                {
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    chars[i + 2] = ' ';
-                    interpolationStack.Push((IsVerbatim: true, BraceDepth: 0));
-                    i += 3;
-                    continue;
-                }
-
-                // Interpolated regular or raw string $"..." or $"""..."""
-                if (c == '$' && i + 1 < n && source[i + 1] == '"')
-                {
-                    if (i + 3 < n && source[i + 2] == '"' && source[i + 3] == '"')
-                    {
-                        chars[i] = ' ';
-                        i = ConsumeRawStringLiteral(source, chars, i + 1);
-                        continue;
-                    }
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    interpolationStack.Push((IsVerbatim: false, BraceDepth: 0));
-                    i += 2;
-                    continue;
-                }
-
-                // Verbatim string @"..."
-                if (c == '@' && i + 1 < n && source[i + 1] == '"')
-                {
-                    chars[i] = ' ';
-                    chars[i + 1] = ' ';
-                    i += 2;
-                    while (i < n)
-                    {
-                        if (source[i] == '"' && i + 1 < n && source[i + 1] == '"')
-                        {
-                            chars[i] = ' ';
-                            chars[i + 1] = ' ';
-                            i += 2;
-                            continue;
-                        }
-                        if (source[i] == '"')
-                        {
-                            chars[i] = ' ';
-                            i++;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Raw string """...""" or regular string "..."
-                if (c == '"')
-                {
-                    if (i + 2 < n && source[i + 1] == '"' && source[i + 2] == '"')
-                    {
-                        i = ConsumeRawStringLiteral(source, chars, i);
-                        continue;
-                    }
-
-                    chars[i] = ' ';
-                    i++;
-                    while (i < n && source[i] != '\r' && source[i] != '\n')
-                    {
-                        if (source[i] == '\\' && i + 1 < n)
-                        {
-                            MaskChar(chars, i);
-                            MaskChar(chars, i + 1);
-                            i += 2;
-                            continue;
-                        }
-                        if (source[i] == '"')
-                        {
-                            chars[i] = ' ';
-                            i++;
-                            break;
-                        }
-                        MaskChar(chars, i);
-                        i++;
-                    }
-                    continue;
-                }
-
-                i++;
-            }
-
-            return new string(chars);
-        }
-
-        private static int ConsumeRawStringLiteral(string source, char[] chars, int quoteStart)
-        {
-            int n = source.Length;
-            int qCount = 0;
-            int i = quoteStart;
-            while (i < n && source[i] == '"')
-            {
-                chars[i] = ' ';
-                qCount++;
-                i++;
-            }
-
-            while (i < n)
-            {
-                if (source[i] == '"')
-                {
-                    int run = 0;
-                    while (i + run < n && source[i + run] == '"')
-                    {
-                        run++;
-                    }
-                    for (int k = 0; k < run; k++)
-                    {
-                        chars[i + k] = ' ';
-                    }
-                    i += run;
-                    if (run >= qCount)
-                    {
-                        break;
-                    }
-                    continue;
-                }
-
-                MaskChar(chars, i);
-                i++;
-            }
-
-            return i;
-        }
-
-        private static void MaskChar(char[] chars, int index)
-        {
-            if (chars[index] != '\r' && chars[index] != '\n')
-            {
-                chars[index] = ' ';
-            }
-        }
-
         internal static List<PatchMemberEntry> ParseMemberEntriesFromCode(string generatedCode, string? fallbackSignature)
         {
             var entries = new List<PatchMemberEntry>();
@@ -1867,7 +1674,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return entries;
             }
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(generatedCode);
+            string masked = CSharpLexer.MaskCommentsAndLiterals(generatedCode, preserveQuoteDelimiters: false);
             int n = masked.Length;
             int blockStart = 0;
             int braceDepth = 0;
@@ -1932,7 +1739,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 if (!string.IsNullOrWhiteSpace(trimmed))
                 {
                     var fallbackEntry = !string.IsNullOrWhiteSpace(fallbackSignature)
-                        ? BuildEntryFromHeaderAndBlock(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!), trimmed)
+                        ? BuildEntryFromHeaderAndBlock(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!, preserveQuoteDelimiters: false), trimmed)
                         : new PatchMemberEntry { GeneratedCode = trimmed };
                     if (!string.IsNullOrWhiteSpace(fallbackSignature))
                     {
@@ -1949,7 +1756,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
                 if (string.IsNullOrWhiteSpace(entries[0].MemberName))
                 {
-                    var parsedSig = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!));
+                    var parsedSig = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(fallbackSignature!, preserveQuoteDelimiters: false));
                     if (parsedSig != null)
                     {
                         entries[0].MemberName = parsedSig.Value.MemberName;
@@ -1965,7 +1772,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static PatchMemberEntry? CreateEntryFromSignatureOnly(string signature)
         {
-            var parsed = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(signature));
+            var parsed = TryParseMemberHeader(CSharpLexer.MaskCommentsAndLiterals(signature, preserveQuoteDelimiters: false));
             return new PatchMemberEntry
             {
                 MemberName = parsed?.MemberName ?? string.Empty,
@@ -2045,7 +1852,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string simpleMemberName = ExtractUnqualifiedMemberName(rawMemberName) + genericAritySuffix;
-                var normalizedParamTypes = ExtractNormalizedParameterTypes(rawParams);
+                var normalizedParamTypes = ExtractNormalizedParameterTypes(rawParams, isAlreadyMasked: true);
 
                 return (simpleMemberName, returnType, false, rawParams, normalizedParamTypes);
             }
@@ -2255,7 +2062,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return -1;
         }
 
-        internal static List<string> ExtractNormalizedParameterTypes(string paramList)
+        internal static List<string> ExtractNormalizedParameterTypes(string paramList, bool isAlreadyMasked = false)
         {
             var result = new List<string>();
             if (string.IsNullOrWhiteSpace(paramList))
@@ -2263,11 +2070,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return result;
             }
 
-            var parts = CSharpLexer.SplitTopLevelCommas(paramList);
+            var parts = isAlreadyMasked
+                ? CSharpLexer.SplitTopLevelCommasFromMasked(paramList, paramList)
+                : CSharpLexer.SplitTopLevelCommas(paramList);
             foreach (var rawPart in parts)
             {
                 string part = StripLeadingAttributes(rawPart);
-                part = StripTopLevelDefaultValue(part, out _, out _);
+                part = isAlreadyMasked
+                    ? StripTopLevelDefaultValueCore(part, part, out _, out _)
+                    : StripTopLevelDefaultValue(part, out _, out _);
                 part = CollapseWhitespace(part);
                 if (string.IsNullOrWhiteSpace(part))
                 {
@@ -2496,7 +2307,49 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal static string CollapseWhitespace(string text)
         {
-            return Regex.Replace(text.Trim(), @"\s+", " ");
+            return CollapseWhitespace(text.AsSpan());
+        }
+
+        internal static string CollapseWhitespace(ReadOnlySpan<char> span)
+        {
+            int start = 0;
+            while (start < span.Length && char.IsWhiteSpace(span[start]))
+            {
+                start++;
+            }
+
+            int end = span.Length - 1;
+            while (end >= start && char.IsWhiteSpace(span[end]))
+            {
+                end--;
+            }
+
+            if (start > end)
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(end - start + 1);
+            bool prevWasSpace = false;
+            for (int i = start; i <= end; i++)
+            {
+                char c = span[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!prevWasSpace)
+                    {
+                        sb.Append(' ');
+                        prevWasSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                    prevWasSpace = false;
+                }
+            }
+
+            return sb.ToString();
         }
 
         private static string TrimBlankOuterLines(string block)
@@ -2599,6 +2452,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static string ResolveAbsoluteFilePath(string path, string root, string? projectPath = null)
         {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return string.Empty;
+            }
+
             if (Path.IsPathRooted(path))
             {
                 return path;

@@ -1,4 +1,5 @@
 using CollationModifier.Collections;
+using CollationModifier.Exceptions;
 using CollationModifier.Models;
 using CollationModifier.Services;
 using CollationModifier.ViewModels;
@@ -15,6 +16,17 @@ using Microsoft.Data.SqlClient;
 
 namespace CollationModifier.Tests
 {
+    public sealed class CountingPreflightReport : PreflightReport
+    {
+        public int SummaryCallCount { get; private set; }
+
+        public override string GetDiagnosticSummary()
+        {
+            SummaryCallCount++;
+            return base.GetDiagnosticSummary();
+        }
+    }
+
     public class MockDatabaseService : IDatabaseService
     {
         public List<DatabaseInfo> DatabasesToReturn { get; set; } = new();
@@ -25,6 +37,7 @@ namespace CollationModifier.Tests
         public int GetDatabasesCount { get; private set; }
         public int GetCollationsCount { get; private set; }
         public int AlterCollationCount { get; private set; }
+        public int AlterCollationWithRollbackCount { get; private set; }
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
         public int TrySetMultiUserCount { get; private set; }
@@ -32,6 +45,8 @@ namespace CollationModifier.Tests
         public bool IsMultiUser { get; set; } = true;
         public string? LastAlteredDatabase { get; private set; }
         public string? LastTargetCollation { get; private set; }
+        public bool ShouldFailOpenBeforeSingleUser { get; set; } = false;
+        public Exception? OpenBeforeSingleUserExceptionToThrow { get; set; }
         public bool ShouldAlterCollationThrow { get; set; } = false;
         public bool ShouldTrySetMultiUserFail { get; set; } = false;
         public Exception? TrySetMultiUserExceptionToThrow { get; set; }
@@ -66,7 +81,8 @@ namespace CollationModifier.Tests
         }
 
         public int GetServerInitializationDataCount { get; set; }
-        public string? DefaultBackupDirectoryToReturn { get; set; }
+        public string? DefaultBackupDirectoryToReturn { get; set; } = @"C:\SQLBackups";
+        public bool BackupDirectoryExistsOnServer { get; set; } = true;
         public Func<CancellationToken, Task>? OnGetServerInitializationData { get; set; }
         public Exception? GetServerInitializationDataExceptionToThrow { get; set; }
 
@@ -127,15 +143,17 @@ namespace CollationModifier.Tests
         public Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
         {
             TrySetMultiUserCount++;
-            IsMultiUser = true;
             if (TrySetMultiUserExceptionToThrow != null)
             {
+                IsMultiUser = false;
                 throw TrySetMultiUserExceptionToThrow;
             }
             if (ShouldTrySetMultiUserFail)
             {
+                IsMultiUser = false;
                 throw new InvalidOperationException("Connection reset failed during emergency MULTI_USER command.");
             }
+            IsMultiUser = true;
             return Task.CompletedTask;
         }
 
@@ -193,6 +211,9 @@ namespace CollationModifier.Tests
             LastPreflightTargetCollation = targetCollation;
             PreflightReportToReturn.DatabaseName = databaseName;
             PreflightReportToReturn.TargetCollation = targetCollation;
+            PreflightReportToReturn.BackupDirectory = string.IsNullOrWhiteSpace(backupDirectory)
+                ? (DefaultBackupDirectoryToReturn ?? @"C:\SQLBackups")
+                : backupDirectory.Trim();
             if (!string.IsNullOrEmpty(targetCollation))
             {
                 try
@@ -225,6 +246,29 @@ namespace CollationModifier.Tests
                             : currentDb.UserCharacterColumnCount;
                     }
                 }
+            }
+
+            if (!BackupDirectoryExistsOnServer)
+            {
+                DatabaseService.EvaluateBackupDirectoryExistence(
+                    PreflightReportToReturn.BackupDirectory,
+                    directoryExists: false,
+                    fileExists: false,
+                    PreflightReportToReturn,
+                    LastServer);
+            }
+
+            if (PreflightReportToReturn.IsValid)
+            {
+                PreflightReportToReturn.PermissionsVerified = true;
+                PreflightReportToReturn.ActiveSessionsVerified = true;
+                PreflightReportToReturn.SchemaDependenciesVerified = true;
+                if (string.IsNullOrWhiteSpace(PreflightReportToReturn.TargetCollation))
+                {
+                    PreflightReportToReturn.TargetCollation = "SQL_Latin1_General_CP1_CI_AS";
+                }
+                PreflightReportToReturn.CollationVerified = true;
+                PreflightReportToReturn.BackupDirectoryVerified = true;
             }
             return PreflightReportToReturn;
         }
@@ -295,6 +339,205 @@ namespace CollationModifier.Tests
                 throw AlterCollationExceptionToThrow;
             }
         }
+
+        public async Task<CollationAlterationResult> AlterCollationWithRollbackAsync(
+            string databaseName,
+            string newCollation,
+            string? backupFile,
+            IProgress<int>? restoreProgress = null,
+            CancellationToken cancellationToken = default)
+        {
+            AlterCollationWithRollbackCount++;
+            DatabaseService.ValidateCollationFormat(newCollation);
+
+            bool singleUserStarted = false;
+            try
+            {
+                if (ShouldFailOpenBeforeSingleUser || OpenBeforeSingleUserExceptionToThrow != null)
+                {
+                    throw OpenBeforeSingleUserExceptionToThrow ?? new InvalidOperationException("Failed to open SQL connection before SINGLE_USER.");
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                singleUserStarted = true;
+                IsMultiUser = false;
+
+                if (OnAlterCollation != null)
+                {
+                    await OnAlterCollation(cancellationToken);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                AlterCollationCount++;
+                LastAlteredDatabase = databaseName;
+                LastTargetCollation = newCollation;
+
+                if (ShouldAlterCollationThrow)
+                {
+                    throw AlterCollationExceptionToThrow ?? new InvalidOperationException("Table constraint violation during collation alter.");
+                }
+
+                if (AlterCollationExceptionToThrow != null)
+                {
+                    throw AlterCollationExceptionToThrow;
+                }
+
+                IsMultiUser = true;
+                return new CollationAlterationResult
+                {
+                    Succeeded = true,
+                    WasCancelled = false,
+                    SingleUserStarted = true,
+                    RollbackAttempted = false,
+                    RollbackSucceeded = false,
+                    MultiUserRestored = true,
+                    PrimaryException = null,
+                    RollbackException = null
+                };
+            }
+            catch (Exception ex)
+            {
+                bool wasCancelled = ex is OperationCanceledException ||
+                                    (ex is SqlException && cancellationToken.IsCancellationRequested);
+                Exception primaryEx = (ex is SqlException sqlEx && cancellationToken.IsCancellationRequested)
+                    ? new OperationCanceledException($"Collation alteration cancelled for database: {databaseName}", sqlEx, cancellationToken)
+                    : ex;
+
+                if (!singleUserStarted)
+                {
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = false,
+                        RollbackAttempted = false,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = true,
+                        PrimaryException = primaryEx,
+                        RollbackException = null
+                    };
+                }
+
+                if (!string.IsNullOrWhiteSpace(backupFile))
+                {
+                    LastRestoreCancellationToken = CancellationToken.None;
+                    RestoreCount++;
+                    RestoreProgressSimulator?.Invoke(restoreProgress);
+
+                    if (RestoreExceptionToThrow != null)
+                    {
+                        try
+                        {
+                            await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                            return new CollationAlterationResult
+                            {
+                                Succeeded = false,
+                                WasCancelled = wasCancelled,
+                                SingleUserStarted = true,
+                                RollbackAttempted = true,
+                                RollbackSucceeded = false,
+                                MultiUserRestored = true,
+                                PrimaryException = primaryEx,
+                                RollbackException = RestoreExceptionToThrow
+                            };
+                        }
+                        catch (Exception resetEx)
+                        {
+                            IsMultiUser = false;
+                            var aggEx = new AggregateException(
+                                $"Failed to restore database '{databaseName}' ({RestoreExceptionToThrow.Message}) and emergency MULTI_USER reset failed: {resetEx.Message}",
+                                RestoreExceptionToThrow,
+                                resetEx);
+                            return new CollationAlterationResult
+                            {
+                                Succeeded = false,
+                                WasCancelled = wasCancelled,
+                                SingleUserStarted = true,
+                                RollbackAttempted = true,
+                                RollbackSucceeded = false,
+                                MultiUserRestored = false,
+                                PrimaryException = primaryEx,
+                                RollbackException = aggEx
+                            };
+                        }
+                    }
+
+                    try
+                    {
+                        await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = true,
+                            MultiUserRestored = true,
+                            PrimaryException = primaryEx,
+                            RollbackException = null
+                        };
+                    }
+                    catch (Exception multiUserEx)
+                    {
+                        IsMultiUser = false;
+                        var wrappedMultiUserEx = ErrorFormattingHelper.IsSingleUserLockState(multiUserEx)
+                            ? multiUserEx
+                            : new InvalidOperationException(
+                                $"Emergency MULTI_USER reset failed after restoring database '{databaseName}': {multiUserEx.Message}",
+                                multiUserEx);
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = wasCancelled,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = false,
+                            MultiUserRestored = false,
+                            PrimaryException = primaryEx,
+                            RollbackException = wrappedMultiUserEx
+                        };
+                    }
+                }
+
+                try
+                {
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = true,
+                        RollbackAttempted = false,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = true,
+                        PrimaryException = primaryEx,
+                        RollbackException = null
+                    };
+                }
+                catch (Exception resetEx)
+                {
+                    IsMultiUser = false;
+                    var wrappedResetEx = ErrorFormattingHelper.IsSingleUserLockState(resetEx)
+                        ? resetEx
+                        : new InvalidOperationException(
+                            $"Emergency MULTI_USER reset failed for database '{databaseName}': {resetEx.Message}",
+                            resetEx);
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = wasCancelled,
+                        SingleUserStarted = true,
+                        RollbackAttempted = false,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = false,
+                        PrimaryException = primaryEx,
+                        RollbackException = wrappedResetEx
+                    };
+                }
+            }
+        }
     }
 
     public class FailingMockDatabaseService : MockDatabaseService
@@ -313,12 +556,14 @@ namespace CollationModifier.Tests
         public bool CanBeCanceled { get; }
         public bool WasCancellationRequestedAtEntry { get; }
         public SqlParameter[] Parameters { get; }
+        public SqlConnection? Connection { get; }
 
         public RecordedSqlCommand(
             string commandText,
             int timeoutSeconds,
             CancellationToken cancellationToken,
-            SqlParameter[] parameters)
+            SqlParameter[] parameters,
+            SqlConnection? connection = null)
         {
             CommandText = commandText;
             TimeoutSeconds = timeoutSeconds;
@@ -326,11 +571,15 @@ namespace CollationModifier.Tests
             CanBeCanceled = cancellationToken.CanBeCanceled;
             WasCancellationRequestedAtEntry = cancellationToken.IsCancellationRequested;
             Parameters = parameters;
+            Connection = connection;
         }
     }
 
     public class TestableDatabaseService : DatabaseService
     {
+        private readonly object _openConnectionsLock = new object();
+        private readonly HashSet<SqlConnection> _simulatedOpenConnections = new HashSet<SqlConnection>(ReferenceEqualityComparer.Instance);
+
         public int GetSupportedCollationsCallCount { get; private set; }
         public List<string> CollationsToReturn { get; set; } = new List<string>
         {
@@ -342,11 +591,52 @@ namespace CollationModifier.Tests
         public bool SimulateConnectionOpen { get; set; } = false;
         public Func<SqlConnection, CancellationToken, Task>? OnOpenConnection { get; set; }
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
+        public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecuteReader { get; set; }
         public PreflightReport? SimulatedPreflightReport { get; set; }
         public List<CancellationToken> RecordedOpenTokens { get; } = new List<CancellationToken>();
+        public List<SqlConnection> OpenedConnections { get; } = new List<SqlConnection>();
+        public List<string> OpenedConnectionStrings { get; } = new List<string>();
         public List<RecordedSqlCommand> ExecutedCommands { get; } = new List<RecordedSqlCommand>();
+        public List<RecordedSqlCommand> ExecutedReaderCommands { get; } = new List<RecordedSqlCommand>();
 
         public TestableDatabaseService(LoggerService logger) : base(logger) { }
+
+        public void MarkConnectionOpen(SqlConnection connection)
+        {
+            if (connection == null) return;
+            lock (_openConnectionsLock)
+            {
+                if (_simulatedOpenConnections.Add(connection))
+                {
+                    connection.Disposed += (_, _) => SimulateConnectionClosed(connection);
+                }
+            }
+        }
+
+        public void SimulateConnectionClosed(SqlConnection? connection)
+        {
+            if (connection == null) return;
+            lock (_openConnectionsLock)
+            {
+                _simulatedOpenConnections.Remove(connection);
+            }
+        }
+
+        protected internal override bool IsConnectionOpen(SqlConnection connection)
+        {
+            if (connection != null)
+            {
+                lock (_openConnectionsLock)
+                {
+                    if (_simulatedOpenConnections.Contains(connection))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return base.IsConnectionOpen(connection);
+        }
 
         public override Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
@@ -393,20 +683,125 @@ namespace CollationModifier.Tests
             CancellationToken cancellationToken = default)
         {
             RecordedOpenTokens.Add(cancellationToken);
+            OpenedConnections.Add(connection);
+            OpenedConnectionStrings.Add(connection.ConnectionString);
 
             if (OnOpenConnection != null)
             {
                 await OnOpenConnection(connection, cancellationToken);
+                MarkConnectionOpen(connection);
                 return;
             }
 
-            if (SimulateConnectionOpen || OnExecuteCommand != null)
+            if (SimulateConnectionOpen || OnExecuteCommand != null || OnExecuteReader != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                MarkConnectionOpen(connection);
                 return;
             }
 
             await base.OpenConnectionAsync(connection, cancellationToken);
+        }
+
+        protected internal override async Task<System.Data.Common.DbDataReader> ExecuteReaderAsync(
+            SqlCommand command,
+            CancellationToken cancellationToken = default)
+        {
+            var recordedParams = new SqlParameter[command.Parameters.Count];
+            for (int i = 0; i < command.Parameters.Count; i++)
+            {
+                recordedParams[i] = command.Parameters[i];
+            }
+
+            ExecutedReaderCommands.Add(new RecordedSqlCommand(
+                command.CommandText,
+                command.CommandTimeout,
+                cancellationToken,
+                recordedParams,
+                command.Connection));
+
+            if (OnExecuteReader != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return await OnExecuteReader(command, cancellationToken);
+            }
+
+            return await base.ExecuteReaderAsync(command, cancellationToken);
+        }
+
+        public static System.Data.Common.DbDataReader CreatePreflightDataReader(
+            IEnumerable<string>? permissions = null,
+            string currentCollation = "SQL_Latin1_General_CP1_CI_AS",
+            int userCharacterColumnCount = 8,
+            int retainedColumnCount = 8,
+            int fileExists = 1,
+            int fileIsDirectory = 1,
+            int parentDirectoryExists = 1)
+        {
+            var dataSet = new DataSet();
+
+            var permTable = new DataTable("Permissions");
+            permTable.Columns.Add("permission_name", typeof(string));
+            foreach (var perm in permissions ?? new[] { "ALTER", "BACKUP DATABASE" })
+            {
+                permTable.Rows.Add(perm);
+            }
+            dataSet.Tables.Add(permTable);
+
+            var sessionTable = new DataTable("ActiveSessions");
+            sessionTable.Columns.Add("session_id", typeof(int));
+            sessionTable.Columns.Add("login_name", typeof(string));
+            sessionTable.Columns.Add("host_name", typeof(string));
+            sessionTable.Columns.Add("program_name", typeof(string));
+            sessionTable.Columns.Add("status", typeof(string));
+            dataSet.Tables.Add(sessionTable);
+
+            var schemaBoundTable = new DataTable("SchemaBound");
+            schemaBoundTable.Columns.Add("schema_name", typeof(string));
+            schemaBoundTable.Columns.Add("object_name", typeof(string));
+            schemaBoundTable.Columns.Add("object_type", typeof(string));
+            dataSet.Tables.Add(schemaBoundTable);
+
+            var computedTable = new DataTable("ComputedColumns");
+            computedTable.Columns.Add("schema_name", typeof(string));
+            computedTable.Columns.Add("table_name", typeof(string));
+            computedTable.Columns.Add("column_name", typeof(string));
+            computedTable.Columns.Add("expression", typeof(string));
+            dataSet.Tables.Add(computedTable);
+
+            var fkTable = new DataTable("ForeignKeys");
+            fkTable.Columns.Add("schema_name", typeof(string));
+            fkTable.Columns.Add("constraint_name", typeof(string));
+            fkTable.Columns.Add("parent_table", typeof(string));
+            fkTable.Columns.Add("referenced_table", typeof(string));
+            dataSet.Tables.Add(fkTable);
+
+            var checkTable = new DataTable("CheckConstraints");
+            checkTable.Columns.Add("schema_name", typeof(string));
+            checkTable.Columns.Add("constraint_name", typeof(string));
+            checkTable.Columns.Add("table_name", typeof(string));
+            checkTable.Columns.Add("expression", typeof(string));
+            dataSet.Tables.Add(checkTable);
+
+            var collationTable = new DataTable("CurrentCollation");
+            collationTable.Columns.Add("collation_name", typeof(string));
+            collationTable.Rows.Add(currentCollation);
+            dataSet.Tables.Add(collationTable);
+
+            var columnAuditTable = new DataTable("ColumnAudit");
+            columnAuditTable.Columns.Add("user_character_column_count", typeof(int));
+            columnAuditTable.Columns.Add("retained_column_count", typeof(int));
+            columnAuditTable.Rows.Add(userCharacterColumnCount, retainedColumnCount);
+            dataSet.Tables.Add(columnAuditTable);
+
+            var dirExistsTable = new DataTable("BackupDirectoryExists");
+            dirExistsTable.Columns.Add("file_exists", typeof(int));
+            dirExistsTable.Columns.Add("file_is_a_directory", typeof(int));
+            dirExistsTable.Columns.Add("parent_directory_exists", typeof(int));
+            dirExistsTable.Rows.Add(fileExists, fileIsDirectory, parentDirectoryExists);
+            dataSet.Tables.Add(dirExistsTable);
+
+            return dataSet.CreateDataReader();
         }
 
         protected internal override async Task<int> ExecuteNonQueryAsync(
@@ -420,7 +815,8 @@ namespace CollationModifier.Tests
                 commandText,
                 timeoutSeconds,
                 cancellationToken,
-                parameters ?? Array.Empty<SqlParameter>()));
+                parameters ?? Array.Empty<SqlParameter>(),
+                connection));
 
             if (OnExecuteCommand != null)
             {
@@ -465,6 +861,51 @@ namespace CollationModifier.Tests
             }
 
             throw new InvalidOperationException("Unable to construct simulated SqlException via reflection.");
+        }
+
+        public static void RaiseSimulatedInfoMessage(SqlConnection connection, string message)
+        {
+            var sqlEx = CreateSimulatedSqlException(message);
+            SqlInfoMessageEventArgs? eventArgs = null;
+            foreach (var ctor in typeof(SqlInfoMessageEventArgs).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+            {
+                var pars = ctor.GetParameters();
+                if (pars.Length == 1 && pars[0].ParameterType == typeof(SqlException))
+                {
+                    eventArgs = (SqlInfoMessageEventArgs)ctor.Invoke(new object?[] { sqlEx });
+                    break;
+                }
+            }
+
+            if (eventArgs == null)
+            {
+                throw new InvalidOperationException("Unable to construct simulated SqlInfoMessageEventArgs via reflection.");
+            }
+
+            var onInfoMessage = typeof(SqlConnection).GetMethod(
+                "OnInfoMessage",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                null,
+                new[] { typeof(SqlInfoMessageEventArgs) },
+                null);
+
+            if (onInfoMessage != null)
+            {
+                onInfoMessage.Invoke(connection, new object?[] { eventArgs });
+                return;
+            }
+
+            foreach (var field in typeof(SqlConnection).GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+            {
+                if (typeof(SqlInfoMessageEventHandler).IsAssignableFrom(field.FieldType))
+                {
+                    var handler = field.GetValue(connection) as SqlInfoMessageEventHandler;
+                    handler?.Invoke(connection, eventArgs);
+                    return;
+                }
+            }
+
+            throw new InvalidOperationException("Unable to locate SqlConnection InfoMessage dispatcher via reflection.");
         }
     }
 
@@ -586,9 +1027,43 @@ namespace CollationModifier.Tests
             public string? LastResetDatabaseName { get; private set; }
             public CancellationToken LastResetCancellationToken { get; private set; }
             public Exception? ResetExceptionToThrow { get; set; }
+            public bool SimulateOpenSuccess { get; set; } = true;
 
             public EmergencyRecoveryTestDatabaseService(LoggerService logger) : base(logger)
             {
+            }
+
+            protected internal override Task OpenConnectionAsync(
+                SqlConnection connection,
+                CancellationToken cancellationToken = default)
+            {
+                if (SimulateOpenSuccess)
+                {
+                    return Task.CompletedTask;
+                }
+
+                return base.OpenConnectionAsync(connection, cancellationToken);
+            }
+
+            protected internal override async Task<int> ExecuteNonQueryAsync(
+                SqlConnection connection,
+                string commandText,
+                int timeoutSeconds = 3600,
+                CancellationToken cancellationToken = default,
+                params SqlParameter[] parameters)
+            {
+                if (SimulateOpenSuccess)
+                {
+                    if (string.Equals(commandText, "USE [master];", StringComparison.Ordinal))
+                    {
+                        return 0;
+                    }
+
+                    await base.OpenConnectionAsync(connection, cancellationToken);
+                    return 0;
+                }
+
+                return await base.ExecuteNonQueryAsync(connection, commandText, timeoutSeconds, cancellationToken, parameters);
             }
 
             public override Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
@@ -822,7 +1297,7 @@ namespace CollationModifier.Tests
                 var dbService = new DatabaseService(logger);
                 dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
 
-                var report = await dbService.PreflightCheckAsync("TestDB");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
 
                 Assert(report != null, "Report should not be null");
                 Assert(report!.DatabaseName == "TestDB", "Report DatabaseName should match requested database");
@@ -1592,7 +2067,7 @@ namespace CollationModifier.Tests
 
                 await vm.ProcessCollationChangeAsync();
 
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been called during emergency recovery!");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected at most 1 MULTI_USER attempt during emergency recovery, got {mockService.TrySetMultiUserCount}!");
                 Assert(vm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."), $"Status message should include explicit SINGLE_USER lock warning, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Table constraint violation"), $"Status message should include primary error details, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Connection reset failed"), $"Status message should include secondary reset failure details, got: '{vm.StatusMessage}'");
@@ -1620,7 +2095,7 @@ namespace CollationModifier.Tests
 
                 await vm.ProcessCollationChangeAsync();
 
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been called during recovery!");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected at most 1 MULTI_USER attempt during recovery, got {mockService.TrySetMultiUserCount}!");
                 Assert(!mockService.LastRestoreCancellationToken.IsCancellationRequested, "RestoreDatabaseAsync must receive an uncancelled token during error recovery!");
                 Assert(mockService.IsMultiUser, "Database should be restored to MULTI_USER mode!");
                 Assert(vm.StatusMessage.Contains("Database restored to MULTI_USER mode successfully"), $"Status message should confirm MULTI_USER restoration, got: '{vm.StatusMessage}'");
@@ -1806,7 +2281,7 @@ namespace CollationModifier.Tests
                 await vm.ProcessCollationChangeAsync();
 
                 Assert(mockService.BackupCount == 1, "BackupDatabaseAsync should have completed before post-backup cancellation check.");
-                Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should still be invoked when backup completed before cancellation.");
+                Assert(mockService.RestoreCount == 0, "RestoreDatabaseAsync should NOT be invoked when cancelled before alteration/SINGLE_USER starts.");
                 Assert(mockService.AlterCollationCount == 0, "AlterCollationAsync should NOT have started.");
                 Assert(mockService.TrySetMultiUserCount == 0, "TrySetMultiUserAsync should NOT be invoked when cancelled before AlterCollationAsync starts.");
                 Assert(mockService.IsMultiUser, "Database must remain in MULTI_USER mode after restore.");
@@ -1840,7 +2315,7 @@ namespace CollationModifier.Tests
 
                 Assert(mockService.BackupCount == 1, "Backup should have completed prior to cancellation.");
                 Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should have been called.");
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been called.");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected 1 MULTI_USER attempt during cancellation restore failure, got {mockService.TrySetMultiUserCount}.");
                 Assert(vm.StatusMessage.Contains("CRITICAL: Auto-restore also failed"), $"Expected auto-restore failure message in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Restore disk I/O error occurred"), $"Expected restore error details in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusToolTip != null && vm.StatusToolTip.Contains("CRITICAL: Auto-restore also failed"), "StatusToolTip should contain restore error diagnostics.");
@@ -1874,7 +2349,7 @@ namespace CollationModifier.Tests
 
                 Assert(mockService.BackupCount == 1, "Backup should have completed prior to cancellation.");
                 Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should have succeeded.");
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been attempted.");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected 1 MULTI_USER attempt during cancellation reset failure, got {mockService.TrySetMultiUserCount}.");
                 Assert(vm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."), $"Expected SINGLE_USER lock warning in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("Connection reset failed"), $"Expected reset failure details in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.HasDetailedError, "HasDetailedError should be true when single-user reset fails during cancellation.");
@@ -1907,7 +2382,7 @@ namespace CollationModifier.Tests
 
                 Assert(mockService.BackupCount == 1, "Backup should have completed prior to cancellation.");
                 Assert(mockService.RestoreCount == 1, "RestoreDatabaseAsync should have been attempted.");
-                Assert(mockService.TrySetMultiUserCount > 0, "TrySetMultiUserAsync should have been attempted.");
+                Assert(mockService.TrySetMultiUserCount == 1, $"Expected 1 MULTI_USER attempt when both restore and reset fail, got {mockService.TrySetMultiUserCount}.");
                 Assert(vm.StatusMessage.Contains("CRITICAL: Auto-restore also failed"), $"Expected auto-restore failure message in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."), $"Expected lock warning in StatusMessage, got: '{vm.StatusMessage}'");
                 Assert(vm.HasDetailedError, "HasDetailedError should be true when both restore and reset fail.");
@@ -1965,8 +2440,25 @@ namespace CollationModifier.Tests
             await RunAsyncTest("DatabaseService_AlterCollationAsync_RaisesAggregateException_WhenResetAlsoFails", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
-                dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            dbService!.SimulateConnectionClosed(cmd.Connection);
+                            throw new InvalidOperationException("Primary collation error after SINGLE_USER.");
+                        }
+                        if (cmd.CommandText.Contains("SET MULTI_USER"))
+                        {
+                            throw new InvalidOperationException("Emergency MULTI_USER reset error.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
 
                 AggregateException? caughtAggEx = null;
                 try
@@ -1986,8 +2478,25 @@ namespace CollationModifier.Tests
             await RunAsyncTest("DatabaseService_RestoreDatabaseAsync_RaisesAggregateException_WhenResetAlsoFails", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
-                dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            dbService!.SimulateConnectionClosed(cmd.Connection);
+                            throw new InvalidOperationException("Primary restore error after SINGLE_USER.");
+                        }
+                        if (cmd.CommandText.Contains("SET MULTI_USER"))
+                        {
+                            throw new InvalidOperationException("Emergency MULTI_USER reset error.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
 
                 AggregateException? caughtAggEx = null;
                 try
@@ -2285,7 +2794,7 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new DatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "Invalid;Collation!DropTable");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "Invalid;Collation!DropTable");
 
                 Assert(report.HasBlockingConditions, "Report should have blocking conditions for invalid collation format.");
                 Assert(report.ValidationErrors.Any(e => e.Contains("Invalid target collation format")), "ValidationErrors should report invalid collation format error.");
@@ -2297,7 +2806,7 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new DatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "SQL Latin1 General");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL Latin1 General");
 
                 Assert(report.HasBlockingConditions, "Report should have blocking conditions when collation contains spaces.");
                 Assert(report.ValidationErrors.Count == 1, $"Expected exactly 1 validation error, got {report.ValidationErrors.Count}");
@@ -2310,7 +2819,7 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new DatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
 
                 Assert(!report.ValidationErrors.Any(e => e.Contains("Invalid target collation format")), "ValidationErrors should not report format error for valid collation format.");
             });
@@ -2322,17 +2831,17 @@ namespace CollationModifier.Tests
 
                 Assert(dbService.GetSupportedCollationsCallCount == 0, "Collation query count should initially be 0");
 
-                var report1 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report1 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, $"Expected 1 collation query to populate cache, got {dbService.GetSupportedCollationsCallCount}");
                 Assert(!report1.ValidationErrors.Any(e => e.Contains("is not supported by SQL Server")), "Expected valid collation in cache to not generate error");
 
                 // Second check with another valid collation from cache - should not issue new query
-                var report2 = await dbService.PreflightCheckAsync("TestDB", "", "Latin1_General_100_CI_AS");
+                var report2 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "Latin1_General_100_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, $"Expected zero additional queries when cache is populated, got {dbService.GetSupportedCollationsCallCount}");
                 Assert(!report2.ValidationErrors.Any(e => e.Contains("is not supported by SQL Server")), "Expected valid collation in cache to not generate error");
 
                 // Case-insensitive lookup check
-                var report3 = await dbService.PreflightCheckAsync("TestDB", "", "sql_latin1_general_cp1_ci_as");
+                var report3 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "sql_latin1_general_cp1_ci_as");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, $"Expected zero additional queries for case-insensitive check, got {dbService.GetSupportedCollationsCallCount}");
                 Assert(!report3.ValidationErrors.Any(e => e.Contains("is not supported by SQL Server")), "Expected case-insensitive collation to be recognized");
             });
@@ -2342,14 +2851,14 @@ namespace CollationModifier.Tests
                 using var logger = new LoggerService();
                 var dbService = new TestableDatabaseService(logger);
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "NonExistentCollation_XYZ");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "NonExistentCollation_XYZ");
 
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected collation fetch to populate cache");
                 Assert(report.ValidationErrors.Any(e => e.Contains("Target collation 'NonExistentCollation_XYZ' is not supported by SQL Server.")),
                     "Expected unsupported collation to be reported in validation errors.");
 
                 // Re-check another unsupported collation uses cache without new query
-                var report2 = await dbService.PreflightCheckAsync("TestDB", "", "Another_Unknown_Collation");
+                var report2 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "Another_Unknown_Collation");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected no new queries for second collation check");
                 Assert(report2.ValidationErrors.Any(e => e.Contains("Target collation 'Another_Unknown_Collation' is not supported by SQL Server.")),
                     "Expected second unsupported collation to also be rejected from cache.");
@@ -2361,17 +2870,17 @@ namespace CollationModifier.Tests
                 var dbService = new TestableDatabaseService(logger);
                 dbService.SetConnectionString("ServerA", "Windows Authentication", "", "");
 
-                var report1 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report1 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected 1 collation fetch for initial connection");
 
                 // Same connection string should not invalidate cache
                 dbService.SetConnectionString("ServerA", "Windows Authentication", "", "");
-                var report2 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report2 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected cache to be preserved when connection string unchanged");
 
                 // Changed server/credentials must invalidate cache
                 dbService.SetConnectionString("ServerB", "Windows Authentication", "", "");
-                var report3 = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report3 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 2, $"Expected cache to be re-populated after connection string changed, got {dbService.GetSupportedCollationsCallCount}");
             });
 
@@ -2383,7 +2892,7 @@ namespace CollationModifier.Tests
                     ThrowOnGetSupportedCollations = true
                 };
 
-                var report = await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
 
                 Assert(report != null, "Report should not be null when collation cache population fails");
                 Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected attempt to fetch collations");
@@ -2710,6 +3219,137 @@ namespace CollationModifier.Tests
                 double lum = 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
                 double contrastAgainstWhite = (1.0 + 0.05) / (lum + 0.05);
                 Assert(contrastAgainstWhite >= 3.0, $"Contrast ratio {contrastAgainstWhite} against white background must exceed 3:1 under WCAG 2.2 1.4.11");
+            });
+
+            RunSyncTest("AppXaml_ProgressBarStyle_TemplatePartsHaloAndContrast_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var progressBarStyle = appDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "ProgressBar" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                Assert(progressBarStyle != null, "App.xaml must define an implicit <Style TargetType=\"ProgressBar\">");
+
+                var setters = progressBarStyle!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{StaticResource CardBackgroundBrush}"),
+                    "ProgressBar style must set Background to {StaticResource CardBackgroundBrush}");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{StaticResource InputRestingBorderBrush}"),
+                    "ProgressBar style must set BorderBrush to {StaticResource InputRestingBorderBrush}");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderThickness" && s.Attribute("Value")?.Value == "1"),
+                    "ProgressBar style must set BorderThickness to 1");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource SecondaryButtonBackgroundBrush}"),
+                    "ProgressBar style must set Foreground to {StaticResource SecondaryButtonBackgroundBrush}");
+
+                var controlTemplate = progressBarStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ControlTemplate" &&
+                    e.Attribute("TargetType")?.Value == "ProgressBar");
+                Assert(controlTemplate != null, "ProgressBar style must define a custom <ControlTemplate TargetType=\"ProgressBar\">");
+
+                var templateRoot = controlTemplate!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" &&
+                    e.Attribute(xNs + "Name")?.Value == "TemplateRoot");
+                Assert(templateRoot != null, "ProgressBar ControlTemplate must declare Grid x:Name=\"TemplateRoot\"");
+
+                var haloBorder = templateRoot!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" &&
+                    e.Attribute("Background")?.Value == "{TemplateBinding Background}" &&
+                    e.Attribute("BorderBrush")?.Value == "{TemplateBinding BorderBrush}" &&
+                    e.Attribute("BorderThickness")?.Value == "{TemplateBinding BorderThickness}" &&
+                    e.Attribute("Padding")?.Value == "1");
+                Assert(haloBorder != null, "ProgressBar ControlTemplate must wrap track and indicator in a Border with Padding=\"1\" for a 1-DIP halo per WCAG 2.2 Technique G209");
+
+                var partTrack = haloBorder!.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Rectangle" &&
+                    e.Attribute(xNs + "Name")?.Value == "PART_Track");
+                Assert(partTrack != null, "ProgressBar halo Border must contain Rectangle x:Name=\"PART_Track\"");
+
+                var partIndicator = haloBorder.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" &&
+                    e.Attribute(xNs + "Name")?.Value == "PART_Indicator");
+                Assert(partIndicator != null, "ProgressBar halo Border must contain Grid x:Name=\"PART_Indicator\"");
+                Assert(string.Equals(partIndicator!.Attribute("ClipToBounds")?.Value, "True", StringComparison.OrdinalIgnoreCase),
+                    "PART_Indicator must set ClipToBounds=\"True\"");
+                Assert(partIndicator.Attribute("HorizontalAlignment")?.Value == "Left",
+                    "PART_Indicator must set HorizontalAlignment=\"Left\"");
+                Assert(partTrack!.Parent == partIndicator.Parent,
+                    "PART_Track and PART_Indicator must share the same inner container inside the Padding=\"1\" Border");
+
+                var indicatorRect = partIndicator.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Rectangle" &&
+                    e.Attribute(xNs + "Name")?.Value == "Indicator");
+                Assert(indicatorRect != null && indicatorRect.Attribute("Fill")?.Value == "{TemplateBinding Foreground}",
+                    "PART_Indicator must contain Rectangle x:Name=\"Indicator\" with Fill=\"{TemplateBinding Foreground}\"");
+
+                var animationRect = partIndicator.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Rectangle" &&
+                    e.Attribute(xNs + "Name")?.Value == "Animation");
+                Assert(animationRect != null && animationRect.Attribute("Fill")?.Value == "{TemplateBinding Foreground}",
+                    "PART_Indicator must contain Rectangle x:Name=\"Animation\" with Fill=\"{TemplateBinding Foreground}\"");
+
+                var verticalTrigger = controlTemplate.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "Orientation" &&
+                    e.Attribute("Value")?.Value == "Vertical");
+                Assert(verticalTrigger != null, "ProgressBar ControlTemplate must declare Orientation=\"Vertical\" trigger");
+                var rotateTransform = verticalTrigger!.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "RotateTransform" &&
+                    e.Attribute("Angle")?.Value == "-90");
+                Assert(rotateTransform != null, "Vertical ProgressBar trigger must apply RotateTransform Angle=\"-90\" to TemplateRoot");
+
+                // Verify 10-DIP status ProgressBar geometry: 1-DIP border + 1-DIP halo inset on top and bottom leaves 6-DIP indicator
+                int statusHeight = 10;
+                int borderThickness = int.Parse(setters.First(s => s.Attribute("Property")?.Value == "BorderThickness").Attribute("Value")!.Value);
+                int haloPadding = int.Parse(haloBorder.Attribute("Padding")!.Value);
+                int innerIndicatorHeight = statusHeight - (2 * borderThickness) - (2 * haloPadding);
+                Assert(innerIndicatorHeight == 6, $"Expected 6-DIP indicator height inside 10-DIP ProgressBar, got {innerIndicatorHeight}");
+
+                // Resolve brush colors from App.xaml and status bar background from MainWindow.xaml to verify WCAG 2.2 SC 1.4.11 (>= 3:1)
+                string GetBrushHex(string key) => appDoc.Descendants()
+                    .First(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xNs + "Key")?.Value == key)
+                    .Attribute("Color")!.Value;
+
+                static double RelativeLuminance(string hex)
+                {
+                    string clean = hex.TrimStart('#');
+                    if (clean.Length == 8) clean = clean.Substring(2);
+                    double r = Convert.ToInt32(clean.Substring(0, 2), 16) / 255.0;
+                    double g = Convert.ToInt32(clean.Substring(2, 2), 16) / 255.0;
+                    double b = Convert.ToInt32(clean.Substring(4, 2), 16) / 255.0;
+                    double rLin = r <= 0.04045 ? r / 12.92 : Math.Pow((r + 0.055) / 1.055, 2.4);
+                    double gLin = g <= 0.04045 ? g / 12.92 : Math.Pow((g + 0.055) / 1.055, 2.4);
+                    double bLin = b <= 0.04045 ? b / 12.92 : Math.Pow((b + 0.055) / 1.055, 2.4);
+                    return 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
+                }
+
+                static double ContrastRatio(string hexA, string hexB)
+                {
+                    double lumA = RelativeLuminance(hexA);
+                    double lumB = RelativeLuminance(hexB);
+                    double lighter = Math.Max(lumA, lumB);
+                    double darker = Math.Min(lumA, lumB);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                string trackHaloHex = GetBrushHex("CardBackgroundBrush");
+                string borderHex = GetBrushHex("InputRestingBorderBrush");
+                string fillHex = GetBrushHex("SecondaryButtonBackgroundBrush");
+                var statusProgressBar = mainDoc.Descendants().First(e => e.Name.LocalName == "ProgressBar");
+                var statusBarBorder = statusProgressBar.Ancestors().First(e => e.Name.LocalName == "Border" && e.Attribute("Background") != null);
+                string statusBarBgHex = statusBarBorder.Attribute("Background")!.Value;
+
+                double borderVsStatusBar = ContrastRatio(borderHex, statusBarBgHex);
+                double borderVsHalo = ContrastRatio(borderHex, trackHaloHex);
+                double fillVsHaloTrack = ContrastRatio(fillHex, trackHaloHex);
+
+                Assert(borderVsStatusBar >= 3.0, $"ProgressBar border ({borderHex}) vs status bar ({statusBarBgHex}) contrast {borderVsStatusBar:F2}:1 must be >= 3:1");
+                Assert(borderVsHalo >= 3.0, $"ProgressBar border ({borderHex}) vs 1-DIP halo ({trackHaloHex}) contrast {borderVsHalo:F2}:1 must be >= 3:1");
+                Assert(fillVsHaloTrack >= 3.0, $"ProgressBar fill ({fillHex}) vs track/halo ({trackHaloHex}) contrast {fillVsHaloTrack:F2}:1 must be >= 3:1");
             });
 
             RunSyncTest("AppXaml_DisabledInputStyleTriggers_Configured", () =>
@@ -3086,6 +3726,123 @@ namespace CollationModifier.Tests
                 Assert(statusBarSection.Contains("Grid.Column=\"1\""), "ProgressBar should be placed in Grid.Column 1");
             });
 
+            RunSyncTest("MainWindowXaml_StatusBarProgressBar_InheritsImplicitStyleIndeterminateAndHighContrastTriggers", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. Verify status ProgressBar in MainWindow.xaml inherits the implicit App.xaml style without local overrides
+                var statusProgressBar = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ProgressBar");
+                Assert(statusProgressBar != null, "MainWindow.xaml must contain status ProgressBar");
+                Assert(statusProgressBar!.Attribute("Value")?.Value == "{Binding ProgressPercent}",
+                    "Status ProgressBar must keep Value=\"{Binding ProgressPercent}\"");
+                Assert(statusProgressBar.Attribute("IsIndeterminate")?.Value == "{Binding IsIndeterminateProgress}",
+                    "Status ProgressBar must keep IsIndeterminate=\"{Binding IsIndeterminateProgress}\"");
+                Assert(statusProgressBar.Attribute("Visibility")?.Value == "{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "Status ProgressBar must keep Visibility bound to IsBusy");
+                Assert(statusProgressBar.Attribute("AutomationProperties.Name")?.Value == "Operation Progress",
+                    "Status ProgressBar must keep AutomationProperties.Name=\"Operation Progress\"");
+                foreach (string localOverride in new[] { "Style", "Template", "Foreground", "Background", "BorderBrush" })
+                {
+                    Assert(statusProgressBar.Attribute(localOverride) == null,
+                        $"Status ProgressBar must not set local {localOverride} attribute so implicit App.xaml ProgressBar style applies");
+                }
+
+                // 2. Verify Determinate and Indeterminate VisualStates and repeating Animation Storyboard in App.xaml
+                var progressBarStyle = appDoc.Descendants().First(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "ProgressBar" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                var controlTemplate = progressBarStyle.Descendants().First(e => e.Name.LocalName == "ControlTemplate");
+
+                var commonStatesGroup = controlTemplate.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "VisualStateGroup" &&
+                    e.Attribute(xNs + "Name")?.Value == "CommonStates");
+                Assert(commonStatesGroup != null, "ProgressBar ControlTemplate must declare VisualStateGroup x:Name=\"CommonStates\"");
+
+                var determinateState = commonStatesGroup!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "VisualState" &&
+                    e.Attribute(xNs + "Name")?.Value == "Determinate");
+                Assert(determinateState != null, "CommonStates must declare VisualState x:Name=\"Determinate\"");
+
+                var indeterminateState = commonStatesGroup.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "VisualState" &&
+                    e.Attribute(xNs + "Name")?.Value == "Indeterminate");
+                Assert(indeterminateState != null, "CommonStates must declare VisualState x:Name=\"Indeterminate\"");
+
+                var storyboard = indeterminateState!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Storyboard" &&
+                    e.Attribute("RepeatBehavior")?.Value == "Forever");
+                Assert(storyboard != null, "Indeterminate VisualState must declare Storyboard RepeatBehavior=\"Forever\"");
+                Assert(storyboard!.Elements().Any(e =>
+                    e.Name.LocalName == "DoubleAnimationUsingKeyFrames" &&
+                    e.Attribute("Storyboard.TargetName")?.Value == "Animation" &&
+                    (e.Attribute("Storyboard.TargetProperty")?.Value.Contains("ScaleX") ?? false)),
+                    "Indeterminate Storyboard must animate ScaleX on Animation element");
+                Assert(storyboard.Elements().Any(e =>
+                    e.Name.LocalName == "PointAnimationUsingKeyFrames" &&
+                    e.Attribute("Storyboard.TargetName")?.Value == "Animation" &&
+                    (e.Attribute("Storyboard.TargetProperty")?.Value.Contains("RenderTransformOrigin") ?? false)),
+                    "Indeterminate Storyboard must animate RenderTransformOrigin on Animation element");
+
+                var indeterminateTemplateTrigger = controlTemplate.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "IsIndeterminate" &&
+                    string.Equals(e.Attribute("Value")?.Value, "True", StringComparison.OrdinalIgnoreCase));
+                Assert(indeterminateTemplateTrigger != null, "ProgressBar ControlTemplate must declare Trigger for IsIndeterminate=\"True\"");
+                Assert(indeterminateTemplateTrigger!.Elements().Any(s =>
+                    s.Name.LocalName == "Setter" &&
+                    s.Attribute("TargetName")?.Value == "Indicator" &&
+                    s.Attribute("Property")?.Value == "Visibility" &&
+                    s.Attribute("Value")?.Value == "Collapsed"),
+                    "IsIndeterminate=\"True\" trigger must collapse Indicator");
+
+                // 3. Verify Style.Triggers for IsEnabled="False" and SystemParameters.HighContrast DataTrigger
+                var styleTriggers = progressBarStyle.Elements().FirstOrDefault(e => e.Name.LocalName == "Style.Triggers");
+                Assert(styleTriggers != null, "ProgressBar style must declare <Style.Triggers>");
+
+                var disabledTrigger = styleTriggers!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "IsEnabled" &&
+                    e.Attribute("Value")?.Value == "False");
+                Assert(disabledTrigger != null, "ProgressBar Style.Triggers must declare <Trigger Property=\"IsEnabled\" Value=\"False\">");
+                var disabledSetters = disabledTrigger!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(disabledSetters.Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{StaticResource DisabledBackgroundBrush}"),
+                    "ProgressBar disabled trigger must map Background to {StaticResource DisabledBackgroundBrush}");
+                Assert(disabledSetters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" &&
+                    (s.Attribute("Value")?.Value == "{StaticResource DisabledForegroundBrush}" || s.Attribute("Value")?.Value == "{StaticResource DisabledBackgroundBrush}")),
+                    "ProgressBar disabled trigger must map BorderBrush to a disabled brush resource");
+                Assert(disabledSetters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource DisabledForegroundBrush}"),
+                    "ProgressBar disabled trigger must map Foreground to {StaticResource DisabledForegroundBrush}");
+
+                var highContrastTrigger = styleTriggers.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "DataTrigger" &&
+                    (e.Attribute("Binding")?.Value.Contains("SystemParameters.HighContrast") ?? false) &&
+                    string.Equals(e.Attribute("Value")?.Value, "True", StringComparison.OrdinalIgnoreCase));
+                Assert(highContrastTrigger != null, "ProgressBar Style.Triggers must declare a DataTrigger on SystemParameters.HighContrast == True");
+
+                var hcSetters = highContrastTrigger!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(hcSetters.Any(s =>
+                    s.Attribute("Property")?.Value == "Background" &&
+                    (s.Attribute("Value")?.Value.Contains("DynamicResource") ?? false) &&
+                    (s.Attribute("Value")?.Value.Contains("SystemColors.WindowBrushKey") ?? false)),
+                    "HighContrast DataTrigger must map Background to {DynamicResource {x:Static SystemColors.WindowBrushKey}}");
+                Assert(hcSetters.Any(s =>
+                    s.Attribute("Property")?.Value == "BorderBrush" &&
+                    (s.Attribute("Value")?.Value.Contains("DynamicResource") ?? false) &&
+                    (s.Attribute("Value")?.Value.Contains("SystemColors.WindowTextBrushKey") ?? false)),
+                    "HighContrast DataTrigger must map BorderBrush to {DynamicResource {x:Static SystemColors.WindowTextBrushKey}}");
+                Assert(hcSetters.Any(s =>
+                    s.Attribute("Property")?.Value == "Foreground" &&
+                    (s.Attribute("Value")?.Value.Contains("DynamicResource") ?? false) &&
+                    (s.Attribute("Value")?.Value.Contains("SystemColors.HighlightBrushKey") ?? false)),
+                    "HighContrast DataTrigger must map Foreground to {DynamicResource {x:Static SystemColors.HighlightBrushKey}}");
+            });
+
             RunSyncTest("MainViewModel_EffectiveStatusToolTip_FallsBackToStatusMessage", () =>
             {
                 var mockService = new MockDatabaseService();
@@ -3162,6 +3919,81 @@ namespace CollationModifier.Tests
                     "DatabaseService must not declare TestConnectionAsync.");
                 Assert(typeof(DatabaseService).GetMethods(flags).All(m => m.Name != "GetDefaultBackupDirectoryAsync"),
                     "DatabaseService must not declare GetDefaultBackupDirectoryAsync.");
+                Assert(typeof(DatabaseService).GetMethods(flags).All(m => m.Name != "EvaluateColumnCollations"),
+                    "DatabaseService must not declare unused EvaluateColumnCollations.");
+            });
+
+            RunSyncTest("DatabaseService_EvaluateColumnCollationCounts_ClampsNegativeAndRetainedCounts_AndHandlesBlankTargets", () =>
+            {
+                bool threwOnNullReport = false;
+                try
+                {
+                    DatabaseService.EvaluateColumnCollationCounts(5, 2, "Latin1_General_100_CI_AS", null!);
+                }
+                catch (ArgumentNullException ex) when (ex.ParamName == "report")
+                {
+                    threwOnNullReport = true;
+                }
+                Assert(threwOnNullReport, "EvaluateColumnCollationCounts must throw ArgumentNullException when report is null.");
+
+                var report = new PreflightReport { DatabaseName = "ScopeCountsDB" };
+
+                // Negative total and negative retained counts clamp to zero; target collation trims whitespace
+                DatabaseService.EvaluateColumnCollationCounts(-10, -4, "  Latin1_General_100_CI_AS  ", report);
+                Assert(report.TargetCollation == "Latin1_General_100_CI_AS",
+                    $"Expected trimmed TargetCollation 'Latin1_General_100_CI_AS', got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 0,
+                    $"Expected negative total count to clamp to 0, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected negative retained count to clamp to 0, got {report.RetainedColumnCount}.");
+
+                // Positive total with negative retained clamps retained to zero
+                DatabaseService.EvaluateColumnCollationCounts(18, -3, "Latin1_General_100_CI_AS", report);
+                Assert(report.UserCharacterColumnCount == 18,
+                    $"Expected UserCharacterColumnCount 18, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected negative retained count to clamp to 0 when total is positive, got {report.RetainedColumnCount}.");
+
+                // Retained count exceeding total count clamps to normalized total count
+                DatabaseService.EvaluateColumnCollationCounts(12, 29, "Latin1_General_100_CI_AS", report);
+                Assert(report.UserCharacterColumnCount == 12,
+                    $"Expected UserCharacterColumnCount 12, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 12,
+                    $"Expected RetainedColumnCount clamped to total (12), got {report.RetainedColumnCount}.");
+
+                // Valid in-range counts are preserved
+                DatabaseService.EvaluateColumnCollationCounts(25, 9, "SQL_Latin1_General_CP1_CS_AS", report);
+                Assert(report.TargetCollation == "SQL_Latin1_General_CP1_CS_AS",
+                    $"Expected TargetCollation 'SQL_Latin1_General_CP1_CS_AS', got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 25,
+                    $"Expected UserCharacterColumnCount 25, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 9,
+                    $"Expected RetainedColumnCount 9, got {report.RetainedColumnCount}.");
+
+                // Blank, whitespace, and null target collations reset RetainedColumnCount to 0 and normalize TargetCollation to empty
+                DatabaseService.EvaluateColumnCollationCounts(25, 14, "", report);
+                Assert(report.TargetCollation == string.Empty,
+                    $"Expected empty TargetCollation for empty input, got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 25,
+                    $"Expected UserCharacterColumnCount 25 for empty target, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected RetainedColumnCount 0 for empty target, got {report.RetainedColumnCount}.");
+
+                DatabaseService.EvaluateColumnCollationCounts(19, 11, "   \t  ", report);
+                Assert(report.TargetCollation == string.Empty,
+                    $"Expected empty TargetCollation for whitespace input, got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 19,
+                    $"Expected UserCharacterColumnCount 19 for whitespace target, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected RetainedColumnCount 0 for whitespace target, got {report.RetainedColumnCount}.");
+
+                DatabaseService.EvaluateColumnCollationCounts(-5, 8, null, report);
+                Assert(report.TargetCollation == string.Empty,
+                    $"Expected empty TargetCollation for null input, got '{report.TargetCollation}'.");
+                Assert(report.UserCharacterColumnCount == 0,
+                    $"Expected negative total count to clamp to 0 for null target, got {report.UserCharacterColumnCount}.");
+                Assert(report.RetainedColumnCount == 0,
+                    $"Expected RetainedColumnCount 0 for null target, got {report.RetainedColumnCount}.");
             });
 
             RunSyncTest("ServerInitializationData_DoesNotExposeObsoletePropertyShims", () =>
@@ -3939,6 +4771,216 @@ namespace CollationModifier.Tests
                 var cardHeaderSetter = cardHeaderStyle!.Elements().FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.HeadingLevel");
                 Assert(cardHeaderSetter != null, "CardHeader style must assign AutomationProperties.HeadingLevel");
                 Assert(cardHeaderSetter!.Attribute("Value")?.Value == "Level2", "CardHeader style must assign AutomationProperties.HeadingLevel with value Level2");
+
+                // 4. HeadingLevel3 and CardSubheader styles
+                var heading3Style = styles.FirstOrDefault(s => s.Attribute(System.Xml.Linq.XName.Get("Key", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == "HeadingLevel3");
+                Assert(heading3Style != null, "App.xaml should declare reusable HeadingLevel3 style");
+                var heading3Setter = heading3Style!.Elements().FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.HeadingLevel");
+                Assert(heading3Setter != null && heading3Setter.Attribute("Value")?.Value == "Level3",
+                    "HeadingLevel3 style should set AutomationProperties.HeadingLevel to Level3");
+
+                var cardSubheaderStyle = styles.FirstOrDefault(s => s.Attribute(System.Xml.Linq.XName.Get("Key", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == "CardSubheader");
+                Assert(cardSubheaderStyle != null, "App.xaml should define CardSubheader style");
+                Assert(cardSubheaderStyle!.Attribute("TargetType")?.Value == "TextBlock", "CardSubheader style should target TextBlock");
+                Assert(cardSubheaderStyle.Attribute("BasedOn")?.Value == "{StaticResource HeadingLevel3}", "CardSubheader style should inherit from HeadingLevel3");
+                var cardSubheaderHeadingSetter = cardSubheaderStyle.Elements().FirstOrDefault(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.HeadingLevel");
+                Assert(cardSubheaderHeadingSetter != null && cardSubheaderHeadingSetter.Attribute("Value")?.Value == "Level3",
+                    "CardSubheader style must set AutomationProperties.HeadingLevel to Level3");
+            });
+
+            RunSyncTest("AppXaml_CardContainerGroupBoxAndReadOnlyChecklistListBox_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string content = System.IO.File.ReadAllText(appXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var styles = doc.Descendants().Where(e => e.Name.LocalName == "Style").ToList();
+
+                var groupBoxStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "CardContainerGroupBox");
+                Assert(groupBoxStyle != null, "App.xaml must declare CardContainerGroupBox style.");
+                Assert(groupBoxStyle!.Attribute("TargetType")?.Value == "GroupBox",
+                    "CardContainerGroupBox must target GroupBox so WPF exposes GroupBoxAutomationPeer.");
+                Assert(groupBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Focusable" && e.Attribute("Value")?.Value == "False"),
+                    "CardContainerGroupBox must set Focusable='False'.");
+                Assert(groupBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "IsTabStop" && e.Attribute("Value")?.Value == "False"),
+                    "CardContainerGroupBox must set IsTabStop='False'.");
+                var groupBoxTemplate = groupBoxStyle.Descendants().FirstOrDefault(e => e.Name.LocalName == "ControlTemplate" && e.Attribute("TargetType")?.Value == "GroupBox");
+                Assert(groupBoxTemplate != null, "CardContainerGroupBox must define a flat ControlTemplate for GroupBox.");
+                Assert(groupBoxTemplate!.Descendants().Any(e => e.Name.LocalName == "Border" && e.Attribute("CornerRadius")?.Value == "8"),
+                    "CardContainerGroupBox template must preserve flat rounded card Border with CornerRadius='8'.");
+                Assert(groupBoxTemplate.Descendants().Any(e => e.Name.LocalName == "ContentPresenter"),
+                    "CardContainerGroupBox template must include ContentPresenter.");
+
+                var listBoxStyle = styles.FirstOrDefault(s => s.Attribute(xNs + "Key")?.Value == "ReadOnlyChecklistListBox");
+                Assert(listBoxStyle != null, "App.xaml must declare ReadOnlyChecklistListBox style.");
+                Assert(listBoxStyle!.Attribute("TargetType")?.Value == "ListBox",
+                    "ReadOnlyChecklistListBox must target ListBox so WPF exposes ListBoxAutomationPeer.");
+                Assert(listBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Focusable" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox must set Focusable='False'.");
+                Assert(listBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "IsTabStop" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox must set IsTabStop='False'.");
+                Assert(listBoxStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "KeyboardNavigation.TabNavigation" && e.Attribute("Value")?.Value == "None"),
+                    "ReadOnlyChecklistListBox must set KeyboardNavigation.TabNavigation='None'.");
+                var listBoxTemplate = listBoxStyle.Descendants().FirstOrDefault(e => e.Name.LocalName == "ControlTemplate" && e.Attribute("TargetType")?.Value == "ListBox");
+                Assert(listBoxTemplate != null && listBoxTemplate.Descendants().Any(e => e.Name.LocalName == "ItemsPresenter") &&
+                       !listBoxTemplate.Descendants().Any(e => e.Name.LocalName == "ScrollViewer"),
+                    "ReadOnlyChecklistListBox template must use a flat ItemsPresenter without nested ScrollViewer.");
+
+                var itemStyle = listBoxStyle.Descendants().FirstOrDefault(e => e.Name.LocalName == "Style" && e.Attribute("TargetType")?.Value == "ListBoxItem");
+                Assert(itemStyle != null, "ReadOnlyChecklistListBox must configure ListBoxItem ItemContainerStyle.");
+                Assert(itemStyle!.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "Focusable" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox item container style must set Focusable='False'.");
+                Assert(itemStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "IsTabStop" && e.Attribute("Value")?.Value == "False"),
+                    "ReadOnlyChecklistListBox item container style must set IsTabStop='False'.");
+                Assert(itemStyle.Elements().Any(e => e.Name.LocalName == "Setter" && e.Attribute("Property")?.Value == "AutomationProperties.Name"),
+                    "ReadOnlyChecklistListBox item container style must bind clean AutomationProperties.Name.");
+            });
+
+            RunSyncTest("MainWindowXaml_PreflightReadinessCard_GroupBoxGridSequenceSubheadersAndLists_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string content = System.IO.File.ReadAllText(mainWindowXamlPath);
+                var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var card = doc.Descendants().FirstOrDefault(e => e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
+                Assert(card != null && card.Name.LocalName == "GroupBox",
+                    "PreflightReadinessCard must be a GroupBox exposing GroupBoxAutomationPeer rather than a peerless Border.");
+                Assert(card!.Attribute("Style")?.Value == "{StaticResource CardContainerGroupBox}",
+                    "PreflightReadinessCard must apply CardContainerGroupBox style.");
+                Assert(card.Attribute("AutomationProperties.LabeledBy")?.Value == "{Binding ElementName=PreflightCardTitle}",
+                    "PreflightReadinessCard must set AutomationProperties.LabeledBy to PreflightCardTitle per ARIA13.");
+                Assert(card.Attribute("AutomationProperties.HeadingLevel") == null,
+                    "PreflightReadinessCard GroupBox container must not duplicate HeadingLevel on the group wrapper.");
+
+                var cardStack = card.Elements().FirstOrDefault(e => e.Name.LocalName == "StackPanel");
+                Assert(cardStack != null, "PreflightReadinessCard must contain a StackPanel layout root.");
+                Assert(!cardStack!.Elements().Any(e => e.Name.LocalName == "DockPanel"),
+                    "PreflightReadinessCard header must not use a right-docked DockPanel.");
+
+                var headerGrid = cardStack.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid");
+                Assert(headerGrid != null, "PreflightReadinessCard header must use a two-column Grid.");
+                var colDefs = headerGrid!.Descendants().Where(e => e.Name.LocalName == "ColumnDefinition").ToList();
+                Assert(colDefs.Count == 2 && colDefs[0].Attribute("Width")?.Value == "*" && colDefs[1].Attribute("Width")?.Value == "Auto",
+                    "PreflightReadinessCard header Grid must define '*' and 'Auto' columns.");
+
+                var headerElements = headerGrid.Elements().Where(e => e.Name.LocalName != "Grid.ColumnDefinitions").ToList();
+                Assert(headerElements.Count == 2, $"Expected 2 header child elements in Grid, found {headerElements.Count}.");
+                Assert(headerElements[0].Attribute(xNs + "Name")?.Value == "PreflightCardTitle" &&
+                       headerElements[0].Attribute("Grid.Column")?.Value == "0" &&
+                       headerElements[0].Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
+                    "PreflightCardTitle must precede PreflightStatusPill in Grid.Column='0' with HeadingLevel='Level2' per WCAG 1.3.2 / G57.");
+                Assert(headerElements[1].Attribute(xNs + "Name")?.Value == "PreflightStatusPill" &&
+                       headerElements[1].Attribute("Grid.Column")?.Value == "1",
+                    "PreflightStatusPill must follow PreflightCardTitle in Grid.Column='1'.");
+
+                var blockerHeaderNames = new[]
+                {
+                    "ActiveSessionsHeader",
+                    "SchemaDependenciesHeader",
+                    "MissingPermissionsHeader",
+                    "ValidationErrorsHeader"
+                };
+                foreach (var headerName in blockerHeaderNames)
+                {
+                    var headerTb = card.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == headerName);
+                    Assert(headerTb != null, $"PreflightReadinessCard must declare TextBlock '{headerName}'.");
+                    Assert(headerTb!.Attribute("Style")?.Value == "{StaticResource CardSubheader}",
+                        $"Blocker header '{headerName}' must apply CardSubheader style.");
+                    Assert(headerTb.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level3",
+                        $"Blocker header '{headerName}' must expose AutomationProperties.HeadingLevel='Level3'.");
+                }
+
+                Assert(!card.Descendants().Any(e => e.Name.LocalName == "ItemsControl"),
+                    "PreflightReadinessCard must convert all ItemsControl lists to ReadOnlyChecklistListBox ListBox controls.");
+
+                var expectedLists = new (string ListName, string ExpectedItemAutoName)[]
+                {
+                    ("PassedChecksList", "{Binding Path=.}"),
+                    ("ActiveSessionsList", "{Binding DisplaySummary}"),
+                    ("SchemaDependenciesList", "{Binding DisplaySummary}"),
+                    ("MissingPermissionsList", "{Binding Path=.}"),
+                    ("ValidationErrorsList", "{Binding Path=.}")
+                };
+                foreach (var (listName, expectedItemAutoName) in expectedLists)
+                {
+                    var listBox = card.Descendants().FirstOrDefault(e => e.Name.LocalName == "ListBox" && e.Attribute(xNs + "Name")?.Value == listName);
+                    Assert(listBox != null, $"PreflightReadinessCard must declare ListBox '{listName}'.");
+                    Assert(listBox!.Attribute("Style")?.Value == "{StaticResource ReadOnlyChecklistListBox}",
+                        $"ListBox '{listName}' must use ReadOnlyChecklistListBox style.");
+                    Assert(listBox.Attribute("Focusable")?.Value == "False" && listBox.Attribute("IsTabStop")?.Value == "False",
+                        $"ListBox '{listName}' must set Focusable='False' and IsTabStop='False'.");
+
+                    var itemTb = listBox.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock");
+                    Assert(itemTb != null, $"ListBox '{listName}' DataTemplate must contain a TextBlock.");
+                    string? itemAutoName = itemTb!.Attribute("AutomationProperties.Name")?.Value;
+                    Assert(itemAutoName == expectedItemAutoName && itemAutoName?.Contains("•") == false,
+                        $"ListBox '{listName}' item TextBlock must bind clean bullet-free AutomationProperties.Name='{expectedItemAutoName}', got '{itemAutoName}'.");
+                }
+            });
+
+            await RunAsyncTest("MainWindowCodeBehind_CurrentPreflightReport_DispatchesPoliteLiveRegionChangedWithGuards", async () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csCode = System.IO.File.ReadAllText(mainWindowCsPath);
+
+                Assert(csCode.Contains("using System.Windows.Automation.Peers;", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must import System.Windows.Automation.Peers.");
+                Assert(csCode.Contains("using System.Windows.Threading;", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must import System.Windows.Threading.");
+                Assert(csCode.Contains("nameof(MainViewModel.CurrentPreflightReport)", StringComparison.Ordinal),
+                    "ViewModel_PropertyChanged must observe nameof(MainViewModel.CurrentPreflightReport).");
+                Assert(csCode.Contains("viewModel.CurrentPreflightReport != null", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must skip LiveRegionChanged when CurrentPreflightReport is reset to null and guard inside Dispatcher callback.");
+                Assert(csCode.Contains("Dispatcher.BeginInvoke(DispatcherPriority.Background", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must queue LiveRegionChanged announcements at DispatcherPriority.Background.");
+                Assert(csCode.Contains(".IsVisible", StringComparison.Ordinal),
+                    "Dispatcher callback must verify IsVisible before raising LiveRegionChanged.");
+                Assert(csCode.Contains("UIElementAutomationPeer.FromElement", StringComparison.Ordinal) &&
+                       csCode.Contains("UIElementAutomationPeer.CreatePeerForElement", StringComparison.Ordinal) &&
+                       csCode.Contains("RaiseAutomationEvent(AutomationEvents.LiveRegionChanged)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must resolve or create UIElementAutomationPeer and raise AutomationEvents.LiveRegionChanged.");
+
+                int badgeRaiseIdx = csCode.IndexOf("RaiseLiveRegionChanged(PreflightStatusBadge);", StringComparison.Ordinal);
+                int summaryRaiseIdx = csCode.IndexOf("RaiseLiveRegionChanged(PreflightSummaryText);", StringComparison.Ordinal);
+                Assert(badgeRaiseIdx >= 0 && summaryRaiseIdx > badgeRaiseIdx,
+                    "MainWindow.xaml.cs must announce PreflightStatusBadge before PreflightSummaryText.");
+
+                // Verify MainViewModel PropertyChanged notifications distinguish non-null report arrival vs null reset
+                var db = new DatabaseInfo { Name = "LiveAnnounceDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "LiveAnnounceDB",
+                        MissingPermissions = new List<string> { "ALTER permission missing." }
+                    }
+                };
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                var observedReportTransitions = new List<bool>();
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+                    {
+                        observedReportTransitions.Add(vm.CurrentPreflightReport != null);
+                    }
+                };
+
+                await vm.RunPreflightCheckAsync();
+                Assert(observedReportTransitions.Count == 1 && observedReportTransitions[0],
+                    "RunPreflightCheckAsync from clean state must notify CurrentPreflightReport once with non-null report.");
+                Assert(vm.CurrentPreflightReport!.StatusBadgeText == "BLOCKED" &&
+                       vm.CurrentPreflightReport.SummaryMessage.Contains("LiveAnnounceDB", StringComparison.Ordinal),
+                    "Arriving CurrentPreflightReport must expose StatusBadgeText and SummaryMessage for live announcements.");
+
+                vm.TargetCollation = "Latin1_General_100_BIN2";
+                Assert(observedReportTransitions.Count == 2 && !observedReportTransitions[1] && vm.CurrentPreflightReport == null,
+                    "Changing TargetCollation must reset CurrentPreflightReport to null (which MainWindow.xaml.cs skips announcing).");
             });
 
             RunSyncTest("MainWindowXaml_HeadingLevels_ConfiguredCorrectly", () =>
@@ -5031,10 +6073,11 @@ namespace CollationModifier.Tests
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
                 System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
-
-                // 1. Verify declarative Window.DataContext is omitted (injected once in code-behind)
-                var dataContextElem = doc.Root!.Elements().FirstOrDefault(e => e.Name.LocalName == "Window.DataContext");
-                Assert(dataContextElem == null, "MainWindow.xaml must omit declarative <Window.DataContext> so DataContext is injected once in code-behind.");
+                // 1. Verify Window omits unused xmlns:viewmodels and declarative Window.DataContext (injected once in code-behind)
+                Assert(doc.Root!.GetNamespaceOfPrefix("viewmodels") == null,
+                    "MainWindow.xaml root Window must not declare unused xmlns:viewmodels namespace.");
+                var dataContextElem = doc.Root.Elements().FirstOrDefault(e => e.Name.LocalName == "Window.DataContext");
+                Assert(dataContextElem == null, "MainWindow.xaml must omit declarative <Window.DataContext> so code-behind injects a single logger-backed MainViewModel.");
 
                 // 2. Verify OperationsScrollViewer focus isolation, IsEnabled, Visibility, and proper XML closure
                 var operationsScrollViewer = doc.Descendants().FirstOrDefault(e =>
@@ -5352,8 +6395,8 @@ namespace CollationModifier.Tests
                     $"Action row button order must be [btnRunPreflightCheck, btnProcessCollationChange, btnCancel], got [{string.Join(", ", actionRowButtonNames)}]");
 
                 var preflightCard = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Border" && e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
-                Assert(preflightCard != null, "MainWindow.xaml must include PreflightReadinessCard.");
+                    .FirstOrDefault(e => e.Name.LocalName == "GroupBox" && e.Attribute(xNs + "Name")?.Value == "PreflightReadinessCard");
+                Assert(preflightCard != null, "MainWindow.xaml must include PreflightReadinessCard GroupBox.");
                 Assert(preflightCard!.Attribute("Visibility")?.Value == "{Binding HasPreflightReport, Converter={StaticResource BooleanToVisibilityConverter}}",
                     "PreflightReadinessCard Visibility must bind to HasPreflightReport.");
                 Assert(preflightCard.Attribute("Background")?.Value == "{StaticResource CardBackgroundBrush}",
@@ -5432,8 +6475,12 @@ namespace CollationModifier.Tests
                 Assert(mockService.LastPreflightDatabase == "SalesDb", $"Expected LastPreflightDatabase 'SalesDb', got '{mockService.LastPreflightDatabase}'");
                 Assert(mockService.LastPreflightBackupDirectory == "/var/opt/mssql/backup", $"Expected LastPreflightBackupDirectory '/var/opt/mssql/backup', got '{mockService.LastPreflightBackupDirectory}'");
                 Assert(mockService.LastPreflightTargetCollation == "Latin1_General_100_CI_AS", $"Expected LastPreflightTargetCollation 'Latin1_General_100_CI_AS', got '{mockService.LastPreflightTargetCollation}'");
-                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid && vm.CurrentPreflightReport.PassedChecks.Count == 4,
-                    "Passed pre-flight check must expose CurrentPreflightReport with HasPreflightReport == true and default PassedChecks.");
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.IsValid && vm.CurrentPreflightReport.PassedChecks.Count == 5,
+                    "Passed pre-flight check must expose CurrentPreflightReport with HasPreflightReport == true and dynamic PassedChecks.");
+                Assert(vm.CurrentPreflightReport!.PassedChecks.Any(c => c.Contains("Latin1_General_100_CI_AS", StringComparison.Ordinal)),
+                    "Dynamic PassedChecks must name the verified target collation.");
+                Assert(vm.CurrentPreflightReport.PassedChecks.Any(c => c.Contains("/var/opt/mssql/backup", StringComparison.Ordinal)),
+                    "Dynamic PassedChecks must name the verified server backup directory.");
 
                 // Changing TargetCollation invalidates stale pre-flight report
                 vm.TargetCollation = "Latin1_General_100_BIN2";
@@ -5792,7 +6839,8 @@ namespace CollationModifier.Tests
                 var attentionSqlEx = TestableDatabaseService.CreateSimulatedSqlException(
                     "A severe error occurred on the current command.  The results, if any, should be discarded.");
 
-                var dbService = new TestableDatabaseService(logger)
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
                 {
                     SimulateConnectionOpen = true,
                     SimulatedPreflightReport = new PreflightReport { DatabaseName = "AttentionCancelDB" },
@@ -5807,7 +6855,8 @@ namespace CollationModifier.Tests
                             }
                             catch (OperationCanceledException)
                             {
-                                // Simulate SQL Server raising an attention SqlException after cancellation token triggers
+                                // Simulate SqlClient closing the cancelled session and raising an attention SqlException
+                                dbService!.SimulateConnectionClosed(cmd.Connection);
                                 throw attentionSqlEx;
                             }
                         }
@@ -5845,9 +6894,533 @@ namespace CollationModifier.Tests
                     "Rollback RESTORE DATABASE command must execute with CancellationToken.None.");
 
                 var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
-                Assert(multiUserCommands.Count >= 2, $"Expected emergency MULTI_USER reset commands to execute, got {multiUserCommands.Count}.");
+                Assert(multiUserCommands.Count == 1, $"Expected exactly 1 MULTI_USER command during single-owner recovery, got {multiUserCommands.Count}.");
                 Assert(multiUserCommands.All(c => c.CancellationToken == CancellationToken.None),
                     "All MULTI_USER commands must execute with CancellationToken.None.");
+                Assert(dbService.RecordedOpenTokens.Count == 3,
+                    $"Expected 3 connection opens (1 backup + 1 primary alter + 1 recovery connection after session closed), got {dbService.RecordedOpenTokens.Count}.");
+                Assert(dbService.RecordedOpenTokens[2] == CancellationToken.None,
+                    "Single recovery connection open must use CancellationToken.None.");
+            });
+
+            RunSyncTest("DatabaseService_BuildPreflightBatchedQuery_UsesTopWindowCountAndLeftTrimInSingleBatch", () =>
+            {
+                string sql = DatabaseService.BuildPreflightBatchedQuery("EnterpriseDB");
+                int sampleCap = DatabaseService.MaxPreflightSampleRows;
+
+                Assert(sql.Contains("USE [EnterpriseDB];"), "Batched preflight query must switch to escaped database context.");
+
+                string[] catalogViews =
+                {
+                    "FROM sys.dm_exec_sessions",
+                    "FROM sys.sql_modules",
+                    "FROM sys.computed_columns",
+                    "FROM sys.foreign_keys",
+                    "FROM sys.check_constraints"
+                };
+
+                foreach (string viewClause in catalogViews)
+                {
+                    Assert(sql.Contains(viewClause, StringComparison.Ordinal), $"Preflight query must inspect '{viewClause}'.");
+                }
+
+                int topCount = CountOccurrences(sql, $"SELECT TOP ({sampleCap})");
+                Assert(topCount == 5, $"Expected all 5 session/dependency queries to be capped with SELECT TOP ({sampleCap}), found {topCount}.");
+
+                int windowTotalCount = CountOccurrences(sql, "COUNT(*) OVER () AS total_count");
+                Assert(windowTotalCount == 5, $"Expected all 5 session/dependency queries to project COUNT(*) OVER () AS total_count, found {windowTotalCount}.");
+
+                Assert(sql.Contains("LEFT(ISNULL(c.definition", StringComparison.Ordinal), "Computed column definition must be trimmed with LEFT(...) in SQL.");
+                Assert(sql.Contains("LEFT(ISNULL(chk.definition", StringComparison.Ordinal), "Check constraint definition must be trimmed with LEFT(...) in SQL.");
+                Assert(!sql.Contains("ISNULL(c.definition, '') AS expression", StringComparison.Ordinal), "Unbounded c.definition projection must be removed.");
+                Assert(!sql.Contains("ISNULL(chk.definition, '') AS expression", StringComparison.Ordinal), "Unbounded chk.definition projection must be removed.");
+            });
+
+            await RunAsyncTest("DatabaseService_PopulatePreflightReportFromReaderAsync_RecordsExactTotalsAndCapsSamples", async () =>
+            {
+                using var dataSet = new System.Data.DataSet();
+
+                // 1. Permissions
+                var permTable = new System.Data.DataTable();
+                permTable.Columns.Add("permission_name", typeof(string));
+                permTable.Rows.Add("ALTER");
+                permTable.Rows.Add("BACKUP DATABASE");
+                dataSet.Tables.Add(permTable);
+
+                // 2. Active sessions (30 rows returned, total_count = 140)
+                var sessionsTable = new System.Data.DataTable();
+                sessionsTable.Columns.Add("session_id", typeof(short));
+                sessionsTable.Columns.Add("login_name", typeof(string));
+                sessionsTable.Columns.Add("host_name", typeof(string));
+                sessionsTable.Columns.Add("program_name", typeof(string));
+                sessionsTable.Columns.Add("status", typeof(string));
+                sessionsTable.Columns.Add("total_count", typeof(int));
+                for (short i = 1; i <= 30; i++)
+                {
+                    sessionsTable.Rows.Add((short)(50 + i), $"app_user_{i}", $"host_{i}", "AppWorker", "running", 140);
+                }
+                dataSet.Tables.Add(sessionsTable);
+
+                // 3a. Schema-bound modules (10 sample rows, total_count = 2500)
+                var modulesTable = new System.Data.DataTable();
+                modulesTable.Columns.Add("schema_name", typeof(string));
+                modulesTable.Columns.Add("object_name", typeof(string));
+                modulesTable.Columns.Add("object_type", typeof(string));
+                modulesTable.Columns.Add("total_count", typeof(int));
+                for (int i = 1; i <= 10; i++)
+                {
+                    modulesTable.Rows.Add("dbo", $"vw_Bound_{i}", "VIEW", 2500);
+                }
+                dataSet.Tables.Add(modulesTable);
+
+                // 3b. Computed columns (10 sample rows, total_count = 2500)
+                var computedTable = new System.Data.DataTable();
+                computedTable.Columns.Add("schema_name", typeof(string));
+                computedTable.Columns.Add("table_name", typeof(string));
+                computedTable.Columns.Add("column_name", typeof(string));
+                computedTable.Columns.Add("expression", typeof(string));
+                computedTable.Columns.Add("total_count", typeof(int));
+                for (int i = 1; i <= 10; i++)
+                {
+                    computedTable.Rows.Add("dbo", $"Orders_{i}", "NormalizedCode", "([Code]+'X')", 2500);
+                }
+                dataSet.Tables.Add(computedTable);
+
+                // 3c. Foreign keys (10 sample rows, total_count = 2500)
+                var fkTable = new System.Data.DataTable();
+                fkTable.Columns.Add("schema_name", typeof(string));
+                fkTable.Columns.Add("constraint_name", typeof(string));
+                fkTable.Columns.Add("parent_table", typeof(string));
+                fkTable.Columns.Add("referenced_table", typeof(string));
+                fkTable.Columns.Add("total_count", typeof(int));
+                for (int i = 1; i <= 10; i++)
+                {
+                    fkTable.Rows.Add("dbo", $"FK_Orders_Customers_{i}", "Orders", "Customers", 2500);
+                }
+                dataSet.Tables.Add(fkTable);
+
+                // 3d. Check constraints (10 sample rows, total_count = 2500)
+                var chkTable = new System.Data.DataTable();
+                chkTable.Columns.Add("schema_name", typeof(string));
+                chkTable.Columns.Add("constraint_name", typeof(string));
+                chkTable.Columns.Add("table_name", typeof(string));
+                chkTable.Columns.Add("expression", typeof(string));
+                chkTable.Columns.Add("total_count", typeof(int));
+                for (int i = 1; i <= 10; i++)
+                {
+                    chkTable.Rows.Add("dbo", $"CK_Orders_Status_{i}", "Orders", "([Status]<>'')", 2500);
+                }
+                dataSet.Tables.Add(chkTable);
+
+                // 4. Current collation
+                var collationTable = new System.Data.DataTable();
+                collationTable.Columns.Add("collation_name", typeof(string));
+                collationTable.Rows.Add("SQL_Latin1_General_CP1_CI_AS");
+                dataSet.Tables.Add(collationTable);
+
+                // 5. Column collation audit
+                var columnScopeTable = new System.Data.DataTable();
+                columnScopeTable.Columns.Add("user_character_column_count", typeof(int));
+                columnScopeTable.Columns.Add("retained_column_count", typeof(int));
+                columnScopeTable.Rows.Add(42, 18);
+                dataSet.Tables.Add(columnScopeTable);
+
+                var report = new PreflightReport { DatabaseName = "EnterpriseDB" };
+                using var reader = dataSet.CreateDataReader();
+                await DatabaseService.PopulatePreflightReportFromReaderAsync(reader, "EnterpriseDB", "Latin1_General_100_CI_AS", report);
+
+                Assert(report.TotalActiveSessionCount == 140, $"Expected TotalActiveSessionCount 140, got {report.TotalActiveSessionCount}.");
+                Assert(report.ActiveSessions.Count == DatabaseService.MaxPreflightSampleRows,
+                    $"Expected sampled ActiveSessions capped at {DatabaseService.MaxPreflightSampleRows}, got {report.ActiveSessions.Count}.");
+                Assert(report.TotalSchemaDependencyCount == 10000,
+                    $"Expected TotalSchemaDependencyCount 10000 across all 4 dependency categories, got {report.TotalSchemaDependencyCount}.");
+                Assert(report.SchemaDependencies.Count == DatabaseService.MaxPreflightSampleRows,
+                    $"Expected sampled SchemaDependencies capped at {DatabaseService.MaxPreflightSampleRows}, got {report.SchemaDependencies.Count}.");
+                Assert(report.UserCharacterColumnCount == 42 && report.RetainedColumnCount == 18,
+                    "Expected column collation scope counts to be populated from result set 5.");
+            });
+
+            RunSyncTest("PreflightReport_GetDiagnosticSummary_CapsRenderedItemsPrintsOmittedCountsAndPreservesInMemoryTotals", () =>
+            {
+                var inMemoryReport = new PreflightReport { DatabaseName = "InMemoryDB" };
+                inMemoryReport.ActiveSessions.Add(new ActiveSessionInfo { SessionId = 55, LoginName = "sa", HostName = "db01", ProgramName = "SSMS", Status = "sleeping" });
+                inMemoryReport.SchemaDependencies.Add(new SchemaDependencyInfo { SchemaName = "dbo", ObjectName = "vw_Test", ObjectType = "Schema-Bound Object", Details = "Bound view" });
+                Assert(inMemoryReport.TotalActiveSessionCount == 1, "TotalActiveSessionCount must default to ActiveSessions.Count when not explicitly set.");
+                Assert(inMemoryReport.TotalSchemaDependencyCount == 1, "TotalSchemaDependencyCount must default to SchemaDependencies.Count when not explicitly set.");
+
+                var cappedReport = new PreflightReport
+                {
+                    DatabaseName = "LargeSchemaDB",
+                    TotalSchemaDependencyCount = 10000
+                };
+                for (int i = 1; i <= 60; i++)
+                {
+                    cappedReport.ActiveSessions.Add(new ActiveSessionInfo
+                    {
+                        SessionId = 100 + i,
+                        LoginName = $"user_{i}",
+                        HostName = $"host_{i}",
+                        ProgramName = "AppService",
+                        Status = "running"
+                    });
+                }
+                for (int i = 1; i <= 80; i++)
+                {
+                    cappedReport.SchemaDependencies.Add(new SchemaDependencyInfo
+                    {
+                        SchemaName = "dbo",
+                        ObjectName = $"CK_Table_{i}",
+                        ObjectType = "Check Constraint",
+                        Details = new string('x', 500)
+                    });
+                }
+
+                Assert(cappedReport.TotalActiveSessionCount == 60, "TotalActiveSessionCount must stay >= ActiveSessions.Count.");
+                Assert(cappedReport.TotalSchemaDependencyCount == 10000, "TotalSchemaDependencyCount must preserve exact SQL total.");
+
+                string summary = cappedReport.GetDiagnosticSummary();
+                Assert(summary.Contains("[Active User Sessions (60)]"), "Summary header must report exact total active sessions.");
+                Assert(summary.Contains("... (35 additional active session(s) omitted)"), "Summary must report omitted active session count.");
+                Assert(summary.Contains("[Schema Dependencies (10000)]"), "Summary header must report exact total schema dependencies.");
+                Assert(summary.Contains("... (9975 additional schema dependency item(s) omitted)"), "Summary must report omitted schema dependency count.");
+
+                int renderedSessionLines = summary.Split('\n').Count(l => l.TrimStart().StartsWith("- Session ID:", StringComparison.Ordinal));
+                int renderedDependencyLines = summary.Split('\n').Count(l => l.TrimStart().StartsWith("- [Check Constraint]", StringComparison.Ordinal));
+                Assert(renderedSessionLines == PreflightReport.MaxDiagnosticItemsPerSection,
+                    $"Expected {PreflightReport.MaxDiagnosticItemsPerSection} rendered session lines, got {renderedSessionLines}.");
+                Assert(renderedDependencyLines == PreflightReport.MaxDiagnosticItemsPerSection,
+                    $"Expected {PreflightReport.MaxDiagnosticItemsPerSection} rendered dependency lines, got {renderedDependencyLines}.");
+            });
+
+            RunSyncTest("ErrorFormattingHelper_PreflightValidationException_SkipsLockScanAndProducesSingleLineStatusAndSingleReportCopy", () =>
+            {
+                var report = new PreflightReport
+                {
+                    DatabaseName = "LockKeywordDB",
+                    TotalActiveSessionCount = 2,
+                    TotalSchemaDependencyCount = 10000
+                };
+                report.ActiveSessions.Add(new ActiveSessionInfo { SessionId = 61, LoginName = "svc", HostName = "app01", ProgramName = "SINGLE_USER_Monitor", Status = "running" });
+                report.SchemaDependencies.Add(new SchemaDependencyInfo
+                {
+                    SchemaName = "dbo",
+                    ObjectName = "CK_LockNote",
+                    ObjectType = "Check Constraint",
+                    Details = "Expression mentions SINGLE_USER and emergency MULTI_USER reset failed"
+                });
+                report.ValidationErrors.Add("Invalid target collation format: 'Bad!'\r\nSecond line detail");
+
+                var preflightEx = new PreflightValidationException(report);
+                Assert(!preflightEx.Message.Contains("Pre-flight Validation Report for Database", StringComparison.Ordinal),
+                    "PreflightValidationException constructor must not embed full GetDiagnosticSummary() into Exception.Message.");
+                Assert(!ErrorFormattingHelper.IsSingleUserLockState(preflightEx),
+                    "IsSingleUserLockState must skip PreflightValidationException even if report details mention SINGLE_USER.");
+
+                var (statusText, toolTipText, detailedError) = ErrorFormattingHelper.FormatProcessError(preflightEx, backupFile: null);
+
+                Assert(!statusText.Contains('\r') && !statusText.Contains('\n'),
+                    $"StatusText must be single-line, got: '{statusText}'");
+                Assert(!toolTipText.Contains('\r') && !toolTipText.Contains('\n'),
+                    $"ToolTipText must be single-line, got: '{toolTipText}'");
+                Assert(!statusText.Contains("WARNING: Database remains locked in SINGLE_USER mode", StringComparison.Ordinal),
+                    "Preflight failure must never falsely claim the database is locked in SINGLE_USER mode.");
+                Assert(statusText.Contains("2 active sessions", StringComparison.Ordinal) &&
+                       statusText.Contains("10000 schema dependencies", StringComparison.Ordinal) &&
+                       statusText.Contains("1 validation error", StringComparison.Ordinal),
+                    $"StatusText must summarize blocking counts, got: '{statusText}'");
+                Assert(statusText.Contains("Invalid target collation format: 'Bad!' Second line detail", StringComparison.Ordinal),
+                    $"StatusText must include normalized single-line first validation error, got: '{statusText}'");
+
+                int reportOccurrences = CountOccurrences(detailedError, "Pre-flight Validation Report for Database");
+                Assert(reportOccurrences == 1, $"DetailedError must contain the diagnostic report once, found {reportOccurrences} copies.");
+            });
+
+            await RunAsyncTest("ProcessCollationChange_TenThousandDependencies_SingleLineStatusSingleLogAndBoundedAllocations", async () =>
+            {
+                CountingPreflightReport BuildLargeSampledReport()
+                {
+                    var r = new CountingPreflightReport
+                    {
+                        DatabaseName = "TenKDepsDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        UserCharacterColumnCount = 1200,
+                        RetainedColumnCount = 850,
+                        TotalActiveSessionCount = 3,
+                        TotalSchemaDependencyCount = 10000
+                    };
+
+                    for (int i = 1; i <= 3; i++)
+                    {
+                        r.ActiveSessions.Add(new ActiveSessionInfo
+                        {
+                            SessionId = 70 + i,
+                            LoginName = $"svc_api_{i}",
+                            HostName = $"web-{i}",
+                            ProgramName = "OrderService",
+                            Status = "sleeping"
+                        });
+                    }
+
+                    string trimmedExpr = new string('A', DatabaseService.MaxPreflightDefinitionLength) + "...";
+                    for (int i = 1; i <= DatabaseService.MaxPreflightSampleRows; i++)
+                    {
+                        r.SchemaDependencies.Add(new SchemaDependencyInfo
+                        {
+                            SchemaName = "dbo",
+                            ObjectName = $"Orders.ComputedCol_{i}",
+                            ObjectType = "Computed Column",
+                            Details = $"Computed column expression: {trimmedExpr}"
+                        });
+                    }
+
+                    return r;
+                }
+
+                // Warm up JIT on this code path before measuring thread allocations
+                string warmupLogPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"preflight_warmup_{Guid.NewGuid():N}.log");
+                try
+                {
+                    using var warmupLogger = new LoggerService(warmupLogPath);
+                    var warmupMock = new MockDatabaseService { PreflightReportToReturn = BuildLargeSampledReport() };
+                    using var warmupVm = new MainViewModel(warmupMock, warmupLogger);
+                    var warmupDb = new DatabaseInfo { Name = "TenKDepsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    warmupVm.Databases.Add(warmupDb);
+                    warmupVm.SelectedDatabase = warmupDb;
+                    warmupVm.IsConnected = true;
+                    warmupVm.TargetCollation = "Latin1_General_100_CI_AS";
+                    warmupVm.BackupDirectory = "/tmp";
+                    await warmupVm.ProcessCollationChangeAsync();
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(warmupLogPath))
+                    {
+                        System.IO.File.Delete(warmupLogPath);
+                    }
+                }
+
+                string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"preflight_10k_{Guid.NewGuid():N}.log");
+                try
+                {
+                    CountingPreflightReport measuredReport = BuildLargeSampledReport();
+                    long allocatedBytes;
+                    string statusMessage;
+                    string? effectiveToolTip;
+                    string? detailedError;
+
+                    using (var logger = new LoggerService(logPath))
+                    {
+                        var mockService = new MockDatabaseService { PreflightReportToReturn = measuredReport };
+                        using var vm = new MainViewModel(mockService, logger);
+                        var db = new DatabaseInfo { Name = "TenKDepsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                        vm.Databases.Add(db);
+                        vm.SelectedDatabase = db;
+                        vm.IsConnected = true;
+                        vm.TargetCollation = "Latin1_General_100_CI_AS";
+                        vm.BackupDirectory = "/tmp";
+
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+
+                        long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+                        await vm.ProcessCollationChangeAsync();
+                        long afterBytes = GC.GetAllocatedBytesForCurrentThread();
+                        allocatedBytes = afterBytes - beforeBytes;
+
+                        statusMessage = vm.StatusMessage;
+                        effectiveToolTip = vm.EffectiveStatusToolTip;
+                        detailedError = vm.DetailedError;
+                    }
+
+                    Console.WriteLine($"  [Perf] ProcessCollationChangeAsync preflight failure at 10,000 dependencies allocated {allocatedBytes:N0} bytes.");
+
+                    Assert(measuredReport.SummaryCallCount == 1,
+                        $"Expected GetDiagnosticSummary() to be called exactly once on preflight failure, got {measuredReport.SummaryCallCount}.");
+                    Assert(!statusMessage.Contains('\r') && !statusMessage.Contains('\n'),
+                        $"StatusMessage must stay on 1 line, got: '{statusMessage}'");
+                    Assert(!string.IsNullOrEmpty(effectiveToolTip) && !effectiveToolTip!.Contains('\r') && !effectiveToolTip.Contains('\n'),
+                        $"EffectiveStatusToolTip must stay on 1 line, got: '{effectiveToolTip}'");
+                    Assert(statusMessage.Contains("Process failed before backup", StringComparison.Ordinal) &&
+                           statusMessage.Contains("Pre-flight validation failed for database 'TenKDepsDB'", StringComparison.Ordinal) &&
+                           statusMessage.Contains("3 active sessions, 10000 schema dependencies", StringComparison.Ordinal),
+                        $"StatusMessage must summarize blocking counts on 1 line, got: '{statusMessage}'");
+
+                    Assert(!string.IsNullOrEmpty(detailedError), "DetailedError must be populated on preflight failure.");
+                    Assert(CountOccurrences(detailedError!, "Pre-flight Validation Report for Database") == 1,
+                        "DetailedError must contain exactly 1 bounded diagnostic report copy.");
+                    Assert(detailedError!.Contains("[Schema Dependencies (10000)]", StringComparison.Ordinal) &&
+                           detailedError.Contains("... (9975 additional schema dependency item(s) omitted)", StringComparison.Ordinal),
+                        "DetailedError must report total schema dependencies (10000) and omitted count (9975).");
+
+                    string logContent = System.IO.File.ReadAllText(logPath);
+                    Assert(CountOccurrences(logContent, "[WARN]") == 1,
+                        $"Expected exactly 1 [WARN] entry in LoggerService for preflight failure, found {CountOccurrences(logContent, "[WARN]")}.");
+                    Assert(CountOccurrences(logContent, "[ERROR]") == 0,
+                        $"Expected 0 duplicate [ERROR] entries in LoggerService for preflight failure, found {CountOccurrences(logContent, "[ERROR]")}.");
+                    Assert(CountOccurrences(logContent, "Pre-flight Validation Report for Database") == 1,
+                        "LoggerService must record 1 bounded diagnostic report copy instead of 2 copies.");
+
+                    Assert(allocatedBytes < 262_144,
+                        $"Preflight failure allocations at 10,000 schema dependencies must stay below 256 KB (262,144 bytes), but allocated {allocatedBytes:N0} bytes.");
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(logPath))
+                    {
+                        System.IO.File.Delete(logPath);
+                    }
+                }
+            });
+
+            RunSyncTest("SetConnectionString_Signature_ExposesOptionalTrustServerCertificateDefaultingToFalse", () =>
+            {
+                var obsoleteInterfaceOverload = typeof(IDatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string) });
+                Assert(obsoleteInterfaceOverload == null,
+                    "IDatabaseService must not expose obsolete four-parameter SetConnectionString overload.");
+
+                var obsoleteServiceOverload = typeof(DatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string) });
+                Assert(obsoleteServiceOverload == null,
+                    "DatabaseService must not expose obsolete four-parameter SetConnectionString overload.");
+
+                var interfaceMethod = typeof(IDatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string), typeof(bool) });
+                Assert(interfaceMethod != null,
+                    "IDatabaseService must expose canonical five-parameter SetConnectionString method.");
+                var interfaceTrustParam = interfaceMethod!.GetParameters()[4];
+                Assert(interfaceTrustParam.Name == "trustServerCertificate",
+                    $"Expected parameter name 'trustServerCertificate', got '{interfaceTrustParam.Name}'.");
+                Assert(interfaceTrustParam.IsOptional && interfaceTrustParam.HasDefaultValue && interfaceTrustParam.DefaultValue is bool ifaceDefault && !ifaceDefault,
+                    "IDatabaseService.SetConnectionString trustServerCertificate parameter must be optional and default to false.");
+
+                var serviceMethod = typeof(DatabaseService).GetMethod(
+                    "SetConnectionString",
+                    new[] { typeof(string), typeof(string), typeof(string), typeof(string), typeof(bool) });
+                Assert(serviceMethod != null,
+                    "DatabaseService must expose canonical five-parameter SetConnectionString method.");
+                var serviceTrustParam = serviceMethod!.GetParameters()[4];
+                Assert(serviceTrustParam.Name == "trustServerCertificate",
+                    $"Expected parameter name 'trustServerCertificate', got '{serviceTrustParam.Name}'.");
+                Assert(serviceTrustParam.IsOptional && serviceTrustParam.HasDefaultValue && serviceTrustParam.DefaultValue is bool svcDefault && !svcDefault,
+                    "DatabaseService.SetConnectionString trustServerCertificate parameter must be optional and default to false.");
+            });
+
+            await RunAsyncTest("DatabaseService_SetConnectionString_EnforcesMandatoryEncryptionAndCertificateValidationByDefault", async () =>
+            {
+                using var logger = new LoggerService();
+                var connectionStringField = typeof(DatabaseService).GetField(
+                    "_connectionString",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                Assert(connectionStringField != null, "DatabaseService must store _connectionString field.");
+
+                string? capturedLiveConnString = null;
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnOpenConnection = (conn, _) =>
+                    {
+                        capturedLiveConnString = conn.ConnectionString;
+                        throw new InvalidOperationException("Simulated connection probe stop.");
+                    }
+                };
+
+                // 1. Default call with Windows Authentication enforces Encrypt=Mandatory and TrustServerCertificate=False
+                dbService.SetConnectionString("sql-prod.corp.internal", "Windows Authentication", "", "");
+                string winConnStr = (string)connectionStringField!.GetValue(dbService)!;
+                var winBuilder = new SqlConnectionStringBuilder(winConnStr);
+                Assert(winBuilder.DataSource == "sql-prod.corp.internal", $"Expected DataSource 'sql-prod.corp.internal', got '{winBuilder.DataSource}'.");
+                Assert(winBuilder.InitialCatalog == "master", $"Expected InitialCatalog 'master', got '{winBuilder.InitialCatalog}'.");
+                Assert(winBuilder.IntegratedSecurity, "Expected IntegratedSecurity=true for Windows Authentication.");
+                Assert(winBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory by default, got '{winBuilder.Encrypt}'.");
+                Assert(!winBuilder.TrustServerCertificate,
+                    "Expected TrustServerCertificate=False by default.");
+                Assert(winConnStr.Contains("Encrypt=True", StringComparison.OrdinalIgnoreCase) &&
+                       winConnStr.Contains("Trust Server Certificate=False", StringComparison.OrdinalIgnoreCase),
+                    $"Expected serialized connection string to enforce encryption and disable TrustServerCertificate, got '{winConnStr}'.");
+
+                try
+                {
+                    await dbService.GetDatabasesAsync();
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                Assert(!string.IsNullOrEmpty(capturedLiveConnString), "Expected SqlConnection to be passed to OpenConnectionAsync.");
+                var liveBuilder = new SqlConnectionStringBuilder(capturedLiveConnString!);
+                Assert(liveBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected live SqlConnection Encrypt=Mandatory, got '{liveBuilder.Encrypt}'.");
+                Assert(!liveBuilder.TrustServerCertificate,
+                    "Expected live SqlConnection TrustServerCertificate=False by default.");
+
+                // 2. Default call with SQL Server Authentication also enforces Encrypt=Mandatory and TrustServerCertificate=False
+                dbService.SetConnectionString("sql-prod.corp.internal", "SQL Server Authentication", "sqladmin", "S3cret!Pass");
+                string sqlAuthConnStr = (string)connectionStringField.GetValue(dbService)!;
+                var sqlAuthBuilder = new SqlConnectionStringBuilder(sqlAuthConnStr);
+                Assert(!sqlAuthBuilder.IntegratedSecurity, "Expected IntegratedSecurity=false for SQL Server Authentication.");
+                Assert(sqlAuthBuilder.UserID == "sqladmin", $"Expected UserID 'sqladmin', got '{sqlAuthBuilder.UserID}'.");
+                Assert(sqlAuthBuilder.Password == "S3cret!Pass", "Expected Password to match supplied SQL credentials.");
+                Assert(sqlAuthBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory for SQL Server Authentication, got '{sqlAuthBuilder.Encrypt}'.");
+                Assert(!sqlAuthBuilder.TrustServerCertificate,
+                    "Expected TrustServerCertificate=False by default for SQL Server Authentication.");
+
+                // 3. Explicit opt-in trustServerCertificate: true keeps Encrypt=Mandatory while setting TrustServerCertificate=True
+                dbService.SetConnectionString("sql-dev.local", "Windows Authentication", "", "", trustServerCertificate: true);
+                string optInConnStr = (string)connectionStringField.GetValue(dbService)!;
+                var optInBuilder = new SqlConnectionStringBuilder(optInConnStr);
+                Assert(optInBuilder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory when trustServerCertificate=true, got '{optInBuilder.Encrypt}'.");
+                Assert(optInBuilder.TrustServerCertificate,
+                    "Expected TrustServerCertificate=True when explicitly opted in.");
+            });
+
+            await RunAsyncTest("SetConnectionString_ClearsCollationCache_WhenTrustServerCertificateChanges", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger);
+                dbService.SetConnectionString("ServerA", "Windows Authentication", "", "");
+
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected 1 collation fetch for initial connection.");
+
+                // Re-applying identical default (false) preserves cache
+                dbService.SetConnectionString("ServerA", "Windows Authentication", "", "", trustServerCertificate: false);
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 1, "Expected cache to be preserved when trustServerCertificate remains false.");
+
+                // Toggling trustServerCertificate to true changes _connectionString and invalidates cache
+                dbService.SetConnectionString("ServerA", "Windows Authentication", "", "", trustServerCertificate: true);
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 2,
+                    $"Expected collation cache to be invalidated when trustServerCertificate changed, got {dbService.GetSupportedCollationsCallCount}.");
+            });
+
+            await RunAsyncTest("MainViewModel_ConnectAsync_UsesStrictCertificateValidationByDefault", async () =>
+            {
+                var mockDb = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "SampleDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+                using var vm = new MainViewModel(mockDb)
+                {
+                    ServerName = "sql-strict.corp.internal"
+                };
+
+                await vm.ConnectAsync();
+
+                Assert(vm.IsConnected, "Expected MainViewModel to connect successfully with mock service.");
+                Assert(mockDb.LastServer == "sql-strict.corp.internal",
+                    $"Expected LastServer 'sql-strict.corp.internal', got '{mockDb.LastServer}'.");
+                Assert(mockDb.LastTrustServerCertificate.HasValue && mockDb.LastTrustServerCertificate.Value == false,
+                    $"Expected MainViewModel.ConnectAsync to pass trustServerCertificate=false by default, got '{mockDb.LastTrustServerCertificate}'.");
             });
 
             RunSyncTest("RunPreflightCheckCommand_CanExecute_EnabledWhenConnectedIdleAndDatabaseSelected", () =>
@@ -6247,10 +7820,16 @@ namespace CollationModifier.Tests
 
                 // 3. Verify Inline Pre-flight Readiness Card and WCAG 2.2 attributes
                 var card = scrollViewer.Descendants().FirstOrDefault(e =>
-                    e.Name.LocalName == "Border" && e.Attribute(xName)?.Value == "PreflightReadinessCard");
-                Assert(card != null, "OperationsScrollViewer must contain PreflightReadinessCard Border.");
-                Assert(card!.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
-                    "PreflightReadinessCard must set AutomationProperties.HeadingLevel='Level2'.");
+                    e.Name.LocalName == "GroupBox" && e.Attribute(xName)?.Value == "PreflightReadinessCard");
+                Assert(card != null, "OperationsScrollViewer must contain PreflightReadinessCard GroupBox.");
+                Assert(card!.Attribute("Style")?.Value == "{StaticResource CardContainerGroupBox}",
+                    "PreflightReadinessCard must use CardContainerGroupBox style.");
+                Assert(card.Attribute("AutomationProperties.LabeledBy")?.Value == "{Binding ElementName=PreflightCardTitle}",
+                    "PreflightReadinessCard must set AutomationProperties.LabeledBy to PreflightCardTitle.");
+                var cardTitle = card.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Label" && e.Attribute(xName)?.Value == "PreflightCardTitle");
+                Assert(cardTitle != null && cardTitle.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
+                    "PreflightCardTitle inside PreflightReadinessCard must set AutomationProperties.HeadingLevel='Level2'.");
                 Assert(card.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
                     "PreflightReadinessCard must set AutomationProperties.LiveSetting='Polite'.");
                 Assert(card.Attribute("BorderBrush")?.Value == "{StaticResource InputRestingBorderBrush}",
@@ -6646,10 +8225,7 @@ namespace CollationModifier.Tests
                         else if (cmd.CommandText.Contains("SET MULTI_USER"))
                         {
                             int currentCall = Interlocked.Increment(ref multiUserCallIndex);
-                            // Call 1: emergency MULTI_USER inside AlterCollationAsync catch
-                            // Call 2: MULTI_USER at end of RestoreDatabaseAsync
-                            // Call 3: TrySetMultiUserAsync in MainViewModel catch (OperationCanceledException)
-                            if (currentCall == 3)
+                            if (currentCall == 1)
                             {
                                 emergencyMultiUserStarted.TrySetResult(true);
                                 await releaseEmergencyMultiUser.Task;
@@ -6718,6 +8294,7 @@ namespace CollationModifier.Tests
                 releaseEmergencyMultiUser.TrySetResult(true);
                 await processTask;
 
+                Assert(multiUserCallIndex == 1, $"Expected exactly 1 SET MULTI_USER command during consolidated rollback, got {multiUserCallIndex}.");
                 Assert(!vm.IsInDestructivePhase, "IsInDestructivePhase must reset to false after TrySetMultiUserAsync finishes.");
                 Assert(!vm.IsCancelling, "IsCancelling must reset to false after cancellation recovery finishes.");
                 Assert(!vm.IsBusy, "IsBusy must reset to false after cancellation recovery finishes.");
@@ -7359,8 +8936,1033 @@ namespace CollationModifier.Tests
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
             });
 
+            RunSyncTest("MainViewModel_TrustServerCertificate_DefaultsToFalse_NotifiesPropertyChanged_AndClearsErrorDiagnostics", () =>
+            {
+                using var vm = new MainViewModel(new MockDatabaseService());
+                Assert(vm.TrustServerCertificate == false, "TrustServerCertificate must default to false.");
+
+                var notifiedProperties = new List<string>();
+                vm.PropertyChanged += (s, e) =>
+                {
+                    if (e.PropertyName != null)
+                    {
+                        notifiedProperties.Add(e.PropertyName);
+                    }
+                };
+
+                vm.SetStatus(
+                    "Connection error occurred.",
+                    "Error: The certificate chain was issued by an authority that is not trusted.",
+                    "Error Type: Microsoft.Data.SqlClient.SqlException\nMessage: The certificate chain was issued by an authority that is not trusted.");
+                Assert(vm.HasDetailedError, "Expected HasDetailedError to be true after seeding connection error.");
+                Assert(!string.IsNullOrEmpty(vm.StatusToolTip), "Expected StatusToolTip to be populated after seeding connection error.");
+
+                notifiedProperties.Clear();
+                vm.TrustServerCertificate = true;
+
+                Assert(vm.TrustServerCertificate == true, "Expected TrustServerCertificate to update to true.");
+                Assert(notifiedProperties.Contains(nameof(MainViewModel.TrustServerCertificate)),
+                    "Updating TrustServerCertificate must raise PropertyChanged(TrustServerCertificate).");
+                Assert(vm.DetailedError == null && !vm.HasDetailedError,
+                    "Updating TrustServerCertificate must clear prior DetailedError diagnostics.");
+                Assert(vm.StatusToolTip == null,
+                    "Updating TrustServerCertificate must clear prior StatusToolTip diagnostics.");
+
+                // Re-assigning the same value must be a no-op
+                notifiedProperties.Clear();
+                vm.TrustServerCertificate = true;
+                Assert(!notifiedProperties.Contains(nameof(MainViewModel.TrustServerCertificate)),
+                    "Assigning identical TrustServerCertificate value must not fire duplicate PropertyChanged.");
+
+                // Toggling back to false must also notify and clear any seeded error diagnostics
+                vm.SetStatus("Connection error occurred.", "Error: Login failed.", "Detailed login failure");
+                notifiedProperties.Clear();
+                vm.TrustServerCertificate = false;
+
+                Assert(vm.TrustServerCertificate == false, "Expected TrustServerCertificate to update back to false.");
+                Assert(notifiedProperties.Contains(nameof(MainViewModel.TrustServerCertificate)),
+                    "Toggling TrustServerCertificate back to false must raise PropertyChanged(TrustServerCertificate).");
+                Assert(vm.DetailedError == null && !vm.HasDetailedError && vm.StatusToolTip == null,
+                    "Toggling TrustServerCertificate back to false must clear prior error diagnostics.");
+            });
+
+            await RunAsyncTest("ConnectAsync_ForwardsTrustServerCertificate_FalseAndTrue_AndLocksCheckBoxStateWhileConnectedOrBusy", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { new DatabaseInfo { Name = "DevDb" } }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                Assert(vm.CanEditConnectionParameters, "CanEditConnectionParameters must be true initially.");
+                Assert(vm.TrustServerCertificate == false, "TrustServerCertificate must default to false.");
+
+                // 1. Default connection forwards trustServerCertificate = false
+                await vm.ConnectAsync();
+                Assert(mockService.LastTrustServerCertificate == false,
+                    $"Expected ConnectAsync to forward TrustServerCertificate=false by default, got {mockService.LastTrustServerCertificate}.");
+                Assert(vm.IsConnected && !vm.CanEditConnectionParameters,
+                    "CanEditConnectionParameters must be false when connected.");
+
+                vm.Disconnect();
+                Assert(!vm.IsConnected && vm.CanEditConnectionParameters,
+                    "CanEditConnectionParameters must re-enable after Disconnect().");
+
+                // 2. Opt-in connection forwards trustServerCertificate = true and locks while busy and connected
+                var connectionStarted = new TaskCompletionSource<bool>();
+                var releaseConnection = new TaskCompletionSource<bool>();
+                mockService.OnTestConnection = async _ =>
+                {
+                    connectionStarted.SetResult(true);
+                    await releaseConnection.Task;
+                    return true;
+                };
+
+                vm.TrustServerCertificate = true;
+                var connectTask = vm.ConnectAsync();
+                await connectionStarted.Task;
+
+                Assert(vm.IsBusy && !vm.IsConnected, "Expected IsBusy=true while connection is in progress.");
+                Assert(!vm.CanEditConnectionParameters, "CanEditConnectionParameters must be false while IsBusy is true.");
+                Assert(mockService.LastTrustServerCertificate == true,
+                    $"Expected ConnectAsync to forward TrustServerCertificate=true, got {mockService.LastTrustServerCertificate}.");
+
+                releaseConnection.SetResult(true);
+                await connectTask;
+
+                Assert(vm.IsConnected && !vm.IsBusy && !vm.CanEditConnectionParameters,
+                    "CanEditConnectionParameters must remain false while IsConnected is true.");
+
+                vm.Disconnect();
+                Assert(vm.CanEditConnectionParameters,
+                    "CanEditConnectionParameters must be true again after Disconnect().");
+                Assert(vm.TrustServerCertificate == true,
+                    "Disconnect() should preserve current session TrustServerCertificate selection.");
+            });
+
+            await RunAsyncTest("DatabaseService_SetConnectionString_PreservesMandatoryTls_AndClearsCollationCacheWhenTrustChanges", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger);
+                var connStrField = typeof(DatabaseService).GetField("_connectionString", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert(connStrField != null, "DatabaseService must declare private _connectionString field.");
+
+                // 1. Default trustServerCertificate = false keeps Mandatory encryption and strict cert validation
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: false);
+                var builderFalse = new SqlConnectionStringBuilder((string)connStrField!.GetValue(dbService)!);
+                Assert(builderFalse.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory when trustServerCertificate=false, got {builderFalse.Encrypt}.");
+                Assert(builderFalse.TrustServerCertificate == false,
+                    "Expected TrustServerCertificate=false in connection string.");
+
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 1,
+                    $"Expected 1 collation query on initial connection, got {dbService.GetSupportedCollationsCallCount}.");
+
+                // Calling SetConnectionString with identical trustServerCertificate preserves cache
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: false);
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 1,
+                    "Collation cache must be preserved when connection string and trustServerCertificate do not change.");
+
+                // 2. Enabling trustServerCertificate = true keeps Mandatory encryption and invalidates collation cache
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: true);
+                var builderTrue = new SqlConnectionStringBuilder((string)connStrField.GetValue(dbService)!);
+                Assert(builderTrue.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                    $"Expected Encrypt=Mandatory to remain enforced when trustServerCertificate=true, got {builderTrue.Encrypt}.");
+                Assert(builderTrue.TrustServerCertificate == true,
+                    "Expected TrustServerCertificate=true in connection string.");
+
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 2,
+                    $"Collation cache must be cleared when trustServerCertificate changes to true, got call count {dbService.GetSupportedCollationsCallCount}.");
+
+                // 3. Reverting trustServerCertificate = false invalidates collation cache again
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "", trustServerCertificate: false);
+                await dbService.PreflightCheckAsync("TestDB", "", "SQL_Latin1_General_CP1_CI_AS");
+                Assert(dbService.GetSupportedCollationsCallCount == 3,
+                    $"Collation cache must be cleared when trustServerCertificate reverts to false, got call count {dbService.GetSupportedCollationsCallCount}.");
+            });
+
+            RunSyncTest("AppXaml_And_MainWindowXaml_TrustServerCertificateCheckBox_WcagAccessibilityAndLayout_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                static double RelativeLuminance(int r, int g, int b)
+                {
+                    static double Channel(int c)
+                    {
+                        double s = c / 255.0;
+                        return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                    }
+                    return 0.2126 * Channel(r) + 0.7152 * Channel(g) + 0.0722 * Channel(b);
+                }
+
+                static double ContrastRatio((int R, int G, int B) c1, (int R, int G, int B) c2)
+                {
+                    double l1 = RelativeLuminance(c1.R, c1.G, c1.B);
+                    double l2 = RelativeLuminance(c2.R, c2.G, c2.B);
+                    return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+                }
+
+                // 1. Verify accessible implicit CheckBox style in App.xaml
+                var checkBoxStyle = appDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "CheckBox" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                Assert(checkBoxStyle != null, "App.xaml must declare an implicit <Style TargetType=\"CheckBox\">.");
+
+                var setters = checkBoxStyle!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                double styleMinHeight = double.TryParse(setters.FirstOrDefault(s => s.Attribute("Property")?.Value == "MinHeight")?.Attribute("Value")?.Value, out var smh) ? smh : 0;
+                double styleMinWidth = double.TryParse(setters.FirstOrDefault(s => s.Attribute("Property")?.Value == "MinWidth")?.Attribute("Value")?.Value, out var smw) ? smw : 0;
+                Assert(styleMinHeight >= 24.0, $"CheckBox style MinHeight ({styleMinHeight}) must be >= 24 DIP per WCAG 2.2 SC 2.5.8.");
+                Assert(styleMinWidth >= 24.0, $"CheckBox style MinWidth ({styleMinWidth}) must be >= 24 DIP per WCAG 2.2 SC 2.5.8.");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "FocusVisualStyle" && s.Attribute("Value")?.Value == "{StaticResource FocusVisualStyle}"),
+                    "CheckBox style must use shared {StaticResource FocusVisualStyle}.");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{StaticResource InputRestingBorderBrush}"),
+                    "CheckBox style must use shared {StaticResource InputRestingBorderBrush}.");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource CardPrimaryTextBrush}"),
+                    "CheckBox style must use shared {StaticResource CardPrimaryTextBrush}.");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderThickness" && s.Attribute("Value")?.Value == "1"),
+                    "CheckBox style must set BorderThickness=\"1\" to prevent layout shift.");
+
+                var allTriggerSetters = checkBoxStyle.Descendants()
+                    .Where(e => e.Name.LocalName == "Trigger" || e.Name.LocalName == "MultiTrigger")
+                    .SelectMany(t => t.Elements().Where(e => e.Name.LocalName == "Setter"))
+                    .ToList();
+                Assert(!allTriggerSetters.Any(s => s.Attribute("Property")?.Value == "BorderThickness"),
+                    "CheckBox triggers must not alter BorderThickness (no layout shift on focus/hover/check).");
+
+                var styleTriggers = checkBoxStyle.Elements().FirstOrDefault(e => e.Name.LocalName == "Style.Triggers");
+                Assert(styleTriggers != null, "CheckBox style must declare Style.Triggers.");
+                var disabledTrigger = styleTriggers!.Elements().FirstOrDefault(t =>
+                    t.Name.LocalName == "Trigger" &&
+                    t.Attribute("Property")?.Value == "IsEnabled" &&
+                    t.Attribute("Value")?.Value == "False");
+                Assert(disabledTrigger != null, "CheckBox style must define IsEnabled=\"False\" trigger.");
+                Assert(disabledTrigger!.Elements().Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{StaticResource DisabledBackgroundBrush}"),
+                    "CheckBox disabled trigger must set Background to {StaticResource DisabledBackgroundBrush}.");
+                Assert(disabledTrigger.Elements().Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource DisabledForegroundBrush}"),
+                    "CheckBox disabled trigger must set Foreground to {StaticResource DisabledForegroundBrush}.");
+
+                // Verify WCAG 2.2 contrast ratios for tokens used by CheckBox and helper text
+                var white = (0xFF, 0xFF, 0xFF);
+                var restingBorder = (0x64, 0x74, 0x8B); // InputRestingBorderBrush
+                var checkedFill = (0x1D, 0x4E, 0xD8);   // SecondaryButtonBackgroundBrush
+                var focusRing = (0x02, 0x84, 0xC7);     // FocusBorderBrush
+                var primaryText = (0x1E, 0x29, 0x3B);   // CardPrimaryTextBrush
+                var secondaryText = (0x33, 0x41, 0x55); // CardSecondaryTextBrush
+                var disabledBg = (0xE2, 0xE8, 0xF0);    // DisabledBackgroundBrush
+                var disabledFg = (0x47, 0x55, 0x69);    // DisabledForegroundBrush
+
+                Assert(ContrastRatio(restingBorder, white) >= 3.0, "InputRestingBorderBrush must meet >= 3:1 against White.");
+                Assert(ContrastRatio(checkedFill, white) >= 3.0, "Checked indicator fill and white checkmark must meet >= 3:1.");
+                Assert(ContrastRatio(focusRing, white) >= 3.0, "FocusBorderBrush must meet >= 3:1 against White.");
+                Assert(ContrastRatio(primaryText, white) >= 4.5, "CardPrimaryTextBrush must meet >= 4.5:1 against White.");
+                Assert(ContrastRatio(secondaryText, white) >= 4.5, "CardSecondaryTextBrush helper text must meet >= 4.5:1 against White.");
+                Assert(ContrastRatio(disabledFg, disabledBg) >= 3.0, "Disabled checkmark stroke must remain >= 3:1 against DisabledBackgroundBrush.");
+
+                // 2. Verify TrustServerCertificateCheckBox and helper text in MainWindow.xaml Authentication panel
+                var passwordBox = mainDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "PasswordBox" && e.Attribute(xNs + "Name")?.Value == "PasswordBoxInput");
+                Assert(passwordBox != null, "MainWindow.xaml must contain PasswordBoxInput.");
+
+                var authStackPanel = passwordBox!.Parent;
+                Assert(authStackPanel != null && authStackPanel.Name.LocalName == "StackPanel",
+                    "Authentication panel controls must reside inside the Authentication StackPanel.");
+
+                var authChildren = authStackPanel!.Elements().ToList();
+                int passwordIndex = authChildren.IndexOf(passwordBox);
+                int checkBoxIndex = authChildren.FindIndex(e =>
+                    e.Name.LocalName == "CheckBox" && e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateCheckBox");
+                int helperTextIndex = authChildren.FindIndex(e =>
+                    e.Name.LocalName == "TextBlock" && e.Attribute(xNs + "Name")?.Value == "TrustServerCertificateHelpText");
+                int connectRowIndex = authChildren.FindIndex(e =>
+                    e.Name.LocalName == "StackPanel" &&
+                    e.Descendants().Any(b => b.Name.LocalName == "Button" && b.Attribute(xNs + "Name")?.Value == "btnConnect"));
+
+                Assert(checkBoxIndex > passwordIndex && checkBoxIndex < connectRowIndex,
+                    $"TrustServerCertificateCheckBox (index {checkBoxIndex}) must be placed between PasswordBoxInput ({passwordIndex}) and btnConnect row ({connectRowIndex}).");
+                Assert(helperTextIndex > checkBoxIndex && helperTextIndex < connectRowIndex,
+                    $"TrustServerCertificateHelpText (index {helperTextIndex}) must appear after TrustServerCertificateCheckBox ({checkBoxIndex}) and before btnConnect row ({connectRowIndex}).");
+
+                var trustCheckBox = authChildren[checkBoxIndex];
+                var helpTextBlock = authChildren[helperTextIndex];
+
+                Assert(trustCheckBox.Attribute("Content")?.Value == "Trust server certificate",
+                    $"Expected CheckBox Content='Trust server certificate', got '{trustCheckBox.Attribute("Content")?.Value}'.");
+                Assert(trustCheckBox.Attribute("AutomationProperties.Name")?.Value == "Trust server certificate",
+                    $"Expected AutomationProperties.Name='Trust server certificate', got '{trustCheckBox.Attribute("AutomationProperties.Name")?.Value}'.");
+
+                double checkBoxMinHeight = double.TryParse(trustCheckBox.Attribute("MinHeight")?.Value, out var cbmh) ? cbmh : 0;
+                Assert(checkBoxMinHeight >= 24.0, $"TrustServerCertificateCheckBox MinHeight ({checkBoxMinHeight}) must be >= 24 DIP.");
+
+                string isCheckedBinding = trustCheckBox.Attribute("IsChecked")?.Value ?? string.Empty;
+                Assert(isCheckedBinding.Contains("Binding") && isCheckedBinding.Contains("TrustServerCertificate"),
+                    $"TrustServerCertificateCheckBox IsChecked must bind to TrustServerCertificate, got '{isCheckedBinding}'.");
+
+                Assert(trustCheckBox.Attribute("IsEnabled")?.Value == "{Binding CanEditConnectionParameters}",
+                    $"TrustServerCertificateCheckBox IsEnabled must bind to '{{Binding CanEditConnectionParameters}}', got '{trustCheckBox.Attribute("IsEnabled")?.Value}'.");
+
+                string helpTextAttr = trustCheckBox.Attribute("AutomationProperties.HelpText")?.Value ?? string.Empty;
+                string toolTipAttr = trustCheckBox.Attribute("ToolTip")?.Value ?? string.Empty;
+                string inlineHelperText = helpTextBlock.Attribute("Text")?.Value ?? string.Empty;
+
+                Assert(!string.IsNullOrWhiteSpace(helpTextAttr) &&
+                       helpTextAttr.Contains("certificate authority", StringComparison.OrdinalIgnoreCase) &&
+                       helpTextAttr.Contains("encryption", StringComparison.OrdinalIgnoreCase),
+                    $"AutomationProperties.HelpText must explain bypassing CA validation for encrypted connections, got '{helpTextAttr}'.");
+                Assert(!string.IsNullOrWhiteSpace(toolTipAttr) &&
+                       toolTipAttr.Contains("certificate authority", StringComparison.OrdinalIgnoreCase) &&
+                       toolTipAttr.Contains("encryption", StringComparison.OrdinalIgnoreCase),
+                    $"ToolTip must explain bypassing CA validation for encrypted connections, got '{toolTipAttr}'.");
+                Assert(!string.IsNullOrWhiteSpace(inlineHelperText) &&
+                       inlineHelperText.Contains("certificate authority", StringComparison.OrdinalIgnoreCase) &&
+                       inlineHelperText.Contains("encryption", StringComparison.OrdinalIgnoreCase),
+                    $"Inline helper TextBlock must explain bypassing CA validation for encrypted connections, got '{inlineHelperText}'.");
+
+                Assert(helpTextBlock.Attribute("Foreground")?.Value == "{StaticResource CardSecondaryTextBrush}",
+                    "Helper TextBlock must use high-contrast {StaticResource CardSecondaryTextBrush}.");
+                Assert(helpTextBlock.Attribute("TextWrapping")?.Value == "Wrap",
+                    "Helper TextBlock must set TextWrapping=\"Wrap\".");
+
+                // Guardrails: omit HeadingLevel and UWP properties
+                Assert(trustCheckBox.Attribute("AutomationProperties.HeadingLevel") == null,
+                    "TrustServerCertificateCheckBox must omit AutomationProperties.HeadingLevel.");
+                Assert(helpTextBlock.Attribute("AutomationProperties.HeadingLevel") == null,
+                    "TrustServerCertificateHelpText must omit AutomationProperties.HeadingLevel.");
+                Assert(!trustCheckBox.Attributes().Any(a => a.Name.LocalName.Contains("DescribedBy", StringComparison.Ordinal) || a.Name.LocalName.Contains("FullDescription", StringComparison.Ordinal)),
+                    "TrustServerCertificateCheckBox must use AutomationProperties.HelpText instead of UWP properties.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_CancelDuringCollateOnOpenSession_ReusesConnectionWithZeroNewConnectionsAndReportsRestoreProgress", async () =>
+            {
+                using var logger = new LoggerService();
+                var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "OpenSessionCancelDB" },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            alterStarted.TrySetResult(true);
+                            await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        }
+                        else if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            TestableDatabaseService.RaiseSimulatedInfoMessage(cmd.Connection!, "65 percent processed.");
+                        }
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var dbInfo = new DatabaseInfo { Name = "OpenSessionCancelDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                int observedRestorePercent = -1;
+                string? observedRestoreStatus = null;
+                vm.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(MainViewModel.ProgressPercent) && vm.ProgressPercent == 65)
+                    {
+                        observedRestorePercent = vm.ProgressPercent;
+                    }
+                    if (args.PropertyName == nameof(MainViewModel.StatusMessage) && vm.StatusMessage == "Restoring database... 65%")
+                    {
+                        observedRestoreStatus = vm.StatusMessage;
+                    }
+                };
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterStarted.Task;
+
+                vm.Cancel();
+                await processTask;
+
+                Assert(!vm.IsBusy, "IsBusy must be false after cancellation rollback completes.");
+                Assert(!vm.HasDetailedError, $"Expected no detailed error after clean rollback, got: '{vm.DetailedError}'");
+                Assert(vm.StatusMessage == "Operation cancelled by user.", $"Expected 'Operation cancelled by user.', got '{vm.StatusMessage}'.");
+                Assert(observedRestorePercent == 65, $"Expected restore progress 65% from reused SqlConnection InfoMessage, got {observedRestorePercent}.");
+                Assert(observedRestoreStatus == "Restoring database... 65%", $"Expected status 'Restoring database... 65%', got '{observedRestoreStatus}'.");
+
+                // 1 connection for BackupDatabaseAsync + 1 connection for AlterCollationWithRollbackAsync = 2 total (0 recovery connections!)
+                Assert(dbService.RecordedOpenTokens.Count == 2,
+                    $"Expected 0 recovery connections (2 total opens: backup + primary alter), got {dbService.RecordedOpenTokens.Count}.");
+
+                var restoreCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("RESTORE DATABASE")).ToList();
+                var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
+                var alterCommand = dbService.ExecutedCommands.Single(c => c.CommandText.Contains("COLLATE"));
+                var useMasterCommand = dbService.ExecutedCommands.Single(c => c.CommandText == "USE [master];");
+
+                Assert(restoreCommands.Count == 1, $"Expected 1 RESTORE DATABASE command, got {restoreCommands.Count}.");
+                Assert(multiUserCommands.Count == 1, $"Expected 1 SET MULTI_USER command, got {multiUserCommands.Count}.");
+                Assert(restoreCommands[0].CancellationToken == CancellationToken.None, "Rollback RESTORE DATABASE must use CancellationToken.None.");
+                Assert(multiUserCommands[0].CancellationToken == CancellationToken.None, "Rollback SET MULTI_USER must use CancellationToken.None.");
+                Assert(ReferenceEquals(alterCommand.Connection, useMasterCommand.Connection) &&
+                       ReferenceEquals(alterCommand.Connection, restoreCommands[0].Connection) &&
+                       ReferenceEquals(alterCommand.Connection, multiUserCommands[0].Connection),
+                    "Open-session cancellation rollback must execute USE [master], RESTORE DATABASE, and SET MULTI_USER on the same SqlConnection.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_SqlErrorDuringCollateOnOpenSession_RestoresAndSetsMultiUserOnExistingSessionWithZeroNewConnections", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "OpenSessionErrorDB" },
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            throw TestableDatabaseService.CreateSimulatedSqlException(
+                                "The object 'CK_Orders_Code' is dependent on database collation. Password=SuperSecretPassword123;");
+                        }
+                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            TestableDatabaseService.RaiseSimulatedInfoMessage(cmd.Connection!, "100 percent processed.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "SQL Server Authentication", "sa", "SuperSecretPassword123", trustServerCertificate: true);
+
+                var vm = new MainViewModel(dbService, logger)
+                {
+                    ConfirmCollationChangeHandler = (_, _) => true
+                };
+                var dbInfo = new DatabaseInfo { Name = "OpenSessionErrorDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                vm.Databases.Add(dbInfo);
+                vm.SelectedDatabase = dbInfo;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = "/tmp";
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(!vm.IsBusy, "IsBusy must reset to false after error rollback.");
+                Assert(dbService.RecordedOpenTokens.Count == 2,
+                    $"Expected 0 recovery connections on open-session SQL error (2 total: backup + alter), got {dbService.RecordedOpenTokens.Count}.");
+
+                var restoreCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("RESTORE DATABASE")).ToList();
+                var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
+                var alterCommand = dbService.ExecutedCommands.Single(c => c.CommandText.Contains("COLLATE"));
+
+                Assert(restoreCommands.Count == 1, $"Expected 1 RESTORE DATABASE command, got {restoreCommands.Count}.");
+                Assert(multiUserCommands.Count == 1, $"Expected 1 SET MULTI_USER command (skipping pre-restore MULTI_USER), got {multiUserCommands.Count}.");
+                Assert(ReferenceEquals(alterCommand.Connection, restoreCommands[0].Connection) &&
+                       ReferenceEquals(alterCommand.Connection, multiUserCommands[0].Connection),
+                    "SQL error rollback must reuse the open primary SqlConnection.");
+
+                Assert(vm.StatusMessage.Contains("Database restored to MULTI_USER mode successfully"),
+                    $"Expected MULTI_USER restore confirmation in StatusMessage, got: '{vm.StatusMessage}'");
+                Assert(!vm.StatusMessage.Contains("SuperSecretPassword123", StringComparison.Ordinal),
+                    "StatusMessage must redact credentials via ErrorFormattingHelper.");
+                Assert(vm.DetailedError != null && !vm.DetailedError.Contains("SuperSecretPassword123", StringComparison.Ordinal),
+                    "DetailedError must redact credentials via ErrorFormattingHelper.");
+            });
+
+            await RunAsyncTest("AlterCollationWithRollbackAsync_RestoreFailsOnOpenSession_RunsEmergencyMultiUserOnSameOpenConnection", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            throw new InvalidOperationException("Schema dependency blocked COLLATE.");
+                        }
+                        if (cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            throw new InvalidOperationException("Backup file corrupted during RESTORE DATABASE.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var result = await dbService.AlterCollationWithRollbackAsync(
+                    "OpenRestoreFailDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/OpenRestoreFailDB.bak");
+
+                Assert(!result.Succeeded, "Result.Succeeded must be false.");
+                Assert(result.SingleUserStarted, "Result.SingleUserStarted must be true.");
+                Assert(result.RollbackAttempted, "Result.RollbackAttempted must be true.");
+                Assert(!result.RollbackSucceeded, "Result.RollbackSucceeded must be false when RESTORE DATABASE throws.");
+                Assert(result.MultiUserRestored, "Result.MultiUserRestored must be true when emergency SET MULTI_USER succeeds on open connection.");
+                Assert(result.RollbackException != null && result.RollbackException.Message.Contains("Backup file corrupted"),
+                    "Result.RollbackException must preserve the restore failure.");
+                Assert(dbService.RecordedOpenTokens.Count == 1,
+                    $"Expected 0 new connections when RESTORE DATABASE fails on an open session, got {dbService.RecordedOpenTokens.Count - 1} extra.");
+
+                var multiUserCommands = dbService.ExecutedCommands.Where(c => c.CommandText.Contains("SET MULTI_USER")).ToList();
+                var alterCommand = dbService.ExecutedCommands.Single(c => c.CommandText.Contains("COLLATE"));
+                Assert(multiUserCommands.Count == 1, $"Expected 1 emergency SET MULTI_USER command, got {multiUserCommands.Count}.");
+                Assert(ReferenceEquals(alterCommand.Connection, multiUserCommands[0].Connection),
+                    "Emergency SET MULTI_USER after restore failure must execute on the same open SqlConnection.");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_NetworkLossDuringCancelAndFailure_AttemptsAtMostOneRecoveryOpenAndShowsLockWarning", async () =>
+            {
+                // 1. Network loss during cancellation
+                using (var logger = new LoggerService())
+                {
+                    var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    int primaryOpens = 0;
+                    int recoveryOpens = 0;
+
+                    TestableDatabaseService? cancelDbService = null;
+                    cancelDbService = new TestableDatabaseService(logger)
+                    {
+                        SimulatedPreflightReport = new PreflightReport { DatabaseName = "NetDropCancelDB" },
+                        OnOpenConnection = (_, ct) =>
+                        {
+                            if (ct.CanBeCanceled)
+                            {
+                                primaryOpens++;
+                                return Task.CompletedTask;
+                            }
+
+                            recoveryOpens++;
+                            throw TestableDatabaseService.CreateSimulatedSqlException(
+                                "A network-related or instance-specific error occurred while establishing a connection to SQL Server.");
+                        },
+                        OnExecuteCommand = async (cmd, ct) =>
+                        {
+                            if (cmd.CommandText.Contains("COLLATE"))
+                            {
+                                alterStarted.TrySetResult(true);
+                                try
+                                {
+                                    await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    cancelDbService!.SimulateConnectionClosed(cmd.Connection);
+                                    throw;
+                                }
+                            }
+                            return 0;
+                        }
+                    };
+                    cancelDbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    var cancelVm = new MainViewModel(cancelDbService, logger)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        BackupDirectory = "/tmp"
+                    };
+                    var dbInfo = new DatabaseInfo { Name = "NetDropCancelDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    cancelVm.Databases.Add(dbInfo);
+                    cancelVm.SelectedDatabase = dbInfo;
+                    cancelVm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    var processTask = cancelVm.ProcessCollationChangeAsync();
+                    await alterStarted.Task;
+                    cancelVm.Cancel();
+                    await processTask;
+
+                    Assert(primaryOpens == 2, $"Expected 2 primary opens (backup + alter), got {primaryOpens}.");
+                    Assert(recoveryOpens == 1, $"Expected at most 1 recovery OpenConnectionAsync on network loss during cancel, got {recoveryOpens}.");
+                    Assert(!cancelVm.IsBusy, "MainViewModel.IsBusy must be false after single failed recovery connection attempt.");
+                    Assert(cancelVm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."),
+                        $"Expected SINGLE_USER lock warning on network loss during cancel, got: '{cancelVm.StatusMessage}'");
+                }
+
+                // 2. Network loss during alteration failure
+                using (var logger = new LoggerService())
+                {
+                    int recoveryOpens = 0;
+                    TestableDatabaseService? errorDbService = null;
+                    errorDbService = new TestableDatabaseService(logger)
+                    {
+                        SimulatedPreflightReport = new PreflightReport { DatabaseName = "NetDropErrorDB" },
+                        OnOpenConnection = (_, ct) =>
+                        {
+                            if (!ct.CanBeCanceled)
+                            {
+                                recoveryOpens++;
+                                throw TestableDatabaseService.CreateSimulatedSqlException(
+                                    "TCP Provider: An existing connection was forcibly closed by the remote host.");
+                            }
+                            return Task.CompletedTask;
+                        },
+                        OnExecuteCommand = (cmd, _) =>
+                        {
+                            if (cmd.CommandText.Contains("COLLATE"))
+                            {
+                                errorDbService!.SimulateConnectionClosed(cmd.Connection);
+                                throw TestableDatabaseService.CreateSimulatedSqlException(
+                                    "Transport-level error has occurred when receiving results from the server.");
+                            }
+                            return Task.FromResult(0);
+                        }
+                    };
+                    errorDbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    var errorVm = new MainViewModel(errorDbService, logger)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        BackupDirectory = "/tmp"
+                    };
+                    var dbInfo = new DatabaseInfo { Name = "NetDropErrorDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    errorVm.Databases.Add(dbInfo);
+                    errorVm.SelectedDatabase = dbInfo;
+                    errorVm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    await errorVm.ProcessCollationChangeAsync();
+
+                    Assert(recoveryOpens == 1, $"Expected at most 1 recovery OpenConnectionAsync on network loss during error, got {recoveryOpens}.");
+                    Assert(!errorVm.IsBusy, "MainViewModel.IsBusy must be false after single failed recovery connection attempt.");
+                    Assert(errorVm.StatusMessage.Contains("WARNING: Database remains locked in SINGLE_USER mode."),
+                        $"Expected SINGLE_USER lock warning on network loss during error, got: '{errorVm.StatusMessage}'");
+                }
+            });
+
+            await RunAsyncTest("DatabaseService_OpenConnectionFailureBeforeSingleUser_SkipsRestoreAndSkipsMultiUserReset", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulatedPreflightReport = new PreflightReport { DatabaseName = "OpenFailBeforeSingleUserDB" },
+                    OnOpenConnection = (_, _) =>
+                    {
+                        throw TestableDatabaseService.CreateSimulatedSqlException("Login failed or server unreachable before SINGLE_USER.");
+                    }
+                };
+                dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                // 1. AlterCollationWithRollbackAsync
+                var result = await dbService.AlterCollationWithRollbackAsync(
+                    "OpenFailBeforeSingleUserDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/OpenFailBeforeSingleUserDB.bak");
+
+                Assert(!result.Succeeded, "AlterCollationWithRollbackAsync must report Succeeded == false when OpenConnectionAsync fails.");
+                Assert(!result.SingleUserStarted, "SingleUserStarted must be false when OpenConnectionAsync fails.");
+                Assert(!result.RollbackAttempted, "RollbackAttempted must be false when OpenConnectionAsync fails.");
+                Assert(result.MultiUserRestored, "MultiUserRestored must remain true because database never left MULTI_USER.");
+                Assert(dbService.RecordedOpenTokens.Count == 1, $"Expected 1 OpenConnectionAsync attempt (no recovery open), got {dbService.RecordedOpenTokens.Count}.");
+                Assert(dbService.ExecutedCommands.Count == 0, $"Expected 0 SQL commands when OpenConnectionAsync fails, got {dbService.ExecutedCommands.Count}.");
+
+                // 2. Standalone AlterCollationAsync
+                dbService.RecordedOpenTokens.Clear();
+                dbService.ExecutedCommands.Clear();
+                Exception? standaloneAlterEx = null;
+                try
+                {
+                    await dbService.AlterCollationAsync("OpenFailBeforeSingleUserDB", "Latin1_General_100_CI_AS");
+                }
+                catch (Exception ex)
+                {
+                    standaloneAlterEx = ex;
+                }
+
+                Assert(standaloneAlterEx is SqlException, $"Standalone AlterCollationAsync must rethrow primary open exception without AggregateException, got {standaloneAlterEx?.GetType().Name}.");
+                Assert(dbService.RecordedOpenTokens.Count == 1, "Standalone AlterCollationAsync must skip TrySetMultiUserAsync when OpenConnectionAsync fails.");
+                Assert(dbService.ExecutedCommands.Count == 0, "Standalone AlterCollationAsync must execute 0 commands when OpenConnectionAsync fails.");
+
+                // 3. Standalone RestoreDatabaseAsync
+                dbService.RecordedOpenTokens.Clear();
+                dbService.ExecutedCommands.Clear();
+                Exception? standaloneRestoreEx = null;
+                try
+                {
+                    await dbService.RestoreDatabaseAsync("OpenFailBeforeSingleUserDB", "/tmp/OpenFailBeforeSingleUserDB.bak");
+                }
+                catch (Exception ex)
+                {
+                    standaloneRestoreEx = ex;
+                }
+
+                Assert(standaloneRestoreEx is SqlException, $"Standalone RestoreDatabaseAsync must rethrow primary open exception without AggregateException, got {standaloneRestoreEx?.GetType().Name}.");
+                Assert(dbService.RecordedOpenTokens.Count == 1, "Standalone RestoreDatabaseAsync must skip TrySetMultiUserAsync when OpenConnectionAsync fails.");
+                Assert(dbService.ExecutedCommands.Count == 0, "Standalone RestoreDatabaseAsync must execute 0 commands when OpenConnectionAsync fails.");
+
+                // 4. Standalone AlterCollationAsync & RestoreDatabaseAsync reuse open connection for emergency MULTI_USER when SINGLE_USER did start
+                var openReuseService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE") || cmd.CommandText.Contains("RESTORE DATABASE"))
+                        {
+                            throw new InvalidOperationException("Simulated command failure on open connection.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                openReuseService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                try { await openReuseService.AlterCollationAsync("ReuseOpenDB", "Latin1_General_100_CI_AS"); } catch (InvalidOperationException) { }
+                Assert(openReuseService.RecordedOpenTokens.Count == 1, $"Standalone AlterCollationAsync must reuse open connection for emergency MULTI_USER, got {openReuseService.RecordedOpenTokens.Count} opens.");
+                Assert(openReuseService.ExecutedCommands.Count(c => c.CommandText.Contains("SET MULTI_USER")) == 1, "Expected 1 emergency SET MULTI_USER on reused connection.");
+
+                openReuseService.RecordedOpenTokens.Clear();
+                openReuseService.ExecutedCommands.Clear();
+                try { await openReuseService.RestoreDatabaseAsync("ReuseOpenDB", "/tmp/ReuseOpenDB.bak"); } catch (InvalidOperationException) { }
+                Assert(openReuseService.RecordedOpenTokens.Count == 1, $"Standalone RestoreDatabaseAsync must reuse open connection for emergency MULTI_USER, got {openReuseService.RecordedOpenTokens.Count} opens.");
+                Assert(openReuseService.ExecutedCommands.Count(c => c.CommandText.Contains("SET MULTI_USER")) == 1, "Expected 1 emergency SET MULTI_USER on reused connection.");
+            });
+
+            await RunAsyncTest("AlterCollationWithRollbackAsync_PreservesMandatoryEncryptAndTrustServerCertificateOnPrimaryAndRecoveryConnections", async () =>
+            {
+                using var logger = new LoggerService();
+                TestableDatabaseService? dbService = null;
+                dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteCommand = (cmd, _) =>
+                    {
+                        if (cmd.CommandText.Contains("COLLATE"))
+                        {
+                            dbService!.SimulateConnectionClosed(cmd.Connection);
+                            throw new InvalidOperationException("Simulated session drop during COLLATE.");
+                        }
+                        return Task.FromResult(0);
+                    }
+                };
+                dbService.SetConnectionString("sql-prod.internal", "SQL Server Authentication", "adminUser", "P@ssw0rd!", trustServerCertificate: true);
+
+                var result = await dbService.AlterCollationWithRollbackAsync(
+                    "TlsVerifyDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/TlsVerifyDB.bak");
+
+                Assert(result.RollbackSucceeded && result.MultiUserRestored, "Expected recovery connection rollback to succeed.");
+                Assert(dbService.OpenedConnectionStrings.Count == 2, $"Expected primary + 1 recovery SqlConnection, got {dbService.OpenedConnectionStrings.Count}.");
+                Assert(!ReferenceEquals(dbService.OpenedConnections[0], dbService.OpenedConnections[1]),
+                    "Recovery connection must be a distinct SqlConnection instance when primary session closed.");
+                foreach (var connStr in dbService.OpenedConnectionStrings)
+                {
+                    var builder = new SqlConnectionStringBuilder(connStr);
+                    Assert(builder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                        $"Expected Encrypt=Mandatory on connection, got {builder.Encrypt}.");
+                    Assert(builder.TrustServerCertificate == true,
+                        $"Expected TrustServerCertificate=true on connection, got {builder.TrustServerCertificate}.");
+                    Assert(builder.InitialCatalog == "master",
+                        $"Expected InitialCatalog='master' on connection, got '{builder.InitialCatalog}'.");
+                }
+
+                dbService.OpenedConnections.Clear();
+                dbService.OpenedConnectionStrings.Clear();
+                dbService.SetConnectionString("sql-prod.internal", "Windows Authentication", "", "", trustServerCertificate: false);
+
+                var defaultCertResult = await dbService.AlterCollationWithRollbackAsync(
+                    "TlsVerifyDB",
+                    "Latin1_General_100_CI_AS",
+                    "/tmp/TlsVerifyDB.bak");
+
+                Assert(defaultCertResult.RollbackSucceeded && defaultCertResult.MultiUserRestored, "Expected recovery connection rollback to succeed with TrustServerCertificate=false.");
+                Assert(dbService.OpenedConnectionStrings.Count == 2, $"Expected primary + 1 recovery SqlConnection, got {dbService.OpenedConnectionStrings.Count}.");
+                foreach (var connStr in dbService.OpenedConnectionStrings)
+                {
+                    var builder = new SqlConnectionStringBuilder(connStr);
+                    Assert(builder.Encrypt == SqlConnectionEncryptOption.Mandatory,
+                        $"Expected Encrypt=Mandatory on connection, got {builder.Encrypt}.");
+                    Assert(builder.TrustServerCertificate == false,
+                        $"Expected TrustServerCertificate=false on connection, got {builder.TrustServerCertificate}.");
+                    Assert(builder.InitialCatalog == "master",
+                        $"Expected InitialCatalog='master' on connection, got '{builder.InitialCatalog}'.");
+                }
+            });
+
+            await RunAsyncTest("MainViewModel_BackupDirectory_StartsEmptyWithoutClientFallback_AndStaysEmptyWhenServerDefaultBlank", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "InventoryDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    DefaultBackupDirectoryToReturn = string.Empty
+                };
+
+                var vm = new MainViewModel(mockService);
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"BackupDirectory must start empty rather than client MyDocuments fallback, got '{vm.BackupDirectory}'.");
+
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"BackupDirectory must remain empty when SQL Server returns no default backup path, got '{vm.BackupDirectory}'.");
+
+                // Connecting to a server with a valid default backup path populates it
+                vm.Disconnect();
+                mockService.DefaultBackupDirectoryToReturn = @"D:\SQLServer\Backups";
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == @"D:\SQLServer\Backups",
+                    $"Expected server default backup path 'D:\\SQLServer\\Backups', got '{vm.BackupDirectory}'.");
+
+                // Reconnecting (without custom user input) to a server that returns null/empty resets BackupDirectory to empty
+                vm.Disconnect();
+                mockService.DefaultBackupDirectoryToReturn = null;
+                await vm.ConnectAsync();
+                Assert(vm.BackupDirectory == string.Empty,
+                    $"Reconnecting to a server with no default backup path must clear non-custom BackupDirectory to empty, got '{vm.BackupDirectory}'.");
+            });
+
+            await RunAsyncTest("MainViewModel_CanProcessCollationChange_RequiresNonEmptyBackupDirectory_WhileRunPreflightCheckRemainsEnabled", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    DefaultBackupDirectoryToReturn = string.Empty
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must be disabled when BackupDirectory is empty.");
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null),
+                    "RunPreflightCheckCommand must remain enabled when BackupDirectory is empty so users can surface inline guidance.");
+
+                vm.BackupDirectory = "   ";
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must remain disabled when BackupDirectory contains only whitespace.");
+
+                vm.BackupDirectory = @"E:\SQLBackups";
+                Assert(vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must enable once BackupDirectory, SelectedDatabase, and TargetCollation are populated.");
+
+                vm.BackupDirectory = string.Empty;
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must disable immediately when BackupDirectory is cleared.");
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null),
+                    "RunPreflightCheckCommand must stay enabled when BackupDirectory is cleared.");
+            });
+
+            await RunAsyncTest("DatabaseService_PreflightCheckAsync_UnconditionallyRejectsBlankInputs_WithoutOpeningSqlConnection", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger);
+                dbService.SetConnectionString("sql-host-01", "Windows Authentication", "", "");
+
+                // 1. Both inputs blank
+                var bothBlankReport = await dbService.PreflightCheckAsync("TestDB", "   ", "");
+                Assert(bothBlankReport.HasBlockingConditions, "Blank inputs must produce a blocked pre-flight report.");
+                Assert(bothBlankReport.StatusBadgeText == "BLOCKED", $"Expected StatusBadgeText 'BLOCKED', got '{bothBlankReport.StatusBadgeText}'.");
+                Assert(bothBlankReport.ValidationErrors.Count == 2, $"Expected 2 validation errors when both inputs are blank, got {bothBlankReport.ValidationErrors.Count}.");
+                Assert(bothBlankReport.ValidationErrors.Any(e => e.Contains("Backup Directory (Server Host)", StringComparison.Ordinal)),
+                    "Missing backup directory error must name 'Backup Directory (Server Host)'.");
+                Assert(bothBlankReport.ValidationErrors.Any(e => e.Contains("New Collation Name", StringComparison.Ordinal)),
+                    "Missing collation error must name 'New Collation Name'.");
+                Assert(bothBlankReport.PassedChecks.Count == 0,
+                    $"Short-circuited pre-flight report must have 0 PassedChecks, got {bothBlankReport.PassedChecks.Count}.");
+                Assert(dbService.RecordedOpenTokens.Count == 0 && dbService.GetSupportedCollationsCallCount == 0,
+                    "Both-blank pre-flight check must short-circuit without opening any SQL connection.");
+
+                // 2. Only BackupDirectory blank
+                var missingBackupDirReport = await dbService.PreflightCheckAsync("TestDB", "", "Latin1_General_100_CI_AS");
+                Assert(missingBackupDirReport.HasBlockingConditions, "Blank BackupDirectory must block pre-flight check.");
+                Assert(missingBackupDirReport.ValidationErrors.Count == 1 &&
+                       missingBackupDirReport.ValidationErrors[0].Contains("Backup Directory (Server Host)", StringComparison.Ordinal),
+                    "Missing BackupDirectory must report clear validation error.");
+                Assert(dbService.RecordedOpenTokens.Count == 0,
+                    "Blank BackupDirectory must short-circuit before opening batched pre-flight SQL connection.");
+
+                // 3. Only TargetCollation blank
+                var missingCollationReport = await dbService.PreflightCheckAsync("TestDB", @"D:\SQLBackups", "  ");
+                Assert(missingCollationReport.HasBlockingConditions, "Blank TargetCollation must block pre-flight check.");
+                Assert(missingCollationReport.ValidationErrors.Count == 1 &&
+                       missingCollationReport.ValidationErrors[0].Contains("New Collation Name", StringComparison.Ordinal),
+                    "Missing TargetCollation must report clear validation error.");
+                Assert(dbService.RecordedOpenTokens.Count == 0,
+                    "Blank TargetCollation must short-circuit before opening batched pre-flight SQL connection.");
+            });
+
+            RunSyncTest("DatabaseService_NormalizeBackupDirectoryForServerCheck_PreservesRootsAndTrimsTrailingSlashes", () =>
+            {
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"C:\") == @"C:\", "Drive root C:\\ must be preserved.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"d:///") == @"d:\", "Drive root with slashes must normalize to d:\\.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck("/") == "/", "Linux root / must be preserved.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck("///") == "/", "Multiple Linux root slashes must normalize to /.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"D:\SQLBackups\") == @"D:\SQLBackups", "Windows folder trailing backslash must be trimmed.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck("/var/opt/mssql/backup/") == "/var/opt/mssql/backup", "Linux folder trailing slash must be trimmed.");
+                Assert(DatabaseService.NormalizeBackupDirectoryForServerCheck(@"\\fileserver\sqlbackups\") == @"\\fileserver\sqlbackups", "UNC path trailing backslash must be trimmed.");
+            });
+
+            await RunAsyncTest("DatabaseService_PreflightCheckAsync_VerifiesBackupDirectoryViaSingleBatchedQuery_AndPopulatesDynamicPassedChecks", async () =>
+            {
+                using var logger = new LoggerService();
+                int nextFileExists = 1;
+                int nextIsDirectory = 1;
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnExecuteReader = (_, _) => Task.FromResult(TestableDatabaseService.CreatePreflightDataReader(
+                        permissions: new[] { "ALTER", "BACKUP DATABASE" },
+                        currentCollation: "SQL_Latin1_General_CP1_CI_AS",
+                        userCharacterColumnCount: 12,
+                        retainedColumnCount: 12,
+                        fileExists: nextFileExists,
+                        fileIsDirectory: nextIsDirectory))
+                };
+                dbService.SetConnectionString("sql-prod-01", "Windows Authentication", "", "");
+
+                // Unverified report starts with empty PassedChecks
+                var unexecutedReport = new PreflightReport();
+                Assert(unexecutedReport.PassedChecks.Count == 0,
+                    $"Unexecuted PreflightReport must have 0 PassedChecks, got {unexecutedReport.PassedChecks.Count}.");
+
+                // 1. Existing directory on SQL Server host -> PASSED in a single batched query
+                var passedReport = await dbService.PreflightCheckAsync("CustomerDB", "/var/opt/mssql/backup/", "Latin1_General_100_CI_AS");
+                Assert(dbService.ExecutedReaderCommands.Count == 1,
+                    $"PreflightCheckAsync must execute exactly 1 batched reader query, got {dbService.ExecutedReaderCommands.Count}.");
+                var recordedCmd = dbService.ExecutedReaderCommands[0];
+                Assert(recordedCmd.CommandText.Contains("FROM sys.dm_os_file_exists(@BackupDirectory)", StringComparison.Ordinal),
+                    "Batched pre-flight SQL must verify backup directory via sys.dm_os_file_exists(@BackupDirectory).");
+                var backupParam = recordedCmd.Parameters.FirstOrDefault(p => p.ParameterName == "@BackupDirectory");
+                Assert(backupParam != null && Equals(backupParam.Value, "/var/opt/mssql/backup"),
+                    $"Expected normalized @BackupDirectory '/var/opt/mssql/backup', got '{backupParam?.Value}'.");
+
+                Assert(passedReport.IsValid && passedReport.StatusBadgeText == "PASSED",
+                    "Pre-flight check must pass when all database, collation, and server backup directory checks pass.");
+                Assert(passedReport.PassedChecks.Count == 5,
+                    $"Expected 5 dynamic PassedChecks, got {passedReport.PassedChecks.Count}.");
+                Assert(passedReport.PassedChecks.Contains("Target collation 'Latin1_General_100_CI_AS' verified on SQL Server."),
+                    "PassedChecks must dynamically name verified target collation.");
+                Assert(passedReport.PassedChecks.Contains("Backup directory '/var/opt/mssql/backup/' verified on SQL Server host.") ||
+                       passedReport.PassedChecks.Contains("Backup directory '/var/opt/mssql/backup' verified on SQL Server host."),
+                    "PassedChecks must dynamically name verified server backup directory.");
+                Assert(passedReport.GetDiagnosticSummary().Contains("[Passed Checks (5)]", StringComparison.Ordinal),
+                    "GetDiagnosticSummary must list dynamic passed checks.");
+
+                // 2. Non-existent directory on SQL Server host -> BLOCKED with explicit server host message
+                nextFileExists = 0;
+                nextIsDirectory = 0;
+                var missingDirReport = await dbService.PreflightCheckAsync("CustomerDB", @"Z:\MissingServerFolder", "Latin1_General_100_CI_AS");
+                Assert(dbService.ExecutedReaderCommands.Count == 2,
+                    "Second pre-flight check must also execute as a single batched SQL query.");
+                Assert(missingDirReport.HasBlockingConditions && missingDirReport.StatusBadgeText == "BLOCKED",
+                    "Missing server backup directory must block pre-flight check.");
+                Assert(missingDirReport.ValidationErrors.Any(e =>
+                        e.Contains(@"Z:\MissingServerFolder", StringComparison.Ordinal) &&
+                        e.Contains("does not exist on SQL Server host 'sql-prod-01'", StringComparison.Ordinal)),
+                    $"Expected missing server directory error naming path and host, got: {string.Join(" | ", missingDirReport.ValidationErrors)}");
+                Assert(!missingDirReport.PassedChecks.Any(c => c.Contains("Backup directory", StringComparison.Ordinal)),
+                    "Missing backup directory must NOT appear in PassedChecks.");
+
+                // 3. Path points to a file instead of a directory on SQL Server host -> BLOCKED
+                nextFileExists = 1;
+                nextIsDirectory = 0;
+                var fileInsteadOfDirReport = await dbService.PreflightCheckAsync("CustomerDB", @"D:\Backups\existing.bak", "Latin1_General_100_CI_AS");
+                Assert(fileInsteadOfDirReport.HasBlockingConditions,
+                    "Backup directory pointing to a file on the SQL Server host must block pre-flight check.");
+                Assert(fileInsteadOfDirReport.ValidationErrors.Any(e =>
+                        e.Contains(@"D:\Backups\existing.bak", StringComparison.Ordinal) &&
+                        e.Contains("points to a file rather than a directory on SQL Server host 'sql-prod-01'", StringComparison.Ordinal)),
+                    $"Expected file-not-directory error naming path and host, got: {string.Join(" | ", fileInsteadOfDirReport.ValidationErrors)}");
+            });
+
+            await RunAsyncTest("ProcessCollationChangeAsync_WhenBackupDirectoryMissingOnServer_BlocksBeforeSingleUserConfirmationPrompt", async () =>
+            {
+                using var logger = new LoggerService();
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnExecuteReader = (_, _) => Task.FromResult(TestableDatabaseService.CreatePreflightDataReader(
+                        permissions: new[] { "ALTER", "BACKUP DATABASE" },
+                        currentCollation: "SQL_Latin1_General_CP1_CI_AS",
+                        userCharacterColumnCount: 5,
+                        retainedColumnCount: 5,
+                        fileExists: 0,
+                        fileIsDirectory: 0))
+                };
+                dbService.SetConnectionString("sql-prod-02", "Windows Authentication", "", "");
+
+                var vm = new MainViewModel(dbService);
+                bool confirmationPromptShown = false;
+                vm.ConfirmCollationChangeHandler = (_, _) =>
+                {
+                    confirmationPromptShown = true;
+                    return true;
+                };
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) =>
+                {
+                    confirmationPromptShown = true;
+                    return true;
+                };
+
+                var targetDb = new DatabaseInfo { Name = "BillingDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "200 MB" };
+                vm.Databases.Add(targetDb);
+                vm.SelectedDatabase = targetDb;
+                vm.BackupDirectory = @"D:\NonExistentServerBackups";
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                await vm.ProcessCollationChangeAsync();
+
+                Assert(!confirmationPromptShown,
+                    "Missing server backup directory must block BEFORE showing the SINGLE_USER confirmation dialog.");
+                Assert(dbService.ExecutedCommands.Count == 0,
+                    "Missing server backup directory must block before executing BACKUP DATABASE or ALTER DATABASE.");
+                Assert(vm.HasPreflightReport && vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.HasBlockingConditions,
+                    "ProcessCollationChangeAsync must surface the blocked pre-flight report inline.");
+                Assert(vm.PreflightStatusText == "BLOCKED", $"Expected PreflightStatusText 'BLOCKED', got '{vm.PreflightStatusText}'.");
+                Assert(vm.CurrentPreflightReport!.ValidationErrors.Any(e => e.Contains(@"D:\NonExistentServerBackups", StringComparison.Ordinal)),
+                    "Inline pre-flight report must identify the missing server backup directory.");
+            });
+
+            RunSyncTest("MainWindowXaml_BackupDirectoryHint_DeclaresServerHostGuidanceAndPreservesAccessibilityInvariants", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var hintTextBlock = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" &&
+                                         (string?)e.Attribute(xNs + "Name") == "BackupDirectoryHintText");
+                Assert(hintTextBlock != null, "MainWindow.xaml must declare BackupDirectoryHintText helper TextBlock.");
+                string? hintText = (string?)hintTextBlock!.Attribute("Text");
+                Assert(hintText == "Evaluated on the SQL Server host filesystem, not this client machine.",
+                    $"Unexpected BackupDirectoryHintText copy: '{hintText}'.");
+                Assert((string?)hintTextBlock.Attribute("TextWrapping") == "Wrap",
+                    "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
+                Assert(hintTextBlock.Attribute("Foreground") == null,
+                    "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
+
+            static int CountOccurrences(string text, string pattern)
+            {
+                if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(pattern))
+                {
+                    return 0;
+                }
+
+                int count = 0;
+                int index = 0;
+                while ((index = text.IndexOf(pattern, index, StringComparison.Ordinal)) >= 0)
+                {
+                    count++;
+                    index += pattern.Length;
+                }
+                return count;
+            }
 
             async Task RunAsyncTest(string name, Func<Task> testAction)
             {
