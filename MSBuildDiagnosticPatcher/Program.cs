@@ -165,24 +165,9 @@ namespace MSBuildDiagnosticPatcher
             bool autoConfirm)
         {
             var pathComparer = PathBoundary.PathComparer;
-            var originalFileBytes = new Dictionary<string, byte[]>(pathComparer);
+            var originalFileContents = new Dictionary<string, (string Content, Encoding Encoding)>(pathComparer);
 
-            foreach (var patch in patchCandidates)
-            {
-                if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) &&
-                    PathBoundary.HasExtension(patch.TargetFilePath, ".cs") &&
-                    PathBoundary.TryResolveConfinedPath(patch.TargetFilePath, canonicalProjectRoot, out string fullTargetPath) &&
-                    PathBoundary.HasExtension(fullTargetPath, ".cs") &&
-                    File.Exists(fullTargetPath))
-                {
-                    if (!originalFileBytes.ContainsKey(fullTargetPath))
-                    {
-                        originalFileBytes[fullTargetPath] = File.ReadAllBytes(fullTargetPath);
-                    }
-                }
-
-                applicator.ApplyPatch(patch, requireConfirmation: !autoConfirm);
-            }
+            applicator.ApplyPatches(patchCandidates, requireConfirmation: !autoConfirm, originalFileContents);
 
             var appliedByProject = new Dictionary<string, List<PatchCandidate>>(pathComparer);
             foreach (var patch in patchCandidates)
@@ -192,10 +177,10 @@ namespace MSBuildDiagnosticPatcher
                     continue;
                 }
 
-                string? enclosingCsproj = applicator.ResolveEnclosingProject(patch.TargetFilePath);
-                if (string.IsNullOrEmpty(enclosingCsproj) ||
-                    !PathBoundary.HasExtension(enclosingCsproj, ".csproj") ||
-                    !PathBoundary.TryResolveConfinedPath(enclosingCsproj, canonicalProjectRoot, out string confinedCsproj) ||
+                string? verificationCsproj = ResolveVerificationProject(patch, canonicalProjectRoot, applicator);
+                if (string.IsNullOrEmpty(verificationCsproj) ||
+                    !PathBoundary.HasExtension(verificationCsproj, ".csproj") ||
+                    !PathBoundary.TryResolveConfinedPath(verificationCsproj, canonicalProjectRoot, out string confinedCsproj) ||
                     !PathBoundary.HasExtension(confinedCsproj, ".csproj"))
                 {
                     continue;
@@ -230,10 +215,8 @@ namespace MSBuildDiagnosticPatcher
                     ? sub
                     : new[] { rootCsproj };
 
-                Console.WriteLine($"[INFO] Verifying compilation for '{rootCsproj}'...");
-                if (applicator.VerifyProjectBuild(rootCsproj, out _))
+                if (VerifySingleProject(rootCsproj, appliedByProject, applicator))
                 {
-                    Console.WriteLine($"[SUCCESS] Build verification succeeded for '{rootCsproj}'.");
                     foreach (string coveredProject in subgraph)
                     {
                         evaluatedProjects.Add(coveredProject);
@@ -248,7 +231,7 @@ namespace MSBuildDiagnosticPatcher
                 if (!hasUnevaluatedUpstream)
                 {
                     Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                    RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                    RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileContents);
                     evaluatedProjects.Add(rootCsproj);
                     rolledBackProjects.Add(rootCsproj);
                     continue;
@@ -274,27 +257,131 @@ namespace MSBuildDiagnosticPatcher
                         if (!anyTransitiveUpstreamRolledBack)
                         {
                             Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                            RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                            RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileContents);
                             evaluatedProjects.Add(rootCsproj);
                             rolledBackProjects.Add(rootCsproj);
                             continue;
                         }
                     }
 
-                    Console.WriteLine($"[INFO] Verifying compilation for '{subProject}'...");
-                    if (applicator.VerifyProjectBuild(subProject, out _))
+                    if (VerifySingleProject(subProject, appliedByProject, applicator))
                     {
-                        Console.WriteLine($"[SUCCESS] Build verification succeeded for '{subProject}'.");
                         evaluatedProjects.Add(subProject);
                     }
                     else
                     {
                         Console.WriteLine($"[ERROR] Build verification failed for '{subProject}'. Rolling back applied patches...");
-                        RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileBytes);
+                        RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileContents);
                         evaluatedProjects.Add(subProject);
                         rolledBackProjects.Add(subProject);
                         rolledBackDuringSubgraph.Add(subProject);
                     }
+                }
+            }
+        }
+
+        private static bool VerifySingleProject(
+            string csprojPath,
+            IReadOnlyDictionary<string, List<PatchCandidate>> appliedByProject,
+            PatchApplicator applicator)
+        {
+            var distinctTfms = appliedByProject.TryGetValue(csprojPath, out var projectPatches)
+                ? CollectDistinctTargetFrameworks(projectPatches)
+                : new List<string>();
+
+            if (distinctTfms.Count == 0)
+            {
+                Console.WriteLine($"[INFO] Verifying compilation for '{csprojPath}'...");
+                if (applicator.VerifyProjectBuild(csprojPath, out string buildOutput))
+                {
+                    Console.WriteLine($"[SUCCESS] Build verification succeeded for '{csprojPath}'.");
+                    return true;
+                }
+
+                LogVerificationFailureOutput(buildOutput);
+                return false;
+            }
+
+            bool allSucceeded = true;
+            foreach (string tfm in distinctTfms)
+            {
+                Console.WriteLine($"[INFO] Verifying compilation for '{csprojPath}' ({tfm})...");
+                if (applicator.VerifyProjectBuild(csprojPath, tfm, out string buildOutput))
+                {
+                    Console.WriteLine($"[SUCCESS] Build verification succeeded for '{csprojPath}' ({tfm}).");
+                }
+                else
+                {
+                    allSucceeded = false;
+                    LogVerificationFailureOutput(buildOutput);
+                }
+            }
+
+            return allSucceeded;
+        }
+
+        private static string? ResolveVerificationProject(
+            PatchCandidate patch,
+            string root,
+            PatchApplicator applicator)
+        {
+            string? candidateProject = PatchGenerator.ResolveProjectFilePath(patch.ProjectPath, root);
+            if (!string.IsNullOrWhiteSpace(candidateProject) &&
+                !PatchApplicator.IsWpfTempProject(candidateProject) &&
+                File.Exists(candidateProject))
+            {
+                return candidateProject;
+            }
+
+            return applicator.ResolveEnclosingProject(patch.TargetFilePath);
+        }
+
+        private static List<string> CollectDistinctTargetFrameworks(List<PatchCandidate> patches)
+        {
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var patch in patches)
+            {
+                if (patch.TargetFrameworks != null)
+                {
+                    foreach (string tfm in patch.TargetFrameworks)
+                    {
+                        if (!string.IsNullOrWhiteSpace(tfm) && seen.Add(tfm.Trim()))
+                        {
+                            result.Add(tfm.Trim());
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(patch.TargetFramework) && seen.Add(patch.TargetFramework.Trim()))
+                {
+                    result.Add(patch.TargetFramework.Trim());
+                }
+
+                var (_, parsedTfm) = PatchGenerator.ParseProjectPathMetadata(patch.ProjectPath);
+                if (!string.IsNullOrWhiteSpace(parsedTfm) && seen.Add(parsedTfm!.Trim()))
+                {
+                    result.Add(parsedTfm!.Trim());
+                }
+            }
+
+            return result;
+        }
+
+        private static void LogVerificationFailureOutput(string? buildOutput)
+        {
+            if (string.IsNullOrWhiteSpace(buildOutput))
+            {
+                return;
+            }
+
+            foreach (string rawLine in buildOutput.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None))
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.Length > 0)
+                {
+                    Console.WriteLine($"  [VERIFY] {trimmed}");
                 }
             }
         }

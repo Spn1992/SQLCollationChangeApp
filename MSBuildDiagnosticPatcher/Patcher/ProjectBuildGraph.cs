@@ -149,10 +149,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static bool CanBuildWithoutRestore(string projectFilePath)
         {
-            return CanBuildWithoutRestore(projectFilePath, canonicalRoot: null);
+            return CanBuildWithoutRestore(projectFilePath, targetFramework: null, canonicalRoot: null);
         }
 
-        internal static bool CanBuildWithoutRestore(string projectFilePath, string? canonicalRoot)
+        public static bool CanBuildWithoutRestore(string projectFilePath, string? targetFramework)
+        {
+            return CanBuildWithoutRestore(projectFilePath, targetFramework, canonicalRoot: null);
+        }
+
+        internal static bool CanBuildWithoutRestore(string projectFilePath, string? targetFramework, string? canonicalRoot)
         {
             if (string.IsNullOrWhiteSpace(projectFilePath))
             {
@@ -213,6 +218,27 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     return false;
                 }
 
+                if (PathComparer.Equals(current, rootPath))
+                {
+                    if (!string.IsNullOrWhiteSpace(targetFramework))
+                    {
+                        if (!AssetsFileContainsTargetFramework(assetsPath, targetFramework.Trim()))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (meta.DeclaredTargetFrameworks.Count > 1)
+                    {
+                        foreach (string declaredTfm in meta.DeclaredTargetFrameworks)
+                        {
+                            if (!AssetsFileContainsTargetFramework(assetsPath, declaredTfm))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+
                 foreach (var edge in meta.ProjectReferences)
                 {
                     if (!edge.BuildReference)
@@ -244,6 +270,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             return true;
+        }
+
+        private static bool AssetsFileContainsTargetFramework(string assetsPath, string targetFramework)
+        {
+            try
+            {
+                string content = File.ReadAllText(assetsPath);
+                return content.Contains($"\"{targetFramework}\"", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static IReadOnlyList<string> GetDirectProjectReferences(string projectFilePath)
@@ -457,7 +496,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            string masked = CSharpLexer.MaskCommentsAndLiterals(source);
+            string masked = CSharpLexer.MaskCommentsAndLiterals(source, maskPreprocessorDirectives: false);
             return PreprocessorIfDirectiveRegex.IsMatch(masked);
         }
 

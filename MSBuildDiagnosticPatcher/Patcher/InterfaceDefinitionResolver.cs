@@ -329,7 +329,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
             var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
             if (!ifaceMatch.Success)
             {
@@ -980,7 +980,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            // Skip expression-bodied default interface members ('=>')
+            // Ignore expression-bodied default interface member implementations ('=>')
             int sigEnd = FindTopLevelArrowOrEnd(declMasked, pos, declMasked.Length - 1);
             if (sigEnd < declMasked.Length - 1)
             {
@@ -1099,7 +1099,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = NormalizeReturnType(rawReturnType);
+            string returnType = NormalizeReturnTypeWhitespace(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -1212,7 +1212,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string rawReturnType = declStripped.Substring(pos, nameStart - pos);
-            string returnType = NormalizeReturnType(rawReturnType);
+            string returnType = NormalizeReturnTypeWhitespace(rawReturnType);
             if (string.IsNullOrWhiteSpace(returnType) || !IsBalancedTypeTokens(returnType))
             {
                 return false;
@@ -1237,45 +1237,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return true;
         }
 
-        private static string NormalizeReturnType(string rawReturnType)
+        private static string NormalizeReturnTypeWhitespace(string rawReturnType)
         {
-            ReadOnlySpan<char> span = rawReturnType.AsSpan().Trim();
-            if (span.IsEmpty)
+            string collapsed = CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
+            if (string.IsNullOrEmpty(collapsed))
             {
-                return string.Empty;
+                return collapsed;
             }
 
-            if (span.IndexOfAny('\r', '\n') < 0)
-            {
-                return CSharpLexer.CollapseWhitespacePreservingLiterals(rawReturnType);
-            }
-
-            var sb = new System.Text.StringBuilder(span.Length);
-            bool inWhitespace = false;
-            for (int i = 0; i < span.Length; i++)
-            {
-                char c = span[i];
-                if (char.IsWhiteSpace(c))
-                {
-                    inWhitespace = true;
-                }
-                else
-                {
-                    if (inWhitespace && sb.Length > 0)
-                    {
-                        char prev = sb[sb.Length - 1];
-                        if (prev != '<' && prev != '(' && prev != '.' &&
-                            c != '>' && c != ')' && c != ',' && c != '?' && c != '[')
-                        {
-                            sb.Append(' ');
-                        }
-                    }
-                    sb.Append(c);
-                    inWhitespace = false;
-                }
-            }
-
-            return sb.ToString();
+            collapsed = Regex.Replace(collapsed, @"([<\[\(\.])\s+", "$1");
+            collapsed = Regex.Replace(collapsed, @"\s+([>\]\),\?\.\[])", "$1");
+            return collapsed;
         }
 
         private static bool IsBalancedTypeTokens(string typeText)

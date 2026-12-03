@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
-    internal readonly struct ScannedSource
+    public readonly struct ScannedSource
     {
         public string Original { get; }
         public string CommentStripped { get; }
@@ -25,7 +25,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal readonly struct TypeScopeInfo
+    public readonly struct TypeScopeInfo
     {
         public string Name { get; }
         public string Kind { get; }
@@ -51,7 +51,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal static class CSharpLexer
+    public static class CSharpLexer
     {
         private static readonly HashSet<string> TypeModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -82,6 +82,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             _scanCount++;
+            return ScanWithOptions(source, preserveQuoteDelimiters: true, maskPreprocessorDirectives: true);
+        }
+
+        internal static ScannedSource ScanWithOptions(
+            string source,
+            bool preserveQuoteDelimiters = true,
+            bool maskPreprocessorDirectives = true)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -92,7 +104,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
             bool[] literalMask = new bool[source.Length];
 
-            ScanRange(source, stripped, masked, literalMask, 0, source.Length, preserveQuoteDelimiters);
+            ScanRange(source, stripped, masked, literalMask, 0, source.Length, preserveQuoteDelimiters, maskPreprocessorDirectives);
 
             return new ScannedSource(source, new string(stripped), new string(masked), literalMask);
         }
@@ -114,6 +126,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
             public int QuoteCount;
             public bool InHole;
             public int HoleBraceDepth;
+            public int ParenDepth;
+            public int BracketDepth;
+            public bool InFormatSpecifier;
         }
 
         public static string StripComments(string source)
@@ -121,9 +136,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return Scan(source).CommentStripped;
         }
 
-        public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
+        public static string MaskCommentsAndLiterals(
+            string source,
+            bool preserveQuoteDelimiters = true,
+            bool maskPreprocessorDirectives = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanWithOptions(source, preserveQuoteDelimiters, maskPreprocessorDirectives).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -133,7 +151,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             bool[] literalMask,
             int start,
             int end,
-            bool preserveQuoteDelimiters = true)
+            bool preserveQuoteDelimiters = true,
+            bool maskPreprocessorDirectives = true)
         {
             int i = start;
             Stack<InterpolationFrame>? stack = null;
@@ -164,6 +183,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                 top = stack.Pop();
                                 top.InHole = true;
                                 top.HoleBraceDepth = 0;
+                                top.ParenDepth = 0;
+                                top.BracketDepth = 0;
+                                top.InFormatSpecifier = false;
                                 stack.Push(top);
                                 i++;
                                 continue;
@@ -207,6 +229,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                     top = stack.Pop();
                                     top.InHole = true;
                                     top.HoleBraceDepth = 0;
+                                    top.ParenDepth = 0;
+                                    top.BracketDepth = 0;
+                                    top.InFormatSpecifier = false;
                                     stack.Push(top);
                                 }
                                 continue;
@@ -242,6 +267,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                                 top = stack.Pop();
                                 top.InHole = true;
                                 top.HoleBraceDepth = 0;
+                                top.ParenDepth = 0;
+                                top.BracketDepth = 0;
+                                top.InFormatSpecifier = false;
                                 stack.Push(top);
                                 i++;
                                 continue;
@@ -265,10 +293,86 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 char c = src[i];
                 int currentDepth = stack?.Count ?? 0;
 
-                // Handle interpolation hole brace tracking when inside an interpolated hole
+                // Handle interpolation hole tracking when inside an interpolated hole
                 if (currentDepth > 0)
                 {
                     var top = stack!.Peek();
+                    if (top.InFormatSpecifier)
+                    {
+                        if (top.Kind == InterpolationKind.Regular)
+                        {
+                            if (c == '\\' && i + 1 < end && src[i + 1] != '\r' && src[i + 1] != '\n')
+                            {
+                                i += 2;
+                                continue;
+                            }
+
+                            if (c == '"' || c == '\r' || c == '\n')
+                            {
+                                top = stack.Pop();
+                                top.InHole = false;
+                                top.InFormatSpecifier = false;
+                                stack.Push(top);
+                                continue;
+                            }
+                        }
+                        else if (top.Kind == InterpolationKind.Verbatim)
+                        {
+                            if (c == '"')
+                            {
+                                if (i + 1 < end && src[i + 1] == '"')
+                                {
+                                    i += 2;
+                                    continue;
+                                }
+
+                                top = stack.Pop();
+                                top.InHole = false;
+                                top.InFormatSpecifier = false;
+                                stack.Push(top);
+                                continue;
+                            }
+                        }
+                        else if (top.Kind == InterpolationKind.Raw)
+                        {
+                            if (c == '"')
+                            {
+                                int qRun = CountCharRun(src, i, end, '"');
+                                if (qRun >= top.QuoteCount)
+                                {
+                                    top = stack.Pop();
+                                    top.InHole = false;
+                                    top.InFormatSpecifier = false;
+                                    stack.Push(top);
+                                    continue;
+                                }
+
+                                i += qRun;
+                                continue;
+                            }
+                        }
+
+                        if (c == '}')
+                        {
+                            int closeRun = CountCharRun(src, i, end, '}');
+                            if (closeRun >= top.DollarCount)
+                            {
+                                i += top.DollarCount;
+                                top = stack.Pop();
+                                top.InHole = false;
+                                top.InFormatSpecifier = false;
+                                stack.Push(top);
+                                continue;
+                            }
+
+                            i += closeRun;
+                            continue;
+                        }
+
+                        i++;
+                        continue;
+                    }
+
                     if (c == '{')
                     {
                         top = stack.Pop();
@@ -303,6 +407,79 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         i++;
                         continue;
                     }
+
+                    if (c == '(')
+                    {
+                        top = stack.Pop();
+                        top.ParenDepth++;
+                        stack.Push(top);
+                        i++;
+                        continue;
+                    }
+
+                    if (c == ')')
+                    {
+                        if (top.ParenDepth > 0)
+                        {
+                            top = stack.Pop();
+                            top.ParenDepth--;
+                            stack.Push(top);
+                        }
+                        i++;
+                        continue;
+                    }
+
+                    if (c == '[')
+                    {
+                        top = stack.Pop();
+                        top.BracketDepth++;
+                        stack.Push(top);
+                        i++;
+                        continue;
+                    }
+
+                    if (c == ']')
+                    {
+                        if (top.BracketDepth > 0)
+                        {
+                            top = stack.Pop();
+                            top.BracketDepth--;
+                            stack.Push(top);
+                        }
+                        i++;
+                        continue;
+                    }
+
+                    if (c == ':')
+                    {
+                        if (i + 1 < end && src[i + 1] == ':')
+                        {
+                            i += 2;
+                            continue;
+                        }
+
+                        if (top.HoleBraceDepth == 0 && top.ParenDepth == 0 && top.BracketDepth == 0)
+                        {
+                            top = stack.Pop();
+                            top.InFormatSpecifier = true;
+                            stack.Push(top);
+                        }
+
+                        i++;
+                        continue;
+                    }
+                }
+
+                // 0. Preprocessor directive #... when '#' is the first non-whitespace token on the line
+                if (maskPreprocessorDirectives && c == '#' && IsFirstNonWhitespaceOnLine(stripped, i))
+                {
+                    while (i < end && src[i] != '\r' && src[i] != '\n')
+                    {
+                        stripped[i] = ' ';
+                        masked[i] = ' ';
+                        i++;
+                    }
+                    continue;
                 }
 
                 // 1. Single-line comment // or ///
@@ -530,6 +707,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
         }
 
+        private static bool IsFirstNonWhitespaceOnLine(char[] stripped, int index)
+        {
+            for (int k = index - 1; k >= 0; k--)
+            {
+                char prev = stripped[k];
+                if (prev == '\n' || prev == '\r')
+                {
+                    return true;
+                }
+                if (!char.IsWhiteSpace(prev) && prev != '\uFEFF')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private static void MaskLiteralSpan(
             string src,
             char[] masked,
@@ -600,13 +794,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static List<string> SplitTopLevelCommas(string text)
         {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return new List<string>();
+            }
+
+            string masked = MaskCommentsAndLiterals(text);
+            return SplitTopLevelCommasFromMasked(text, masked);
+        }
+
+        internal static List<string> SplitTopLevelCommasFromMasked(string text, string masked)
+        {
             var result = new List<string>();
             if (string.IsNullOrWhiteSpace(text))
             {
                 return result;
             }
 
-            string masked = MaskCommentsAndLiterals(text);
             int angleDepth = 0;
             int bracketDepth = 0;
             int parenDepth = 0;
