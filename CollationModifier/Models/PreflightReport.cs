@@ -84,7 +84,7 @@ namespace CollationModifier.Models
 
         public string SummaryMessage => IsValid
             ? $"All pre-flight readiness checks passed for database '{DatabaseName}'."
-            : $"Blocking conditions detected for database '{DatabaseName}'. Resolve the items below before changing collation.";
+            : $"Blocking conditions for ALTER DATABASE COLLATE detected for database '{DatabaseName}'. Resolve the blockers below before changing collation.";
 
         public IReadOnlyList<string> PassedChecks
         {
@@ -106,7 +106,7 @@ namespace CollationModifier.Models
                 }
                 if (SchemaDependenciesVerified && !HasSchemaDependencies)
                 {
-                    checks.Add("No blocking schema dependencies detected.");
+                    checks.Add("No collation-dependent schema blockers detected for ALTER DATABASE COLLATE.");
                 }
                 if (CollationVerified && !string.IsNullOrWhiteSpace(TargetCollation))
                 {
@@ -248,6 +248,7 @@ namespace CollationModifier.Models
             if (HasSchemaDependencies)
             {
                 sb.AppendLine($"\n[Schema Dependencies ({totalDependencies})]");
+                sb.AppendLine("  - Blocker Note: Listed objects depend on the database default collation and block ALTER DATABASE COLLATE.");
                 for (int i = 0; i < renderedDependencies; i++)
                 {
                     var dep = SchemaDependencies![i];

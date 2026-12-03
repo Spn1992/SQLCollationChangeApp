@@ -3,9 +3,11 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Data.Common;
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 using System.IO;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -549,6 +551,706 @@ namespace CollationModifier.Services
             report.RetainedColumnCount = normalizedRetained;
         }
 
+        public sealed class SqlModuleDependencyCandidate
+        {
+            public string SchemaName { get; set; } = "dbo";
+            public string ObjectName { get; set; } = string.Empty;
+            public string ObjectTypeCode { get; set; } = string.Empty;
+            public string ObjectTypeDesc { get; set; } = string.Empty;
+            public bool IsSchemaBound { get; set; }
+            public bool UsesDatabaseCollation { get; set; }
+            public bool HasCharacterColumns { get; set; }
+            public bool HasCharacterParameters { get; set; }
+            public bool HasCharacterDependencies { get; set; }
+            public string Definition { get; set; } = string.Empty;
+        }
+
+        public sealed class ComputedColumnDependencyCandidate
+        {
+            public string SchemaName { get; set; } = "dbo";
+            public string TableName { get; set; } = string.Empty;
+            public string ColumnName { get; set; } = string.Empty;
+            public string Expression { get; set; } = string.Empty;
+            public string? CollationName { get; set; }
+            public bool ReferencesCharacterColumn { get; set; }
+            public bool UsesDatabaseCollation { get; set; }
+        }
+
+        public sealed class CheckConstraintDependencyCandidate
+        {
+            public string SchemaName { get; set; } = "dbo";
+            public string ConstraintName { get; set; } = string.Empty;
+            public string TableName { get; set; } = string.Empty;
+            public string Expression { get; set; } = string.Empty;
+            public bool ReferencesCharacterColumn { get; set; }
+            public bool UsesDatabaseCollation { get; set; }
+        }
+
+        public sealed class ForeignKeyDependencyCandidate
+        {
+            public string SchemaName { get; set; } = "dbo";
+            public string ConstraintName { get; set; } = string.Empty;
+            public string ParentTable { get; set; } = string.Empty;
+            public string ReferencedTable { get; set; } = string.Empty;
+        }
+
+        private static readonly HashSet<string> CollationSensitiveStringFunctions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ASCII",
+            "CHAR",
+            "CHARINDEX",
+            "CONCAT",
+            "CONCAT_WS",
+            "DATENAME",
+            "DIFFERENCE",
+            "FORMAT",
+            "LEFT",
+            "LEN",
+            "LOWER",
+            "LTRIM",
+            "NCHAR",
+            "PATINDEX",
+            "QUOTENAME",
+            "REPLACE",
+            "REPLICATE",
+            "REVERSE",
+            "RIGHT",
+            "RTRIM",
+            "SOUNDEX",
+            "SPACE",
+            "STR",
+            "STRING_AGG",
+            "STRING_ESCAPE",
+            "STRING_SPLIT",
+            "STUFF",
+            "SUBSTRING",
+            "TRANSLATE",
+            "TRIM",
+            "UNICODE",
+            "UPPER"
+        };
+
+        private static readonly HashSet<string> CharacterSqlTypeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CHAR",
+            "VARCHAR",
+            "NCHAR",
+            "NVARCHAR",
+            "TEXT",
+            "NTEXT",
+            "SYSNAME",
+            "CHARACTER"
+        };
+
+        private static readonly Regex IsoDateTimeLiteralRegex = new Regex(
+            @"^\d{4}[-/]\d{2}[-/]\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,7})?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex IsoTimeLiteralRegex = new Regex(
+            @"^\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex CompactIsoDateLiteralRegex = new Regex(
+            @"^(?:19|20|21)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private enum SqlExprTokenKind
+        {
+            Identifier,
+            QuotedIdentifier,
+            StringLiteral,
+            Symbol
+        }
+
+        private readonly struct SqlExprToken
+        {
+            public SqlExprToken(SqlExprTokenKind kind, string value)
+            {
+                Kind = kind;
+                Value = value;
+            }
+
+            public SqlExprTokenKind Kind { get; }
+            public string Value { get; }
+        }
+
+        private static bool IsTemporalLiteral(string literalValue)
+        {
+            if (string.IsNullOrWhiteSpace(literalValue))
+            {
+                return false;
+            }
+
+            if (IsoDateTimeLiteralRegex.IsMatch(literalValue))
+            {
+                return DateTimeOffset.TryParse(literalValue, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _);
+            }
+
+            if (IsoTimeLiteralRegex.IsMatch(literalValue))
+            {
+                return DateTimeOffset.TryParse("2000-01-01T" + literalValue, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _);
+            }
+
+            if (CompactIsoDateLiteralRegex.IsMatch(literalValue))
+            {
+                return DateTime.TryParseExact(literalValue, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
+            }
+
+            return false;
+        }
+
+        private static List<SqlExprToken> TokenizeSqlExpression(string expression)
+        {
+            var tokens = new List<SqlExprToken>();
+            int i = 0;
+            int n = expression.Length;
+
+            while (i < n)
+            {
+                char ch = expression[i];
+
+                if (char.IsWhiteSpace(ch))
+                {
+                    i++;
+                    continue;
+                }
+
+                // Single-line comment: -- ...
+                if (ch == '-' && i + 1 < n && expression[i + 1] == '-')
+                {
+                    i += 2;
+                    while (i < n && expression[i] != '\n' && expression[i] != '\r')
+                    {
+                        i++;
+                    }
+                    continue;
+                }
+
+                // Block comment: /* ... */
+                if (ch == '/' && i + 1 < n && expression[i + 1] == '*')
+                {
+                    i += 2;
+                    while (i + 1 < n && !(expression[i] == '*' && expression[i + 1] == '/'))
+                    {
+                        i++;
+                    }
+                    i = Math.Min(n, i + 2);
+                    continue;
+                }
+
+                // Bracketed identifier: [ ... ]
+                if (ch == '[')
+                {
+                    i++;
+                    var sb = new StringBuilder();
+                    while (i < n)
+                    {
+                        if (expression[i] == ']')
+                        {
+                            if (i + 1 < n && expression[i + 1] == ']')
+                            {
+                                sb.Append(']');
+                                i += 2;
+                                continue;
+                            }
+                            i++;
+                            break;
+                        }
+                        sb.Append(expression[i]);
+                        i++;
+                    }
+                    tokens.Add(new SqlExprToken(SqlExprTokenKind.QuotedIdentifier, sb.ToString()));
+                    continue;
+                }
+
+                // Double-quoted identifier: " ... "
+                if (ch == '"')
+                {
+                    i++;
+                    var sb = new StringBuilder();
+                    while (i < n)
+                    {
+                        if (expression[i] == '"')
+                        {
+                            if (i + 1 < n && expression[i + 1] == '"')
+                            {
+                                sb.Append('"');
+                                i += 2;
+                                continue;
+                            }
+                            i++;
+                            break;
+                        }
+                        sb.Append(expression[i]);
+                        i++;
+                    }
+                    tokens.Add(new SqlExprToken(SqlExprTokenKind.QuotedIdentifier, sb.ToString()));
+                    continue;
+                }
+
+                // National string literal N'...' or standard string literal '...'
+                if ((ch == 'N' || ch == 'n') && i + 1 < n && expression[i + 1] == '\'')
+                {
+                    i += 2;
+                    var sb = new StringBuilder();
+                    while (i < n)
+                    {
+                        if (expression[i] == '\'')
+                        {
+                            if (i + 1 < n && expression[i + 1] == '\'')
+                            {
+                                sb.Append('\'');
+                                i += 2;
+                                continue;
+                            }
+                            i++;
+                            break;
+                        }
+                        sb.Append(expression[i]);
+                        i++;
+                    }
+                    tokens.Add(new SqlExprToken(SqlExprTokenKind.StringLiteral, sb.ToString()));
+                    continue;
+                }
+
+                if (ch == '\'')
+                {
+                    i++;
+                    var sb = new StringBuilder();
+                    while (i < n)
+                    {
+                        if (expression[i] == '\'')
+                        {
+                            if (i + 1 < n && expression[i + 1] == '\'')
+                            {
+                                sb.Append('\'');
+                                i += 2;
+                                continue;
+                            }
+                            i++;
+                            break;
+                        }
+                        sb.Append(expression[i]);
+                        i++;
+                    }
+                    tokens.Add(new SqlExprToken(SqlExprTokenKind.StringLiteral, sb.ToString()));
+                    continue;
+                }
+
+                // Bare identifier / keyword / variable
+                if (char.IsLetter(ch) || ch == '_' || ch == '@' || ch == '#')
+                {
+                    int start = i;
+                    i++;
+                    while (i < n && (char.IsLetterOrDigit(expression[i]) || expression[i] == '_' || expression[i] == '@' || expression[i] == '#' || expression[i] == '$'))
+                    {
+                        i++;
+                    }
+                    tokens.Add(new SqlExprToken(SqlExprTokenKind.Identifier, expression.Substring(start, i - start)));
+                    continue;
+                }
+
+                // Numbers (skip numeric literal cleanly so 1e5 or 10.50 isn't split into identifiers)
+                if (char.IsDigit(ch))
+                {
+                    int start = i;
+                    i++;
+                    while (i < n && (char.IsLetterOrDigit(expression[i]) || expression[i] == '.'))
+                    {
+                        i++;
+                    }
+                    tokens.Add(new SqlExprToken(SqlExprTokenKind.Symbol, expression.Substring(start, i - start)));
+                    continue;
+                }
+
+                tokens.Add(new SqlExprToken(SqlExprTokenKind.Symbol, ch.ToString()));
+                i++;
+            }
+
+            return tokens;
+        }
+
+        private static bool IsCharacterTypeTokenAt(List<SqlExprToken> tokens, int index)
+        {
+            if (index >= tokens.Count)
+            {
+                return false;
+            }
+
+            var tok = tokens[index];
+            if (tok.Kind != SqlExprTokenKind.Identifier && tok.Kind != SqlExprTokenKind.QuotedIdentifier)
+            {
+                return false;
+            }
+
+            // Optional schema qualification like [sys].[sysname] or dbo.sysname
+            if (index + 2 < tokens.Count &&
+                tokens[index + 1].Kind == SqlExprTokenKind.Symbol &&
+                tokens[index + 1].Value == "." &&
+                (tokens[index + 2].Kind == SqlExprTokenKind.Identifier || tokens[index + 2].Kind == SqlExprTokenKind.QuotedIdentifier))
+            {
+                return CharacterSqlTypeNames.Contains(tokens[index + 2].Value);
+            }
+
+            return CharacterSqlTypeNames.Contains(tok.Value);
+        }
+
+        public static bool ExpressionDependsOnCollation(string? expression)
+        {
+            if (string.IsNullOrWhiteSpace(expression))
+            {
+                return false;
+            }
+
+            var tokens = TokenizeSqlExpression(expression);
+            bool hasExplicitCollate = false;
+            bool hasDatabaseDefaultCollate = false;
+            bool hasNonTemporalStringLiteral = false;
+            bool hasStringOperation = false;
+            bool hasCharacterCast = false;
+
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                var token = tokens[i];
+
+                if (token.Kind == SqlExprTokenKind.StringLiteral)
+                {
+                    if (!IsTemporalLiteral(token.Value))
+                    {
+                        hasNonTemporalStringLiteral = true;
+                    }
+                    continue;
+                }
+
+                if (token.Kind != SqlExprTokenKind.Identifier)
+                {
+                    continue;
+                }
+
+                if (string.Equals(token.Value, "COLLATE", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i + 1 < tokens.Count &&
+                        (tokens[i + 1].Kind == SqlExprTokenKind.Identifier || tokens[i + 1].Kind == SqlExprTokenKind.QuotedIdentifier) &&
+                        (IsValidCollationName(tokens[i + 1].Value) || string.Equals(tokens[i + 1].Value, "DATABASE_DEFAULT", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        // COLLATE DATABASE_DEFAULT explicitly binds to the database collation (always a blocker),
+                        // whereas an explicit named collation (e.g. COLLATE Latin1_General_100_CI_AS) decouples from default database collation.
+                        if (string.Equals(tokens[i + 1].Value, "DATABASE_DEFAULT", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasDatabaseDefaultCollate = true;
+                        }
+                        else
+                        {
+                            hasExplicitCollate = true;
+                        }
+                    }
+                    continue;
+                }
+
+                if (string.Equals(token.Value, "LIKE", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasStringOperation = true;
+                    continue;
+                }
+
+                bool followedByOpenParen = i + 1 < tokens.Count &&
+                    tokens[i + 1].Kind == SqlExprTokenKind.Symbol &&
+                    tokens[i + 1].Value == "(";
+
+                if (!followedByOpenParen)
+                {
+                    continue;
+                }
+
+                if (CollationSensitiveStringFunctions.Contains(token.Value))
+                {
+                    hasStringOperation = true;
+                    continue;
+                }
+
+                if (string.Equals(token.Value, "CONVERT", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(token.Value, "TRY_CONVERT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (IsCharacterTypeTokenAt(tokens, i + 2))
+                    {
+                        hasCharacterCast = true;
+                    }
+                    continue;
+                }
+
+                if (string.Equals(token.Value, "CAST", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(token.Value, "TRY_CAST", StringComparison.OrdinalIgnoreCase))
+                {
+                    int depth = 1;
+                    for (int j = i + 2; j < tokens.Count && depth > 0; j++)
+                    {
+                        if (tokens[j].Kind == SqlExprTokenKind.Symbol)
+                        {
+                            if (tokens[j].Value == "(")
+                            {
+                                depth++;
+                            }
+                            else if (tokens[j].Value == ")")
+                            {
+                                depth--;
+                            }
+                        }
+                        else if (depth == 1 &&
+                                 tokens[j].Kind == SqlExprTokenKind.Identifier &&
+                                 string.Equals(tokens[j].Value, "AS", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (IsCharacterTypeTokenAt(tokens, j + 1))
+                            {
+                                hasCharacterCast = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (hasDatabaseDefaultCollate)
+            {
+                return true;
+            }
+
+            if (hasExplicitCollate)
+            {
+                return false;
+            }
+
+            return hasNonTemporalStringLiteral || hasStringOperation || hasCharacterCast;
+        }
+
+        public static bool IsTableValuedFunctionType(string? objectTypeCode)
+        {
+            if (string.IsNullOrWhiteSpace(objectTypeCode))
+            {
+                return false;
+            }
+
+            string trimmed = objectTypeCode.Trim();
+            return string.Equals(trimmed, "IF", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(trimmed, "TF", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(trimmed, "FT", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsCollationDependentModule(
+            string? objectTypeCode,
+            bool isSchemaBound,
+            bool hasCharacterColumns,
+            bool hasCharacterParameters,
+            bool hasCharacterDependencies,
+            string? definition = null)
+        {
+            bool isTvf = IsTableValuedFunctionType(objectTypeCode);
+            if (!isSchemaBound && !isTvf)
+            {
+                return false;
+            }
+
+            return hasCharacterColumns ||
+                   hasCharacterParameters ||
+                   hasCharacterDependencies ||
+                   ExpressionDependsOnCollation(definition);
+        }
+
+        public static SchemaDependencyInfo? CreateModuleDependencyIfBlocking(
+            string schemaName,
+            string objectName,
+            string? objectTypeCode,
+            string? objectTypeDesc,
+            bool isSchemaBound,
+            bool hasCharacterColumns,
+            bool hasCharacterParameters,
+            bool hasCharacterDependencies,
+            string? definition = null)
+        {
+            if (!IsCollationDependentModule(
+                objectTypeCode,
+                isSchemaBound,
+                hasCharacterColumns,
+                hasCharacterParameters,
+                hasCharacterDependencies,
+                definition))
+            {
+                return null;
+            }
+
+            bool isTvf = IsTableValuedFunctionType(objectTypeCode);
+            string resolvedTypeDesc = !string.IsNullOrWhiteSpace(objectTypeDesc)
+                ? objectTypeDesc.Trim()
+                : (isTvf ? "SQL_TABLE_VALUED_FUNCTION" : "SQL_MODULE");
+
+            string objectTypeLabel = isSchemaBound ? "Schema-Bound Object" : "Table-Valued Function";
+            string details = isSchemaBound
+                ? $"Schema-bound {resolvedTypeDesc} blocks ALTER DATABASE COLLATE due to database collation or character references."
+                : $"Table-valued function ({resolvedTypeDesc}) blocks ALTER DATABASE COLLATE due to character columns, parameters, or collation-dependent expressions.";
+
+            return new SchemaDependencyInfo
+            {
+                SchemaName = string.IsNullOrWhiteSpace(schemaName) ? "dbo" : schemaName,
+                ObjectName = objectName ?? string.Empty,
+                ObjectType = objectTypeLabel,
+                Details = details
+            };
+        }
+
+        public static bool IsCollationDependentComputedColumn(
+            string? collationName,
+            bool referencesCharacterColumn,
+            string? expression)
+        {
+            return !string.IsNullOrWhiteSpace(collationName) ||
+                   referencesCharacterColumn ||
+                   ExpressionDependsOnCollation(expression);
+        }
+
+        public static SchemaDependencyInfo? CreateComputedColumnDependencyIfBlocking(
+            string schemaName,
+            string tableName,
+            string columnName,
+            string? expression,
+            string? collationName = null,
+            bool referencesCharacterColumn = false)
+        {
+            if (!IsCollationDependentComputedColumn(collationName, referencesCharacterColumn, expression))
+            {
+                return null;
+            }
+
+            return new SchemaDependencyInfo
+            {
+                SchemaName = string.IsNullOrWhiteSpace(schemaName) ? "dbo" : schemaName,
+                ObjectName = $"{tableName}.{columnName}",
+                ObjectType = "Computed Column",
+                Details = $"Computed column expression blocks ALTER DATABASE COLLATE: {expression ?? string.Empty}"
+            };
+        }
+
+        public static bool IsCollationDependentCheckConstraint(
+            bool referencesCharacterColumn,
+            string? expression)
+        {
+            return referencesCharacterColumn ||
+                   ExpressionDependsOnCollation(expression);
+        }
+
+        public static SchemaDependencyInfo? CreateCheckConstraintDependencyIfBlocking(
+            string schemaName,
+            string constraintName,
+            string tableName,
+            string? expression,
+            bool referencesCharacterColumn = false)
+        {
+            if (!IsCollationDependentCheckConstraint(referencesCharacterColumn, expression))
+            {
+                return null;
+            }
+
+            return new SchemaDependencyInfo
+            {
+                SchemaName = string.IsNullOrWhiteSpace(schemaName) ? "dbo" : schemaName,
+                ObjectName = constraintName ?? string.Empty,
+                ObjectType = "Check Constraint",
+                Details = $"Check constraint on table '{tableName}' blocks ALTER DATABASE COLLATE: {expression ?? string.Empty}"
+            };
+        }
+
+        public static void EvaluateSchemaDependencies(
+            PreflightReport report,
+            IEnumerable<SqlModuleDependencyCandidate>? modules = null,
+            IEnumerable<ComputedColumnDependencyCandidate>? computedColumns = null,
+            IEnumerable<CheckConstraintDependencyCandidate>? checkConstraints = null,
+            IEnumerable<ForeignKeyDependencyCandidate>? foreignKeys = null)
+        {
+            if (report == null)
+            {
+                throw new ArgumentNullException(nameof(report));
+            }
+
+            // Note: foreignKeys are intentionally ignored because foreign key constraints do NOT block ALTER DATABASE ... COLLATE.
+            _ = foreignKeys;
+
+            if (modules != null)
+            {
+                foreach (var mod in modules)
+                {
+                    if (mod == null)
+                    {
+                        continue;
+                    }
+
+                    var dep = CreateModuleDependencyIfBlocking(
+                        mod.SchemaName,
+                        mod.ObjectName,
+                        mod.ObjectTypeCode,
+                        mod.ObjectTypeDesc,
+                        mod.IsSchemaBound,
+                        mod.HasCharacterColumns,
+                        mod.HasCharacterParameters,
+                        mod.HasCharacterDependencies,
+                        mod.Definition);
+                    if (dep != null)
+                    {
+                        report.SchemaDependencies.Add(dep);
+                    }
+                }
+            }
+
+            if (computedColumns != null)
+            {
+                foreach (var col in computedColumns)
+                {
+                    if (col == null)
+                    {
+                        continue;
+                    }
+
+                    var dep = CreateComputedColumnDependencyIfBlocking(
+                        col.SchemaName,
+                        col.TableName,
+                        col.ColumnName,
+                        col.Expression,
+                        col.CollationName,
+                        col.ReferencesCharacterColumn);
+                    if (dep != null)
+                    {
+                        report.SchemaDependencies.Add(dep);
+                    }
+                }
+            }
+
+            if (checkConstraints != null)
+            {
+                foreach (var chk in checkConstraints)
+                {
+                    if (chk == null)
+                    {
+                        continue;
+                    }
+
+                    var dep = CreateCheckConstraintDependencyIfBlocking(
+                        chk.SchemaName,
+                        chk.ConstraintName,
+                        chk.TableName,
+                        chk.Expression,
+                        chk.ReferencesCharacterColumn);
+                    if (dep != null)
+                    {
+                        report.SchemaDependencies.Add(dep);
+                    }
+                }
+            }
+
+            report.SchemaDependenciesVerified = !report.HasSchemaDependencies;
+        }
+
+        public static string BuildPreflightQuery(string databaseName)
+        {
+            var safeDbName = EscapeIdentifier(databaseName ?? string.Empty);
+            return BuildPreflightBatchedQuery(safeDbName);
+        }
         public virtual async Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(
             string databaseName,
             string targetCollation = "",
@@ -638,19 +1340,106 @@ namespace CollationModifier.Services
                           AND s.is_user_process = 1
                         ORDER BY s.session_id;
 
-                        -- 3a. Schema-bound views / modules
+                        -- 3a. Collation-dependent schema-bound modules and table-valued functions
                         SELECT TOP ({topLimit})
                             s.name AS schema_name,
                             o.name AS object_name,
-                            o.type_desc AS object_type,
+                            RTRIM(o.type) AS object_type_code,
+                            o.type_desc AS object_type_desc,
+                            CAST(ISNULL(m.is_schema_bound, 0) AS BIT) AS is_schema_bound,
+                            CAST(ISNULL(m.uses_database_collation, 0) AS BIT) AS uses_database_collation,
+                            mod_char.has_character_columns,
+                            mod_char.has_character_parameters,
+                            mod_char.has_character_dependencies,
+                            LEFT(ISNULL(m.definition, N''), 4000) AS definition,
                             COUNT(*) OVER () AS total_count
                         FROM sys.sql_modules m
                         JOIN sys.objects o ON m.object_id = o.object_id
                         JOIN sys.schemas s ON o.schema_id = s.schema_id
-                        WHERE m.is_schema_bound = 1
+                        CROSS APPLY (
+                            SELECT
+                                CAST(CASE WHEN EXISTS (
+                                    SELECT 1
+                                    FROM sys.columns mc
+                                    WHERE mc.object_id = m.object_id
+                                      AND (mc.collation_name IS NOT NULL OR mc.system_type_id IN (35, 99, 167, 175, 231, 239))
+                                ) THEN 1 ELSE 0 END AS BIT) AS has_character_columns,
+                                CAST(CASE WHEN EXISTS (
+                                    SELECT 1
+                                    FROM sys.parameters mp
+                                    JOIN sys.types mtp ON mp.user_type_id = mtp.user_type_id
+                                    WHERE mp.object_id = m.object_id
+                                      AND (mtp.collation_name IS NOT NULL OR mp.system_type_id IN (35, 99, 167, 175, 231, 239))
+                                ) THEN 1 ELSE 0 END AS BIT) AS has_character_parameters,
+                                CAST(CASE WHEN EXISTS (
+                                    SELECT 1
+                                    FROM sys.sql_expression_dependencies sed
+                                    LEFT JOIN sys.objects ro
+                                        ON sed.referenced_id = ro.object_id
+                                    LEFT JOIN sys.columns rc
+                                        ON sed.referenced_id = rc.object_id
+                                       AND (
+                                           (sed.referenced_minor_id > 0 AND rc.column_id = sed.referenced_minor_id)
+                                           OR (sed.referenced_minor_id = 0 AND RTRIM(ro.type) IN ('IF', 'TF', 'FT'))
+                                       )
+                                    LEFT JOIN sys.parameters rp
+                                        ON sed.referenced_id = rp.object_id
+                                       AND sed.referenced_minor_id = 0
+                                    LEFT JOIN sys.types rtp
+                                        ON rp.user_type_id = rtp.user_type_id
+                                    WHERE sed.referencing_id = m.object_id
+                                      AND (
+                                          rc.collation_name IS NOT NULL
+                                          OR rc.system_type_id IN (35, 99, 167, 175, 231, 239)
+                                          OR rtp.collation_name IS NOT NULL
+                                          OR rp.system_type_id IN (35, 99, 167, 175, 231, 239)
+                                      )
+                                ) THEN 1 ELSE 0 END AS BIT) AS has_character_dependencies
+                        ) mod_char
+                        WHERE o.is_ms_shipped = 0
+                          AND (ISNULL(m.is_schema_bound, 0) = 1 OR RTRIM(o.type) IN ('IF', 'TF', 'FT'))
+                          AND (
+                              mod_char.has_character_columns = 1
+                              OR mod_char.has_character_parameters = 1
+                              OR mod_char.has_character_dependencies = 1
+                              OR (
+                                  ISNULL(m.uses_database_collation, 0) = 1
+                                  AND (
+                                      CHARINDEX(N'''', ISNULL(m.definition, N'')) > 0
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%CHAR%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%TEXT%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%SYSNAME%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%CONCAT%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%SUBSTRING%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%TRIM%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%UPPER%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%LOWER%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%REPLACE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%LEFT%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%RIGHT%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%LEN%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%FORMAT%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%DATENAME%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%STR%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%SOUNDEX%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%DIFFERENCE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%PATINDEX%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%QUOTENAME%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%REPLICATE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%REVERSE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%SPACE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%STUFF%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%TRANSLATE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%UNICODE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%ASCII%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%LIKE%'
+                                      OR UPPER(ISNULL(m.definition, N'')) LIKE N'%DATABASE_DEFAULT%'
+                                  )
+                              )
+                          )
                         ORDER BY s.name, o.name;
 
-                        -- 3b. Computed columns
+                        -- 3b. Collation-dependent computed columns
                         SELECT TOP ({topLimit})
                             s.name AS schema_name,
                             t.name AS table_name,
@@ -660,26 +1449,69 @@ namespace CollationModifier.Services
                                     THEN LEFT(ISNULL(c.definition, N''), {maxDefLen}) + N'...'
                                 ELSE LEFT(ISNULL(c.definition, N''), {maxDefLen})
                             END AS expression,
+                            c.collation_name,
+                            cc_dep.references_character_column,
                             COUNT(*) OVER () AS total_count
                         FROM sys.computed_columns c
                         JOIN sys.tables t ON c.object_id = t.object_id
                         JOIN sys.schemas s ON t.schema_id = s.schema_id
+                        CROSS APPLY (
+                            SELECT CAST(CASE WHEN EXISTS (
+                                SELECT 1
+                                FROM sys.sql_expression_dependencies sed
+                                JOIN sys.columns rc
+                                    ON sed.referenced_id = rc.object_id
+                                   AND sed.referenced_minor_id = rc.column_id
+                                WHERE sed.referencing_id = c.object_id
+                                  AND sed.referencing_minor_id = c.column_id
+                                  AND sed.referenced_minor_id > 0
+                                  AND (rc.collation_name IS NOT NULL OR rc.system_type_id IN (35, 99, 167, 175, 231, 239))
+                            ) OR EXISTS (
+                                SELECT 1
+                                FROM sys.columns tc
+                                WHERE tc.object_id = c.object_id
+                                  AND tc.column_id <> c.column_id
+                                  AND (tc.collation_name IS NOT NULL OR tc.system_type_id IN (35, 99, 167, 175, 231, 239))
+                                  AND CHARINDEX(N'[' + REPLACE(tc.name, N']', N']]') + N']', ISNULL(c.definition, N'')) > 0
+                            ) THEN 1 ELSE 0 END AS BIT) AS references_character_column
+                        ) cc_dep
+                        WHERE t.is_ms_shipped = 0
+                          AND (
+                              c.collation_name IS NOT NULL
+                              OR cc_dep.references_character_column = 1
+                              OR CHARINDEX(N'''', ISNULL(c.definition, N'')) > 0
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%CHAR%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%TEXT%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%SYSNAME%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%CONCAT%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%SUBSTRING%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%TRIM%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%UPPER%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%LOWER%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%REPLACE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%LEFT%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%RIGHT%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%LEN%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%FORMAT%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%DATENAME%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%STR%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%SOUNDEX%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%DIFFERENCE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%PATINDEX%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%QUOTENAME%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%REPLICATE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%REVERSE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%SPACE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%STUFF%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%TRANSLATE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%UNICODE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%ASCII%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%LIKE%'
+                              OR UPPER(ISNULL(c.definition, N'')) LIKE N'%DATABASE_DEFAULT%'
+                          )
                         ORDER BY s.name, t.name, c.name;
 
-                        -- 3c. Foreign Keys
-                        SELECT TOP ({topLimit})
-                            s.name AS schema_name,
-                            fk.name AS constraint_name,
-                            t.name AS parent_table,
-                            rt.name AS referenced_table,
-                            COUNT(*) OVER () AS total_count
-                        FROM sys.foreign_keys fk
-                        JOIN sys.tables t ON fk.parent_object_id = t.object_id
-                        JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
-                        JOIN sys.schemas s ON fk.schema_id = s.schema_id
-                        ORDER BY s.name, fk.name;
-
-                        -- 3d. Check Constraints
+                        -- 3c. Collation-dependent check constraints
                         SELECT TOP ({topLimit})
                             s.name AS schema_name,
                             chk.name AS constraint_name,
@@ -689,10 +1521,70 @@ namespace CollationModifier.Services
                                     THEN LEFT(ISNULL(chk.definition, N''), {maxDefLen}) + N'...'
                                 ELSE LEFT(ISNULL(chk.definition, N''), {maxDefLen})
                             END AS expression,
+                            chk_dep.references_character_column,
                             COUNT(*) OVER () AS total_count
                         FROM sys.check_constraints chk
                         JOIN sys.tables t ON chk.parent_object_id = t.object_id
                         JOIN sys.schemas s ON chk.schema_id = s.schema_id
+                        CROSS APPLY (
+                            SELECT CAST(CASE WHEN EXISTS (
+                                SELECT 1
+                                FROM sys.columns pc
+                                WHERE pc.object_id = chk.parent_object_id
+                                  AND chk.parent_column_id > 0
+                                  AND pc.column_id = chk.parent_column_id
+                                  AND (pc.collation_name IS NOT NULL OR pc.system_type_id IN (35, 99, 167, 175, 231, 239))
+                            ) OR EXISTS (
+                                SELECT 1
+                                FROM sys.sql_expression_dependencies sed
+                                JOIN sys.columns rc
+                                    ON sed.referenced_id = rc.object_id
+                                   AND sed.referenced_minor_id = rc.column_id
+                                WHERE sed.referencing_id = chk.object_id
+                                  AND sed.referenced_id = chk.parent_object_id
+                                  AND sed.referenced_minor_id > 0
+                                  AND (rc.collation_name IS NOT NULL OR rc.system_type_id IN (35, 99, 167, 175, 231, 239))
+                            ) OR EXISTS (
+                                SELECT 1
+                                FROM sys.columns tc
+                                WHERE tc.object_id = chk.parent_object_id
+                                  AND (tc.collation_name IS NOT NULL OR tc.system_type_id IN (35, 99, 167, 175, 231, 239))
+                                  AND CHARINDEX(N'[' + REPLACE(tc.name, N']', N']]') + N']', ISNULL(chk.definition, N'')) > 0
+                            ) THEN 1 ELSE 0 END AS BIT) AS references_character_column
+                        ) chk_dep
+                        WHERE t.is_ms_shipped = 0
+                          AND (
+                              chk_dep.references_character_column = 1
+                              OR CHARINDEX(N'''', ISNULL(chk.definition, N'')) > 0
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%CHAR%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%TEXT%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%SYSNAME%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%CONCAT%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%SUBSTRING%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%TRIM%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%UPPER%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%LOWER%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%REPLACE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%LEFT%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%RIGHT%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%LEN%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%FORMAT%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%DATENAME%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%STR%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%SOUNDEX%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%DIFFERENCE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%PATINDEX%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%QUOTENAME%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%REPLICATE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%REVERSE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%SPACE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%STUFF%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%TRANSLATE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%UNICODE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%ASCII%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%LIKE%'
+                              OR UPPER(ISNULL(chk.definition, N'')) LIKE N'%DATABASE_DEFAULT%'
+                          )
                         ORDER BY s.name, chk.name;
 
                         -- 4. Target database collation
@@ -749,14 +1641,14 @@ namespace CollationModifier.Services
                     observedSessions++;
                     if (reader.FieldCount > 5 && !reader.IsDBNull(5))
                     {
-                        totalSessions = Math.Max(totalSessions, Convert.ToInt32(reader.GetValue(5)));
+                        totalSessions = Math.Max(totalSessions, Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture));
                     }
 
                     if (report.ActiveSessions.Count < MaxPreflightSampleRows)
                     {
                         report.ActiveSessions.Add(new ActiveSessionInfo
                         {
-                            SessionId = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0,
+                            SessionId = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture) : 0,
                             LoginName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
                             HostName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty,
                             ProgramName = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty,
@@ -770,119 +1662,158 @@ namespace CollationModifier.Services
 
             int totalSchemaDependencies = 0;
 
-            // 3a. Schema-bound views / modules
+            // 3a. Collation-dependent schema-bound modules and table-valued functions
             if (await reader.NextResultAsync(cancellationToken))
             {
                 int sectionTotal = 0;
                 int sectionObserved = 0;
+                int sectionBlocking = 0;
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     sectionObserved++;
-                    if (reader.FieldCount > 3 && !reader.IsDBNull(3))
+                    string schemaName = !reader.IsDBNull(0) ? reader.GetString(0) : "dbo";
+                    string objectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
+                    string objectTypeCode = reader.FieldCount > 2 && !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                    string objectTypeDesc = reader.FieldCount > 3 && !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                    bool isSchemaBound = reader.FieldCount > 4 && !reader.IsDBNull(4) && Convert.ToBoolean(reader.GetValue(4), CultureInfo.InvariantCulture);
+                    bool hasCharacterColumns = reader.FieldCount > 6 && !reader.IsDBNull(6) && Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture);
+                    bool hasCharacterParameters = reader.FieldCount > 7 && !reader.IsDBNull(7) && Convert.ToBoolean(reader.GetValue(7), CultureInfo.InvariantCulture);
+                    bool hasCharacterDependencies = reader.FieldCount > 8 && !reader.IsDBNull(8) && Convert.ToBoolean(reader.GetValue(8), CultureInfo.InvariantCulture);
+                    string definition = reader.FieldCount > 9 && !reader.IsDBNull(9) ? reader.GetString(9) : string.Empty;
+
+                    if (reader.FieldCount > 10 && !reader.IsDBNull(10))
                     {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(3)));
+                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(10), CultureInfo.InvariantCulture));
                     }
 
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    var dep = CreateModuleDependencyIfBlocking(
+                        schemaName,
+                        objectName,
+                        objectTypeCode,
+                        objectTypeDesc,
+                        isSchemaBound,
+                        hasCharacterColumns,
+                        hasCharacterParameters,
+                        hasCharacterDependencies,
+                        definition);
+                    if (dep != null)
                     {
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        sectionBlocking++;
+                        if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
                         {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Schema-Bound Object",
-                            Details = $"Definition is schema-bound ({(!reader.IsDBNull(2) ? reader.GetString(2) : string.Empty)})."
-                        });
+                            report.SchemaDependencies.Add(dep);
+                        }
                     }
                 }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+                int adjustedTotal = Math.Max(0, sectionTotal - (sectionObserved - sectionBlocking));
+                totalSchemaDependencies += Math.Max(adjustedTotal, sectionBlocking);
             }
 
-            // 3b. Computed columns
+            // 3b. Collation-dependent computed columns
             if (await reader.NextResultAsync(cancellationToken))
             {
                 int sectionTotal = 0;
                 int sectionObserved = 0;
+                int sectionBlocking = 0;
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     sectionObserved++;
-                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
+                    string schemaName = !reader.IsDBNull(0) ? reader.GetString(0) : "dbo";
+                    string tableName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
+                    string columnName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                    string expression = reader.FieldCount > 3 && !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                    string? collationName = null;
+                    bool referencesCharacterColumn = false;
+
+                    if (reader.FieldCount >= 6)
                     {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
+                        collationName = !reader.IsDBNull(4) ? reader.GetString(4) : null;
+                        referencesCharacterColumn = !reader.IsDBNull(5) && Convert.ToBoolean(reader.GetValue(5), CultureInfo.InvariantCulture);
+                        if (reader.FieldCount > 6 && !reader.IsDBNull(6))
+                        {
+                            sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture));
+                        }
+                    }
+                    else if (reader.FieldCount == 5 && !reader.IsDBNull(4))
+                    {
+                        if (reader.GetFieldType(4) == typeof(bool))
+                        {
+                            referencesCharacterColumn = Convert.ToBoolean(reader.GetValue(4), CultureInfo.InvariantCulture);
+                        }
+                        else
+                        {
+                            sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture));
+                        }
                     }
 
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    var dep = CreateComputedColumnDependencyIfBlocking(
+                        schemaName,
+                        tableName,
+                        columnName,
+                        expression,
+                        collationName,
+                        referencesCharacterColumn);
+                    if (dep != null)
                     {
-                        string tableName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
-                        string columnName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        sectionBlocking++;
+                        if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
                         {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = $"{tableName}.{columnName}",
-                            ObjectType = "Computed Column",
-                            Details = $"Computed column expression: {expression}"
-                        });
+                            report.SchemaDependencies.Add(dep);
+                        }
                     }
                 }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+                int adjustedTotal = Math.Max(0, sectionTotal - (sectionObserved - sectionBlocking));
+                totalSchemaDependencies += Math.Max(adjustedTotal, sectionBlocking);
             }
 
-            // 3c. Foreign Keys
+            // 3c. Collation-dependent check constraints (foreign keys are intentionally excluded as non-blocking)
             if (await reader.NextResultAsync(cancellationToken))
             {
                 int sectionTotal = 0;
                 int sectionObserved = 0;
+                int sectionBlocking = 0;
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     sectionObserved++;
-                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
+                    string schemaName = !reader.IsDBNull(0) ? reader.GetString(0) : "dbo";
+                    string constraintName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
+                    string tableName = reader.FieldCount > 2 && !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
+                    string expression = reader.FieldCount > 3 && !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
+                    bool referencesCharacterColumn = false;
+
+                    if (reader.FieldCount >= 5)
                     {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
+                        if (reader.GetFieldType(4) == typeof(bool))
+                        {
+                            referencesCharacterColumn = !reader.IsDBNull(4) && Convert.ToBoolean(reader.GetValue(4), CultureInfo.InvariantCulture);
+                            if (reader.FieldCount > 5 && !reader.IsDBNull(5))
+                            {
+                                sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture));
+                            }
+                        }
+                        else if (!reader.IsDBNull(4))
+                        {
+                            sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture));
+                        }
                     }
 
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
+                    var dep = CreateCheckConstraintDependencyIfBlocking(
+                        schemaName,
+                        constraintName,
+                        tableName,
+                        expression,
+                        referencesCharacterColumn);
+                    if (dep != null)
                     {
-                        string parentTable = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string referencedTable = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
+                        sectionBlocking++;
+                        if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
                         {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Foreign Key Constraint",
-                            Details = $"Table '{parentTable}' references '{referencedTable}'."
-                        });
+                            report.SchemaDependencies.Add(dep);
+                        }
                     }
                 }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
-            }
-
-            // 3d. Check Constraints
-            if (await reader.NextResultAsync(cancellationToken))
-            {
-                int sectionTotal = 0;
-                int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    sectionObserved++;
-                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
-                    {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
-                    }
-
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
-                    {
-                        string tableName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
-                        {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Check Constraint",
-                            Details = $"Check constraint on table '{tableName}': {expression}"
-                        });
-                    }
-                }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
+                int adjustedTotal = Math.Max(0, sectionTotal - (sectionObserved - sectionBlocking));
+                totalSchemaDependencies += Math.Max(adjustedTotal, sectionBlocking);
             }
 
             report.TotalSchemaDependencyCount = Math.Max(totalSchemaDependencies, report.SchemaDependencies.Count);
@@ -907,8 +1838,8 @@ namespace CollationModifier.Services
             {
                 if (await reader.ReadAsync(cancellationToken))
                 {
-                    int userColumnCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
-                    int retainedColumnCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
+                    int userColumnCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture) : 0;
+                    int retainedColumnCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture) : 0;
                     EvaluateColumnCollationCounts(userColumnCount, retainedColumnCount, targetCollation, report);
                 }
             }
@@ -1025,21 +1956,20 @@ namespace CollationModifier.Services
                 return report;
             }
 
-            var safeDbName = EscapeIdentifier(databaseName);
             try
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
 
-                    var batchedQuery = BuildPreflightBatchedQuery(safeDbName);
+                    var batchedQuery = BuildPreflightQuery(databaseName);
 
                     using (var command = new SqlCommand(batchedQuery, connection))
                     {
                         command.Parameters.AddWithValue("@DbName", databaseName);
                         command.Parameters.AddWithValue("@TargetCollation", targetCollation?.Trim() ?? string.Empty);
                         command.Parameters.AddWithValue("@BackupDirectory", NormalizeBackupDirectoryForServerCheck(backupDirectory));
-                        using (var reader = await ExecuteReaderAsync(command, cancellationToken))
+                        using (var reader = await ExecutePreflightReaderAsync(command, cancellationToken))
                         {
                             await PopulatePreflightReportFromReaderAsync(
                                 reader,
@@ -1578,6 +2508,13 @@ namespace CollationModifier.Services
         }
 
         internal Func<SqlCommand, CancellationToken, Task<int>>? NonQueryCommandExecutor { get; set; }
+
+        protected internal virtual async Task<DbDataReader> ExecutePreflightReaderAsync(
+            SqlCommand command,
+            CancellationToken cancellationToken = default)
+        {
+            return await ExecuteReaderAsync(command, cancellationToken);
+        }
 
         protected internal virtual bool IsConnectionOpen(SqlConnection connection)
         {

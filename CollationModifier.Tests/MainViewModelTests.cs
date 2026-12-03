@@ -648,6 +648,7 @@ namespace CollationModifier.Tests
         public Func<SqlConnection, CancellationToken, Task>? OnOpenConnection { get; set; }
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
         public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecuteReader { get; set; }
+        public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecutePreflightReader { get; set; }
         public PreflightReport? SimulatedPreflightReport { get; set; }
         public List<CancellationToken> RecordedOpenTokens { get; } = new List<CancellationToken>();
         public List<SqlConnection> OpenedConnections { get; } = new List<SqlConnection>();
@@ -764,7 +765,7 @@ namespace CollationModifier.Tests
                 return;
             }
 
-            if (SimulateConnectionOpen || OnExecuteCommand != null || OnExecuteReader != null)
+            if (SimulateConnectionOpen || OnExecuteCommand != null || OnExecuteReader != null || OnExecutePreflightReader != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 MarkConnectionOpen(connection);
@@ -772,6 +773,32 @@ namespace CollationModifier.Tests
             }
 
             await base.OpenConnectionAsync(connection, cancellationToken);
+        }
+
+        protected internal override async Task<System.Data.Common.DbDataReader> ExecutePreflightReaderAsync(
+            SqlCommand command,
+            CancellationToken cancellationToken = default)
+        {
+            if (OnExecutePreflightReader != null)
+            {
+                var recordedParams = new SqlParameter[command.Parameters.Count];
+                for (int i = 0; i < command.Parameters.Count; i++)
+                {
+                    recordedParams[i] = command.Parameters[i];
+                }
+
+                ExecutedReaderCommands.Add(new RecordedSqlCommand(
+                    command.CommandText,
+                    command.CommandTimeout,
+                    cancellationToken,
+                    recordedParams,
+                    command.Connection));
+
+                cancellationToken.ThrowIfCancellationRequested();
+                return await OnExecutePreflightReader(command, cancellationToken);
+            }
+
+            return await base.ExecutePreflightReaderAsync(command, cancellationToken);
         }
 
         protected internal override async Task<System.Data.Common.DbDataReader> ExecuteReaderAsync(
@@ -839,13 +866,6 @@ namespace CollationModifier.Tests
             computedTable.Columns.Add("column_name", typeof(string));
             computedTable.Columns.Add("expression", typeof(string));
             dataSet.Tables.Add(computedTable);
-
-            var fkTable = new DataTable("ForeignKeys");
-            fkTable.Columns.Add("schema_name", typeof(string));
-            fkTable.Columns.Add("constraint_name", typeof(string));
-            fkTable.Columns.Add("parent_table", typeof(string));
-            fkTable.Columns.Add("referenced_table", typeof(string));
-            dataSet.Tables.Add(fkTable);
 
             var checkTable = new DataTable("CheckConstraints");
             checkTable.Columns.Add("schema_name", typeof(string));
@@ -1900,8 +1920,9 @@ namespace CollationModifier.Tests
                     {
                         SchemaDependencies = new List<SchemaDependencyInfo>
                         {
-                            new SchemaDependencyInfo { ObjectName = "vw_Orders", ObjectType = "Schema-Bound Object", SchemaName = "dbo", Details = "Definition is schema-bound (VIEW)." },
-                            new SchemaDependencyInfo { ObjectName = "tbl_Users.FullAddress", ObjectType = "Computed Column", SchemaName = "dbo", Details = "Computed column expression: [Street] + [City]" }
+                            new SchemaDependencyInfo { ObjectName = "vw_Orders", ObjectType = "Schema-Bound Object", SchemaName = "dbo", Details = "Schema-bound VIEW blocks ALTER DATABASE COLLATE due to database collation or character references." },
+                            new SchemaDependencyInfo { ObjectName = "tbl_Users.FullAddress", ObjectType = "Computed Column", SchemaName = "dbo", Details = "Computed column expression blocks ALTER DATABASE COLLATE: ([Street] + ' ' + [City])" },
+                            new SchemaDependencyInfo { ObjectName = "CK_Orders_Status", ObjectType = "Check Constraint", SchemaName = "dbo", Details = "Check constraint on table 'Orders' blocks ALTER DATABASE COLLATE: ([Status] = 'Open')" }
                         }
                     }
                 };
@@ -1914,30 +1935,73 @@ namespace CollationModifier.Tests
 
                 await vm.ProcessCollationChangeAsync();
 
-                Assert(mockService.BackupCount == 0, "Backup should NOT have been performed when schema dependencies exist!");
-                Assert(mockService.AlterCollationCount == 0, "Alter Collation should NOT have been performed when schema dependencies exist!");
+                Assert(mockService.BackupCount == 0, "Backup should NOT have been performed when true collation blockers exist!");
+                Assert(mockService.AlterCollationCount == 0, "Alter Collation should NOT have been performed when true collation blockers exist!");
                 Assert(vm.StatusMessage.Contains("Process failed before backup"), $"Expected status message to indicate failure before backup, got: '{vm.StatusMessage}'");
+                Assert(vm.DetailedError != null && vm.DetailedError.Contains("ALTER DATABASE COLLATE"), $"Expected DetailedError to describe ALTER DATABASE COLLATE blockers, got: '{vm.DetailedError}'");
             });
 
             RunSyncTest("PreflightReport_GetDiagnosticSummary_FormatsDetailsCorrectly", () =>
             {
+                // Verify foreign keys do NOT populate SchemaDependencies or trigger HasBlockingConditions
+                var fkOnlyReport = new PreflightReport { DatabaseName = "NormalizedOrdersDB" };
+                DatabaseService.EvaluateSchemaDependencies(
+                    fkOnlyReport,
+                    foreignKeys: new[]
+                    {
+                        new DatabaseService.ForeignKeyDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "FK_Orders_Users",
+                            ParentTable = "Orders",
+                            ReferencedTable = "Users"
+                        }
+                    });
+                Assert(!fkOnlyReport.HasSchemaDependencies, "Foreign keys must not populate SchemaDependencies.");
+                Assert(!fkOnlyReport.HasBlockingConditions, "Foreign keys alone must not set HasBlockingConditions to true.");
+                Assert(fkOnlyReport.GetDiagnosticSummary().Contains("Status: PASSED"), "Report with only foreign keys should pass.");
+
                 var report = new PreflightReport
                 {
                     DatabaseName = "TestDiagDB",
                     ActiveSessions = new List<ActiveSessionInfo>
                     {
                         new ActiveSessionInfo { SessionId = 60, LoginName = "db_admin", HostName = "SERVER1", ProgramName = "SSMS", Status = "sleeping" }
-                    },
-                    SchemaDependencies = new List<SchemaDependencyInfo>
-                    {
-                        new SchemaDependencyInfo { ObjectName = "FK_Orders_Users", ObjectType = "Foreign Key Constraint", SchemaName = "dbo", Details = "Table 'Orders' references 'Users'." }
                     }
                 };
+                DatabaseService.EvaluateSchemaDependencies(
+                    report,
+                    modules: new[]
+                    {
+                        new DatabaseService.SqlModuleDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ObjectName = "fn_ActiveCustomers",
+                            ObjectTypeCode = "IF",
+                            ObjectTypeDesc = "SQL_INLINE_TABLE_VALUED_FUNCTION",
+                            IsSchemaBound = false,
+                            HasCharacterColumns = true
+                        }
+                    },
+                    checkConstraints: new[]
+                    {
+                        new DatabaseService.CheckConstraintDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "CK_Orders_Status",
+                            TableName = "Orders",
+                            Expression = "([Status]='Active')",
+                            ReferencesCharacterColumn = true
+                        }
+                    });
 
                 string summary = report.GetDiagnosticSummary();
                 Assert(summary.Contains("FAILED (Blocking items found)"), "Summary should indicate failure");
                 Assert(summary.Contains("Session ID: 60"), "Summary should include session ID");
-                Assert(summary.Contains("FK_Orders_Users"), "Summary should include foreign key constraint name");
+                Assert(summary.Contains("ALTER DATABASE COLLATE"), "Summary should describe listed items as blockers for ALTER DATABASE COLLATE");
+                Assert(summary.Contains("fn_ActiveCustomers"), "Summary should include collation-dependent table-valued function");
+                Assert(summary.Contains("CK_Orders_Status"), "Summary should include collation-dependent check constraint");
+                Assert(!summary.Contains("FK_Orders_Users"), "Summary must not include non-blocking foreign keys");
             });
 
             RunSyncTest("DatabaseService_EvaluatePermissions_Fails_WhenBackupDatabasePermissionMissing", () =>
@@ -7051,7 +7115,6 @@ namespace CollationModifier.Tests
                     "FROM sys.dm_exec_sessions",
                     "FROM sys.sql_modules",
                     "FROM sys.computed_columns",
-                    "FROM sys.foreign_keys",
                     "FROM sys.check_constraints"
                 };
 
@@ -7060,11 +7123,14 @@ namespace CollationModifier.Tests
                     Assert(sql.Contains(viewClause, StringComparison.Ordinal), $"Preflight query must inspect '{viewClause}'.");
                 }
 
+                Assert(!sql.Contains("sys.foreign_keys", StringComparison.OrdinalIgnoreCase),
+                    "Preflight query must omit non-blocking sys.foreign_keys.");
+
                 int topCount = CountOccurrences(sql, $"SELECT TOP ({sampleCap})");
-                Assert(topCount == 5, $"Expected all 5 session/dependency queries to be capped with SELECT TOP ({sampleCap}), found {topCount}.");
+                Assert(topCount == 4, $"Expected all 4 session/dependency queries to be capped with SELECT TOP ({sampleCap}), found {topCount}.");
 
                 int windowTotalCount = CountOccurrences(sql, "COUNT(*) OVER () AS total_count");
-                Assert(windowTotalCount == 5, $"Expected all 5 session/dependency queries to project COUNT(*) OVER () AS total_count, found {windowTotalCount}.");
+                Assert(windowTotalCount == 4, $"Expected all 4 session/dependency queries to project COUNT(*) OVER () AS total_count, found {windowTotalCount}.");
 
                 Assert(sql.Contains("LEFT(ISNULL(c.definition", StringComparison.Ordinal), "Computed column definition must be trimmed with LEFT(...) in SQL.");
                 Assert(sql.Contains("LEFT(ISNULL(chk.definition", StringComparison.Ordinal), "Check constraint definition must be trimmed with LEFT(...) in SQL.");
@@ -7097,54 +7163,51 @@ namespace CollationModifier.Tests
                 }
                 dataSet.Tables.Add(sessionsTable);
 
-                // 3a. Schema-bound modules (10 sample rows, total_count = 2500)
+                // 3a. Collation-dependent schema-bound modules (10 sample rows, total_count = 4000)
                 var modulesTable = new System.Data.DataTable();
                 modulesTable.Columns.Add("schema_name", typeof(string));
                 modulesTable.Columns.Add("object_name", typeof(string));
-                modulesTable.Columns.Add("object_type", typeof(string));
+                modulesTable.Columns.Add("object_type_code", typeof(string));
+                modulesTable.Columns.Add("object_type_desc", typeof(string));
+                modulesTable.Columns.Add("is_schema_bound", typeof(bool));
+                modulesTable.Columns.Add("uses_database_collation", typeof(bool));
+                modulesTable.Columns.Add("has_character_columns", typeof(bool));
+                modulesTable.Columns.Add("has_character_parameters", typeof(bool));
+                modulesTable.Columns.Add("has_character_dependencies", typeof(bool));
+                modulesTable.Columns.Add("definition", typeof(string));
                 modulesTable.Columns.Add("total_count", typeof(int));
                 for (int i = 1; i <= 10; i++)
                 {
-                    modulesTable.Rows.Add("dbo", $"vw_Bound_{i}", "VIEW", 2500);
+                    modulesTable.Rows.Add("dbo", $"vw_Bound_{i}", "V", "VIEW", true, true, true, false, true, "CREATE VIEW dbo.vw_Bound WITH SCHEMABINDING AS SELECT Code FROM dbo.Orders", 4000);
                 }
                 dataSet.Tables.Add(modulesTable);
 
-                // 3b. Computed columns (10 sample rows, total_count = 2500)
+                // 3b. Collation-dependent computed columns (10 sample rows, total_count = 3000)
                 var computedTable = new System.Data.DataTable();
                 computedTable.Columns.Add("schema_name", typeof(string));
                 computedTable.Columns.Add("table_name", typeof(string));
                 computedTable.Columns.Add("column_name", typeof(string));
                 computedTable.Columns.Add("expression", typeof(string));
+                computedTable.Columns.Add("collation_name", typeof(string));
+                computedTable.Columns.Add("references_character_column", typeof(bool));
                 computedTable.Columns.Add("total_count", typeof(int));
                 for (int i = 1; i <= 10; i++)
                 {
-                    computedTable.Rows.Add("dbo", $"Orders_{i}", "NormalizedCode", "([Code]+'X')", 2500);
+                    computedTable.Rows.Add("dbo", $"Orders_{i}", "NormalizedCode", "([Code]+'X')", "SQL_Latin1_General_CP1_CI_AS", true, 3000);
                 }
                 dataSet.Tables.Add(computedTable);
 
-                // 3c. Foreign keys (10 sample rows, total_count = 2500)
-                var fkTable = new System.Data.DataTable();
-                fkTable.Columns.Add("schema_name", typeof(string));
-                fkTable.Columns.Add("constraint_name", typeof(string));
-                fkTable.Columns.Add("parent_table", typeof(string));
-                fkTable.Columns.Add("referenced_table", typeof(string));
-                fkTable.Columns.Add("total_count", typeof(int));
-                for (int i = 1; i <= 10; i++)
-                {
-                    fkTable.Rows.Add("dbo", $"FK_Orders_Customers_{i}", "Orders", "Customers", 2500);
-                }
-                dataSet.Tables.Add(fkTable);
-
-                // 3d. Check constraints (10 sample rows, total_count = 2500)
+                // 3c. Collation-dependent check constraints (10 sample rows, total_count = 3000)
                 var chkTable = new System.Data.DataTable();
                 chkTable.Columns.Add("schema_name", typeof(string));
                 chkTable.Columns.Add("constraint_name", typeof(string));
                 chkTable.Columns.Add("table_name", typeof(string));
                 chkTable.Columns.Add("expression", typeof(string));
+                chkTable.Columns.Add("references_character_column", typeof(bool));
                 chkTable.Columns.Add("total_count", typeof(int));
                 for (int i = 1; i <= 10; i++)
                 {
-                    chkTable.Rows.Add("dbo", $"CK_Orders_Status_{i}", "Orders", "([Status]<>'')", 2500);
+                    chkTable.Rows.Add("dbo", $"CK_Orders_Status_{i}", "Orders", "([Status]<>'')", true, 3000);
                 }
                 dataSet.Tables.Add(chkTable);
 
@@ -7169,7 +7232,7 @@ namespace CollationModifier.Tests
                 Assert(report.ActiveSessions.Count == DatabaseService.MaxPreflightSampleRows,
                     $"Expected sampled ActiveSessions capped at {DatabaseService.MaxPreflightSampleRows}, got {report.ActiveSessions.Count}.");
                 Assert(report.TotalSchemaDependencyCount == 10000,
-                    $"Expected TotalSchemaDependencyCount 10000 across all 4 dependency categories, got {report.TotalSchemaDependencyCount}.");
+                    $"Expected TotalSchemaDependencyCount 10000 across all 3 blocking dependency categories, got {report.TotalSchemaDependencyCount}.");
                 Assert(report.SchemaDependencies.Count == DatabaseService.MaxPreflightSampleRows,
                     $"Expected sampled SchemaDependencies capped at {DatabaseService.MaxPreflightSampleRows}, got {report.SchemaDependencies.Count}.");
                 Assert(report.UserCharacterColumnCount == 42 && report.RetainedColumnCount == 18,
@@ -7559,6 +7622,413 @@ namespace CollationModifier.Tests
                     $"Expected MainViewModel.ConnectAsync to pass trustServerCertificate=false by default, got '{mockDb.LastTrustServerCertificate}'.");
             });
 
+            RunSyncTest("DatabaseService_BuildPreflightQuery_SingleBatch_OmitsForeignKeys_AndScopesTrueCollationBlockers", () =>
+            {
+                string query = DatabaseService.BuildPreflightQuery("Normalized]DB");
+
+                Assert(query.Contains("USE [Normalized]]DB];"), "BuildPreflightQuery must escape right brackets in database identifier.");
+                Assert(!query.Contains("sys.foreign_keys", StringComparison.OrdinalIgnoreCase),
+                    "BuildPreflightQuery must omit sys.foreign_keys because foreign keys do not block ALTER DATABASE COLLATE.");
+                Assert(query.Contains("fn_my_permissions"), "BuildPreflightQuery must include permissions check in single batch.");
+                Assert(query.Contains("sys.dm_exec_sessions"), "BuildPreflightQuery must include active sessions check in single batch.");
+                Assert(query.Contains("sys.sql_modules"), "BuildPreflightQuery must filter sys.sql_modules.");
+                Assert(query.Contains("sys.sql_expression_dependencies"), "BuildPreflightQuery must inspect sys.sql_expression_dependencies.");
+                Assert(query.Contains("sys.parameters"), "BuildPreflightQuery must inspect sys.parameters.");
+                Assert(query.Contains("sys.columns"), "BuildPreflightQuery must inspect sys.columns.");
+                Assert(query.Contains("'IF', 'TF', 'FT'"), "BuildPreflightQuery must include table-valued functions (IF, TF, FT).");
+                Assert(query.Contains("sys.computed_columns"), "BuildPreflightQuery must filter sys.computed_columns.");
+                Assert(query.Contains("sys.check_constraints"), "BuildPreflightQuery must filter sys.check_constraints.");
+                Assert(query.Contains("DATABASEPROPERTYEX"), "BuildPreflightQuery must inspect current database collation in single batch.");
+            });
+
+            RunSyncTest("DatabaseService_EvaluateSchemaDependencies_IgnoresForeignKeys_AndNumericBitTemporalObjects", () =>
+            {
+                var report = new PreflightReport { DatabaseName = "NormalizedSchemaDB" };
+
+                DatabaseService.EvaluateSchemaDependencies(
+                    report,
+                    modules: new[]
+                    {
+                        // Schema-bound view touching only numeric/temporal columns
+                        new DatabaseService.SqlModuleDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ObjectName = "vw_OrderTotals",
+                            ObjectTypeCode = "V",
+                            ObjectTypeDesc = "VIEW",
+                            IsSchemaBound = true,
+                            UsesDatabaseCollation = true,
+                            HasCharacterColumns = false,
+                            HasCharacterParameters = false,
+                            HasCharacterDependencies = false,
+                            Definition = "CREATE VIEW dbo.vw_OrderTotals WITH SCHEMABINDING AS SELECT OrderId, Quantity * UnitPrice AS Total FROM dbo.OrderLines"
+                        },
+                        // Inline TVF with only temporal/numeric parameters and columns
+                        new DatabaseService.SqlModuleDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ObjectName = "fn_OrdersSince",
+                            ObjectTypeCode = "IF",
+                            ObjectTypeDesc = "SQL_INLINE_TABLE_VALUED_FUNCTION",
+                            IsSchemaBound = false,
+                            HasCharacterColumns = false,
+                            HasCharacterParameters = false,
+                            HasCharacterDependencies = false,
+                            Definition = "CREATE FUNCTION dbo.fn_OrdersSince(@Since DATE) RETURNS TABLE AS RETURN (SELECT OrderId FROM dbo.Orders WHERE OrderDate >= '2026-01-01' AND OrderDate >= @Since)"
+                        },
+                        // Non-schema-bound stored procedure referencing strings (does NOT block ALTER DATABASE COLLATE)
+                        new DatabaseService.SqlModuleDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ObjectName = "usp_FindOrdersByStatus",
+                            ObjectTypeCode = "P",
+                            ObjectTypeDesc = "SQL_STORED_PROCEDURE",
+                            IsSchemaBound = false,
+                            HasCharacterParameters = true,
+                            HasCharacterDependencies = true,
+                            Definition = "CREATE PROCEDURE dbo.usp_FindOrdersByStatus @Status NVARCHAR(20) AS SELECT * FROM dbo.Orders WHERE Status = 'Open'"
+                        }
+                    },
+                    computedColumns: new[]
+                    {
+                        new DatabaseService.ComputedColumnDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            TableName = "OrderLines",
+                            ColumnName = "ExtendedAmount",
+                            Expression = "([Quantity]*[UnitPrice])",
+                            CollationName = null,
+                            ReferencesCharacterColumn = false
+                        },
+                        new DatabaseService.ComputedColumnDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            TableName = "Orders",
+                            ColumnName = "DueDate",
+                            Expression = "(dateadd(day,(30),[OrderDate]))",
+                            CollationName = null,
+                            ReferencesCharacterColumn = false
+                        },
+                        new DatabaseService.ComputedColumnDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            TableName = "Orders",
+                            ColumnName = "DaysSinceEpoch",
+                            Expression = "(datediff(day,'2026-01-01',[OrderDate]))",
+                            CollationName = null,
+                            ReferencesCharacterColumn = false
+                        }
+                    },
+                    checkConstraints: new[]
+                    {
+                        new DatabaseService.CheckConstraintDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "CK_OrderLines_QuantityPositive",
+                            TableName = "OrderLines",
+                            Expression = "([Quantity]>(0) AND [Discount]>=(0.00))",
+                            ReferencesCharacterColumn = false
+                        },
+                        new DatabaseService.CheckConstraintDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "CK_Orders_IsArchivedBit",
+                            TableName = "Orders",
+                            Expression = "([IsArchived]=(0) OR [IsArchived]=(1))",
+                            ReferencesCharacterColumn = false
+                        },
+                        new DatabaseService.CheckConstraintDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "CK_Orders_ValidDateWindow",
+                            TableName = "Orders",
+                            Expression = "([ShipDate]>=[OrderDate] AND [OrderDate]>='2026-01-01' AND [CreatedUtc]>='2026-01-01 00:00:00 +00:00' AND [BatchDate]<='20261231')",
+                            ReferencesCharacterColumn = false
+                        },
+                        new DatabaseService.CheckConstraintDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "CK_Shipments_LengthNumeric",
+                            TableName = "Shipments",
+                            Expression = "([Length]>(0))",
+                            ReferencesCharacterColumn = false
+                        }
+                    },
+                    foreignKeys: new[]
+                    {
+                        new DatabaseService.ForeignKeyDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "FK_Orders_Users",
+                            ParentTable = "Orders",
+                            ReferencedTable = "Users"
+                        },
+                        new DatabaseService.ForeignKeyDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "FK_OrderLines_Orders",
+                            ParentTable = "OrderLines",
+                            ReferencedTable = "Orders"
+                        }
+                    });
+
+                Assert(report.SchemaDependencies.Count == 0,
+                    $"Expected 0 blocking schema dependencies for foreign keys and numeric/bit/temporal constraints, got {report.SchemaDependencies.Count}: {string.Join("; ", report.SchemaDependencies)}");
+                Assert(!report.HasBlockingConditions, "HasBlockingConditions must be false when only foreign keys and numeric/bit/temporal objects exist.");
+                Assert(report.IsValid, "PreflightReport.IsValid must be true.");
+            });
+
+            RunSyncTest("DatabaseService_EvaluateSchemaDependencies_BlocksTrueCollationDependencies_AndHonorsExplicitCollate", () =>
+            {
+                // Verify ExpressionDependsOnCollation directly on literals, string functions, identifiers, and COLLATE clauses
+                Assert(!DatabaseService.ExpressionDependsOnCollation("([Quantity] > (0))"), "Numeric comparison should not depend on collation.");
+                Assert(!DatabaseService.ExpressionDependsOnCollation("([OrderDate] >= '2026-01-01')"), "ISO date literal comparison should not depend on collation.");
+                Assert(!DatabaseService.ExpressionDependsOnCollation("(CAST([Id] AS VARCHAR(20)) COLLATE Latin1_General_100_CI_AS = '42' COLLATE Latin1_General_100_CI_AS)"),
+                    "String literal and cast with explicit named COLLATE clause should not depend on database default collation.");
+                Assert(DatabaseService.ExpressionDependsOnCollation("([Status] = 'Active')"), "String literal without COLLATE must be treated as a blocker.");
+                Assert(DatabaseService.ExpressionDependsOnCollation("(UPPER(CAST([Code] AS NVARCHAR(10))) = N'US')"), "String function and character cast without COLLATE must be treated as a blocker.");
+                Assert(DatabaseService.ExpressionDependsOnCollation("([CollateFlag] = 'Y')"), "Column identifier containing 'Collate' must not mask missing COLLATE keyword.");
+                Assert(DatabaseService.ExpressionDependsOnCollation("([Code] COLLATE DATABASE_DEFAULT = 'A' COLLATE Latin1_General_100_CI_AS)"),
+                    "COLLATE DATABASE_DEFAULT explicitly binds to database collation and must remain a blocker.");
+
+                var report = new PreflightReport { DatabaseName = "CollationBlockedDB" };
+                DatabaseService.EvaluateSchemaDependencies(
+                    report,
+                    modules: new[]
+                    {
+                        new DatabaseService.SqlModuleDependencyCandidate
+                        {
+                            SchemaName = "sales",
+                            ObjectName = "vw_CustomerSummary",
+                            ObjectTypeCode = "V",
+                            ObjectTypeDesc = "VIEW",
+                            IsSchemaBound = true,
+                            HasCharacterDependencies = true
+                        },
+                        new DatabaseService.SqlModuleDependencyCandidate
+                        {
+                            SchemaName = "sales",
+                            ObjectName = "fn_SearchCustomers",
+                            ObjectTypeCode = "TF",
+                            ObjectTypeDesc = "SQL_TABLE_VALUED_FUNCTION",
+                            IsSchemaBound = false,
+                            HasCharacterParameters = true
+                        }
+                    },
+                    computedColumns: new[]
+                    {
+                        new DatabaseService.ComputedColumnDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            TableName = "Customers",
+                            ColumnName = "NormalizedEmail",
+                            Expression = "(lower([Email]))",
+                            CollationName = "SQL_Latin1_General_CP1_CI_AS",
+                            ReferencesCharacterColumn = true
+                        },
+                        new DatabaseService.ComputedColumnDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            TableName = "Customers",
+                            ColumnName = "ExplicitCollateTag",
+                            Expression = "('TAG' COLLATE Latin1_General_100_CI_AS)",
+                            CollationName = null,
+                            ReferencesCharacterColumn = false
+                        }
+                    },
+                    checkConstraints: new[]
+                    {
+                        new DatabaseService.CheckConstraintDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "CK_Customers_CountryCode",
+                            TableName = "Customers",
+                            Expression = "(len([CountryCode])=(2))",
+                            ReferencesCharacterColumn = true
+                        },
+                        new DatabaseService.CheckConstraintDependencyCandidate
+                        {
+                            SchemaName = "dbo",
+                            ConstraintName = "CK_Customers_ExplicitCollateCheck",
+                            TableName = "Customers",
+                            Expression = "('A' COLLATE Latin1_General_100_CI_AS = 'a' COLLATE Latin1_General_100_CI_AS)",
+                            ReferencesCharacterColumn = false
+                        }
+                    });
+
+                Assert(report.SchemaDependencies.Count == 4,
+                    $"Expected exactly 4 true blockers (excluding explicit-COLLATE items), got {report.SchemaDependencies.Count}: {string.Join("; ", report.SchemaDependencies)}");
+                Assert(report.HasBlockingConditions, "HasBlockingConditions must be true when true collation blockers exist.");
+                Assert(report.SchemaDependencies.Any(d => d.ObjectType == "Schema-Bound Object" && d.ObjectName == "vw_CustomerSummary"), "Expected schema-bound view blocker.");
+                Assert(report.SchemaDependencies.Any(d => d.ObjectType == "Table-Valued Function" && d.ObjectName == "fn_SearchCustomers"), "Expected TVF blocker.");
+                Assert(report.SchemaDependencies.Any(d => d.ObjectType == "Computed Column" && d.ObjectName == "Customers.NormalizedEmail"), "Expected computed column blocker.");
+                Assert(report.SchemaDependencies.Any(d => d.ObjectType == "Check Constraint" && d.ObjectName == "CK_Customers_CountryCode"), "Expected check constraint blocker.");
+            });
+
+            await RunAsyncTest("DatabaseService_PreflightCheckAsync_EndToEnd_AllowsNormalizedSchemaAndBlocksTrueCollationDependencies", async () =>
+            {
+                static System.Data.Common.DbDataReader CreateSimulatedPreflightReader(
+                    IEnumerable<(string Schema, string Name, string TypeCode, string TypeDesc, bool IsSchemaBound, bool UsesDbCollation, bool HasCharCols, bool HasCharParams, bool HasCharDeps, string Definition)> modules,
+                    IEnumerable<(string Schema, string Table, string Column, string Expression, string? CollationName, bool RefsCharCol)> computedCols,
+                    IEnumerable<(string Schema, string Constraint, string Table, string Expression, bool RefsCharCol)> checkConstraints,
+                    string currentCollation = "SQL_Latin1_General_CP1_CI_AS",
+                    int userCharCols = 6,
+                    int retainedCols = 6)
+                {
+                    var ds = new System.Data.DataSet();
+
+                    var perms = new System.Data.DataTable();
+                    perms.Columns.Add("permission_name", typeof(string));
+                    perms.Rows.Add("ALTER");
+                    perms.Rows.Add("BACKUP DATABASE");
+                    ds.Tables.Add(perms);
+
+                    var sessions = new System.Data.DataTable();
+                    sessions.Columns.Add("session_id", typeof(short));
+                    sessions.Columns.Add("login_name", typeof(string));
+                    sessions.Columns.Add("host_name", typeof(string));
+                    sessions.Columns.Add("program_name", typeof(string));
+                    sessions.Columns.Add("status", typeof(string));
+                    ds.Tables.Add(sessions);
+
+                    var modTable = new System.Data.DataTable();
+                    modTable.Columns.Add("schema_name", typeof(string));
+                    modTable.Columns.Add("object_name", typeof(string));
+                    modTable.Columns.Add("object_type_code", typeof(string));
+                    modTable.Columns.Add("object_type_desc", typeof(string));
+                    modTable.Columns.Add("is_schema_bound", typeof(bool));
+                    modTable.Columns.Add("uses_database_collation", typeof(bool));
+                    modTable.Columns.Add("has_character_columns", typeof(bool));
+                    modTable.Columns.Add("has_character_parameters", typeof(bool));
+                    modTable.Columns.Add("has_character_dependencies", typeof(bool));
+                    modTable.Columns.Add("definition", typeof(string));
+                    foreach (var m in modules)
+                    {
+                        modTable.Rows.Add(m.Schema, m.Name, m.TypeCode, m.TypeDesc, m.IsSchemaBound, m.UsesDbCollation, m.HasCharCols, m.HasCharParams, m.HasCharDeps, m.Definition);
+                    }
+                    ds.Tables.Add(modTable);
+
+                    var ccTable = new System.Data.DataTable();
+                    ccTable.Columns.Add("schema_name", typeof(string));
+                    ccTable.Columns.Add("table_name", typeof(string));
+                    ccTable.Columns.Add("column_name", typeof(string));
+                    ccTable.Columns.Add("expression", typeof(string));
+                    ccTable.Columns.Add("collation_name", typeof(string));
+                    ccTable.Columns.Add("references_character_column", typeof(bool));
+                    foreach (var c in computedCols)
+                    {
+                        ccTable.Rows.Add(c.Schema, c.Table, c.Column, c.Expression, (object?)c.CollationName ?? DBNull.Value, c.RefsCharCol);
+                    }
+                    ds.Tables.Add(ccTable);
+
+                    var chkTable = new System.Data.DataTable();
+                    chkTable.Columns.Add("schema_name", typeof(string));
+                    chkTable.Columns.Add("constraint_name", typeof(string));
+                    chkTable.Columns.Add("table_name", typeof(string));
+                    chkTable.Columns.Add("expression", typeof(string));
+                    chkTable.Columns.Add("references_character_column", typeof(bool));
+                    foreach (var k in checkConstraints)
+                    {
+                        chkTable.Rows.Add(k.Schema, k.Constraint, k.Table, k.Expression, k.RefsCharCol);
+                    }
+                    ds.Tables.Add(chkTable);
+
+                    var colTable = new System.Data.DataTable();
+                    colTable.Columns.Add("collation_name", typeof(string));
+                    colTable.Rows.Add(currentCollation);
+                    ds.Tables.Add(colTable);
+
+                    var scopeTable = new System.Data.DataTable();
+                    scopeTable.Columns.Add("user_character_column_count", typeof(int));
+                    scopeTable.Columns.Add("retained_column_count", typeof(int));
+                    scopeTable.Rows.Add(userCharCols, retainedCols);
+                    ds.Tables.Add(scopeTable);
+
+                    var dirExistsTable = new System.Data.DataTable();
+                    dirExistsTable.Columns.Add("file_exists", typeof(int));
+                    dirExistsTable.Columns.Add("file_is_a_directory", typeof(int));
+                    dirExistsTable.Columns.Add("parent_directory_exists", typeof(int));
+                    dirExistsTable.Rows.Add(1, 1, 1);
+                    ds.Tables.Add(dirExistsTable);
+
+                    return ds.CreateDataReader();
+                }
+
+                // Scenario 1: Normalized DB with temporal CHECK / computed candidates passes pre-flight and proceeds to backup + ALTER DATABASE
+                using (var logger = new LoggerService())
+                {
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        SimulateConnectionOpen = true,
+                        CollationsToReturn = new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" },
+                        OnExecutePreflightReader = (_, _) => Task.FromResult(CreateSimulatedPreflightReader(
+                            modules: Array.Empty<(string, string, string, string, bool, bool, bool, bool, bool, string)>(),
+                            computedCols: new[] { ("dbo", "Orders", "DaysOpen", "(datediff(day,'2026-01-01',[OrderDate]))", (string?)null, false) },
+                            checkConstraints: new[] { ("dbo", "CK_Orders_OrderDate", "Orders", "([OrderDate]>='2026-01-01')", false) }))
+                    };
+                    dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    var vm = new MainViewModel(dbService)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true
+                    };
+                    var dbInfo = new DatabaseInfo { Name = "NormalizedERP", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    vm.Databases.Add(dbInfo);
+                    vm.SelectedDatabase = dbInfo;
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+                    vm.BackupDirectory = "/tmp";
+
+                    await vm.ProcessCollationChangeAsync();
+
+                    Assert(vm.CurrentPreflightReport != null && !vm.CurrentPreflightReport.HasBlockingConditions,
+                        "Pre-flight check should pass without blocking conditions on normalized database.");
+                    Assert(vm.CurrentPreflightReport!.SchemaDependencies.Count == 0,
+                        "SchemaDependencies must be empty when only foreign keys and numeric/temporal rules exist.");
+                    Assert(dbService.ExecutedReaderCommands.Count(c => c.CommandText.Contains("fn_my_permissions")) == 1,
+                        "PreflightCheckAsync must execute all pre-flight checks in a single batched SQL command.");
+                    Assert(dbService.ExecutedCommands.Any(c => c.CommandText.Contains("BACKUP DATABASE [NormalizedERP]")),
+                        "BackupDatabaseAsync should proceed when pre-flight check passes.");
+                    Assert(dbService.ExecutedCommands.Any(c => c.CommandText.Contains("ALTER DATABASE [NormalizedERP] COLLATE Latin1_General_100_CI_AS")),
+                        "AlterCollationAsync should proceed when pre-flight check passes.");
+                }
+
+                // Scenario 2: True collation blocker halts MainViewModel before backup and lists only true blockers
+                using (var logger = new LoggerService())
+                {
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        SimulateConnectionOpen = true,
+                        CollationsToReturn = new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" },
+                        OnExecutePreflightReader = (_, _) => Task.FromResult(CreateSimulatedPreflightReader(
+                            modules: new[] { ("dbo", "vw_ActiveUsers", "V", "VIEW", true, true, true, false, true, "CREATE VIEW dbo.vw_ActiveUsers WITH SCHEMABINDING AS SELECT UserName FROM dbo.Users WHERE Status = 'Active'") },
+                            computedCols: new[] { ("dbo", "Orders", "DaysOpen", "(datediff(day,'2026-01-01',[OrderDate]))", (string?)null, false) },
+                            checkConstraints: new[] { ("dbo", "CK_Users_Status", "Users", "([Status]='Active')", true) }))
+                    };
+                    dbService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                    var vm = new MainViewModel(dbService)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true
+                    };
+                    var dbInfo = new DatabaseInfo { Name = "BlockedERP", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                    vm.Databases.Add(dbInfo);
+                    vm.SelectedDatabase = dbInfo;
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+                    vm.BackupDirectory = "/tmp";
+
+                    await vm.ProcessCollationChangeAsync();
+
+                    Assert(vm.CurrentPreflightReport != null && vm.CurrentPreflightReport.HasBlockingConditions,
+                        "Pre-flight check must block when collation-dependent objects exist.");
+                    Assert(vm.CurrentPreflightReport!.SchemaDependencies.Count == 2,
+                        $"Expected only the 2 true collation blockers (vw_ActiveUsers and CK_Users_Status), got {vm.CurrentPreflightReport.SchemaDependencies.Count}.");
+                    Assert(!dbService.ExecutedCommands.Any(c => c.CommandText.Contains("BACKUP DATABASE [BlockedERP]")),
+                        "MainViewModel must halt before backup when true collation blockers exist.");
+                    Assert(!dbService.ExecutedCommands.Any(c => c.CommandText.Contains("ALTER DATABASE [BlockedERP] COLLATE")),
+                        "MainViewModel must halt before ALTER DATABASE when true collation blockers exist.");
+                }
+            });
+
             RunSyncTest("DefaultConfirmCollationChange_RoutesThroughBuildConfirmationMessage_SetsLastConfirmationMessage_AndHonorsPresenter", () =>
             {
                 var vm = new MainViewModel();
@@ -7733,7 +8203,6 @@ namespace CollationModifier.Tests
                        errorDetailsCs.Contains("MessageBox.Show(errorMessage,"),
                     "ErrorDetailsWindow.BtnCopy_Click must pass 'this' when IsLoaded is true and fall back to ownerless MessageBox.Show otherwise.");
             });
-
             RunSyncTest("RunPreflightCheckCommand_CanExecute_EnabledWhenConnectedIdleAndDatabaseSelected", () =>
             {
                 var mockService = new MockDatabaseService();
