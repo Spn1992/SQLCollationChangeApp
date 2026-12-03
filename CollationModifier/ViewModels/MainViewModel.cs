@@ -4,6 +4,7 @@ using CollationModifier.Models;
 using CollationModifier.Services;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -41,6 +42,13 @@ namespace CollationModifier.ViewModels
         private bool _allowImmediateClose;
         private bool _disposeLoggerAfterOperation;
         private bool _lastOperationRecoveryFailed;
+        private readonly List<CollationInfo> _collationCatalog = new();
+        private readonly HashSet<string> _supportedCollationLookup = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _collationDescriptionsByName = new(StringComparer.OrdinalIgnoreCase);
+        private DatabaseInfo? _subscribedDatabase;
+        private bool _selectedDatabaseEvaluated;
+        private bool _targetCollationEvaluated;
+        private bool _suppressDisconnectFieldEvaluation;
 
         public MainViewModel() : this(null, null) { }
 
@@ -443,6 +451,8 @@ namespace CollationModifier.ViewModels
                         _selectedDatabaseEvaluated = false;
                         _targetCollationEvaluated = false;
                     }
+                    ValidateSelectedDatabase();
+                    ValidateTargetCollation();
                     ClearPreflightReport();
                     OnPropertyChanged(nameof(ConnectButtonText));
                     OnPropertyChanged(nameof(CanEditConnectionParameters));
@@ -480,21 +490,20 @@ namespace CollationModifier.ViewModels
             get => _selectedDatabase;
             set
             {
-                var previous = _selectedDatabase;
+                if (!_suppressDisconnectFieldEvaluation)
+                {
+                    _selectedDatabaseEvaluated = true;
+                }
+
                 if (SetProperty(ref _selectedDatabase, value))
                 {
-                    if (previous != null)
-                    {
-                        previous.PropertyChanged -= SelectedDatabase_PropertyChanged;
-                    }
-                    if (value != null)
-                    {
-                        value.PropertyChanged += SelectedDatabase_PropertyChanged;
-                    }
-
+                    UpdateSelectedDatabaseSubscription(value);
                     CancelSelectionScopeInspection();
                     ClearErrorDiagnosticsIfPresent();
                     ClearPreflightReport();
+                    ValidateSelectedDatabase();
+                    ValidateTargetCollation();
+                    NotifyTargetCollationStateChanged();
                     OnPropertyChanged(nameof(HasSelectedDatabase));
                     OnPropertyChanged(nameof(MetadataEmptyStateText));
                     OnPropertyChanged(nameof(CloseBannerMessage));
@@ -538,15 +547,13 @@ namespace CollationModifier.ViewModels
             if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
             {
                 ValidateTargetCollation();
+                NotifyTargetCollationStateChanged();
+                OnPropertyChanged(nameof(CloseBannerMessage));
                 InvalidateRequerySuggested();
             }
-        }
-
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
+            else if (e.PropertyName == nameof(DatabaseInfo.Name))
             {
-                NotifyTargetCollationStateChanged();
+                OnPropertyChanged(nameof(CloseBannerMessage));
                 InvalidateRequerySuggested();
             }
         }
@@ -595,15 +602,6 @@ namespace CollationModifier.ViewModels
             }
         }
 
-        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-        {
-            if (e.PropertyName == nameof(DatabaseInfo.Collation) || e.PropertyName == nameof(DatabaseInfo.Name))
-            {
-                OnPropertyChanged(nameof(CloseBannerMessage));
-                InvalidateRequerySuggested();
-            }
-        }
-
         public bool HasSelectedDatabase => SelectedDatabase != null;
         public bool HasDatabases => Databases != null && Databases.Count > 0;
 
@@ -648,6 +646,9 @@ namespace CollationModifier.ViewModels
                 }
             }
         }
+
+        public string TargetCollationError => GetFirstError(nameof(TargetCollation));
+        public bool HasTargetCollationError => !string.IsNullOrEmpty(TargetCollationError);
 
         public bool HasSupportedCollations => SupportedCollations.Count > 0;
 
@@ -892,6 +893,7 @@ namespace CollationModifier.ViewModels
 
         private void NotifyTargetCollationStateChanged()
         {
+            ValidateTargetCollation();
             OnPropertyChanged(nameof(HasSupportedCollations));
             OnPropertyChanged(nameof(FilteredCollationCount));
             OnPropertyChanged(nameof(TotalCollationCount));
@@ -1392,13 +1394,23 @@ namespace CollationModifier.ViewModels
 
             if (IsConnected)
             {
-                IsConnected = false;
-                ClearPassword();
-                TargetCollation = string.Empty;
-                Databases.Clear();
-                _collationDescriptionsByName.Clear();
-                SupportedCollations.Clear();
-                SelectedDatabase = null;
+                _suppressDisconnectFieldEvaluation = true;
+                try
+                {
+                    IsConnected = false;
+                    ClearPassword();
+                    TargetCollation = string.Empty;
+                    Databases.Clear();
+                    _collationDescriptionsByName.Clear();
+                    SupportedCollations.Clear();
+                    SelectedDatabase = null;
+                }
+                finally
+                {
+                    _suppressDisconnectFieldEvaluation = false;
+                    ValidateSelectedDatabase();
+                    ValidateTargetCollation();
+                }
                 SetStatus("Disconnected from server. Database operations panel locked.");
                 _logger.LogInfo("Disconnected from server.");
             }
@@ -1803,7 +1815,7 @@ namespace CollationModifier.ViewModels
 
         private bool CanProcessCollationChange()
         {
-            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid)
+            if (!IsConnected || IsBusy || SelectedDatabase == null || !IsTargetCollationValid || string.IsNullOrWhiteSpace(BackupDirectory))
             {
                 return false;
             }
@@ -2137,17 +2149,8 @@ namespace CollationModifier.ViewModels
 
         public void Dispose()
         {
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
-
+            UpdateSelectedDatabaseSubscription(null);
             CancelSelectionScopeInspection();
-
-            if (_selectedDatabase != null)
-            {
-                _selectedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
-            }
 
             if (Volatile.Read(ref _operationGate) == 1 || IsBusy)
             {

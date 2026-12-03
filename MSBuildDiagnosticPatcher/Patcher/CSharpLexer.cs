@@ -74,7 +74,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal static void ResetScanCount() => _scanCount = 0;
 
-        public static ScannedSource Scan(string source)
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters = true)
         {
             if (string.IsNullOrEmpty(source))
             {
@@ -123,7 +123,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            if (string.IsNullOrEmpty(source))
+            {
+                return string.Empty;
+            }
+
+            char[] stripped = source.ToCharArray();
+            char[] masked = source.ToCharArray();
+            if (source[0] == '\uFEFF')
+            {
+                stripped[0] = ' ';
+                masked[0] = ' ';
+            }
+            bool[] literalMask = new bool[source.Length];
+
+            ScanRange(source, stripped, masked, literalMask, 0, source.Length, preserveQuoteDelimiters);
+            return new string(masked);
         }
 
         private static void ScanRange(
