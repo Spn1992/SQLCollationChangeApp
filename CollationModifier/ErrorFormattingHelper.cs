@@ -186,15 +186,17 @@ namespace CollationModifier
         public static (string StatusText, string ToolTipText, string DetailedError) FormatConnectionError(Exception ex)
         {
             string summary = GetSafeErrorMessage(ex);
+            string singleLineSummary = Models.PreflightReport.NormalizeSingleLine(summary, Models.PreflightReport.MaxRenderedDetailLength);
             string detailed = GetDetailedErrorText(ex);
-            return ("Connection error occurred.", $"Error: {summary}", detailed);
+            return ($"Connection error: {singleLineSummary}", $"Connection error: {summary}", detailed);
         }
 
         public static (string StatusText, string ToolTipText, string DetailedError) FormatLoadDatabasesError(Exception ex)
         {
             string summary = GetSafeErrorMessage(ex);
+            string singleLineSummary = Models.PreflightReport.NormalizeSingleLine(summary, Models.PreflightReport.MaxRenderedDetailLength);
             string detailed = GetDetailedErrorText(ex);
-            return ("Failed to load databases.", $"Failed to load databases: {summary}", detailed);
+            return ($"Failed to load databases: {singleLineSummary}", $"Failed to load databases: {summary}", detailed);
         }
 
         public static bool IsSingleUserLockState(Exception? ex)
@@ -241,16 +243,20 @@ namespace CollationModifier
                 {
                     string restoreSummary = GetSafeErrorMessage(restoreEx);
                     string detailedRestore = GetDetailedErrorText(restoreEx);
-                    string lockWarning = isSingleUserLocked ? " WARNING: Database remains locked in SINGLE_USER mode." : "";
-                    string status = $"Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}.{lockWarning}";
-                    string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({backupFile}) ===\n{detailedRestore}\n\n{lockWarning.Trim()}";
+                    const string lockWarning = "WARNING: Database remains locked in SINGLE_USER mode.";
+                    string status = isSingleUserLocked
+                        ? $"{lockWarning} Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}."
+                        : $"Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}.";
+                    string detailed = isSingleUserLocked
+                        ? $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({backupFile}) ===\n{detailedRestore}\n\n{lockWarning}"
+                        : $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({backupFile}) ===\n{detailedRestore}";
                     return (status, status, detailed.Trim());
                 }
                 else
                 {
                     if (isSingleUserLocked)
                     {
-                        string status = $"Process failed: {primarySummary}. WARNING: Database remains locked in SINGLE_USER mode.";
+                        string status = $"WARNING: Database remains locked in SINGLE_USER mode. Process failed: {primarySummary}.";
                         string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nWARNING: Database remains locked in SINGLE_USER mode.";
                         return (status, status, detailed);
                     }
@@ -264,17 +270,21 @@ namespace CollationModifier
             }
             else
             {
-                string lockWarning = isSingleUserLocked ? " WARNING: Database remains locked in SINGLE_USER mode." : "";
-                string status = $"Process failed before backup: {primarySummary}.{lockWarning}";
+                const string lockWarning = "WARNING: Database remains locked in SINGLE_USER mode.";
+                string status = isSingleUserLocked
+                    ? $"{lockWarning} Process failed before backup: {primarySummary}."
+                    : $"Process failed before backup: {primarySummary}.";
                 if (ex is PreflightValidationException)
                 {
-                    string preflightDetailed = string.IsNullOrEmpty(lockWarning)
+                    string preflightDetailed = !isSingleUserLocked
                         ? detailedPrimary
-                        : $"{detailedPrimary}\n\n{lockWarning.Trim()}";
+                        : $"{detailedPrimary}\n\n{lockWarning}";
                     return (status, status, preflightDetailed.Trim());
                 }
 
-                string detailed = $"Process failed before backup: {primarySummary}\n\n=== Error Details ===\n{detailedPrimary}\n\n{lockWarning.Trim()}";
+                string detailed = !isSingleUserLocked
+                    ? $"Process failed before backup: {primarySummary}\n\n=== Error Details ===\n{detailedPrimary}"
+                    : $"Process failed before backup: {primarySummary}\n\n=== Error Details ===\n{detailedPrimary}\n\n{lockWarning}";
                 return (status, status, detailed.Trim());
             }
         }
