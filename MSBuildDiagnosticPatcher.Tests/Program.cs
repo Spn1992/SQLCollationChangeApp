@@ -22,164 +22,72 @@ namespace MSBuildDiagnosticPatcher.Tests
 
         static async Task<int> Main(string[] args)
         {
+            _passed = 0;
+            _failed = 0;
+
             Console.WriteLine("=================================================");
             Console.WriteLine(" Running MSBuildDiagnosticPatcher Unit Test Suite");
             Console.WriteLine("=================================================");
 
-            // 1. MSBuildLogParser Tests
-            RunTest("MSBuildLogParser_ParseLine_ExtractsRoslynError", Test_MSBuildLogParser_ParseLine_ExtractsRoslynError);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsRoslynWarning", Test_MSBuildLogParser_ParseLine_ExtractsRoslynWarning);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsMSBuildError", Test_MSBuildLogParser_ParseLine_ExtractsMSBuildError);
-            RunTest("MSBuildLogParser_ParseLine_HandlesAnsiEscapes", Test_MSBuildLogParser_ParseLine_HandlesAnsiEscapes);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsNetSdkErrorWithCoordinates", Test_MSBuildLogParser_ParseLine_ExtractsNetSdkErrorWithCoordinates);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsSyslibWarningWithCoordinates", Test_MSBuildLogParser_ParseLine_ExtractsSyslibWarningWithCoordinates);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsNuGetRestoreErrorWithoutCoordinates", Test_MSBuildLogParser_ParseLine_ExtractsNuGetRestoreErrorWithoutCoordinates);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsNuGetVulnerabilityAuditErrors", Test_MSBuildLogParser_ParseLine_ExtractsNuGetVulnerabilityAuditErrors);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsNetSdkCoordinateFreeError", Test_MSBuildLogParser_ParseLine_ExtractsNetSdkCoordinateFreeError);
-            RunTest("MSBuildLogParser_ParseLine_ExtractsCoordinateFreeInformationalSeverity", Test_MSBuildLogParser_ParseLine_ExtractsCoordinateFreeInformationalSeverity);
-            RunTest("MSBuildLogParser_ParseLine_CoordinateFreeUnrecognizedAndMessageSeverity_ReturnsNull", Test_MSBuildLogParser_ParseLine_CoordinateFreeUnrecognizedAndMessageSeverity_ReturnsNull);
-            RunTest("MSBuildLogParser_ParseLine_SpacedPathWithDriveColonAndCoordinates", Test_MSBuildLogParser_ParseLine_SpacedPathWithDriveColonAndCoordinates);
-            RunTest("MSBuildLogParser_ParseLine_SpacedPathWithCoordinatesWithoutColumnNumber", Test_MSBuildLogParser_ParseLine_SpacedPathWithCoordinatesWithoutColumnNumber);
-            RunTest("MSBuildLogParser_ParseLine_FatalErrorSeverityWithCoordinates", Test_MSBuildLogParser_ParseLine_FatalErrorSeverityWithCoordinates);
-            RunTest("MSBuildLogParser_ParseLine_CoordinateFreeRoslynErrors_CS_BC_FS", Test_MSBuildLogParser_ParseLine_CoordinateFreeRoslynErrors_CS_BC_FS);
-            RunTest("MSBuildLogParser_ParseLine_CoordinateFreeRoslynFatalError", Test_MSBuildLogParser_ParseLine_CoordinateFreeRoslynFatalError);
-            RunTest("MSBuildLogParser_ParseLine_CoordinateFreeSpacedPathWithDriveColon", Test_MSBuildLogParser_ParseLine_CoordinateFreeSpacedPathWithDriveColon);
-            RunTest("MSBuildLogParser_ParseLine_SpecialPathCharacters_X86_At_Plus", Test_MSBuildLogParser_ParseLine_SpecialPathCharacters_X86_At_Plus);
-            RunTest("MSBuildLogParser_ParseLine_ParallelNodePrefixes_1_And_1Colon7", Test_MSBuildLogParser_ParseLine_ParallelNodePrefixes_1_And_1Colon7);
-            RunTest("MSBuildLogParser_ParseLine_ThreeAndFourTupleCoordinates", Test_MSBuildLogParser_ParseLine_ThreeAndFourTupleCoordinates);
-            RunTest("MSBuildLogParser_ParseLine_PrefixFreeNuGetAndNetSdkLines", Test_MSBuildLogParser_ParseLine_PrefixFreeNuGetAndNetSdkLines);
-            RunTest("MSBuildLogParser_ParseLine_McCaAndSyslibCodes", Test_MSBuildLogParser_ParseLine_McCaAndSyslibCodes);
-            RunTest("MSBuildLogParser_ParseLine_SubcategoryWarningsAndErrors", Test_MSBuildLogParser_ParseLine_SubcategoryWarningsAndErrors);
-            RunTest("MSBuildLogParser_ParsePerformance_Under10Seconds", Test_MSBuildLogParser_ParsePerformance_Under10Seconds);
-            RunTest("MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings", Test_MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings);
-            RunTest("MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes", Test_MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes);
-            RunTest("MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics", Test_MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics);
-            RunTest("MSBuildLogParser_ParseLine_And_ParseText_ExtractsMSB3073RunnerErrors", Test_MSBuildLogParser_ParseLine_And_ParseText_ExtractsMSB3073RunnerErrors);
-
-            // 1.5 AnsiCleaner Tests
-            RunTest("AnsiCleaner_Clean_HandlesNullAndEmpty", Test_AnsiCleaner_Clean_HandlesNullAndEmpty);
-            RunTest("AnsiCleaner_Clean_RemovesColorCodes", Test_AnsiCleaner_Clean_RemovesColorCodes);
-            RunTest("AnsiCleaner_Clean_RemovesCursorMovementCodes", Test_AnsiCleaner_Clean_RemovesCursorMovementCodes);
-            RunTest("AnsiCleaner_Clean_PreservesRegularLogTextAndPunctuation", Test_AnsiCleaner_Clean_PreservesRegularLogTextAndPunctuation);
-
-            // 2. TestExecutionLogParser Tests
-            RunTest("TestExecutionLogParser_ParseCustomRunner_ExtractsFailedClassAndAssertion", Test_TestExecutionLogParser_ParseCustomRunner);
-            RunTest("TestExecutionLogParser_ParseDotnetTest_ExtractsClassMethodAndError", Test_TestExecutionLogParser_ParseDotnetTest);
-            RunTest("TestExecutionLogParser_ParseDotnetTest_ConsecutiveFailuresWithMultiLineStackTrace", Test_TestExecutionLogParser_ParseDotnetTest_ConsecutiveFailuresWithMultiLineStackTrace);
-            RunTest("TestExecutionLogParser_ParseBracketFail_ExtractsFailure", Test_TestExecutionLogParser_ParseBracketFail);
-            RunTest("TestExecutionLogParser_ParseUnhandledDotnetCrash_ExtractsExceptionAndStackTrace", Test_TestExecutionLogParser_ParseUnhandledDotnetCrash);
-            RunTest("TestExecutionLogParser_ParseMultilineAndInnerExceptionChain_PreservesFullDetails", Test_TestExecutionLogParser_ParseMultilineAndInnerExceptionChain);
-            RunTest("TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline_PreservesAllFrames", Test_TestExecutionLogParser_ParseVsTestSubMillisecondParameterizedAndMultiline);
-            RunTest("TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces", Test_TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces);
-            RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
-            RunTest("TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds", Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds);
-            RunTest("TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases", Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases);
-            RunTest("LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures", Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures);
-            RunTest("LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader", Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader);
-
-            // 3. InterfaceDefinitionResolver Tests
-            RunTest("InterfaceDefinitionResolver_ParseCs0535Message_ExtractsComponents", Test_InterfaceDefinitionResolver_ParseCs0535Message);
-            RunTest("InterfaceDefinitionResolver_ExtractMemberFromInterfaceSource_FindsMethod", Test_InterfaceDefinitionResolver_ExtractMemberFromInterfaceSource);
-            RunTest("InterfaceDefinitionResolver_ExtractMemberFromInterfaceSource_FindsProperty", Test_InterfaceDefinitionResolver_ExtractProperty);
-            RunTest("InterfaceDefinitionResolver_Caching_ReadsFileOnce", Test_InterfaceDefinitionResolver_Caching_ReadsFileOnce);
-            RunTest("InterfaceDefinitionResolver_NegativeCaching_PreventsRepetitiveSearches", Test_InterfaceDefinitionResolver_NegativeCaching_PreventsRepetitiveSearches);
-            RunTest("InterfaceDefinitionResolver_ClearCache_InvalidatesFileAndContentCache", Test_InterfaceDefinitionResolver_ClearCache_InvalidatesFileAndContentCache);
-            RunTest("InterfaceDefinitionResolver_ExtractsMembersWithLineXmlAndBlockComments", Test_InterfaceDefinitionResolver_ExtractsMembersWithLineXmlAndBlockComments);
-            RunTest("InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes", Test_InterfaceDefinitionResolver_ExtractsArrayAndGenericArrayReturnAndParamTypes);
-            RunTest("InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads", Test_InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads);
-            RunTest("InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile", Test_InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile);
-            RunTest("InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache", Test_InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache);
-
-            // 4. PatchGenerator Tests
-            RunTest("PatchGenerator_FindClassInsertionPoint_FindsClassClosingBrace", Test_PatchGenerator_FindClassInsertionPoint);
-            RunTest("PatchGenerator_FindClassInsertionPoint_MasksCommentsStringsAndSingleLineClass", Test_PatchGenerator_FindClassInsertionPoint_MasksCommentsStringsAndSingleLineClass);
-            RunTest("PatchGenerator_GenerateMemberStub_DelegatesToExistingOverload", Test_PatchGenerator_GenerateMemberStub_Delegates);
-            RunTest("PatchGenerator_GenerateMemberStub_DelegatesWithValueTypeParameters", Test_PatchGenerator_GenerateMemberStub_DelegatesWithValueTypeParameters);
-            RunTest("PatchGenerator_ExtractParameterNames_HandlesDefaultsNullablesAndWhitespace", Test_PatchGenerator_ExtractParameterNames_HandlesDefaultsNullablesAndWhitespace);
-            RunTest("PatchGenerator_FindDelegationCall_MatchesCandidateOverloadsConsistently", Test_PatchGenerator_FindDelegationCall_MatchesCandidateOverloadsConsistently);
-            RunTest("PatchGenerator_GenerateMemberStub_GeneratesNotImplementedException", Test_PatchGenerator_GenerateMemberStub_NotImplemented);
-            RunTest("PatchGenerator_GenerateUnifiedDiff_ProducesValidDiffHeader", Test_PatchGenerator_GenerateUnifiedDiff);
-            RunTest("PatchGenerator_GenerateUnifiedDiff_GitApplyEofAndMissingTrailingNewline", Test_PatchGenerator_GenerateUnifiedDiff_GitApplyEofAndMissingTrailingNewline);
-            RunTest("PatchGenerator_GeneratePatches_GitApplyPreservesUtf8BomAndCrlf", Test_PatchGenerator_GeneratePatches_GitApplyPreservesUtf8BomAndCrlf);
-            RunTest("PatchGenerator_RepeatedMemberLookups_UseCacheAndGenerateCorrectStubs", Test_PatchGenerator_RepeatedMemberLookups_UseCacheAndGenerateCorrectStubs);
-            RunTest("PatchGenerator_OmitsVirtualForSealedClassesAndStructs_KeepsVirtualForUnsealed", Test_PatchGenerator_OmitsVirtualForSealedClassesAndStructs_KeepsVirtualForUnsealed);
-            RunTest("PatchGenerator_FindClassInsertionPoint_WalksNestedScopesAndIgnoresLiteralBraces", Test_PatchGenerator_FindClassInsertionPoint_WalksNestedScopesAndIgnoresLiteralBraces);
-            RunTest("PatchGenerator_MultiClassFile_GroupsByTypeWithUniquePatchNamesAndAppliesCleanly", Test_PatchGenerator_MultiClassFile_GroupsByTypeWithUniquePatchNamesAndAppliesCleanly);
-
-            // 5. PatchApplicator Tests
-            RunTest("PatchApplicator_ApplyPatch_InsertsCodeWithoutDamagingComments", Test_PatchApplicator_ApplyPatch);
-            RunTest("PatchApplicator_ApplyPatch_GuardsAgainstDuplicateApplication", Test_PatchApplicator_GuardsDuplicate);
-            RunTest("PatchApplicator_ApplyPatch_PreservesBomAndNativeLineEndings", Test_PatchApplicator_PreservesBomAndNativeLineEndings);
-            RunTest("PatchApplicator_ApplyPatch_MultiMemberDuplicateGuardFiltersExistingMembers", Test_PatchApplicator_MultiMemberDuplicateGuardFiltersExistingMembers);
-            RunTest("PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults", Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults);
-            RunTest("PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults", Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults);
-            RunTest("PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun", Test_PatchApplicator_FindEnclosingProject_CachesDirectoryLookupsOncePerRun);
-            RunTest("PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards", Test_PatchApplicator_ProjectBuildGraph_PrunesCompatibleUpstreamsAndRetainsPlatformGuards);
-            RunTest("PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets", Test_PatchApplicator_VerifyProjectBuild_GatesNoRestoreOnTransitiveAssets);
-            RunTest("PatchGenerator_PreScannedInsertionHelpers_ZeroAdditionalLexerScans", Test_PatchGenerator_PreScannedInsertionHelpers_ZeroAdditionalLexerScans);
-            RunTest("PatchApplicator_ApplyPatches_BatchesMultiTypeInSingleReadScanAndWrite", Test_PatchApplicator_ApplyPatches_BatchesMultiTypeInSingleReadScanAndWrite);
-            RunTest("PatchApplicator_ApplyPatches_PromptsInOrderAndSkipsReadWhenAllDeclined", Test_PatchApplicator_ApplyPatches_PromptsInOrderAndSkipsReadWhenAllDeclined);
-            RunTest("PatchApplicator_ApplyPatches_CombinesSameOffsetDeduplicatesAndSkipsNoOpWrite", Test_PatchApplicator_ApplyPatches_CombinesSameOffsetDeduplicatesAndSkipsNoOpWrite);
-            RunTest("PatchApplicator_RollbackSharesSnapshotAndPreservesUtf8Bom", Test_PatchApplicator_RollbackSharesSnapshotAndPreservesUtf8Bom);
-            RunTest("PatchApplicator_ApplyPatches_LargeFileSingleScanAndBoundedAllocations", Test_PatchApplicator_ApplyPatches_LargeFileSingleScanAndBoundedAllocations);
-
-            // 6. ReportGenerator Tests
-            RunTest("ReportGenerator_GenerateMarkdownReport_ProducesFormattedMarkdown", Test_ReportGenerator_Markdown);
-            RunTest("ReportGenerator_GenerateMarkdownReport_ReplacesLineBreaksInTableCellsAndKeepsDetails", Test_ReportGenerator_Markdown_MultilineTableCellsAndDetails);
-            RunTest("ReportGenerator_GenerateMarkdownReport_EscapesHtmlMarkdownLinksAndInlineBackticks", Test_ReportGenerator_Markdown_EscapesHtmlMarkdownLinksAndInlineBackticks);
-            RunTest("ReportGenerator_GenerateMarkdownReport_UsesDynamicFencesAndHandlesTrailingNewlines", Test_ReportGenerator_Markdown_UsesDynamicFencesAndHandlesTrailingNewlines);
-            RunTest("ReportGenerator_GenerateJsonReport_ProducesValidJson", Test_ReportGenerator_Json);
-            RunTest("ReportGenerator_PrintConsoleSummary_DisambiguatesFailuresAndAvoidsParserMatches", Test_ReportGenerator_PrintConsoleSummary_DisambiguatesFailuresAndAvoidsParserMatches);
-            RunTest("ReportGenerator_MarkdownAndConsole_ReportsPatchStatusAppliedCountAndUnresolvedErrors", Test_ReportGenerator_MarkdownAndConsole_ReportsPatchStatusAppliedCountAndUnresolvedErrors);
-            RunTest("ReportGenerator_WriteReportFiles_PurgesStaleTopLevelPatchFilesAndPreservesArtifacts", Test_ReportGenerator_WriteReportFiles_PurgesStaleTopLevelPatchFilesAndPreservesArtifacts);
-            RunTest("ReportGenerator_WriteReportFiles_ValidatesPatchFileNameContainmentBeforeDeletingPatches", Test_ReportGenerator_WriteReportFiles_ValidatesPatchFileNameContainmentBeforeDeletingPatches);
-
-            // 7. End-to-End Diagnostic & Patching Workflow
-            RunTest("EndToEnd_ParseLogAndGeneratePatch_RestoresInterfaceImplementation", Test_EndToEnd_Workflow);
-
-            // 8. Program.Main Exit Code & Unresolved Error Count Tests
-            RunTest("DiagnosticReport_UnresolvedErrorCount_Calculation", Test_DiagnosticReport_UnresolvedErrorCount_Calculation);
-            RunTest("DiagnosticReport_SeverityCounts_TrackInfoWarningErrorMutations", Test_DiagnosticReport_SeverityCounts_TrackInfoWarningErrorMutations);
-            RunTest("DiagnosticReport_ErrorAndWarningCounts_ZeroAllocations", Test_DiagnosticReport_ErrorAndWarningCounts_ZeroAllocations);
-            RunTest("Program_Main_ReturnsExitCode0_ForCleanBuildLog", Test_Program_Main_ReturnsExitCode0_ForCleanBuildLog);
-            RunTest("Program_Main_ReturnsZero_WhenNoErrorsOrFailures", Test_Program_Main_ReturnsZero_WhenNoErrorsOrFailures);
-            RunTest("Program_Main_ReturnsZero_WhenWarningsOnly", Test_Program_Main_ReturnsZero_WhenWarningsOnly);
-            RunTest("Program_Main_ReturnsExitCode1_WhenBuildErrorsRemainWithoutPatch", Test_Program_Main_ReturnsExitCode1_WhenBuildErrorsRemainWithoutPatch);
-            RunTest("Program_Main_ReturnsOne_WhenCompilerErrorsPresent", Test_Program_Main_ReturnsOne_WhenCompilerErrorsPresent);
-            RunTest("Program_Main_ReturnsExitCode1_WhenTestFailuresExist", Test_Program_Main_ReturnsExitCode1_WhenTestFailuresExist);
-            RunTest("Program_Main_ReturnsOne_WhenTestFailuresPresent", Test_Program_Main_ReturnsOne_WhenTestFailuresPresent);
-            RunTest("Program_Main_ReturnsOne_WhenBothErrorsAndFailuresPresent", Test_Program_Main_ReturnsOne_WhenBothErrorsAndFailuresPresent);
-            RunTest("Program_Main_ReturnsExitCode0_WhenPatchesRemediateAllCompilerDiagnostics", Test_Program_Main_ReturnsExitCode0_WhenPatchesRemediateAllCompilerDiagnostics);
-            RunTest("Program_Main_ReturnsOne_WhenInputFileNotFound", Test_Program_Main_ReturnsOne_WhenInputFileNotFound);
-            RunTest("Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches", Test_Program_Main_ApplyWithEnclosingCsproj_VerifiesBuildAndSucceedsForValidComplexPatches);
-            RunTest("Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne", Test_Program_Main_ApplyWithEnclosingCsproj_RollsBackUncompilableFallbackPatchAndReturnsOne);
-            RunTest("Program_Main_ApplyVerifiedAndRolledBack_UpdatesMarkdownAndPrintsPostApplyConsoleSummary", Test_Program_Main_ApplyVerifiedAndRolledBack_UpdatesMarkdownAndPrintsPostApplyConsoleSummary);
-            RunTest("Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines", Test_Program_Main_ReturnsOne_WhenConsoleRunnerCrashesWithMSB3073WithoutFailLines);
-            RunTest("Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild", Test_Program_Main_ApplyMultiProject_PrunesUpstreamAndRunsSingleNoRestoreRootBuild);
-            RunTest("Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject", Test_Program_Main_ApplyMultiProject_DownstreamFailureKeepsValidUpstreamAndRollsBackBrokenProject);
-            RunTest("Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream", Test_Program_Main_ApplyMultiProject_UpstreamFailureRollsBackBeforeVerifyingDownstream);
-
-            // 9. CI Workflow, Root Solution, Prebuilt Launcher & VSTest Target Configuration Tests
-            RunTest("Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload", Test_Workflow_PostMergeBuildVerification_HasDiagnosticReportingAndArtifactUpload);
-            RunTest("Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix", Test_Workflow_PostMergeBuildVerification_VerifiesWindowsTargetAndMultiOsMatrix);
-            RunTest("Solution_RootSln_ClassicFormatIncludesAllFourProjects", Test_Solution_RootSln_ClassicFormatIncludesAllFourProjects);
-            RunTest("Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms", Test_Launcher_PrebuiltUpToDate_SkipsMsBuildAndFinishesUnder800ms);
-            RunTest("Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled", Test_Launcher_MissingOrStaleBinary_RebuildsWithSharedCompilationDisabled);
-            RunTest("Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles", Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles);
-            RunTest("Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits", Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits);
-            RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
-
-            // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
-            RunTest("CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks", Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks);
-            RunTest("CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap", Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap);
-            RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
-            RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
+            var discoveredTests = DiscoverTestMethods();
+            foreach (MethodInfo method in discoveredTests)
+            {
+                string displayName = method.Name.StartsWith("Test_", StringComparison.Ordinal)
+                    ? method.Name.Substring("Test_".Length)
+                    : method.Name;
+                await RunTest(displayName, method);
+            }
 
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
             Console.WriteLine("=================================================");
 
             return _failed == 0 ? 0 : 1;
+        }
+
+        private static IReadOnlyList<MethodInfo> DiscoverTestMethods()
+        {
+            return typeof(Program)
+                .GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
+                .Where(m => m.Name.StartsWith("Test_", StringComparison.Ordinal) && m.GetParameters().Length == 0)
+                .OrderBy(m => m.MetadataToken)
+                .ToList();
+        }
+
+        static async Task RunTest(string testName, MethodInfo testMethod)
+        {
+            try
+            {
+                object? result;
+                try
+                {
+                    result = testMethod.Invoke(null, null);
+                }
+                catch (TargetInvocationException tie) when (tie.InnerException != null)
+                {
+                    throw tie.InnerException;
+                }
+
+                if (result is Task task)
+                {
+                    await task;
+                }
+                else if (testMethod.ReturnType != typeof(void))
+                {
+                    throw new InvalidOperationException(
+                        $"Unsupported return type '{testMethod.ReturnType.FullName}' on test method '{testMethod.Name}'. Expected void or Task.");
+                }
+
+                Console.WriteLine($"  [PASS] {testName}");
+                _passed++;
+            }
+            catch (Exception ex)
+            {
+                string className = testMethod.DeclaringType?.Name ?? nameof(Program);
+                string qualifiedName = testName.Contains('.') ? testName : $"{className}.{testName}";
+                Console.WriteLine($"  [FAIL] {qualifiedName} - {ex}");
+                _failed++;
+            }
         }
 
         static void RunTest(string testName, Action testAction)
@@ -2599,7 +2507,9 @@ public class EmptyService : ISampleService
                 Assert(candidate != null, $"Expected patch candidate for scenario '{sc.Name}'");
 
                 int insertPos = PatchGenerator.FindClassInsertionPoint(sc.Content, sc.ClassName);
-                string fullNewContent = sc.Content.Insert(insertPos, "\n" + sc.Stubs + "\n");
+                string detectedNewline = ReferenceDetectNewline(sc.Content);
+                string normalizedStub = ReferenceNormalizeNewlines(sc.Stubs.Trim('\r', '\n'), detectedNewline);
+                string fullNewContent = sc.Content.Insert(insertPos, detectedNewline + normalizedStub + detectedNewline);
                 string expectedDiff = ReferenceGenerateUnifiedDiff(
                     sc.Content,
                     fullNewContent,
@@ -2646,7 +2556,8 @@ public class EmptyService : ISampleService
 
                 string largeContent = sb.ToString();
                 int insertPos = PatchGenerator.FindClassInsertionPoint(largeContent, "LargeService");
-                string largeModified = largeContent.Insert(insertPos, "\n" + stubs + "\n");
+                string normalizedStubs = ReferenceNormalizeNewlines(stubs.Trim('\r', '\n'), nl);
+                string largeModified = largeContent.Insert(insertPos, nl + normalizedStubs + nl);
 
                 string expectedDiff = ReferenceGenerateUnifiedDiff(
                     largeContent,
@@ -2700,64 +2611,174 @@ public class EmptyService : ISampleService
             }
         }
 
+        private static string ReferenceDetectNewline(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return "\n";
+            }
+
+            int crlf = 0;
+            int lf = 0;
+            int cr = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] == '\r')
+                {
+                    if (i + 1 < text.Length && text[i + 1] == '\n')
+                    {
+                        crlf++;
+                        i++;
+                    }
+                    else
+                    {
+                        cr++;
+                    }
+                }
+                else if (text[i] == '\n')
+                {
+                    lf++;
+                }
+            }
+
+            if (crlf >= lf && crlf >= cr && crlf > 0) return "\r\n";
+            if (cr > lf && cr > crlf) return "\r";
+            return "\n";
+        }
+
+        private static string ReferenceNormalizeNewlines(string text, string newline)
+        {
+            return text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", newline);
+        }
+
+        private static List<(string Content, string Terminator)> ReferenceSplitLinesWithTerminators(string text)
+        {
+            var lines = new List<(string Content, string Terminator)>();
+            if (string.IsNullOrEmpty(text))
+            {
+                return lines;
+            }
+
+            int i = 0;
+            int n = text.Length;
+            while (i < n)
+            {
+                int start = i;
+                while (i < n && text[i] != '\r' && text[i] != '\n')
+                {
+                    i++;
+                }
+
+                string content = text.Substring(start, i - start);
+                string term = string.Empty;
+                if (i < n)
+                {
+                    if (text[i] == '\r')
+                    {
+                        if (i + 1 < n && text[i + 1] == '\n')
+                        {
+                            term = "\r\n";
+                            i += 2;
+                        }
+                        else
+                        {
+                            term = "\r";
+                            i += 1;
+                        }
+                    }
+                    else
+                    {
+                        term = "\n";
+                        i += 1;
+                    }
+                }
+
+                lines.Add((content, term));
+            }
+
+            return lines;
+        }
+
+        private static void AppendReferenceDiffLine(StringBuilder sb, char prefix, (string Content, string Terminator) line)
+        {
+            sb.Append(prefix).Append(line.Content);
+            if (line.Terminator.Length > 0)
+            {
+                sb.Append(line.Terminator);
+            }
+            else
+            {
+                sb.Append('\n');
+                sb.Append("\\ No newline at end of file\n");
+            }
+        }
+
         private static string ReferenceGenerateUnifiedDiff(
             string oldText,
             string newText,
             string oldHeader,
             string newHeader)
         {
-            var oldLines = oldText.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None);
-            var newLines = newText.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None);
+            if (string.Equals(oldText, newText, StringComparison.Ordinal))
+            {
+                return $"--- {oldHeader}\n+++ {newHeader}\n";
+            }
+
+            var oldLines = ReferenceSplitLinesWithTerminators(oldText);
+            var newLines = ReferenceSplitLinesWithTerminators(newText);
 
             int startCommon = 0;
-            while (startCommon < oldLines.Length && startCommon < newLines.Length &&
-                   oldLines[startCommon] == newLines[startCommon])
+            while (startCommon < oldLines.Count && startCommon < newLines.Count &&
+                   oldLines[startCommon].Content == newLines[startCommon].Content &&
+                   oldLines[startCommon].Terminator == newLines[startCommon].Terminator)
             {
                 startCommon++;
             }
 
-            int endCommonOld = oldLines.Length - 1;
-            int endCommonNew = newLines.Length - 1;
+            int endCommonOld = oldLines.Count - 1;
+            int endCommonNew = newLines.Count - 1;
             while (endCommonOld >= startCommon && endCommonNew >= startCommon &&
-                   oldLines[endCommonOld] == newLines[endCommonNew])
+                   oldLines[endCommonOld].Content == newLines[endCommonNew].Content &&
+                   oldLines[endCommonOld].Terminator == newLines[endCommonNew].Terminator)
             {
                 endCommonOld--;
                 endCommonNew--;
             }
 
             int contextBefore = Math.Max(0, startCommon - 3);
-            int contextAfterOld = Math.Min(oldLines.Length, endCommonOld + 4);
-            int contextAfterNew = Math.Min(newLines.Length, endCommonNew + 4);
+            int beforeCount = startCommon - contextBefore;
+            int removedCount = endCommonOld - startCommon + 1;
+            int addedCount = endCommonNew - startCommon + 1;
+            int afterLinesCount = Math.Min(oldLines.Count - (endCommonOld + 1), 3);
 
-            int hunkOldStart = contextBefore + 1;
-            int hunkOldCount = contextAfterOld - contextBefore;
-            int hunkNewStart = contextBefore + 1;
-            int hunkNewCount = contextAfterNew - contextBefore;
+            int hunkOldCount = beforeCount + removedCount + afterLinesCount;
+            int hunkNewCount = beforeCount + addedCount + afterLinesCount;
+            int hunkOldStart = hunkOldCount == 0 ? 0 : contextBefore + 1;
+            int hunkNewStart = hunkNewCount == 0 ? 0 : contextBefore + 1;
 
             var sb = new StringBuilder();
-            sb.AppendLine($"--- {oldHeader}");
-            sb.AppendLine($"+++ {newHeader}");
-            sb.AppendLine($"@@ -{hunkOldStart},{hunkOldCount} +{hunkNewStart},{hunkNewCount} @@");
+            sb.Append($"--- {oldHeader}\n");
+            sb.Append($"+++ {newHeader}\n");
+            sb.Append($"@@ -{hunkOldStart},{hunkOldCount} +{hunkNewStart},{hunkNewCount} @@\n");
 
             for (int i = contextBefore; i < startCommon; i++)
             {
-                sb.AppendLine($" {oldLines[i]}");
+                AppendReferenceDiffLine(sb, ' ', oldLines[i]);
             }
 
             for (int i = startCommon; i <= endCommonOld; i++)
             {
-                sb.AppendLine($"-{oldLines[i]}");
+                AppendReferenceDiffLine(sb, '-', oldLines[i]);
             }
 
             for (int i = startCommon; i <= endCommonNew; i++)
             {
-                sb.AppendLine($"+{newLines[i]}");
+                AppendReferenceDiffLine(sb, '+', newLines[i]);
             }
 
-            int afterLinesCount = Math.Min(oldLines.Length - (endCommonOld + 1), 3);
             for (int i = 0; i < afterLinesCount; i++)
             {
-                sb.AppendLine($" {oldLines[endCommonOld + 1 + i]}");
+                AppendReferenceDiffLine(sb, ' ', oldLines[endCommonOld + 1 + i]);
             }
 
             return sb.ToString();
@@ -2839,10 +2860,10 @@ public class SqlWorker : ISqlWorker
         static void Test_PatchGenerator_ProjectRelativePaths_ResolvesViaProjectPathAndSearchRoot()
         {
             string originalCwd = Directory.GetCurrentDirectory();
-            string tempRoot = Path.Combine(Path.GetTempPath(), $"patch_proj_rel_{Guid.NewGuid():N}");
             string outsideCwd = Path.Combine(Path.GetTempPath(), $"patch_outside_cwd_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempRoot);
+            string tempRoot = Path.Combine(outsideCwd, $"patch_proj_rel_{Guid.NewGuid():N}");
             Directory.CreateDirectory(outsideCwd);
+            Directory.CreateDirectory(tempRoot);
 
             try
             {
@@ -3595,7 +3616,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3745,7 +3766,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3937,7 +3958,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4118,7 +4139,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -6571,7 +6592,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6671,7 +6692,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
@@ -8349,6 +8370,261 @@ public static class Program
             return (proc.ExitCode, combined);
         }
 
+        // 11. Reflection Test Discovery & Cached Fallback Binary Tests
+        static async Task Test_Runner_ReflectionDiscovery_FindsAllStaticTestMethodsAndSupportsVoidAndTask()
+        {
+            await Task.Yield();
+
+            var methods = DiscoverTestMethods();
+            Assert(methods.Count >= 104, $"Expected at least 104 discovered Test_* methods, found {methods.Count}");
+
+            int previousToken = int.MinValue;
+            foreach (MethodInfo method in methods)
+            {
+                Assert(method.IsStatic, $"Discovered method '{method.Name}' must be static.");
+                Assert(method.Name.StartsWith("Test_", StringComparison.Ordinal), $"Discovered method '{method.Name}' must start with Test_.");
+                Assert(method.GetParameters().Length == 0, $"Discovered method '{method.Name}' must be parameterless.");
+                Assert(method.ReturnType == typeof(void) || method.ReturnType == typeof(Task),
+                    $"Discovered method '{method.Name}' must return void or Task, got '{method.ReturnType.FullName}'.");
+                Assert(method.MetadataToken >= previousToken,
+                    $"Expected MetadataToken ordering to be monotonic at '{method.Name}'.");
+                previousToken = method.MetadataToken;
+            }
+
+            var methodNames = new HashSet<string>(methods.Select(m => m.Name), StringComparer.Ordinal);
+            string[] expectedPreviouslyOrphanedOrRestored =
+            {
+                nameof(Test_PatchGenerator_CreatePatchForFile_LineEndingsAndEdgeCases),
+                nameof(Test_PatchGenerator_LargeFileDiff_ExactOutputAndBoundedAllocations),
+                nameof(Test_Launcher_OutsideRootAndFlagOverrides_PreservesRepoRootHelpAndExplicitFlags),
+                nameof(Test_ReportGenerator_PrintConsoleSummary),
+                nameof(Test_InvokePatcherMain_CapturesOutputAndRestoresConsoleStreams),
+                nameof(Test_DiagnosticReport_SeverityCounts_TrackInfoWarningErrorMutations),
+                nameof(Test_DiagnosticReport_ErrorAndWarningCounts_ZeroAllocations),
+                nameof(Test_Runner_ReflectionDiscovery_FindsAllStaticTestMethodsAndSupportsVoidAndTask),
+                nameof(Test_Launcher_FallbackDll_UsesLiveBuildWhenHealthyAndFallbackWhenSourceBroken)
+            };
+
+            foreach (string expectedName in expectedPreviouslyOrphanedOrRestored)
+            {
+                Assert(methodNames.Contains(expectedName),
+                    $"Expected reflection discovery to include '{expectedName}'.");
+            }
+        }
+
+        static void Test_Launcher_FallbackDll_UsesLiveBuildWhenHealthyAndFallbackWhenSourceBroken()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), $"launcher_fallback_{Guid.NewGuid():N}");
+            string tempRepo = Path.Combine(tempRoot, "repo");
+            string fallbackDir = Path.Combine(tempRoot, "cached-fallback");
+            Directory.CreateDirectory(tempRepo);
+            Directory.CreateDirectory(fallbackDir);
+
+            try
+            {
+                string realLauncher = FindLauncherScriptPath();
+                string realCmdLauncher = FindLauncherCmdPath();
+                string realRepoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(realLauncher)!, ".."));
+
+                string workflowContent = File.ReadAllText(FindWorkflowPath());
+                Assert(workflowContent.Contains("actions/cache@v4"), "Workflow must cache fallback binary with actions/cache@v4");
+                Assert(workflowContent.Contains("MSBUILD_PATCHER_FALLBACK_DLL"), "Workflow must configure MSBUILD_PATCHER_FALLBACK_DLL");
+                Assert(workflowContent.Contains("dotnet publish MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj"),
+                    "Workflow must publish fallback MSBuildDiagnosticPatcher binary on green builds");
+
+                string bashLauncherText = File.ReadAllText(realLauncher);
+                string cmdLauncherText = File.ReadAllText(realCmdLauncher);
+                Assert(bashLauncherText.Contains("MSBUILD_PATCHER_FALLBACK_DLL"), "bin/msbuild-patcher must support MSBUILD_PATCHER_FALLBACK_DLL");
+                Assert(cmdLauncherText.Contains("MSBUILD_PATCHER_FALLBACK_DLL"), "bin/msbuild-patcher.cmd must support MSBUILD_PATCHER_FALLBACK_DLL");
+
+                // Copy launcher scripts and MSBuildDiagnosticPatcher source into isolated tempRepo
+                string tempBinDir = Path.Combine(tempRepo, "bin");
+                Directory.CreateDirectory(tempBinDir);
+                string tempBashLauncher = Path.Combine(tempBinDir, "msbuild-patcher");
+                string tempCmdLauncher = Path.Combine(tempBinDir, "msbuild-patcher.cmd");
+                File.Copy(realLauncher, tempBashLauncher);
+                File.Copy(realCmdLauncher, tempCmdLauncher);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(
+                        tempBashLauncher,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                }
+
+                string srcPatcherDir = Path.Combine(realRepoRoot, "MSBuildDiagnosticPatcher");
+                string dstPatcherDir = Path.Combine(tempRepo, "MSBuildDiagnosticPatcher");
+                CopySourceTreeExcludingBuildOutputs(srcPatcherDir, dstPatcherDir);
+
+                // Create sample project files in tempRepo so CS0535 resolution succeeds against tempRepo
+                string sampleDir = Path.Combine(tempRepo, "SampleMod");
+                Directory.CreateDirectory(sampleDir);
+                File.WriteAllText(Path.Combine(sampleDir, "IFallbackProbe.cs"),
+                    "public interface IFallbackProbe\n{\n    string ProbeStatus(int code);\n}\n");
+                File.WriteAllText(Path.Combine(sampleDir, "FallbackProbe.cs"),
+                    "public class FallbackProbe : IFallbackProbe\n{\n}\n");
+
+                // Publish clean fallback binary before modifying live source in tempRepo
+                string dstCsproj = Path.Combine(dstPatcherDir, "MSBuildDiagnosticPatcher.csproj");
+                var publishPsi = new ProcessStartInfo
+                {
+                    FileName = "dotnet",
+                    WorkingDirectory = tempRepo,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                publishPsi.ArgumentList.Add("publish");
+                publishPsi.ArgumentList.Add(dstCsproj);
+                publishPsi.ArgumentList.Add("-c");
+                publishPsi.ArgumentList.Add("Release");
+                publishPsi.ArgumentList.Add("-o");
+                publishPsi.ArgumentList.Add(fallbackDir);
+                publishPsi.ArgumentList.Add("-p:UseSharedCompilation=false");
+
+                using (var pubProc = Process.Start(publishPsi)!)
+                {
+                    string pubOut = pubProc.StandardOutput.ReadToEnd();
+                    string pubErr = pubProc.StandardError.ReadToEnd();
+                    pubProc.WaitForExit();
+                    Assert(pubProc.ExitCode == 0, $"Expected dotnet publish of fallback binary to succeed, got {pubProc.ExitCode}:\n{pubOut}\n{pubErr}");
+                }
+
+                string fallbackDll = Path.Combine(fallbackDir, "MSBuildDiagnosticPatcher.dll");
+                Assert(File.Exists(fallbackDll), $"Expected published fallback DLL at '{fallbackDll}'");
+
+                // Inject a compilable live marker into tempRepo's Program.cs to distinguish live execution from cached fallback DLL
+                string tempProgramCs = Path.Combine(dstPatcherDir, "Program.cs");
+                string originalProgramCs = File.ReadAllText(tempProgramCs);
+                string markedLiveProgramCs = originalProgramCs.Replace(
+                    "public static int Main(string[] args)\n        {",
+                    "public static int Main(string[] args)\n        {\n            Console.WriteLine(\"[LIVE-PATCHER-SOURCE]\");",
+                    StringComparison.Ordinal);
+                if (markedLiveProgramCs == originalProgramCs)
+                {
+                    markedLiveProgramCs = originalProgramCs.Replace(
+                        "public static int Main(string[] args)\r\n        {",
+                        "public static int Main(string[] args)\r\n        {\r\n            Console.WriteLine(\"[LIVE-PATCHER-SOURCE]\");",
+                        StringComparison.Ordinal);
+                }
+                Assert(markedLiveProgramCs != originalProgramCs, "Expected live marker injection into temp Program.cs");
+                File.WriteAllText(tempProgramCs, markedLiveProgramCs);
+
+                string sampleLog = Path.Combine(tempRoot, "sample_failure.log");
+                File.WriteAllText(sampleLog,
+                    "SampleMod/FallbackProbe.cs(1,14): error CS0535: 'FallbackProbe' does not implement interface member 'IFallbackProbe.ProbeStatus(int)'\n");
+
+                (int ExitCode, string Output) RunTempLauncher(string? envFallbackDll, params string[] launcherArgs)
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        WorkingDirectory = tempRoot,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+
+                    if (envFallbackDll != null)
+                    {
+                        psi.Environment["MSBUILD_PATCHER_FALLBACK_DLL"] = envFallbackDll;
+                    }
+
+                    if (OperatingSystem.IsWindows())
+                    {
+                        psi.FileName = "cmd.exe";
+                        string quotedArgs = string.Join(" ", launcherArgs.Select(a => $"\"{a}\""));
+                        psi.Arguments = launcherArgs.Length == 0
+                            ? $"/c \"\"{tempCmdLauncher}\"\""
+                            : $"/c \"\"{tempCmdLauncher}\" {quotedArgs}\"";
+                    }
+                    else
+                    {
+                        psi.FileName = "bash";
+                        psi.ArgumentList.Add(tempBashLauncher);
+                        foreach (string arg in launcherArgs)
+                        {
+                            psi.ArgumentList.Add(arg);
+                        }
+                    }
+
+                    using var proc = Process.Start(psi)!;
+                    string stdout = proc.StandardOutput.ReadToEnd();
+                    string stderr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit();
+                    return (proc.ExitCode, stdout + "\n" + stderr);
+                }
+
+                // 1. Healthy source compiles and executes LIVE source (even when patcher returns exit code 1 for unresolved errors)
+                string liveOutDir = Path.Combine(tempRoot, "out-live");
+                var healthyRun = RunTempLauncher(fallbackDll, sampleLog, "-o", liveOutDir);
+                Assert(healthyRun.ExitCode == 1, $"Expected runtime exit code 1 from live patcher on error log, got {healthyRun.ExitCode}:\n{healthyRun.Output}");
+                Assert(healthyRun.Output.Contains("[LIVE-PATCHER-SOURCE]"),
+                    $"Expected live source marker when MSBuildDiagnosticPatcher compiles cleanly, got:\n{healthyRun.Output}");
+                Assert(!healthyRun.Output.Contains("executing cached fallback binary"),
+                    $"Healthy build must not fall back on runtime exit code 1, got:\n{healthyRun.Output}");
+                Assert(File.Exists(Path.Combine(liveOutDir, "diagnostic-report.md")), "Expected diagnostic-report.md from live run");
+                Assert(File.Exists(Path.Combine(liveOutDir, "FallbackProbe.patch")), "Expected FallbackProbe.patch from live run");
+
+                // 2. Break MSBuildDiagnosticPatcher source compilation -> launcher falls back to MSBUILD_PATCHER_FALLBACK_DLL
+                //    and writes default build-diagnostics/diagnostic-report.md when invoked without -o (matching CI usage)
+                File.WriteAllText(tempProgramCs,
+                    "#error Simulated post-merge patcher compilation failure\nnamespace MSBuildDiagnosticPatcher { public class Program { broken syntax !!! } }\n");
+
+                string fallbackOutDir = Path.Combine(tempRoot, "build-diagnostics");
+                var brokenWithFallbackRun = RunTempLauncher(fallbackDll, sampleLog);
+                Assert(brokenWithFallbackRun.ExitCode == 1,
+                    $"Expected fallback DLL to run and return diagnostic exit code 1, got {brokenWithFallbackRun.ExitCode}:\n{brokenWithFallbackRun.Output}");
+                Assert(brokenWithFallbackRun.Output.Contains("executing cached fallback binary"),
+                    $"Expected fallback execution notice when live build fails, got:\n{brokenWithFallbackRun.Output}");
+                Assert(!brokenWithFallbackRun.Output.Contains("[LIVE-PATCHER-SOURCE]"),
+                    "Broken live source must not have executed.");
+                Assert(File.Exists(Path.Combine(fallbackOutDir, "diagnostic-report.md")),
+                    "Expected build-diagnostics/diagnostic-report.md generated by fallback DLL");
+                Assert(File.Exists(Path.Combine(fallbackOutDir, "diagnostic-report.json")),
+                    "Expected build-diagnostics/diagnostic-report.json generated by fallback DLL");
+                Assert(File.Exists(Path.Combine(fallbackOutDir, "FallbackProbe.patch")),
+                    "Expected build-diagnostics/FallbackProbe.patch generated by fallback DLL");
+
+                // 3. Broken source WITHOUT fallback DLL surfaces build failure and exits non-zero
+                string missingFallbackDll = Path.Combine(tempRoot, "no-such-dir", "MSBuildDiagnosticPatcher.dll");
+                string noFallbackOutDir = Path.Combine(tempRoot, "out-nofallback");
+                var brokenWithoutFallbackRun = RunTempLauncher(missingFallbackDll, sampleLog, "-o", noFallbackOutDir);
+                Assert(brokenWithoutFallbackRun.ExitCode != 0,
+                    "Expected non-zero exit code when live build fails and no fallback DLL exists");
+                Assert(!Directory.Exists(noFallbackOutDir),
+                    "Expected no diagnostic output directory when both live build and fallback DLL are unavailable");
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+            }
+        }
+
+        private static void CopySourceTreeExcludingBuildOutputs(string sourceDir, string destDir)
+        {
+            Directory.CreateDirectory(destDir);
+            foreach (string file in Directory.GetFiles(sourceDir))
+            {
+                string destFile = Path.Combine(destDir, Path.GetFileName(file));
+                File.Copy(file, destFile, overwrite: true);
+            }
+
+            foreach (string subDir in Directory.GetDirectories(sourceDir))
+            {
+                string dirName = Path.GetFileName(subDir);
+                if (string.Equals(dirName, "bin", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(dirName, "obj", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                CopySourceTreeExcludingBuildOutputs(subDir, Path.Combine(destDir, dirName));
+            }
+        }
+
         // =====================================================================
         // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
         // =====================================================================
@@ -8399,7 +8675,7 @@ public static class Program
                 "Expected lexer to remain synchronized across 500 nested interpolated holes and locate TargetAfterDeepInterpolation.");
             Assert(afterScope.Name == "TargetAfterDeepInterpolation", $"Unexpected scope name: {afterScope.Name}");
 
-            var deepSpaceScanned = CSharpLexer.Scan(sb.ToString(), preserveQuoteDelimiters: false);
+            var deepSpaceScanned = CSharpLexer.ScanWithOptions(sb.ToString(), preserveQuoteDelimiters: false);
             Assert(
                 !deepSpaceScanned.CommentsAndLiteralsMasked.Contains('"') && !deepSpaceScanned.CommentsAndLiteralsMasked.Contains('\''),
                 "Expected preserveQuoteDelimiters=false to mask all quote delimiters across 500 nested interpolated holes.");

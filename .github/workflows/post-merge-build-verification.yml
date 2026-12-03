@@ -20,6 +20,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      MSBUILD_PATCHER_FALLBACK_DIR: ${{ runner.temp }}/msbuild-patcher-fallback
+      MSBUILD_PATCHER_FALLBACK_DLL: ${{ runner.temp }}/msbuild-patcher-fallback/MSBuildDiagnosticPatcher.dll
 
     steps:
       - name: Checkout repository
@@ -30,6 +33,14 @@ jobs:
         with:
           dotnet-version: 8.0.x
           global-json-file: global.json
+
+      - name: Restore cached MSBuildDiagnosticPatcher fallback binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/msbuild-patcher-fallback
+          key: msbuild-patcher-fallback-${{ runner.os }}-${{ hashFiles('MSBuildDiagnosticPatcher/**/*.cs', 'MSBuildDiagnosticPatcher/**/*.csproj') }}
+          restore-keys: |
+            msbuild-patcher-fallback-${{ runner.os }}-
 
       - name: Create diagnostics directory
         run: mkdir -p build-diagnostics
@@ -90,6 +101,10 @@ jobs:
 
       - name: Run solution unit tests
         run: dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log
+
+      - name: Publish fallback MSBuildDiagnosticPatcher binary
+        if: success()
+        run: dotnet publish MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj -c Release -o "${{ runner.temp }}/msbuild-patcher-fallback" -p:UseSharedCompilation=false
 
       - name: Generate diagnostics and candidate patches
         if: failure()

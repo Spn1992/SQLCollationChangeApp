@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -46,6 +47,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
             public override bool Equals(object? obj) => obj is DiffLine other && Equals(other);
 
             public override int GetHashCode() => HashCode.Combine(Content, Terminator);
+        }
+
+        private readonly struct TermLineSlice
+        {
+            public readonly int ContentStart;
+            public readonly int ContentLength;
+            public readonly int TermStart;
+            public readonly int TermLength;
+
+            public TermLineSlice(int contentStart, int contentLength, int termStart, int termLength)
+            {
+                ContentStart = contentStart;
+                ContentLength = contentLength;
+                TermStart = termStart;
+                TermLength = termLength;
+            }
+
+            public ReadOnlySpan<char> FullSpan(ReadOnlySpan<char> source) =>
+                source.Slice(ContentStart, ContentLength + TermLength);
         }
 
         public PatchGenerator(InterfaceDefinitionResolver? resolver = null)
@@ -124,7 +144,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 .GroupBy(g => g.Key.FileKey, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
-            var scannedFileCache = new Dictionary<string, (string ContentWithoutBom, bool HasUtf8Bom, string Newline, ScannedSource Scanned)>(StringComparer.Ordinal);
+            var scannedFileCache = new Dictionary<string, (string ContentWithoutBom, bool HasUtf8Bom, string Newline, ScannedSource Scanned)>(PathBoundary.PathComparer);
 
             foreach (var group in groupedByFileAndType)
             {
@@ -142,9 +162,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 patchedClasses.Add($"{verifiedTargetPath}|{targetClassName}");
-
-                var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(verifiedTargetPath);
-                string newline = DetectNewline(contentWithoutBom);
 
                 var memberInfos = new List<InterfaceMemberInfo>();
                 var seenMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -210,10 +227,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                var scannedClass = CSharpLexer.Scan(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(verifiedTargetPath, out var cachedFile))
+                {
+                    var (cwb, _, bom) = ReadFileWithEncoding(verifiedTargetPath);
+                    cachedFile = (cwb, bom, DetectNewline(cwb), CSharpLexer.Scan(cwb));
+                    scannedFileCache[verifiedTargetPath] = cachedFile;
+                }
+
+                var (contentWithoutBom, hasUtf8Bom, newline, scanned) = cachedFile;
                 bool omitVirtual = false;
-                string searchScopeSource = scannedClass.CommentStripped;
-                if (CSharpLexer.TryFindTypeScopeFromMasked(scannedClass.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
+                string searchScopeSource = scanned.CommentStripped;
+                if (CSharpLexer.TryFindTypeScopeFromMasked(scanned.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
                 {
                     omitVirtual = targetScope.IsSealed || targetScope.IsStruct;
                     if (!string.IsNullOrWhiteSpace(targetClassName) && targetScope.CloseBraceIndex > targetScope.OpenBraceIndex)
@@ -250,10 +274,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
                 string patchFileName = BuildUniquePatchFileName(verifiedTargetPath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
+                var patchCandidate = CreatePatchForFileCore(
                     verifiedTargetPath,
                     diffSourceContent,
-                    hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
+                    preScannedMasked: hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
                     checkDiskBom: false,
                     stubsCode,
                     targetClassName,
@@ -1145,22 +1169,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
                 }
-
-            for (int i = 0; i < masked.Length; i++)
-            {
-                char c = masked[i];
-                if (c == '<') angle++;
-                else if (c == '>' && angle > 0) angle--;
-                else if (c == '[') bracket++;
-                else if (c == ']' && bracket > 0) bracket--;
-                else if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '=' && angle == 0 && bracket == 0 && paren == 0)
-                {
-                    hasDefault = true;
-                    defaultValue = paramText.Substring(i + 1).Trim();
-                    return paramText.Substring(0, i).Trim();
-                }
             }
 
             return result;
@@ -1206,9 +1214,58 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            string effectiveOriginal = !originalContent.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath)
-                ? "\uFEFF" + originalContent
-                : originalContent;
+            return CreatePatchForFileCore(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride)
+        {
+            if (string.IsNullOrWhiteSpace(className) || !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
+            string effectiveOriginal = originalContent;
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
+            }
 
             // Find insertion point before class closing brace
             int insertPos = effectiveMasked != null
@@ -1221,17 +1278,38 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             string newline = DetectNewline(effectiveOriginal);
             string normalizedStubs = NormalizeNewlines(stubsCode.Trim('\r', '\n'), newline);
-            string newContent = SpliceCodeAtInsertionPoint(effectiveOriginal, insertPos, normalizedStubs, newline);
 
             // Format relative path for diff headers (prefer git root within canonicalRoot if found)
             string baseDir = FindRepoRoot(confinedTargetPath, canonicalRoot) ?? canonicalRoot;
             string relPath = GetRelativePath(baseDir, confinedTargetPath).Replace('\\', '/');
+            string oldHeader = $"a/{relPath}";
+            string newHeader = $"b/{relPath}";
 
-            string unifiedDiff = GenerateUnifiedDiff(
-                effectiveOriginal,
-                newContent,
-                $"a/{relPath}",
-                $"b/{relPath}");
+            ReadOnlySpan<char> originalSpan = effectiveOriginal.AsSpan();
+            int windowStart = FindWindowStart(originalSpan, insertPos, 4);
+            int windowEnd = FindWindowEndAfterTerminators(originalSpan, insertPos, 5);
+            int baseLineIndex = windowStart > 0
+                ? CountLineBreaks(originalSpan.Slice(0, windowStart))
+                : 0;
+            bool suffixHasMoreChars = windowEnd < originalSpan.Length;
+
+            if (!BuildWindowUnifiedDiff(
+                originalSpan,
+                normalizedStubs.AsSpan(),
+                newline.AsSpan(),
+                insertPos,
+                windowStart,
+                windowEnd,
+                oldHeader,
+                newHeader,
+                baseLineIndex,
+                requireThreeSuffixMatches: suffixHasMoreChars,
+                out string unifiedDiff))
+            {
+                string newContent = SpliceCodeAtInsertionPoint(effectiveOriginal, insertPos, normalizedStubs, newline);
+                unifiedDiff = GenerateUnifiedDiff(effectiveOriginal, newContent, oldHeader, newHeader);
+            }
+
 
             string safeFileName = Path.GetFileNameWithoutExtension(confinedTargetPath);
             string patchFileName = string.IsNullOrWhiteSpace(patchFileNameOverride)
@@ -1294,13 +1372,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return -1;
             }
 
-            var scanned = CSharpLexer.Scan(source);
-            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, className);
+            if (CSharpLexer.TryFindTypeScopePooled(source, trimmedClassName, out var scope, out _))
+            {
+                return ResolveScopeInsertionPoint(source, scope);
+            }
+
+            return -1;
         }
 
         internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
+            {
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
                 return -1;
             }
@@ -1372,85 +1460,497 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string oldHeader,
             string newHeader)
         {
-            var oldLines = SplitLinesWithTerminators(oldText);
-            var newLines = SplitLinesWithTerminators(newText);
-
-            int startCommon = 0;
-            while (startCommon < oldLines.Count && startCommon < newLines.Count &&
-                   oldLines[startCommon].Equals(newLines[startCommon]))
-            {
-                startCommon++;
-            }
-
-            var sb = new StringBuilder();
-            sb.Append("--- ").Append(oldHeader).Append('\n');
-            sb.Append("+++ ").Append(newHeader).Append('\n');
-
-            if (startCommon == oldLines.Count && startCommon == newLines.Count)
-            {
-                return sb.ToString();
-            }
-
-            int endCommonOld = oldLines.Count - 1;
-            int endCommonNew = newLines.Count - 1;
-            while (endCommonOld >= startCommon && endCommonNew >= startCommon &&
-                   oldLines[endCommonOld].Equals(newLines[endCommonNew]))
-            {
-                endCommonOld--;
-                endCommonNew--;
-            }
-
-            // Context lines (up to 3 lines before and after)
-            int contextBefore = Math.Max(0, startCommon - 3);
-            int contextAfterOld = Math.Min(oldLines.Count, endCommonOld + 4);
-            int contextAfterNew = Math.Min(newLines.Count, endCommonNew + 4);
-
-            int hunkOldCount = contextAfterOld - contextBefore;
-            int hunkNewCount = contextAfterNew - contextBefore;
-            int hunkOldStart = hunkOldCount == 0 ? 0 : contextBefore + 1;
-            int hunkNewStart = hunkNewCount == 0 ? 0 : contextBefore + 1;
-
-            sb.Append($"@@ -{hunkOldStart},{hunkOldCount} +{hunkNewStart},{hunkNewCount} @@\n");
-
-            // Context lines before
-            for (int i = contextBefore; i < startCommon; i++)
-            {
-                AppendDiffLine(sb, ' ', oldLines[i]);
-            }
-
-            // Removed lines
-            for (int i = startCommon; i <= endCommonOld; i++)
-            {
-                AppendDiffLine(sb, '-', oldLines[i]);
-            }
-
-            // Added lines
-            for (int i = startCommon; i <= endCommonNew; i++)
-            {
-                AppendDiffLine(sb, '+', newLines[i]);
-            }
-
-            for (int i = endCommonOld + 1; i < contextAfterOld; i++)
-            {
-                AppendDiffLine(sb, ' ', oldLines[i]);
-            }
-
-            return sb.ToString();
+            TryGenerateUnifiedDiff(
+                oldText.AsSpan(),
+                newText.AsSpan(),
+                oldHeader,
+                newHeader,
+                baseLineIndex: 0,
+                requireThreeSuffixMatches: false,
+                out string unifiedDiff);
+            return unifiedDiff;
         }
 
-        private static void AppendDiffLine(StringBuilder sb, char prefix, DiffLine line)
+        private static bool BuildWindowUnifiedDiff(
+            ReadOnlySpan<char> originalSpan,
+            ReadOnlySpan<char> stubsSpan,
+            ReadOnlySpan<char> newlineSpan,
+            int insertPos,
+            int windowStart,
+            int windowEnd,
+            string oldHeader,
+            string newHeader,
+            int baseLineIndex,
+            bool requireThreeSuffixMatches,
+            out string unifiedDiff)
+        {
+            ReadOnlySpan<char> oldWindow = originalSpan.Slice(windowStart, windowEnd - windowStart);
+            int localInsertPos = insertPos - windowStart;
+            int newWindowLength = oldWindow.Length + stubsSpan.Length + (newlineSpan.Length * 2);
+
+            char[] rented = ArrayPool<char>.Shared.Rent(newWindowLength);
+            try
+            {
+                Span<char> newWindow = rented.AsSpan(0, newWindowLength);
+                int cursor = 0;
+
+                oldWindow.Slice(0, localInsertPos).CopyTo(newWindow.Slice(cursor));
+                cursor += localInsertPos;
+
+                newlineSpan.CopyTo(newWindow.Slice(cursor));
+                cursor += newlineSpan.Length;
+
+                stubsSpan.CopyTo(newWindow.Slice(cursor));
+                cursor += stubsSpan.Length;
+
+                newlineSpan.CopyTo(newWindow.Slice(cursor));
+                cursor += newlineSpan.Length;
+
+                oldWindow.Slice(localInsertPos).CopyTo(newWindow.Slice(cursor));
+
+                return TryGenerateUnifiedDiff(
+                    oldWindow,
+                    newWindow,
+                    oldHeader,
+                    newHeader,
+                    baseLineIndex,
+                    requireThreeSuffixMatches,
+                    out unifiedDiff);
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+
+        private static bool TryGenerateUnifiedDiff(
+            ReadOnlySpan<char> oldSpan,
+            ReadOnlySpan<char> newSpan,
+            string oldHeader,
+            string newHeader,
+            int baseLineIndex,
+            bool requireThreeSuffixMatches,
+            out string unifiedDiff)
+        {
+            if (oldSpan.SequenceEqual(newSpan))
+            {
+                var identSb = new StringBuilder(oldHeader.Length + newHeader.Length + 12);
+                identSb.Append("--- ").Append(oldHeader).Append('\n');
+                identSb.Append("+++ ").Append(newHeader).Append('\n');
+                unifiedDiff = identSb.ToString();
+                return !requireThreeSuffixMatches;
+            }
+
+            int commonPrefixChars = oldSpan.CommonPrefixLength(newSpan);
+            if (commonPrefixChars > 0 && oldSpan[commonPrefixChars - 1] == '\r')
+            {
+                commonPrefixChars--;
+            }
+
+            int prefixScanStart = FindWindowStart(oldSpan, commonPrefixChars, 4);
+            int startCommon = prefixScanStart > 0
+                ? CountLineBreaks(oldSpan.Slice(0, prefixScanStart))
+                : 0;
+
+            Span<TermLineSlice> beforeBuf = stackalloc TermLineSlice[3];
+            int beforeCollected = 0;
+
+            int oldPos = prefixScanStart;
+            int newPos = prefixScanStart;
+            int oldDiffStart = oldPos;
+            int newDiffStart = newPos;
+            bool foundDifference = false;
+
+            while (oldPos < oldSpan.Length && newPos < newSpan.Length)
+            {
+                int lineStartOld = oldPos;
+                int lineStartNew = newPos;
+                ReadNextTermLine(oldSpan, ref oldPos, out TermLineSlice oldSlice);
+                ReadNextTermLine(newSpan, ref newPos, out TermLineSlice newSlice);
+
+                if (oldSlice.ContentLength == newSlice.ContentLength &&
+                    oldSlice.FullSpan(oldSpan).SequenceEqual(newSlice.FullSpan(newSpan)))
+                {
+                    if (beforeCollected < 3)
+                    {
+                        beforeBuf[beforeCollected++] = oldSlice;
+                    }
+                    else
+                    {
+                        beforeBuf[0] = beforeBuf[1];
+                        beforeBuf[1] = beforeBuf[2];
+                        beforeBuf[2] = oldSlice;
+                    }
+
+                    startCommon++;
+                }
+                else
+                {
+                    oldDiffStart = lineStartOld;
+                    newDiffStart = lineStartNew;
+                    foundDifference = true;
+                    break;
+                }
+            }
+
+            if (!foundDifference)
+            {
+                oldDiffStart = oldPos;
+                newDiffStart = newPos;
+            }
+
+            ReadOnlySpan<char> oldRem = oldSpan.Slice(oldDiffStart);
+            ReadOnlySpan<char> newRem = newSpan.Slice(newDiffStart);
+            int oldEnd = oldRem.Length;
+            int newEnd = newRem.Length;
+
+            Span<TermLineSlice> afterBuf = stackalloc TermLineSlice[3];
+            int afterCollected = 0;
+            int matchedSuffixCount = 0;
+
+            if (!oldRem.IsEmpty && !newRem.IsEmpty)
+            {
+                int commonSuffixChars = CommonSuffixLength(oldRem, newRem);
+                if (commonSuffixChars > 0 && oldRem[oldRem.Length - commonSuffixChars] == '\n')
+                {
+                    commonSuffixChars--;
+                }
+
+                if (commonSuffixChars > 0)
+                {
+                    ReadOnlySpan<char> commonSuffix = oldRem.Slice(oldRem.Length - commonSuffixChars);
+                    int suffixCutAfterFiveBreaks = FindEndAfterTerminatorsIfReached(commonSuffix, 5);
+                    if (suffixCutAfterFiveBreaks >= 0 && suffixCutAfterFiveBreaks < commonSuffix.Length)
+                    {
+                        oldEnd = (oldRem.Length - commonSuffixChars) + suffixCutAfterFiveBreaks;
+                        newEnd = (newRem.Length - commonSuffixChars) + suffixCutAfterFiveBreaks;
+                    }
+                }
+
+                while (oldEnd > 0 && newEnd > 0)
+                {
+                    int nextOldEnd = oldEnd;
+                    int nextNewEnd = newEnd;
+
+                    ReadPrevTermLine(oldRem, ref nextOldEnd, out TermLineSlice oldSlice);
+                    ReadPrevTermLine(newRem, ref nextNewEnd, out TermLineSlice newSlice);
+
+                    if (oldSlice.ContentLength == newSlice.ContentLength &&
+                        oldSlice.FullSpan(oldRem).SequenceEqual(newSlice.FullSpan(newRem)))
+                    {
+                        oldEnd = nextOldEnd;
+                        newEnd = nextNewEnd;
+
+                        if (afterCollected < 3)
+                        {
+                            for (int i = afterCollected; i > 0; i--)
+                            {
+                                afterBuf[i] = afterBuf[i - 1];
+                            }
+                            afterBuf[0] = oldSlice;
+                            afterCollected++;
+                        }
+                        else
+                        {
+                            afterBuf[2] = afterBuf[1];
+                            afterBuf[1] = afterBuf[0];
+                            afterBuf[0] = oldSlice;
+                        }
+
+                        matchedSuffixCount++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (requireThreeSuffixMatches && matchedSuffixCount < 3)
+            {
+                unifiedDiff = string.Empty;
+                return false;
+            }
+
+            ReadOnlySpan<char> removedSpan = oldRem.Slice(0, oldEnd);
+            ReadOnlySpan<char> addedSpan = newRem.Slice(0, newEnd);
+
+            int removedCount = CountTermLines(removedSpan);
+            int addedCount = CountTermLines(addedSpan);
+
+            int contextBefore = startCommon - beforeCollected;
+            int hunkOldCount = beforeCollected + removedCount + afterCollected;
+            int hunkNewCount = beforeCollected + addedCount + afterCollected;
+            int hunkOldStart = hunkOldCount == 0 ? 0 : baseLineIndex + contextBefore + 1;
+            int hunkNewStart = hunkNewCount == 0 ? 0 : baseLineIndex + contextBefore + 1;
+
+            int estimatedCapacity = oldHeader.Length + newHeader.Length + 64
+                + removedSpan.Length + addedSpan.Length
+                + (beforeCollected + removedCount + addedCount + afterCollected) * 4
+                + 128;
+
+            var sb = new StringBuilder(estimatedCapacity);
+            sb.Append("--- ").Append(oldHeader).Append('\n');
+            sb.Append("+++ ").Append(newHeader).Append('\n');
+            sb.Append("@@ -").Append(hunkOldStart).Append(',').Append(hunkOldCount)
+              .Append(" +").Append(hunkNewStart).Append(',').Append(hunkNewCount)
+              .Append(" @@\n");
+
+            for (int i = 0; i < beforeCollected; i++)
+            {
+                AppendTermDiffLine(sb, ' ', oldSpan, beforeBuf[i]);
+            }
+
+            int remPos = 0;
+            while (remPos < removedSpan.Length)
+            {
+                ReadNextTermLine(removedSpan, ref remPos, out TermLineSlice remSlice);
+                AppendTermDiffLine(sb, '-', removedSpan, remSlice);
+            }
+
+            int addPos = 0;
+            while (addPos < addedSpan.Length)
+            {
+                ReadNextTermLine(addedSpan, ref addPos, out TermLineSlice addSlice);
+                AppendTermDiffLine(sb, '+', addedSpan, addSlice);
+            }
+
+            for (int i = 0; i < afterCollected; i++)
+            {
+                AppendTermDiffLine(sb, ' ', oldRem, afterBuf[i]);
+            }
+
+            unifiedDiff = sb.ToString();
+            return true;
+        }
+
+        private static void AppendTermDiffLine(StringBuilder sb, char prefix, ReadOnlySpan<char> source, TermLineSlice slice)
         {
             sb.Append(prefix);
-            sb.Append(line.Content);
-            if (line.Terminator.Length > 0)
+            sb.Append(source.Slice(slice.ContentStart, slice.ContentLength));
+            if (slice.TermLength > 0)
             {
-                sb.Append(line.Terminator);
+                sb.Append(source.Slice(slice.TermStart, slice.TermLength));
             }
             else
             {
                 sb.Append('\n');
                 sb.Append("\\ No newline at end of file\n");
             }
+        }
+
+        private static void ReadNextTermLine(ReadOnlySpan<char> span, ref int pos, out TermLineSlice slice)
+        {
+            int idx = span.Slice(pos).IndexOfAny('\r', '\n');
+            if (idx < 0)
+            {
+                int len = span.Length - pos;
+                slice = new TermLineSlice(pos, len, span.Length, 0);
+                pos = span.Length;
+                return;
+            }
+
+            int termStart = pos + idx;
+            int termLen = 1;
+            if (span[termStart] == '\r' && termStart + 1 < span.Length && span[termStart + 1] == '\n')
+            {
+                termLen = 2;
+            }
+
+            slice = new TermLineSlice(pos, idx, termStart, termLen);
+            pos = termStart + termLen;
+        }
+
+        private static void ReadPrevTermLine(ReadOnlySpan<char> span, ref int end, out TermLineSlice slice)
+        {
+            int termStart = end;
+            int termLen = 0;
+
+            if (end > 0)
+            {
+                char last = span[end - 1];
+                if (last == '\n')
+                {
+                    if (end >= 2 && span[end - 2] == '\r')
+                    {
+                        termStart = end - 2;
+                        termLen = 2;
+                    }
+                    else
+                    {
+                        termStart = end - 1;
+                        termLen = 1;
+                    }
+                }
+                else if (last == '\r')
+                {
+                    termStart = end - 1;
+                    termLen = 1;
+                }
+            }
+
+            int contentEnd = termStart;
+            int prevBreak = contentEnd > 0 ? span.Slice(0, contentEnd).LastIndexOfAny('\r', '\n') : -1;
+            int contentStart = prevBreak + 1;
+            int contentLen = contentEnd - contentStart;
+
+            slice = new TermLineSlice(contentStart, contentLen, termStart, termLen);
+            end = contentStart;
+        }
+
+        private static int CountTermLines(ReadOnlySpan<char> span)
+        {
+            if (span.IsEmpty)
+            {
+                return 0;
+            }
+
+            int breaks = CountLineBreaks(span);
+            char last = span[span.Length - 1];
+            bool endsWithBreak = last == '\n' || last == '\r';
+            return endsWithBreak ? breaks : breaks + 1;
+        }
+
+        private static int FindWindowStart(ReadOnlySpan<char> content, int pos, int maxBreaks)
+        {
+            int end = pos;
+            if (end > 0 && end < content.Length && content[end - 1] == '\r' && content[end] == '\n')
+            {
+                end--;
+            }
+
+            for (int b = 0; b < maxBreaks; b++)
+            {
+                if (end <= 0)
+                {
+                    return 0;
+                }
+
+                int idx = content.Slice(0, end).LastIndexOfAny('\r', '\n');
+                if (idx < 0)
+                {
+                    return 0;
+                }
+
+                if (b == maxBreaks - 1)
+                {
+                    return idx + 1;
+                }
+
+                if (content[idx] == '\n' && idx > 0 && content[idx - 1] == '\r')
+                {
+                    end = idx - 1;
+                }
+                else
+                {
+                    end = idx;
+                }
+            }
+
+            return 0;
+        }
+
+        private static int FindWindowEndAfterTerminators(ReadOnlySpan<char> content, int startPos, int maxLines)
+        {
+            int pos = startPos;
+            for (int b = 0; b < maxLines; b++)
+            {
+                if (pos >= content.Length)
+                {
+                    return content.Length;
+                }
+
+                int idx = content.Slice(pos).IndexOfAny('\r', '\n');
+                if (idx < 0)
+                {
+                    return content.Length;
+                }
+
+                int breakStart = pos + idx;
+                pos = breakStart + 1;
+                if (content[breakStart] == '\r' && pos < content.Length && content[pos] == '\n')
+                {
+                    pos++;
+                }
+            }
+
+            return pos;
+        }
+
+        private static int FindEndAfterTerminatorsIfReached(ReadOnlySpan<char> content, int requiredBreaks)
+        {
+            int pos = 0;
+            for (int b = 0; b < requiredBreaks; b++)
+            {
+                if (pos >= content.Length)
+                {
+                    return -1;
+                }
+
+                int idx = content.Slice(pos).IndexOfAny('\r', '\n');
+                if (idx < 0)
+                {
+                    return -1;
+                }
+
+                int breakStart = pos + idx;
+                pos = breakStart + 1;
+                if (content[breakStart] == '\r' && pos < content.Length && content[pos] == '\n')
+                {
+                    pos++;
+                }
+            }
+
+            return pos;
+        }
+
+        private static int CountLineBreaks(ReadOnlySpan<char> span)
+        {
+            int count = 0;
+            int pos = 0;
+            while (pos < span.Length)
+            {
+                int idx = span.Slice(pos).IndexOfAny('\r', '\n');
+                if (idx < 0)
+                {
+                    break;
+                }
+
+                pos += idx + 1;
+                if (span[pos - 1] == '\r' && pos < span.Length && span[pos] == '\n')
+                {
+                    pos++;
+                }
+
+                count++;
+            }
+
+            return count;
+        }
+
+        private static int CommonSuffixLength(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+        {
+            int max = Math.Min(a.Length, b.Length);
+            int matched = 0;
+
+            while (matched + 256 <= max &&
+                   a.Slice(a.Length - matched - 256, 256).SequenceEqual(b.Slice(b.Length - matched - 256, 256)))
+            {
+                matched += 256;
+            }
+
+            while (matched + 16 <= max &&
+                   a.Slice(a.Length - matched - 16, 16).SequenceEqual(b.Slice(b.Length - matched - 16, 16)))
+            {
+                matched += 16;
+            }
+
+            while (matched < max && a[a.Length - 1 - matched] == b[b.Length - 1 - matched])
+            {
+                matched++;
+            }
+
+            return matched;
         }
 
         internal static List<DiffLine> SplitLinesWithTerminators(string text)
@@ -1583,6 +2083,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             int crlfCount = 0;
             int lfOnlyCount = 0;
+            int crOnlyCount = 0;
             for (int i = 0; i < text.Length; i++)
             {
                 if (text[i] == '\r')
@@ -1592,6 +2093,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         crlfCount++;
                         i++;
                     }
+                    else
+                    {
+                        crOnlyCount++;
+                    }
                 }
                 else if (text[i] == '\n')
                 {
@@ -1599,7 +2104,17 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            return crlfCount > 0 && crlfCount >= lfOnlyCount ? "\r\n" : "\n";
+            if (crlfCount > 0 && crlfCount >= lfOnlyCount)
+            {
+                return "\r\n";
+            }
+
+            if (crlfCount == 0 && lfOnlyCount == 0 && crOnlyCount > 0)
+            {
+                return "\r";
+            }
+
+            return "\n";
         }
 
         internal static string NormalizeNewlines(string text, string newline)
