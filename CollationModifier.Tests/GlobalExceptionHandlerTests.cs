@@ -348,6 +348,29 @@ namespace CollationModifier.Tests
             Assert(code.Contains("GlobalExceptionHandler.HandleUnobservedTaskException"), "App.xaml.cs must invoke unobserved task exception handler");
             Assert(code.Contains("e.SetObserved()"), "App.xaml.cs must mark unobserved task exception as observed");
             Assert(code.Contains("MessageBox.Show"), "App.xaml.cs must have default message box prompt for user recovery");
+
+            // Verify loaded owner window resolution helper and safe fallbacks
+            Assert(code.Contains("internal static Window? ResolveLoadedOwnerWindow(Window? excludeWindow = null)"),
+                "App.xaml.cs must expose internal ResolveLoadedOwnerWindow helper for WPF modal ownership");
+            Assert(code.Contains("app?.Dispatcher == null || !app.Dispatcher.CheckAccess()"),
+                "ResolveLoadedOwnerWindow must safely handle null Application.Current and non-UI dispatcher threads");
+            Assert(code.Contains("candidate.IsLoaded") && code.Contains("candidate.IsActive"),
+                "ResolveLoadedOwnerWindow must prefer an active loaded Window");
+            Assert(code.Contains("mainWindow.IsLoaded"),
+                "ResolveLoadedOwnerWindow must fall back to a loaded MainWindow and skip unloaded windows");
+
+            // Verify DefaultPromptHandler binds resolved owner and defaults focus to MessageBoxResult.No
+            int promptIdx = code.IndexOf("private static bool DefaultPromptHandler(string message, string caption)", StringComparison.Ordinal);
+            Assert(promptIdx >= 0, "App.xaml.cs must define DefaultPromptHandler");
+            string promptBody = code.Substring(promptIdx);
+            Assert(promptBody.Contains("var owner = ResolveLoadedOwnerWindow();"),
+                "DefaultPromptHandler must resolve a loaded owner window");
+            Assert(promptBody.Contains("MessageBox.Show(owner, message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)"),
+                "DefaultPromptHandler must pass owner and MessageBoxResult.No when a loaded owner window exists");
+            Assert(promptBody.Contains("MessageBox.Show(message, caption, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)"),
+                "DefaultPromptHandler must fall back to ownerless MessageBox.Show with MessageBoxResult.No when no loaded owner exists");
+            Assert(promptBody.Contains("return result == MessageBoxResult.Yes;"),
+                "DefaultPromptHandler must only continue session when user explicitly selects MessageBoxResult.Yes");
         }
 
         private static void Test_QuotedCredentialsWithSemicolons_AreSanitized()

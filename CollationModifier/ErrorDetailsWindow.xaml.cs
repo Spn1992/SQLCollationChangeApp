@@ -30,7 +30,15 @@ namespace CollationModifier
             catch (Exception ex)
             {
                 lblCopiedStatus.Visibility = Visibility.Collapsed;
-                MessageBox.Show($"Could not copy to clipboard: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}", "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                string errorMessage = $"Could not copy to clipboard: {GlobalExceptionHandler.SanitizeExceptionMessage(ex.Message)}";
+                if (IsLoaded)
+                {
+                    MessageBox.Show(this, errorMessage, "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else
+                {
+                    MessageBox.Show(errorMessage, "Clipboard Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
 

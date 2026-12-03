@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using MSBuildDiagnosticPatcher.Models;
 using MSBuildDiagnosticPatcher.Parsers;
 using MSBuildDiagnosticPatcher.Patcher;
@@ -102,9 +103,15 @@ namespace MSBuildDiagnosticPatcher
 
             Console.WriteLine($"[INFO] Parsed log in {stopwatch.ElapsedMilliseconds} ms: {diagnostics.Count} diagnostics, {testFailures.Count} test failures.");
 
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalProjectRoot))
+            {
+                Console.WriteLine($"[ERROR] Invalid project root: {projectRoot}");
+                return 1;
+            }
+
             var patchResolver = new InterfaceDefinitionResolver();
             var patchGenerator = new PatchGenerator(patchResolver);
-            var patchCandidates = patchGenerator.GeneratePatches(diagnostics, projectRoot);
+            var patchCandidates = patchGenerator.GeneratePatches(diagnostics, canonicalProjectRoot);
 
             var report = new DiagnosticReport
             {
@@ -124,9 +131,20 @@ namespace MSBuildDiagnosticPatcher
             if (!reportOnly && applyPatches && patchCandidates.Count > 0)
             {
                 Console.WriteLine("\n[INFO] Applying candidate remediation patches...");
-                var applicator = customApplicator ?? new PatchApplicator();
-                ApplyAndVerifyCandidates(patchCandidates, applicator, autoConfirm);
+                PatchApplicator applicator;
+                if (customApplicator != null)
+                {
+                    customApplicator.BindProjectRootIfDefault(canonicalProjectRoot);
+                    applicator = customApplicator;
+                }
+                else
+                {
+                    applicator = new PatchApplicator(canonicalProjectRoot);
+                }
 
+                ApplyAndVerifyCandidates(patchCandidates, applicator, canonicalProjectRoot, autoConfirm);
+
+                reporter.PrintConsoleSummary(report);
                 reporter.WriteReportFiles(report, outputDir);
                 Console.WriteLine("[INFO] Updated diagnostic reports and candidate statuses on disk after patch application.");
             }
@@ -143,24 +161,13 @@ namespace MSBuildDiagnosticPatcher
         internal static void ApplyAndVerifyCandidates(
             IReadOnlyList<PatchCandidate> patchCandidates,
             PatchApplicator applicator,
+            string canonicalProjectRoot,
             bool autoConfirm)
         {
-            var pathComparer = ProjectBuildGraph.PathComparer;
-            var originalFileBytes = new Dictionary<string, byte[]>(pathComparer);
+            var pathComparer = PathBoundary.PathComparer;
+            var originalFileContents = new Dictionary<string, (string Content, Encoding Encoding)>(pathComparer);
 
-            foreach (var patch in patchCandidates)
-            {
-                if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) && File.Exists(patch.TargetFilePath))
-                {
-                    string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
-                    if (!originalFileBytes.ContainsKey(fullTargetPath))
-                    {
-                        originalFileBytes[fullTargetPath] = File.ReadAllBytes(fullTargetPath);
-                    }
-                }
-
-                applicator.ApplyPatch(patch, requireConfirmation: !autoConfirm);
-            }
+            applicator.ApplyPatches(patchCandidates, requireConfirmation: !autoConfirm, originalFileContents);
 
             var appliedByProject = new Dictionary<string, List<PatchCandidate>>(pathComparer);
             foreach (var patch in patchCandidates)
@@ -171,12 +178,15 @@ namespace MSBuildDiagnosticPatcher
                 }
 
                 string? enclosingCsproj = applicator.ResolveEnclosingProject(patch.TargetFilePath);
-                if (string.IsNullOrEmpty(enclosingCsproj))
+                if (string.IsNullOrEmpty(enclosingCsproj) ||
+                    !PathBoundary.HasExtension(enclosingCsproj, ".csproj") ||
+                    !PathBoundary.TryResolveConfinedPath(enclosingCsproj, canonicalProjectRoot, out string confinedCsproj) ||
+                    !PathBoundary.HasExtension(confinedCsproj, ".csproj"))
                 {
                     continue;
                 }
 
-                string normalizedCsproj = ProjectBuildGraph.NormalizeProjectPath(enclosingCsproj);
+                string normalizedCsproj = ProjectBuildGraph.NormalizeProjectPath(confinedCsproj);
                 if (!appliedByProject.TryGetValue(normalizedCsproj, out var projectPatches))
                 {
                     projectPatches = new List<PatchCandidate>();
@@ -223,7 +233,7 @@ namespace MSBuildDiagnosticPatcher
                 if (!hasUnevaluatedUpstream)
                 {
                     Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                    RollbackProjectPatches(rootCsproj, appliedByProject, originalFileBytes);
+                    RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileContents);
                     evaluatedProjects.Add(rootCsproj);
                     rolledBackProjects.Add(rootCsproj);
                     continue;
@@ -249,7 +259,7 @@ namespace MSBuildDiagnosticPatcher
                         if (!anyTransitiveUpstreamRolledBack)
                         {
                             Console.WriteLine($"[ERROR] Build verification failed for '{rootCsproj}'. Rolling back applied patches...");
-                            RollbackProjectPatches(rootCsproj, appliedByProject, originalFileBytes);
+                            RollbackProjectPatches(rootCsproj, canonicalProjectRoot, appliedByProject, originalFileContents);
                             evaluatedProjects.Add(rootCsproj);
                             rolledBackProjects.Add(rootCsproj);
                             continue;
@@ -265,7 +275,7 @@ namespace MSBuildDiagnosticPatcher
                     else
                     {
                         Console.WriteLine($"[ERROR] Build verification failed for '{subProject}'. Rolling back applied patches...");
-                        RollbackProjectPatches(subProject, appliedByProject, originalFileBytes);
+                        RollbackProjectPatches(subProject, canonicalProjectRoot, appliedByProject, originalFileContents);
                         evaluatedProjects.Add(subProject);
                         rolledBackProjects.Add(subProject);
                         rolledBackDuringSubgraph.Add(subProject);
@@ -276,25 +286,28 @@ namespace MSBuildDiagnosticPatcher
 
         private static void RollbackProjectPatches(
             string csprojPath,
+            string canonicalProjectRoot,
             IReadOnlyDictionary<string, List<PatchCandidate>> appliedByProject,
-            IReadOnlyDictionary<string, byte[]> originalFileBytes)
+            IReadOnlyDictionary<string, (string Content, Encoding Encoding)> originalFileContents)
         {
             if (!appliedByProject.TryGetValue(csprojPath, out var projectPatches))
             {
                 return;
             }
 
-            var restoredFiles = new HashSet<string>(ProjectBuildGraph.PathComparer);
+            var restoredFiles = new HashSet<string>(PathBoundary.PathComparer);
             foreach (var patch in projectPatches)
             {
                 patch.IsApplied = false;
-                if (!string.IsNullOrWhiteSpace(patch.TargetFilePath))
+                if (!string.IsNullOrWhiteSpace(patch.TargetFilePath) &&
+                    PathBoundary.HasExtension(patch.TargetFilePath, ".cs") &&
+                    PathBoundary.TryResolveConfinedPath(patch.TargetFilePath, canonicalProjectRoot, out string fullTargetPath) &&
+                    PathBoundary.HasExtension(fullTargetPath, ".cs"))
                 {
-                    string fullTargetPath = Path.GetFullPath(patch.TargetFilePath);
                     if (restoredFiles.Add(fullTargetPath) &&
-                        originalFileBytes.TryGetValue(fullTargetPath, out byte[]? originalBytes))
+                        originalFileContents.TryGetValue(fullTargetPath, out var originalSnapshot))
                     {
-                        File.WriteAllBytes(fullTargetPath, originalBytes);
+                        File.WriteAllText(fullTargetPath, originalSnapshot.Content, originalSnapshot.Encoding);
                         Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
                     }
                 }
