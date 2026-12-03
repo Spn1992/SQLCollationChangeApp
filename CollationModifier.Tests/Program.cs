@@ -37,6 +37,9 @@ namespace CollationModifier.Tests
             RunSyncTest(nameof(TestMapDatabaseInfo_NullFieldFallbacks), TestMapDatabaseInfo_NullFieldFallbacks);
             RunSyncTest(nameof(TestMapDatabaseInfo_NullArgumentValidation), TestMapDatabaseInfo_NullArgumentValidation);
             RunSyncTest(nameof(TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks), TestMapDatabaseInfo_ColumnCountExtractionAndFallbacks);
+            RunSyncTest(nameof(TestMapCollationInfo_FieldExtraction), TestMapCollationInfo_FieldExtraction);
+            RunSyncTest(nameof(TestMapCollationInfo_NullAndMissingDescriptionFallbacks), TestMapCollationInfo_NullAndMissingDescriptionFallbacks);
+            RunSyncTest(nameof(TestMapCollationInfo_NullArgumentValidation), TestMapCollationInfo_NullArgumentValidation);
 
             Console.WriteLine("\n=== Running DatabaseService Server-Side Procedure Encapsulation Unit Tests ===");
             RunSyncTest(nameof(TestBuildAlterCollationScript_EncapsulatesTryCatchAndMultiUserRecovery), TestBuildAlterCollationScript_EncapsulatesTryCatchAndMultiUserRecovery);
@@ -505,6 +508,51 @@ namespace CollationModifier.Tests
             var dbWithNullCount = DatabaseService.MapDatabaseInfo(recordWithNullCount);
             Assert(dbWithNullCount.UserCharacterColumnCount == 0, $"Expected UserCharacterColumnCount 0 for DBNull, got {dbWithNullCount.UserCharacterColumnCount}.");
             Assert(dbWithNullCount.UserCharacterColumns == "Unknown", $"Expected UserCharacterColumns 'Unknown' for DBNull, got '{dbWithNullCount.UserCharacterColumns}'.");
+        }
+
+        static void TestMapCollationInfo_FieldExtraction()
+        {
+            var record = new MockDataRecord(
+                "Latin1_General_100_CI_AS_SC_UTF8",
+                "Latin1-General, version 100, case-insensitive, accent-sensitive, supplementary characters, UTF-8");
+            var info = DatabaseService.MapCollationInfo(record);
+
+            Assert(info != null, "MapCollationInfo returned null.");
+            Assert(info!.Name == "Latin1_General_100_CI_AS_SC_UTF8", $"Expected Name 'Latin1_General_100_CI_AS_SC_UTF8', got '{info.Name}'.");
+            Assert(info.Description == "Latin1-General, version 100, case-insensitive, accent-sensitive, supplementary characters, UTF-8",
+                $"Unexpected Description '{info.Description}'.");
+            Assert(info.HasDescription, "Expected HasDescription to be true when description is non-empty.");
+            Assert(info.ToString() == "Latin1_General_100_CI_AS_SC_UTF8", $"Expected ToString() to return collation Name, got '{info}'.");
+        }
+
+        static void TestMapCollationInfo_NullAndMissingDescriptionFallbacks()
+        {
+            var recordWithNullDesc = new MockDataRecord("SQL_Latin1_General_CP1_CI_AS", DBNull.Value);
+            var infoNullDesc = DatabaseService.MapCollationInfo(recordWithNullDesc);
+            Assert(infoNullDesc.Name == "SQL_Latin1_General_CP1_CI_AS", $"Expected Name 'SQL_Latin1_General_CP1_CI_AS', got '{infoNullDesc.Name}'.");
+            Assert(infoNullDesc.Description == string.Empty, $"Expected empty Description for DBNull, got '{infoNullDesc.Description}'.");
+            Assert(!infoNullDesc.HasDescription, "Expected HasDescription to be false for empty Description.");
+
+            var singleColumnRecord = new MockDataRecord("French_100_CI_AS");
+            var infoSingleCol = DatabaseService.MapCollationInfo(singleColumnRecord);
+            Assert(infoSingleCol.Name == "French_100_CI_AS", $"Expected Name 'French_100_CI_AS', got '{infoSingleCol.Name}'.");
+            Assert(infoSingleCol.Description == string.Empty, $"Expected empty Description when second column is absent, got '{infoSingleCol.Description}'.");
+        }
+
+        static void TestMapCollationInfo_NullArgumentValidation()
+        {
+            bool threw = false;
+            try
+            {
+                DatabaseService.MapCollationInfo((IDataRecord)null!);
+            }
+            catch (ArgumentNullException ex)
+            {
+                threw = true;
+                Assert(ex.ParamName == "record", $"Expected ParamName 'record', got '{ex.ParamName}'.");
+            }
+
+            Assert(threw, "Expected ArgumentNullException when record is null.");
         }
 
         static void TestBuildAlterCollationScript_EncapsulatesTryCatchAndMultiUserRecovery()
