@@ -3091,6 +3091,137 @@ namespace CollationModifier.Tests
                 Assert(contrastAgainstWhite >= 3.0, $"Contrast ratio {contrastAgainstWhite} against white background must exceed 3:1 under WCAG 2.2 1.4.11");
             });
 
+            RunSyncTest("AppXaml_ProgressBarStyle_TemplatePartsHaloAndContrast_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var progressBarStyle = appDoc.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "ProgressBar" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                Assert(progressBarStyle != null, "App.xaml must define an implicit <Style TargetType=\"ProgressBar\">");
+
+                var setters = progressBarStyle!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{StaticResource CardBackgroundBrush}"),
+                    "ProgressBar style must set Background to {StaticResource CardBackgroundBrush}");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" && s.Attribute("Value")?.Value == "{StaticResource InputRestingBorderBrush}"),
+                    "ProgressBar style must set BorderBrush to {StaticResource InputRestingBorderBrush}");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "BorderThickness" && s.Attribute("Value")?.Value == "1"),
+                    "ProgressBar style must set BorderThickness to 1");
+                Assert(setters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource SecondaryButtonBackgroundBrush}"),
+                    "ProgressBar style must set Foreground to {StaticResource SecondaryButtonBackgroundBrush}");
+
+                var controlTemplate = progressBarStyle.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "ControlTemplate" &&
+                    e.Attribute("TargetType")?.Value == "ProgressBar");
+                Assert(controlTemplate != null, "ProgressBar style must define a custom <ControlTemplate TargetType=\"ProgressBar\">");
+
+                var templateRoot = controlTemplate!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" &&
+                    e.Attribute(xNs + "Name")?.Value == "TemplateRoot");
+                Assert(templateRoot != null, "ProgressBar ControlTemplate must declare Grid x:Name=\"TemplateRoot\"");
+
+                var haloBorder = templateRoot!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Border" &&
+                    e.Attribute("Background")?.Value == "{TemplateBinding Background}" &&
+                    e.Attribute("BorderBrush")?.Value == "{TemplateBinding BorderBrush}" &&
+                    e.Attribute("BorderThickness")?.Value == "{TemplateBinding BorderThickness}" &&
+                    e.Attribute("Padding")?.Value == "1");
+                Assert(haloBorder != null, "ProgressBar ControlTemplate must wrap track and indicator in a Border with Padding=\"1\" for a 1-DIP halo per WCAG 2.2 Technique G209");
+
+                var partTrack = haloBorder!.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Rectangle" &&
+                    e.Attribute(xNs + "Name")?.Value == "PART_Track");
+                Assert(partTrack != null, "ProgressBar halo Border must contain Rectangle x:Name=\"PART_Track\"");
+
+                var partIndicator = haloBorder.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Grid" &&
+                    e.Attribute(xNs + "Name")?.Value == "PART_Indicator");
+                Assert(partIndicator != null, "ProgressBar halo Border must contain Grid x:Name=\"PART_Indicator\"");
+                Assert(string.Equals(partIndicator!.Attribute("ClipToBounds")?.Value, "True", StringComparison.OrdinalIgnoreCase),
+                    "PART_Indicator must set ClipToBounds=\"True\"");
+                Assert(partIndicator.Attribute("HorizontalAlignment")?.Value == "Left",
+                    "PART_Indicator must set HorizontalAlignment=\"Left\"");
+                Assert(partTrack!.Parent == partIndicator.Parent,
+                    "PART_Track and PART_Indicator must share the same inner container inside the Padding=\"1\" Border");
+
+                var indicatorRect = partIndicator.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Rectangle" &&
+                    e.Attribute(xNs + "Name")?.Value == "Indicator");
+                Assert(indicatorRect != null && indicatorRect.Attribute("Fill")?.Value == "{TemplateBinding Foreground}",
+                    "PART_Indicator must contain Rectangle x:Name=\"Indicator\" with Fill=\"{TemplateBinding Foreground}\"");
+
+                var animationRect = partIndicator.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Rectangle" &&
+                    e.Attribute(xNs + "Name")?.Value == "Animation");
+                Assert(animationRect != null && animationRect.Attribute("Fill")?.Value == "{TemplateBinding Foreground}",
+                    "PART_Indicator must contain Rectangle x:Name=\"Animation\" with Fill=\"{TemplateBinding Foreground}\"");
+
+                var verticalTrigger = controlTemplate.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "Orientation" &&
+                    e.Attribute("Value")?.Value == "Vertical");
+                Assert(verticalTrigger != null, "ProgressBar ControlTemplate must declare Orientation=\"Vertical\" trigger");
+                var rotateTransform = verticalTrigger!.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "RotateTransform" &&
+                    e.Attribute("Angle")?.Value == "-90");
+                Assert(rotateTransform != null, "Vertical ProgressBar trigger must apply RotateTransform Angle=\"-90\" to TemplateRoot");
+
+                // Verify 10-DIP status ProgressBar geometry: 1-DIP border + 1-DIP halo inset on top and bottom leaves 6-DIP indicator
+                int statusHeight = 10;
+                int borderThickness = int.Parse(setters.First(s => s.Attribute("Property")?.Value == "BorderThickness").Attribute("Value")!.Value);
+                int haloPadding = int.Parse(haloBorder.Attribute("Padding")!.Value);
+                int innerIndicatorHeight = statusHeight - (2 * borderThickness) - (2 * haloPadding);
+                Assert(innerIndicatorHeight == 6, $"Expected 6-DIP indicator height inside 10-DIP ProgressBar, got {innerIndicatorHeight}");
+
+                // Resolve brush colors from App.xaml and status bar background from MainWindow.xaml to verify WCAG 2.2 SC 1.4.11 (>= 3:1)
+                string GetBrushHex(string key) => appDoc.Descendants()
+                    .First(e => e.Name.LocalName == "SolidColorBrush" && e.Attribute(xNs + "Key")?.Value == key)
+                    .Attribute("Color")!.Value;
+
+                static double RelativeLuminance(string hex)
+                {
+                    string clean = hex.TrimStart('#');
+                    if (clean.Length == 8) clean = clean.Substring(2);
+                    double r = Convert.ToInt32(clean.Substring(0, 2), 16) / 255.0;
+                    double g = Convert.ToInt32(clean.Substring(2, 2), 16) / 255.0;
+                    double b = Convert.ToInt32(clean.Substring(4, 2), 16) / 255.0;
+                    double rLin = r <= 0.04045 ? r / 12.92 : Math.Pow((r + 0.055) / 1.055, 2.4);
+                    double gLin = g <= 0.04045 ? g / 12.92 : Math.Pow((g + 0.055) / 1.055, 2.4);
+                    double bLin = b <= 0.04045 ? b / 12.92 : Math.Pow((b + 0.055) / 1.055, 2.4);
+                    return 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
+                }
+
+                static double ContrastRatio(string hexA, string hexB)
+                {
+                    double lumA = RelativeLuminance(hexA);
+                    double lumB = RelativeLuminance(hexB);
+                    double lighter = Math.Max(lumA, lumB);
+                    double darker = Math.Min(lumA, lumB);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                string trackHaloHex = GetBrushHex("CardBackgroundBrush");
+                string borderHex = GetBrushHex("InputRestingBorderBrush");
+                string fillHex = GetBrushHex("SecondaryButtonBackgroundBrush");
+                var statusProgressBar = mainDoc.Descendants().First(e => e.Name.LocalName == "ProgressBar");
+                var statusBarBorder = statusProgressBar.Ancestors().First(e => e.Name.LocalName == "Border" && e.Attribute("Background") != null);
+                string statusBarBgHex = statusBarBorder.Attribute("Background")!.Value;
+
+                double borderVsStatusBar = ContrastRatio(borderHex, statusBarBgHex);
+                double borderVsHalo = ContrastRatio(borderHex, trackHaloHex);
+                double fillVsHaloTrack = ContrastRatio(fillHex, trackHaloHex);
+
+                Assert(borderVsStatusBar >= 3.0, $"ProgressBar border ({borderHex}) vs status bar ({statusBarBgHex}) contrast {borderVsStatusBar:F2}:1 must be >= 3:1");
+                Assert(borderVsHalo >= 3.0, $"ProgressBar border ({borderHex}) vs 1-DIP halo ({trackHaloHex}) contrast {borderVsHalo:F2}:1 must be >= 3:1");
+                Assert(fillVsHaloTrack >= 3.0, $"ProgressBar fill ({fillHex}) vs track/halo ({trackHaloHex}) contrast {fillVsHaloTrack:F2}:1 must be >= 3:1");
+            });
+
             RunSyncTest("AppXaml_DisabledInputStyleTriggers_Configured", () =>
             {
                 string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
@@ -3463,6 +3594,123 @@ namespace CollationModifier.Tests
                 Assert(statusBarSection.Contains("ToolTip=\"{Binding EffectiveStatusToolTip}\""), "StatusTextBlock should bind ToolTip to EffectiveStatusToolTip");
                 Assert(statusBarSection.Contains("Grid.Column=\"0\""), "StatusTextBlock should be placed in Grid.Column 0");
                 Assert(statusBarSection.Contains("Grid.Column=\"1\""), "ProgressBar should be placed in Grid.Column 1");
+            });
+
+            RunSyncTest("MainWindowXaml_StatusBarProgressBar_InheritsImplicitStyleIndeterminateAndHighContrastTriggers", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+
+                var mainDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(mainWindowXamlPath));
+                var appDoc = System.Xml.Linq.XDocument.Parse(System.IO.File.ReadAllText(appXamlPath));
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. Verify status ProgressBar in MainWindow.xaml inherits the implicit App.xaml style without local overrides
+                var statusProgressBar = mainDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ProgressBar");
+                Assert(statusProgressBar != null, "MainWindow.xaml must contain status ProgressBar");
+                Assert(statusProgressBar!.Attribute("Value")?.Value == "{Binding ProgressPercent}",
+                    "Status ProgressBar must keep Value=\"{Binding ProgressPercent}\"");
+                Assert(statusProgressBar.Attribute("IsIndeterminate")?.Value == "{Binding IsIndeterminateProgress}",
+                    "Status ProgressBar must keep IsIndeterminate=\"{Binding IsIndeterminateProgress}\"");
+                Assert(statusProgressBar.Attribute("Visibility")?.Value == "{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}",
+                    "Status ProgressBar must keep Visibility bound to IsBusy");
+                Assert(statusProgressBar.Attribute("AutomationProperties.Name")?.Value == "Operation Progress",
+                    "Status ProgressBar must keep AutomationProperties.Name=\"Operation Progress\"");
+                foreach (string localOverride in new[] { "Style", "Template", "Foreground", "Background", "BorderBrush" })
+                {
+                    Assert(statusProgressBar.Attribute(localOverride) == null,
+                        $"Status ProgressBar must not set local {localOverride} attribute so implicit App.xaml ProgressBar style applies");
+                }
+
+                // 2. Verify Determinate and Indeterminate VisualStates and repeating Animation Storyboard in App.xaml
+                var progressBarStyle = appDoc.Descendants().First(e =>
+                    e.Name.LocalName == "Style" &&
+                    e.Attribute("TargetType")?.Value == "ProgressBar" &&
+                    e.Attributes().All(a => a.Name.LocalName != "Key"));
+                var controlTemplate = progressBarStyle.Descendants().First(e => e.Name.LocalName == "ControlTemplate");
+
+                var commonStatesGroup = controlTemplate.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "VisualStateGroup" &&
+                    e.Attribute(xNs + "Name")?.Value == "CommonStates");
+                Assert(commonStatesGroup != null, "ProgressBar ControlTemplate must declare VisualStateGroup x:Name=\"CommonStates\"");
+
+                var determinateState = commonStatesGroup!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "VisualState" &&
+                    e.Attribute(xNs + "Name")?.Value == "Determinate");
+                Assert(determinateState != null, "CommonStates must declare VisualState x:Name=\"Determinate\"");
+
+                var indeterminateState = commonStatesGroup.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "VisualState" &&
+                    e.Attribute(xNs + "Name")?.Value == "Indeterminate");
+                Assert(indeterminateState != null, "CommonStates must declare VisualState x:Name=\"Indeterminate\"");
+
+                var storyboard = indeterminateState!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Storyboard" &&
+                    e.Attribute("RepeatBehavior")?.Value == "Forever");
+                Assert(storyboard != null, "Indeterminate VisualState must declare Storyboard RepeatBehavior=\"Forever\"");
+                Assert(storyboard!.Elements().Any(e =>
+                    e.Name.LocalName == "DoubleAnimationUsingKeyFrames" &&
+                    e.Attribute("Storyboard.TargetName")?.Value == "Animation" &&
+                    (e.Attribute("Storyboard.TargetProperty")?.Value.Contains("ScaleX") ?? false)),
+                    "Indeterminate Storyboard must animate ScaleX on Animation element");
+                Assert(storyboard.Elements().Any(e =>
+                    e.Name.LocalName == "PointAnimationUsingKeyFrames" &&
+                    e.Attribute("Storyboard.TargetName")?.Value == "Animation" &&
+                    (e.Attribute("Storyboard.TargetProperty")?.Value.Contains("RenderTransformOrigin") ?? false)),
+                    "Indeterminate Storyboard must animate RenderTransformOrigin on Animation element");
+
+                var indeterminateTemplateTrigger = controlTemplate.Descendants().FirstOrDefault(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "IsIndeterminate" &&
+                    string.Equals(e.Attribute("Value")?.Value, "True", StringComparison.OrdinalIgnoreCase));
+                Assert(indeterminateTemplateTrigger != null, "ProgressBar ControlTemplate must declare Trigger for IsIndeterminate=\"True\"");
+                Assert(indeterminateTemplateTrigger!.Elements().Any(s =>
+                    s.Name.LocalName == "Setter" &&
+                    s.Attribute("TargetName")?.Value == "Indicator" &&
+                    s.Attribute("Property")?.Value == "Visibility" &&
+                    s.Attribute("Value")?.Value == "Collapsed"),
+                    "IsIndeterminate=\"True\" trigger must collapse Indicator");
+
+                // 3. Verify Style.Triggers for IsEnabled="False" and SystemParameters.HighContrast DataTrigger
+                var styleTriggers = progressBarStyle.Elements().FirstOrDefault(e => e.Name.LocalName == "Style.Triggers");
+                Assert(styleTriggers != null, "ProgressBar style must declare <Style.Triggers>");
+
+                var disabledTrigger = styleTriggers!.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Trigger" &&
+                    e.Attribute("Property")?.Value == "IsEnabled" &&
+                    e.Attribute("Value")?.Value == "False");
+                Assert(disabledTrigger != null, "ProgressBar Style.Triggers must declare <Trigger Property=\"IsEnabled\" Value=\"False\">");
+                var disabledSetters = disabledTrigger!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(disabledSetters.Any(s => s.Attribute("Property")?.Value == "Background" && s.Attribute("Value")?.Value == "{StaticResource DisabledBackgroundBrush}"),
+                    "ProgressBar disabled trigger must map Background to {StaticResource DisabledBackgroundBrush}");
+                Assert(disabledSetters.Any(s => s.Attribute("Property")?.Value == "BorderBrush" &&
+                    (s.Attribute("Value")?.Value == "{StaticResource DisabledForegroundBrush}" || s.Attribute("Value")?.Value == "{StaticResource DisabledBackgroundBrush}")),
+                    "ProgressBar disabled trigger must map BorderBrush to a disabled brush resource");
+                Assert(disabledSetters.Any(s => s.Attribute("Property")?.Value == "Foreground" && s.Attribute("Value")?.Value == "{StaticResource DisabledForegroundBrush}"),
+                    "ProgressBar disabled trigger must map Foreground to {StaticResource DisabledForegroundBrush}");
+
+                var highContrastTrigger = styleTriggers.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "DataTrigger" &&
+                    (e.Attribute("Binding")?.Value.Contains("SystemParameters.HighContrast") ?? false) &&
+                    string.Equals(e.Attribute("Value")?.Value, "True", StringComparison.OrdinalIgnoreCase));
+                Assert(highContrastTrigger != null, "ProgressBar Style.Triggers must declare a DataTrigger on SystemParameters.HighContrast == True");
+
+                var hcSetters = highContrastTrigger!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(hcSetters.Any(s =>
+                    s.Attribute("Property")?.Value == "Background" &&
+                    (s.Attribute("Value")?.Value.Contains("DynamicResource") ?? false) &&
+                    (s.Attribute("Value")?.Value.Contains("SystemColors.WindowBrushKey") ?? false)),
+                    "HighContrast DataTrigger must map Background to {DynamicResource {x:Static SystemColors.WindowBrushKey}}");
+                Assert(hcSetters.Any(s =>
+                    s.Attribute("Property")?.Value == "BorderBrush" &&
+                    (s.Attribute("Value")?.Value.Contains("DynamicResource") ?? false) &&
+                    (s.Attribute("Value")?.Value.Contains("SystemColors.WindowTextBrushKey") ?? false)),
+                    "HighContrast DataTrigger must map BorderBrush to {DynamicResource {x:Static SystemColors.WindowTextBrushKey}}");
+                Assert(hcSetters.Any(s =>
+                    s.Attribute("Property")?.Value == "Foreground" &&
+                    (s.Attribute("Value")?.Value.Contains("DynamicResource") ?? false) &&
+                    (s.Attribute("Value")?.Value.Contains("SystemColors.HighlightBrushKey") ?? false)),
+                    "HighContrast DataTrigger must map Foreground to {DynamicResource {x:Static SystemColors.HighlightBrushKey}}");
             });
 
             RunSyncTest("MainViewModel_EffectiveStatusToolTip_FallsBackToStatusMessage", () =>
