@@ -19,9 +19,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
     public class InterfaceDefinitionResolver
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
         private static readonly Regex Cs0535OuterRegex = new Regex(
             @"^'(?<class>[^']+)'\s+does not implement interface member\s+'(?<memberSpec>[^']+)'",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking,
+            RegexTimeout);
 
         private static readonly HashSet<string> MemberLeadingModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -61,7 +64,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return null;
             }
 
-            var match = Cs0535OuterRegex.Match(message.Trim());
+            Match match;
+            try
+            {
+                match = Cs0535OuterRegex.Match(message.Trim());
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return null;
+            }
+
             if (!match.Success)
             {
                 return null;
@@ -221,7 +233,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            return Regex.IsMatch(maskedCode, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
+            return Regex.IsMatch(maskedCode, $@"\binterface\s+@?{Regex.Escape(shortName)}\b", RegexOptions.NonBacktracking, RegexTimeout);
         }
 
         private static string GetShortInterfaceName(string interfaceName)
@@ -329,8 +341,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
-            var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
+            var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b", RegexOptions.NonBacktracking, RegexTimeout);
             if (!ifaceMatch.Success)
             {
                 return members;
@@ -394,7 +406,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string headerSan = sanDecl.Substring(0, openParen).Trim();
                     string headerOrig = origDecl.Substring(0, openParen).Trim();
 
-                    if (Regex.IsMatch(headerSan, @"\b(?:static|event|const|delegate|operator)\b"))
+                    if (Regex.IsMatch(headerSan, @"\b(?:static|event|const|delegate|operator)\b", RegexOptions.NonBacktracking, RegexTimeout))
                     {
                         continue;
                     }
@@ -432,8 +444,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string headerOrig = origDecl.Substring(0, openAccBrace).Trim();
 
                     // Skip static members, events, indexers, and nested types
-                    if (Regex.IsMatch(headerSan, @"\b(?:static|event|class|struct|interface|enum|record)\b") ||
-                        Regex.IsMatch(headerSan, @"\bthis\s*\["))
+                    if (Regex.IsMatch(headerSan, @"\b(?:static|event|class|struct|interface|enum|record)\b", RegexOptions.NonBacktracking, RegexTimeout) ||
+                        Regex.IsMatch(headerSan, @"\bthis\s*\[", RegexOptions.NonBacktracking, RegexTimeout))
                     {
                         continue;
                     }
@@ -445,8 +457,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
 
-                    bool hasGetter = Regex.IsMatch(sanAccessors, @"\bget\s*;");
-                    bool hasSetter = Regex.IsMatch(sanAccessors, @"\b(?:set|init)\s*;");
+                    bool hasGetter = Regex.IsMatch(sanAccessors, @"\bget\s*;", RegexOptions.NonBacktracking, RegexTimeout);
+                    bool hasSetter = Regex.IsMatch(sanAccessors, @"\b(?:set|init)\s*;", RegexOptions.NonBacktracking, RegexTimeout);
                     if (!hasGetter && !hasSetter)
                     {
                         continue;
@@ -532,7 +544,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string cleaned = Regex.Replace(
                 headerOrig.Trim(),
                 @"^(?:(?:public|internal|protected|private|new|abstract|virtual|unsafe|partial)\s+)+",
-                "");
+                "",
+                RegexOptions.NonBacktracking,
+                RegexTimeout);
 
             // Strip generic method type parameter list if present (e.g. QueryAsync<T>)
             if (cleaned.EndsWith(">", StringComparison.Ordinal))
@@ -553,17 +567,21 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            var nameMatch = Regex.Match(cleaned, @"(?<=[\s>\?\)\]])(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$");
+            var nameMatch = Regex.Match(
+                cleaned,
+                @"[\s>\?\)\]](?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$",
+                RegexOptions.NonBacktracking,
+                RegexTimeout);
             if (!nameMatch.Success)
             {
                 return false;
             }
 
-            memberName = nameMatch.Groups["name"].Value.Trim();
-            returnType = cleaned.Substring(0, nameMatch.Index).Trim();
+            Group nameGroup = nameMatch.Groups["name"];
+            memberName = nameGroup.Value.Trim();
+            returnType = cleaned.Substring(0, nameGroup.Index).Trim();
             return !string.IsNullOrWhiteSpace(returnType) && !string.IsNullOrWhiteSpace(memberName);
         }
-
         private string? GetOrReadFileContent(string filePath)
         {
             lock (_cacheLock)
@@ -1051,7 +1069,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 int prevClose = parenGroups[paramGroupIdx - 1].Close;
                 int thisOpen = parenGroups[paramGroupIdx].Open;
                 string between = declMasked.Substring(prevClose + 1, thisOpen - prevClose - 1);
-                if (Regex.IsMatch(between, @"\bwhere\b"))
+                if (Regex.IsMatch(between, @"\bwhere\b", RegexOptions.NonBacktracking, RegexTimeout))
                 {
                     paramGroupIdx--;
                 }
@@ -1231,8 +1249,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 MemberName = parsedName,
                 ReturnType = returnType,
                 IsProperty = true,
-                HasGetter = Regex.IsMatch(access, @"\bget\b"),
-                HasSetter = Regex.IsMatch(access, @"\bset\b")
+                HasGetter = Regex.IsMatch(access, @"\bget\b", RegexOptions.NonBacktracking, RegexTimeout),
+                HasSetter = Regex.IsMatch(access, @"\bset\b", RegexOptions.NonBacktracking, RegexTimeout)
             };
             return true;
         }
@@ -1630,7 +1648,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return (stripped, masked, null);
             }
 
-            var ifaceMatch = Regex.Match(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
+            var ifaceMatch = Regex.Match(masked, $@"\binterface\s+@?{Regex.Escape(shortName)}\b", RegexOptions.NonBacktracking, RegexTimeout);
             if (!ifaceMatch.Success)
             {
                 return (stripped, masked, null);
@@ -1650,7 +1668,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     foreach (var tp in CSharpLexer.SplitTopLevelCommas(rawParams))
                     {
                         // Strip variance modifiers 'in' / 'out'
-                        string cleanTp = Regex.Replace(tp.Trim(), @"^(?:in|out)\s+", "");
+                        string cleanTp = Regex.Replace(tp.Trim(), @"^(?:in|out)\s+", "", RegexOptions.NonBacktracking, RegexTimeout);
                         if (cleanTp.Length > 0) declaredTypeParams.Add(cleanTp);
                     }
                 }
@@ -1735,7 +1753,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string result = text;
             foreach (var kvp in typeParamMap)
             {
-                result = Regex.Replace(result, $@"\b{Regex.Escape(kvp.Key)}\b", kvp.Value);
+                result = Regex.Replace(result, $@"\b{Regex.Escape(kvp.Key)}\b", kvp.Value, RegexOptions.NonBacktracking, RegexTimeout);
             }
             return result;
         }

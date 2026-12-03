@@ -51,6 +51,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("MSBuildLogParser_ParseLine_McCaAndSyslibCodes", Test_MSBuildLogParser_ParseLine_McCaAndSyslibCodes);
             RunTest("MSBuildLogParser_ParseLine_SubcategoryWarningsAndErrors", Test_MSBuildLogParser_ParseLine_SubcategoryWarningsAndErrors);
             RunTest("MSBuildLogParser_ParsePerformance_Under10Seconds", Test_MSBuildLogParser_ParsePerformance_Under10Seconds);
+            RunTest("MSBuildLogParser_SpacePadded100KbLines_SubSecond", Test_MSBuildLogParser_SpacePadded100KbLines_SubSecond);
+            RunTest("MSBuildLogParser_UnclosedProjectBrackets_PreservesLiteralBracketInSubSecond", Test_MSBuildLogParser_UnclosedProjectBrackets_PreservesLiteralBracketInSubSecond);
+            RunTest("PatchGenerator_CommentPaddedMethods_SubSecond", Test_PatchGenerator_CommentPaddedMethods_SubSecond);
             RunTest("MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings", Test_MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings);
             RunTest("MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes", Test_MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes);
             RunTest("MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics", Test_MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics);
@@ -169,7 +172,18 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits", Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
-            // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
+            // 10. Path Confinement & Identifier Security Tests
+            RunTest("PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot", Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot);
+            RunTest("PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal", Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal);
+            RunTest("PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops", Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops);
+            RunTest("PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure", Test_PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure);
+            RunTest("PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot", Test_PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot);
+            RunTest("WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint", Test_WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint);
+            RunTest("InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot", Test_InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot);
+            RunTest("PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot", Test_PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot);
+            RunTest("Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly", Test_Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly);
+
+            // 11. Bounded Recursion & Iterative Lexer State Hardening Tests
             RunTest("CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks", Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks);
             RunTest("CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap", Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap);
             RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
@@ -755,6 +769,140 @@ namespace MSBuildDiagnosticPatcher.Tests
             Console.WriteLine($"    Parsed 20,000 lines in {sw.ElapsedMilliseconds} ms (Extracted {parsed.Count} diagnostics).");
             Assert(sw.Elapsed.TotalSeconds < 10.0, $"Expected parse duration under 10 seconds, got {sw.Elapsed.TotalSeconds:F2} seconds.");
             Assert(parsed.Count == 1200, $"Expected 1200 diagnostics, got {parsed.Count}.");
+        }
+
+        static void Test_MSBuildLogParser_SpacePadded100KbLines_SubSecond()
+        {
+            var parser = new MSBuildLogParser();
+            string pad100Kb = new string(' ', 100 * 1024);
+
+            string malformedCoordFree = @"C:\Program Files (x86)\App\App.csproj" + pad100Kb + ": not_a_valid_diagnostic error";
+            string malformedCoords = "Services/DatabaseService.cs" + pad100Kb + "(11,36): unrecognized error";
+            string validInteriorSpaceAndPad = @"C:\Program Files (x86)\App\App.csproj" + pad100Kb + @": error MSB4018: The ""ResolvePackageAssets"" task failed unexpectedly. [C:\Program Files (x86)\App\App.csproj]";
+
+            var sw = Stopwatch.StartNew();
+            var nullDiag1 = parser.ParseLine(malformedCoordFree);
+            var nullDiag2 = parser.ParseLine(malformedCoords);
+            var validDiag = parser.ParseLine(validInteriorSpaceAndPad);
+            sw.Stop();
+
+            Assert(sw.Elapsed.TotalSeconds < 1.0,
+                $"Expected 100 KB space-padded lines to parse in under 1 second, got {sw.Elapsed.TotalSeconds:F3}s.");
+            Assert(nullDiag1 == null, "Expected malformed 100 KB colon line to return null.");
+            Assert(nullDiag2 == null, "Expected malformed 100 KB coordinate line to return null.");
+            Assert(validDiag != null, "Expected valid interior-space path with 100 KB padding before colon to parse.");
+            Assert(validDiag!.FilePath == @"C:\Program Files (x86)\App\App.csproj",
+                $"Expected interior-space FilePath preserved without trailing spaces, got '{validDiag.FilePath}'");
+            Assert(validDiag.Code == "MSB4018", $"Expected MSB4018, got '{validDiag.Code}'");
+            Assert(validDiag.ProjectPath == @"C:\Program Files (x86)\App\App.csproj",
+                $"Expected ProjectPath preserved, got '{validDiag.ProjectPath}'");
+        }
+
+        static void Test_MSBuildLogParser_UnclosedProjectBrackets_PreservesLiteralBracketInSubSecond()
+        {
+            var parser = new MSBuildLogParser();
+            string pad100Kb = new string(' ', 100 * 1024);
+
+            string unclosedRoslynLine = "Services/Parser.cs(42,17): error CS0021: Cannot apply indexing with [unclosed bracket to type 'int'";
+            string paddedUnclosedLine = "Services/Parser.cs(10,5): error CS1002: ; expected " + pad100Kb + "[/app/UnclosedProject.csproj";
+            string messageBracketWithClosedProject = "Services/Parser.cs(15,9): error CS0029: Cannot convert element at [0] to string [CollationModifier.csproj]";
+
+            var sw = Stopwatch.StartNew();
+            var diagUnclosed = parser.ParseLine(unclosedRoslynLine);
+            var diagPaddedUnclosed = parser.ParseLine(paddedUnclosedLine);
+            var diagBoth = parser.ParseLine(messageBracketWithClosedProject);
+            sw.Stop();
+
+            Assert(sw.Elapsed.TotalSeconds < 1.0,
+                $"Expected unclosed project bracket lines to parse in under 1 second, got {sw.Elapsed.TotalSeconds:F3}s.");
+
+            Assert(diagUnclosed != null, "Expected diagnostic with unclosed bracket to parse.");
+            Assert(string.IsNullOrEmpty(diagUnclosed!.ProjectPath),
+                $"Expected empty ProjectPath when closing bracket is absent, got '{diagUnclosed.ProjectPath}'");
+            Assert(diagUnclosed.Message == "Cannot apply indexing with [unclosed bracket to type 'int'",
+                $"Expected literal '[' preserved in Message, got '{diagUnclosed.Message}'");
+
+            Assert(diagPaddedUnclosed != null, "Expected 100 KB padded unclosed bracket line to parse.");
+            Assert(string.IsNullOrEmpty(diagPaddedUnclosed!.ProjectPath),
+                $"Expected empty ProjectPath for 100 KB unclosed bracket line, got '{diagPaddedUnclosed.ProjectPath}'");
+            Assert(diagPaddedUnclosed.Message.StartsWith("; expected", StringComparison.Ordinal) &&
+                   diagPaddedUnclosed.Message.EndsWith("[/app/UnclosedProject.csproj", StringComparison.Ordinal),
+                "Expected literal trailing '[' segment to remain in Message when unclosed.");
+
+            Assert(diagBoth != null, "Expected diagnostic with interior '[0]' and trailing '[CollationModifier.csproj]' to parse.");
+            Assert(diagBoth!.ProjectPath == "CollationModifier.csproj",
+                $"Expected ProjectPath 'CollationModifier.csproj', got '{diagBoth.ProjectPath}'");
+            Assert(diagBoth.Message == "Cannot convert element at [0] to string",
+                $"Expected interior '[0]' preserved in Message, got '{diagBoth.Message}'");
+        }
+
+        static void Test_PatchGenerator_CommentPaddedMethods_SubSecond()
+        {
+            var generator = new PatchGenerator();
+            var sb = new StringBuilder(128 * 1024);
+            sb.AppendLine("namespace CollationModifier.Services");
+            sb.AppendLine("{");
+            sb.AppendLine("    public class DatabaseService : IDatabaseService");
+            sb.AppendLine("    {");
+
+            // Add comment-padded and whitespace-padded declarations (~100 KB) that previously caused polynomial regex backtracking
+            string blockCommentPad = "/*" + new string('*', 2048) + "*/";
+            for (int i = 0; i < 40; i++)
+            {
+                sb.Append("        public virtual Task<Dictionary<string, List<(int Id, string Name)>>> ")
+                  .Append(blockCommentPad)
+                  .Append(' ', 512)
+                  .Append("BackupDatabaseAsync(string databaseName); // non-body declaration ")
+                  .AppendLine(i.ToString());
+            }
+
+            sb.AppendLine("        #region Interface Implementations");
+            sb.Append("        public virtual ")
+              .Append(blockCommentPad)
+              .Append(" async Task<string> ")
+              .Append(blockCommentPad)
+              .Append(" BackupDatabaseAsync(string /* db */ databaseName, string /* dir */ backupDirectory, IProgress<int>? progress = null, CancellationToken cancellationToken = default)");
+            sb.AppendLine();
+            sb.AppendLine("        {");
+            sb.AppendLine("            return \"ok.bak\";");
+            sb.AppendLine("        }");
+            sb.AppendLine("        #endregion");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+
+            string paddedClassSource = sb.ToString();
+            var missingMember = new InterfaceMemberInfo
+            {
+                MemberName = "BackupDatabaseAsync",
+                ReturnType = "Task<string>",
+                ParameterList = "string databaseName, string backupDirectory, CancellationToken cancellationToken = default"
+            };
+
+            string pad100Kb = new string(' ', 100 * 1024);
+            string unclosedAnsi100Kb = "\u001b[" + new string('1', 100 * 1024);
+            string paddedTestLog = "[FAIL] Suite.Test" + pad100Kb + "\nFailed Suite.Other" + pad100Kb + "[not-a-duration";
+            string paddedCs0535 = "'MyClass' " + pad100Kb + "does not implement interface member 'IService.Run()'";
+            string nestedGlobPattern = string.Concat(Enumerable.Repeat("**/a*", 20)) + "/Target.cs";
+            string deepRelativePath = string.Concat(Enumerable.Repeat("a1/a2/", 25)) + "Other.cs";
+
+            var sw = Stopwatch.StartNew();
+            string stub = generator.GenerateMemberStub(missingMember, paddedClassSource, "DatabaseService");
+            string cleanedAnsi = AnsiCleaner.Clean(unclosedAnsi100Kb);
+            var testFailures = new TestExecutionLogParser().ParseText(paddedTestLog);
+            var parsedCs0535 = InterfaceDefinitionResolver.ParseCs0535Message(paddedCs0535);
+            bool globMatched = ProjectBuildGraph.MatchesMsBuildPattern(deepRelativePath, nestedGlobPattern);
+            sw.Stop();
+
+            Assert(sw.Elapsed.TotalSeconds < 1.0,
+                $"Expected GenerateMemberStub and hardened parsers on 100 KB inputs to finish in under 1 second, got {sw.Elapsed.TotalSeconds:F3}s.");
+            Assert(stub.Contains("return BackupDatabaseAsync(databaseName, backupDirectory, null, cancellationToken);"),
+                $"Expected delegation call to existing comment-padded overload, got:\n{stub}");
+            Assert(cleanedAnsi.Length == unclosedAnsi100Kb.Length, "Expected unclosed ANSI sequence to be preserved without backtracking.");
+            Assert(testFailures.Count == 1 && testFailures[0].TestClass == "Suite" && testFailures[0].TestMethod == "Test",
+                "Expected TestExecutionLogParser to parse 100 KB padded failure line cleanly.");
+            Assert(parsedCs0535 != null && parsedCs0535.Value.ClassName == "MyClass" && parsedCs0535.Value.MemberName == "Run",
+                "Expected ParseCs0535Message to parse 100 KB space-padded message cleanly.");
+            Assert(!globMatched, "Expected nested glob mismatch to evaluate in linear time.");
         }
 
         static void Test_MSBuildLogParser_ParseText_DeduplicatesSummaryBlockErrorsAndWarnings()
@@ -2384,6 +2532,196 @@ public class EmptyService : ISampleService
                 $"Expected insertion point at closing brace of single-line class, got '{singleLineSource[singlePos]}'");
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator(Path.GetDirectoryName(tempFile));
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
         static void Test_PatchGenerator_GenerateUnifiedDiff_GitApplyEofAndMissingTrailingNewline()
         {
             string repoDir = Path.Combine(Path.GetTempPath(), $"git_apply_eof_{Guid.NewGuid():N}");
@@ -3494,6 +3832,11 @@ public class SyncService : ISyncService
 
         private static int GetLexerScanCount() => (int)LexerScanCountProp.GetValue(null)!;
 
+        private static object InvokeLexerScan(string source) =>
+            LexerScanMethod.GetParameters().Length == 2
+                ? LexerScanMethod.Invoke(null, new object[] { source, true })!
+                : LexerScanMethod.Invoke(null, new object[] { source })!;
+
         static void Test_PatchGenerator_PreScannedInsertionHelpers_ZeroAdditionalLexerScans()
         {
             string source =
@@ -3513,7 +3856,7 @@ public class SyncService : ISyncService
                 "}\r\n";
 
             ResetLexerScanCount();
-            object scanned = LexerScanMethod.Invoke(null, new object[] { source })!;
+            object scanned = InvokeLexerScan(source);
             Assert(GetLexerScanCount() == 1, $"Expected 1 lexer scan for pre-scanning, got {GetLexerScanCount()}");
 
             string masked = (string)scanned.GetType()
@@ -3595,7 +3938,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3677,7 +4020,7 @@ namespace BatchDemo
                 Assert(patched.Contains("CheckEpsilon()"), "Expected EpsilonSingle stub.");
 
                 // Verify each stub landed inside its own target type scope
-                object postScanned = LexerScanMethod.Invoke(null, new object[] { patched })!;
+                object postScanned = InvokeLexerScan(patched);
                 string postMasked = (string)postScanned.GetType()
                     .GetProperty("CommentsAndLiteralsMasked", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!
                     .GetValue(postScanned)!;
@@ -3745,7 +4088,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3937,7 +4280,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4118,7 +4461,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -6571,7 +6914,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6671,7 +7014,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");

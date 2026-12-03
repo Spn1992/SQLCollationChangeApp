@@ -8,13 +8,17 @@ namespace MSBuildDiagnosticPatcher.Parsers
 {
     public class MSBuildLogParser
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
         private static readonly Regex CompilerDiagnosticRegex = new Regex(
-            @"^(?>\d+(?::\d+)?>\s*|)(?<file>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~][a-zA-Z0-9_\-./\\ ()@+~]*?)\((?<line>\d+)(?:,(?<col>\d+)(?:,\d+){0,2})?\):\s*(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>[A-Za-z]{1,8}\d{4,5}[a-zA-Z]?):\s*(?<message>.*?)(?:\s+\[(?<project>[^\]]+)\])?\s*$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            @"^(?>\d+(?::\d+)?>\s*)?(?<file>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~]+(?:(?> +)[a-zA-Z0-9_\-./\\()@+~]+)*)(?> *)\((?<line>\d+)(?:,(?<col>\d+)(?:,\d+){0,2})?\):\s*(?:(?!fatal\s+error\b)(?>[a-zA-Z][a-zA-Z0-9_\-]*\s+)){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>[A-Za-z]{1,8}\d{4,5}[a-zA-Z]?):\s*(?<message>.*)$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase,
+            RegexTimeout);
 
         private static readonly Regex MSBuildErrorRegex = new Regex(
-            @"^(?>\d+(?::\d+)?>\s*|)(?:(?!(?:[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?:fatal error|error|warning|info|message)\s+[A-Za-z]{1,8}\d{3,5}[a-zA-Z]?\s*:)(?<file>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~][a-zA-Z0-9_\-./\\ ()@+~]*?)\s*:\s*)?(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>(?:CS|BC|FS|MSB|NETSDK|NU|MC|CA|SYSLIB)\d{4,5}[a-zA-Z]?):\s*(?<message>.*?)(?:\s+\[(?<project>[^\]]+)\])?\s*$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            @"^(?>\d+(?::\d+)?>\s*)?(?:(?!(?:(?>[a-zA-Z][a-zA-Z0-9_\-]*\s+)){0,3}(?:fatal error|error|warning|info|message)\s+[A-Za-z]{1,8}\d{3,5}[a-zA-Z]?\s*:)(?<file>(?>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~]+(?:(?> +)[a-zA-Z0-9_\-./\\()@+~]+)*))(?>\s*):\s*)?(?:(?!fatal\s+error\b)(?>[a-zA-Z][a-zA-Z0-9_\-]*\s+)){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>(?:CS|BC|FS|MSB|NETSDK|NU|MC|CA|SYSLIB)\d{4,5}[a-zA-Z]?):\s*(?<message>.*)$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase,
+            RegexTimeout);
 
         public List<CompilerDiagnostic> ParseText(string logContent)
         {
@@ -72,25 +76,71 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return null;
             }
 
-            if (cleanLine.Contains("):", StringComparison.Ordinal))
+            string lineWithoutProject = ExtractTrailingProjectBracket(cleanLine, out string projectPath);
+            if (lineWithoutProject.Length == 0 || !MightContainDiagnosticSeverity(lineWithoutProject.AsSpan()))
             {
-                var match = CompilerDiagnosticRegex.Match(cleanLine);
-                if (match.Success)
-                {
-                    return CreateFromMatch(match, rawLine);
-                }
+                return null;
             }
 
-            if (HasMSBuildDiagnosticCode(cleanLine))
+            try
             {
-                var msbMatch = MSBuildErrorRegex.Match(cleanLine);
-                if (msbMatch.Success)
+                if (lineWithoutProject.Contains("):", StringComparison.Ordinal))
                 {
-                    return CreateFromMatch(msbMatch, rawLine);
+                    var match = CompilerDiagnosticRegex.Match(lineWithoutProject);
+                    if (match.Success)
+                    {
+                        return CreateFromMatch(match, projectPath, rawLine);
+                    }
                 }
+
+                if (HasMSBuildDiagnosticCode(lineWithoutProject))
+                {
+                    var msbMatch = MSBuildErrorRegex.Match(lineWithoutProject);
+                    if (msbMatch.Success)
+                    {
+                        return CreateFromMatch(msbMatch, projectPath, rawLine);
+                    }
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return null;
             }
 
             return null;
+        }
+
+        private static string ExtractTrailingProjectBracket(string cleanLine, out string projectPath)
+        {
+            ReadOnlySpan<char> span = cleanLine.AsSpan().TrimEnd();
+            if (span.Length >= 4 && span[span.Length - 1] == ']')
+            {
+                int openBracket = span.LastIndexOf('[');
+                if (openBracket > 0 && char.IsWhiteSpace(span[openBracket - 1]))
+                {
+                    ReadOnlySpan<char> inner = span.Slice(openBracket + 1, span.Length - openBracket - 2).Trim();
+                    if (inner.Length > 0)
+                    {
+                        projectPath = inner.ToString();
+                        return span.Slice(0, openBracket).TrimEnd().ToString();
+                    }
+                }
+            }
+
+            projectPath = string.Empty;
+            return span.Length == cleanLine.Length ? cleanLine : span.ToString();
+        }
+
+        private static bool MightContainDiagnosticSeverity(ReadOnlySpan<char> line)
+        {
+            if (line.IndexOf(':') < 0)
+            {
+                return false;
+            }
+
+            return line.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                   line.Contains("warning", StringComparison.OrdinalIgnoreCase) ||
+                   line.Contains("info", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool HasMSBuildDiagnosticCode(string line)
@@ -170,7 +220,8 @@ namespace MSBuildDiagnosticPatcher.Parsers
         }
 
         private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-        private static CompilerDiagnostic? CreateFromMatch(Match match, string rawLine)
+
+        private static CompilerDiagnostic? CreateFromMatch(Match match, string projectPath, string rawLine)
         {
             string severityStr = match.Groups["severity"].Value.Trim();
             DiagnosticSeverity severity;
@@ -203,7 +254,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 Severity = severity,
                 Code = match.Groups["code"].Value.Trim().ToUpperInvariant(),
                 Message = match.Groups["message"].Value.Trim(),
-                ProjectPath = match.Groups["project"].Value.Trim(),
+                ProjectPath = projectPath,
                 RawLine = rawLine
             };
         }

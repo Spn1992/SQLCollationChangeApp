@@ -5,9 +5,12 @@ namespace MSBuildDiagnosticPatcher.Parsers
 {
     public static class AnsiCleaner
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
         public static readonly Regex AnsiRegex = new Regex(
             @"\x1B\[[^@-~]*[@-~]",
-            RegexOptions.Compiled);
+            RegexOptions.Compiled | RegexOptions.NonBacktracking,
+            RegexTimeout);
 
         public static string Clean(string? input)
         {
@@ -21,7 +24,14 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return input.Trim();
             }
 
-            return AnsiRegex.Replace(input, string.Empty).Trim();
+            try
+            {
+                return AnsiRegex.Replace(input, string.Empty).Trim();
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return input.Trim();
+            }
         }
     }
 }

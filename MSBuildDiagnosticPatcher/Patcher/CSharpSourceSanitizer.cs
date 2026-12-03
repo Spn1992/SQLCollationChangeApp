@@ -6,6 +6,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
 {
     internal static class CSharpSourceSanitizer
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
         private static readonly Dictionary<string, string> BuiltInTypeAliases = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["Boolean"] = "bool",
@@ -146,15 +148,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 // Strip parameter modifiers
-                clean = Regex.Replace(clean, @"^(?:(?:this|ref|out|in|params|scoped|readonly)\s+)+", "");
+                clean = Regex.Replace(clean, @"^(?:(?:this|ref|out|in|params|scoped|readonly)\s+)+", "", RegexOptions.NonBacktracking, RegexTimeout);
 
                 string typePart = clean;
                 if (hasParameterNames)
                 {
-                    var trailingNameMatch = Regex.Match(clean, @"(?<=[\s>\?\)\]])@?[A-Za-z_][A-Za-z0-9_]*\s*$");
+                    var trailingNameMatch = Regex.Match(clean, @"[\s>\?\)\]](?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$", RegexOptions.NonBacktracking, RegexTimeout);
                     if (trailingNameMatch.Success)
                     {
-                        typePart = clean.Substring(0, trailingNameMatch.Index).Trim();
+                        typePart = clean.Substring(0, trailingNameMatch.Groups["name"].Index).Trim();
                     }
                 }
 
@@ -172,18 +174,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             // Collapse whitespace and nullable annotations
-            string t = Regex.Replace(rawType, @"\s+", "");
+            string t = Regex.Replace(rawType, @"\s+", "", RegexOptions.NonBacktracking, RegexTimeout);
             t = t.Replace("?", "");
             t = t.Replace("global::", "");
 
             // Strip namespace prefixes: e.g. System.Threading.CancellationToken -> CancellationToken
-            t = Regex.Replace(t, @"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)", "$1");
+            t = Regex.Replace(t, @"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)", "$1", RegexOptions.NonBacktracking, RegexTimeout);
 
             // Normalize CLR type names to C# keyword aliases
             t = Regex.Replace(t, @"\b[A-Za-z_][A-Za-z0-9_]*\b", match =>
             {
                 return BuiltInTypeAliases.TryGetValue(match.Value, out string? alias) ? alias : match.Value;
-            });
+            }, RegexOptions.NonBacktracking, RegexTimeout);
 
             return t;
         }
