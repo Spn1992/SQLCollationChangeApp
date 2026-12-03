@@ -3,11 +3,11 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xml:lang="en"
         Language="en-US"
-        Title="Error Details" Height="400" Width="600"
+        Title="Error Details" Height="480" Width="640"
         MinWidth="420" MinHeight="260"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip"
-        FocusManager.FocusedElement="{Binding ElementName=btnClose}">
-    <Grid Margin="16">
+        FocusManager.FocusedElement="{Binding ElementName=txtErrorSummary}">
+    <Grid Margin="20">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -17,17 +17,200 @@
         <TextBlock Grid.Row="0" Text="An error occurred during operation. Details below:"
                    AutomationProperties.HeadingLevel="Level1"
                    TextWrapping="Wrap"
-                   FontWeight="SemiBold" Margin="0,0,0,8" Foreground="#334155" />
+                   FontSize="16"
+                   FontWeight="SemiBold" Margin="0,0,0,12" Foreground="#1E293B" />
 
-        <TextBox x:Name="txtErrorDetails" Grid.Row="1" IsReadOnly="True" VerticalScrollBarVisibility="Auto"
-                 HorizontalScrollBarVisibility="Auto" TextWrapping="Wrap" FontFamily="Consolas, Monospace"
-                 Margin="0,0,0,12" Padding="8" Background="#F8FAFC"
-                 AutomationProperties.Name="Error Details Text" />
+        <ScrollViewer x:Name="contentScrollViewer"
+                      Grid.Row="1"
+                      Focusable="False"
+                      IsTabStop="False"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      Margin="0,0,0,16">
+            <StackPanel>
+                <!-- Plain-Language Error Summary Callout -->
+                <Border x:Name="summaryCalloutBorder"
+                        Background="#FEF2F2"
+                        BorderBrush="{StaticResource StatusErrorBrush}"
+                        BorderThickness="4,1,1,1"
+                        CornerRadius="6"
+                        Padding="14,12"
+                        Margin="0,0,0,12">
+                    <TextBox x:Name="txtErrorSummary"
+                             IsReadOnly="True"
+                             IsReadOnlyCaretVisible="True"
+                             BorderThickness="0"
+                             Background="Transparent"
+                             Foreground="#7F1D1D"
+                             FontSize="14"
+                             FontWeight="SemiBold"
+                             Padding="2"
+                             TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Disabled"
+                             HorizontalScrollBarVisibility="Disabled"
+                             FocusVisualStyle="{StaticResource FocusVisualStyle}"
+                             AutomationProperties.Name="Error Summary"
+                             AutomationProperties.HelpText="Plain-language summary of what went wrong" />
+                </Border>
+
+                <!-- Numbered Recovery Steps Card -->
+                <Border x:Name="recoveryStepsCard"
+                        Background="{StaticResource CardBackgroundBrush}"
+                        BorderBrush="{StaticResource InputRestingBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="16,14"
+                        Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock x:Name="lblRecoveryHeader"
+                                   Text="Recommended actions"
+                                   AutomationProperties.HeadingLevel="Level2"
+                                   TextWrapping="Wrap"
+                                   FontSize="14"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource CardPrimaryTextBrush}"
+                                   Margin="0,0,0,8" />
+                        <ListBox x:Name="lstRecoverySteps"
+                                 Style="{StaticResource ReadOnlyChecklistListBox}"
+                                 Focusable="False"
+                                 IsTabStop="False"
+                                 AutomationProperties.LabeledBy="{Binding ElementName=lblRecoveryHeader}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Path=.}"
+                                               AutomationProperties.Name="{Binding Path=.}"
+                                               Foreground="{StaticResource CardPrimaryTextBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,3,0,3" />
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+                </Border>
+
+                <!-- Collapsible Sanitized Technical Trace -->
+                <Expander x:Name="expTechnicalDetails"
+                          IsExpanded="False"
+                          Focusable="False"
+                          IsTabStop="False"
+                          Expanded="ExpTechnicalDetails_Changed"
+                          Collapsed="ExpTechnicalDetails_Changed"
+                          AutomationProperties.Name="Show technical details (sanitized stack trace)">
+                    <Expander.Style>
+                        <Style TargetType="Expander">
+                            <Setter Property="Foreground" Value="{StaticResource CardPrimaryTextBrush}" />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="Expander">
+                                        <StackPanel SnapsToDevicePixels="True">
+                                            <ToggleButton x:Name="HeaderSite"
+                                                          IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                                          Focusable="True"
+                                                          IsTabStop="True"
+                                                          MinHeight="38"
+                                                          Cursor="Hand"
+                                                          FocusVisualStyle="{StaticResource FocusVisualStyle}"
+                                                          AutomationProperties.Name="Show technical details (sanitized stack trace)"
+                                                          AutomationProperties.HelpText="Expand or collapse sanitized stack trace; copied to clipboard only when expanded">
+                                                <ToggleButton.Template>
+                                                    <ControlTemplate TargetType="ToggleButton">
+                                                        <Border x:Name="toggleBorder"
+                                                                Background="{StaticResource CardBackgroundBrush}"
+                                                                BorderBrush="{StaticResource InputRestingBorderBrush}"
+                                                                BorderThickness="1"
+                                                                CornerRadius="6"
+                                                                Padding="12,8"
+                                                                SnapsToDevicePixels="True">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <Path x:Name="arrowPath"
+                                                                      Grid.Column="0"
+                                                                      Data="M 0,0 L 5,4.5 L 0,9"
+                                                                      Stroke="{StaticResource CardPrimaryTextBrush}"
+                                                                      StrokeThickness="1.75"
+                                                                      StrokeStartLineCap="Round"
+                                                                      StrokeEndLineCap="Round"
+                                                                      StrokeLineJoin="Round"
+                                                                      VerticalAlignment="Center"
+                                                                      Margin="0,0,10,0"
+                                                                      RenderTransformOrigin="0.5,0.5" />
+                                                                <ContentPresenter Grid.Column="1"
+                                                                                  VerticalAlignment="Center"
+                                                                                  HorizontalAlignment="Stretch"
+                                                                                  RecognizesAccessKey="True" />
+                                                                <TextBlock Grid.Column="2"
+                                                                           Text="Copied only when expanded"
+                                                                           FontSize="12"
+                                                                           Foreground="{StaticResource CardSecondaryTextBrush}"
+                                                                           TextWrapping="Wrap"
+                                                                           VerticalAlignment="Center"
+                                                                           Margin="12,0,0,0" />
+                                                            </Grid>
+                                                        </Border>
+                                                        <ControlTemplate.Triggers>
+                                                            <Trigger Property="IsChecked" Value="True">
+                                                                <Setter TargetName="arrowPath" Property="RenderTransform">
+                                                                    <Setter.Value>
+                                                                        <RotateTransform Angle="90" />
+                                                                    </Setter.Value>
+                                                                </Setter>
+                                                            </Trigger>
+                                                            <Trigger Property="IsMouseOver" Value="True">
+                                                                <Setter TargetName="toggleBorder" Property="Background" Value="#F1F5F9" />
+                                                            </Trigger>
+                                                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                                                <Setter TargetName="toggleBorder" Property="BorderBrush" Value="{StaticResource FocusBorderBrush}" />
+                                                                <Setter TargetName="toggleBorder" Property="BorderThickness" Value="2" />
+                                                            </Trigger>
+                                                        </ControlTemplate.Triggers>
+                                                    </ControlTemplate>
+                                                </ToggleButton.Template>
+                                                <TextBlock x:Name="lblExpanderTitle"
+                                                           Text="Show technical details (sanitized stack trace)"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{StaticResource CardPrimaryTextBrush}"
+                                                           TextWrapping="Wrap" />
+                                            </ToggleButton>
+                                            <ContentPresenter x:Name="ExpandSite"
+                                                              Visibility="Collapsed"
+                                                              Focusable="False" />
+                                        </StackPanel>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsExpanded" Value="True">
+                                                <Setter TargetName="ExpandSite" Property="Visibility" Value="Visible" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </Expander.Style>
+
+                    <TextBox x:Name="txtErrorDetails"
+                             IsReadOnly="True"
+                             IsReadOnlyCaretVisible="True"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Auto"
+                             TextWrapping="Wrap"
+                             FontFamily="Consolas, Monospace"
+                             FontSize="12.5"
+                             MaxHeight="220"
+                             Margin="0,8,0,0"
+                             Padding="10"
+                             Background="#F8FAFC"
+                             AutomationProperties.Name="Error Details Text" />
+                </Expander>
+            </StackPanel>
+        </ScrollViewer>
 
         <WrapPanel Grid.Row="2" Orientation="Horizontal">
             <Button x:Name="btnCopy" Content="Copy Details" Click="BtnCopy_Click"
                     Style="{StaticResource SecondaryButtonSmall}"
-                    MinWidth="80" Padding="12,4" Margin="0,4,12,0"
+                    MinWidth="80" Padding="12,6" Margin="0,4,12,0"
                     AutomationProperties.Name="Copy Details"
                     AutomationProperties.HelpText="Copy error details to clipboard"
                     ToolTip="Copy error details to clipboard" />
@@ -37,7 +220,7 @@
                        AutomationProperties.Name="Copied to clipboard!" />
             <Button x:Name="btnClose" Content="Close" Click="BtnClose_Click" IsCancel="True" IsDefault="True"
                     Style="{StaticResource SecondaryButtonSmall}"
-                    MinWidth="72" Padding="12,4" Margin="0,4,0,0"
+                    MinWidth="72" Padding="12,6" Margin="0,4,0,0"
                     AutomationProperties.Name="Close"
                     AutomationProperties.HelpText="Close error details dialog" />
         </WrapPanel>
