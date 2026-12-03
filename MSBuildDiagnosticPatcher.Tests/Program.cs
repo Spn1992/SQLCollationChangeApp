@@ -89,6 +89,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads", Test_InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads);
             RunTest("InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile", Test_InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile);
             RunTest("InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache", Test_InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache);
+            RunTest("InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_GenericAritySwappedArgsAndOuterTypes", Test_InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_GenericAritySwappedArgsAndOuterTypes);
+            RunTest("InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_TuplesConstraintsInitAndSkippedMembers", Test_InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_TuplesConstraintsInitAndSkippedMembers);
+            RunTest("InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_DownstreamMockParity", Test_InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_DownstreamMockParity);
 
             // 4. PatchGenerator Tests
             RunTest("PatchGenerator_FindClassInsertionPoint_FindsClassClosingBrace", Test_PatchGenerator_FindClassInsertionPoint);
@@ -8649,6 +8652,386 @@ public static class Program
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        }
+
+        static void Test_InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_GenericAritySwappedArgsAndOuterTypes()
+        {
+            var resolver = new InterfaceDefinitionResolver();
+
+            // 1. Generic arity disambiguation: IRepo vs IRepo<T> vs IRepo<TKey, TValue>
+            string multiAritySource = @"
+namespace Sample.Data
+{
+    public interface IRepo
+    {
+        void Ping();
+    }
+
+    public interface IRepo<TEntity>
+    {
+        Task<TEntity?> GetByIdAsync(int id);
+        TEntity Current { get; }
+    }
+
+    public interface IRepo<TKey, TValue>
+    {
+        bool TryGet(TKey key, out TValue value);
+    }
+}";
+
+            var arity0 = resolver.ExtractRequiredMembersFromInterfaceSource(multiAritySource, "Sample.Data.IRepo");
+            Assert(arity0.Count == 1 && arity0[0].MemberName == "Ping" && arity0[0].ReturnType == "void",
+                $"Expected 1 arity-0 member 'Ping', got {arity0.Count}");
+
+            var arity1 = resolver.ExtractRequiredMembersFromInterfaceSource(multiAritySource, "Sample.Data.IRepo<OrderDto>");
+            Assert(arity1.Count == 2, $"Expected 2 arity-1 members, got {arity1.Count}");
+            Assert(arity1[0].MemberName == "GetByIdAsync" && arity1[0].ReturnType == "Task<OrderDto?>",
+                $"Expected substituted 'Task<OrderDto?>', got '{arity1[0].ReturnType}'");
+            Assert(arity1[1].IsProperty && arity1[1].MemberName == "Current" && arity1[1].ReturnType == "OrderDto",
+                $"Expected substituted property 'OrderDto Current', got '{arity1[1].ReturnType} {arity1[1].MemberName}'");
+
+            var arity2 = resolver.ExtractRequiredMembersFromInterfaceSource(multiAritySource, "IRepo<Guid, OrderDto>");
+            Assert(arity2.Count == 1 && arity2[0].MemberName == "TryGet" &&
+                   arity2[0].ParameterList == "Guid key, out OrderDto value",
+                $"Expected substituted 2-arg TryGet parameters, got '{(arity2.Count > 0 ? arity2[0].ParameterList : "<empty>")}'");
+
+            // 2. Single-pass swapped type arguments, parameter attributes, literals, and shadowed method type params
+            string swappedSource = @"
+public interface IPair<TLeft, TRight>
+{
+    (TRight Right, TLeft Left) Swap(TLeft TRight, [NotNull] TRight TLeft, string tag = ""TLeft->TRight"");
+    TResult Project<TLeft, TResult>(TLeft shadowedInput, TRight outerContext);
+}";
+            var swapped = resolver.ExtractRequiredMembersFromInterfaceSource(swappedSource, "IPair<TRight, TLeft>");
+            Assert(swapped.Count == 2, $"Expected 2 members from IPair<TRight, TLeft>, got {swapped.Count}");
+            Assert(swapped[0].ReturnType == "(TLeft Right, TRight Left)",
+                $"Expected single-pass swapped tuple return '(TLeft Right, TRight Left)', got '{swapped[0].ReturnType}'");
+            Assert(swapped[0].ParameterList == "TRight TRight, [NotNull] TLeft TLeft, string tag = \"TLeft->TRight\"",
+                $"Expected parameter types swapped once while preserving param names and string literal, got '{swapped[0].ParameterList}'");
+            Assert(swapped[1].MemberName == "Project<TLeft, TResult>" &&
+                   swapped[1].ParameterList == "TLeft shadowedInput, TLeft outerContext",
+                $"Expected method-shadowed TLeft preserved and outer TRight mapped to TLeft, got '{swapped[1].ParameterList}'");
+
+            // 3. Closed generic interface nested inside a generic outer type + qualified namespace disambiguation + file/context lookup + cache reuse
+            WithTempDirectory("req_generic_outer", tempDir =>
+            {
+                string contractsDir = Path.Combine(tempDir, "Contracts");
+                Directory.CreateDirectory(contractsDir);
+
+                // Dedicated file declares Alpha namespace (wrong namespace for Beta query)
+                string dedicatedFile = Path.Combine(contractsDir, "IChannel.cs");
+                File.WriteAllText(dedicatedFile, @"
+namespace Alpha.Messaging
+{
+    public interface IChannel<TPayload>
+    {
+        void AlphaOnly(TPayload item);
+    }
+}");
+
+                // Context file declares Beta.Messaging.Envelope<TOuter>.IChannel<TInner> alongside implementing class
+                string contextFile = Path.Combine(tempDir, "BetaChannelImpl.cs");
+                File.WriteAllText(contextFile, @"
+using System;
+using System.Threading.Tasks;
+
+namespace Beta.Messaging
+{
+    public class Envelope<TOuter>
+    {
+        public interface IChannel<TInner>
+        {
+            Task<(TOuter CorrelationId, TInner Body)> SendAsync(TOuter id, TInner payload);
+            TOuter PartitionKey { get; }
+        }
+    }
+}
+");
+
+                var nestedMembers = resolver.ResolveRequiredInterfaceMembers(
+                    "global::Beta.Messaging.Envelope<Guid>.IChannel<OrderDto>",
+                    contextFile,
+                    tempDir);
+                Assert(nestedMembers.Count == 2,
+                    $"Expected fallback to contextFile when dedicated IChannel.cs is in Alpha namespace, got {nestedMembers.Count}");
+                Assert(nestedMembers[0].MemberName == "SendAsync" &&
+                       nestedMembers[0].ReturnType == "Task<(Guid CorrelationId, OrderDto Body)>" &&
+                       nestedMembers[0].ParameterList == "Guid id, OrderDto payload",
+                    $"Unexpected nested generic method signature: {nestedMembers[0].ReturnType} {nestedMembers[0].MemberName}({nestedMembers[0].ParameterList})");
+                Assert(nestedMembers[1].IsProperty &&
+                       nestedMembers[1].MemberName == "PartitionKey" &&
+                       nestedMembers[1].ReturnType == "Guid",
+                    $"Unexpected nested generic property: {nestedMembers[1].ReturnType} {nestedMembers[1].MemberName}");
+
+                var singleNested = resolver.ResolveInterfaceMember(
+                    "Beta.Messaging.Envelope<Guid>.IChannel<OrderDto>",
+                    "SendAsync",
+                    "Guid, OrderDto",
+                    contextFile,
+                    tempDir);
+                Assert(singleNested != null &&
+                       singleNested.ReturnType == "Task<(Guid CorrelationId, OrderDto Body)>",
+                    $"Expected ResolveInterfaceMember parity on nested generic interface, got '{singleNested?.ReturnType}'");
+
+                // Verify dedicated file cache reuse in ResolveRequiredInterfaceMembers after deleting dedicatedFile
+                var alphaBeforeDelete = resolver.ResolveRequiredInterfaceMembers("Alpha.Messaging.IChannel<OrderDto>", contextFile, tempDir);
+                Assert(alphaBeforeDelete.Count == 1 && alphaBeforeDelete[0].MemberName == "AlphaOnly",
+                    "Expected Alpha.Messaging.IChannel<OrderDto> to resolve from dedicated file.");
+                File.Delete(dedicatedFile);
+                var alphaCached = resolver.ResolveRequiredInterfaceMembers("Alpha.Messaging.IChannel<Guid>", contextFile, tempDir);
+                Assert(alphaCached.Count == 1 && alphaCached[0].ParameterList == "Guid item",
+                    "Expected ResolveRequiredInterfaceMembers to reuse cached scanned content after file deletion.");
+
+                // Missing interface returns empty list from ResolveRequiredInterfaceMembers and FallbackMemberInfo from ResolveInterfaceMember
+                var missingReq = resolver.ResolveRequiredInterfaceMembers("INonExistentContract", contextFile, tempDir);
+                Assert(missingReq.Count == 0, $"Expected 0 required members on miss, got {missingReq.Count}");
+
+                var missingSingle = resolver.ResolveInterfaceMember("INonExistentContract", "RunCheckAsync", "int", contextFile, tempDir);
+                Assert(missingSingle != null && missingSingle.ReturnType == "Task" && missingSingle.ParameterList == "int param1",
+                    "Expected FallbackMemberInfo on miss from ResolveInterfaceMember.");
+            });
+        }
+
+        static void Test_InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_TuplesConstraintsInitAndSkippedMembers()
+        {
+            var resolver = new InterfaceDefinitionResolver();
+
+            string complexInterfaceSource = @"
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Complex.Contracts
+{
+    public interface @interface<@class>
+    {
+        // Required 1: nested tuple return & array-of-tuple parameter
+        Task<((int Id, string Code) Header, @class Payload)> FetchBatchAsync((string Host, int Port)[] endpoints, CancellationToken cancellationToken = default);
+
+        // Required 2: generic method with multiple where constraints including new()
+        TProjection Transform<TProjection, TKey>(@class source, TKey key)
+            where TProjection : class, IComparable<TProjection>, new()
+            where TKey : notnull;
+
+        // Required 3: @-escaped generic method
+        void @event<@struct>(@class item, @struct metadata);
+
+        // Required 4: get + init property
+        @class CurrentItem { get; init; }
+
+        // Required 5: init-only property
+        string CorrelationToken { init; }
+
+        // Required 6: tuple get + set property with @-escaped identifier
+        (int Min, int Max) @return { get; set; }
+
+        // --- Non-required / unsupported members below MUST all be skipped ---
+        const int MaxBatchSize = 64;
+        event EventHandler? BatchCompleted;
+        delegate void AuditCallback(string message);
+        string this[int index] { get; set; }
+
+        static void ResetCounters() { }
+        static abstract int GetProtocolVersion();
+        static int DefaultTimeoutSeconds { get; } = 30;
+
+        void PingDefault() => FetchBatchAsync(Array.Empty<(string, int)>());
+        void VerboseDefault(string msg)
+        {
+            if (msg.Length > 0) { }
+        }
+
+        string DefaultComputedArrow => ""ok"";
+        string DefaultComputedAccessorArrow { get => ""ok""; }
+        string DefaultComputedBlock { get { return ""ok""; } }
+
+        class NestedHelper { public void ShouldNotExtract() { } }
+        struct NestedState { public int Value { get; set; } }
+        interface INestedSubContract { void SubMethod(); }
+        enum NestedMode { Fast, Safe }
+        record NestedEntry(int Id, string Name);
+    }
+}";
+
+            var required = resolver.ExtractRequiredMembersFromInterfaceSource(
+                complexInterfaceSource,
+                "Complex.Contracts.@interface<InvoiceDto>");
+
+            Assert(required.Count == 6,
+                $"Expected exactly 6 required members (skipping static, default, events, consts, indexers, delegates, nested types), got {required.Count}: " +
+                string.Join(", ", required.Select(m => m.MemberName)));
+
+            Assert(required[0].MemberName == "FetchBatchAsync" &&
+                   required[0].ReturnType == "Task<((int Id, string Code) Header, InvoiceDto Payload)>" &&
+                   required[0].ParameterList == "(string Host, int Port)[] endpoints, CancellationToken cancellationToken = default",
+                $"Unexpected FetchBatchAsync info: {required[0].ReturnType} ({required[0].ParameterList})");
+
+            Assert(required[1].MemberName == "Transform<TProjection, TKey>" &&
+                   required[1].ReturnType == "TProjection" &&
+                   required[1].ParameterList == "InvoiceDto source, TKey key",
+                $"Unexpected Transform constrained method info: {required[1].ReturnType} {required[1].MemberName}({required[1].ParameterList})");
+
+            Assert(required[2].MemberName == "@event<@struct>" &&
+                   required[2].ParameterList == "InvoiceDto item, @struct metadata",
+                $"Unexpected @event method info: {required[2].MemberName}({required[2].ParameterList})");
+
+            Assert(required[3].IsProperty &&
+                   required[3].MemberName == "CurrentItem" &&
+                   required[3].ReturnType == "InvoiceDto" &&
+                   required[3].HasGetter &&
+                   required[3].HasSetter,
+                "Expected 'CurrentItem { get; init; }' to resolve with HasGetter=true and HasSetter=true.");
+
+            Assert(required[4].IsProperty &&
+                   required[4].MemberName == "CorrelationToken" &&
+                   required[4].ReturnType == "string" &&
+                   !required[4].HasGetter &&
+                   required[4].HasSetter,
+                "Expected 'CorrelationToken { init; }' to resolve with HasGetter=false and HasSetter=true.");
+
+            Assert(required[5].IsProperty &&
+                   required[5].MemberName == "@return" &&
+                   required[5].ReturnType == "(int Min, int Max)" &&
+                   required[5].HasGetter &&
+                   required[5].HasSetter,
+                $"Unexpected @return tuple property: {required[5].ReturnType} {required[5].MemberName}");
+
+            // Direct ExtractMemberFromInterfaceSource parity on init properties and constrained methods
+            var singleInitProp = resolver.ExtractMemberFromInterfaceSource(
+                complexInterfaceSource,
+                "Complex.Contracts.@interface<InvoiceDto>",
+                "CurrentItem",
+                "");
+            Assert(singleInitProp != null && singleInitProp.IsProperty &&
+                   singleInitProp.ReturnType == "InvoiceDto" &&
+                   singleInitProp.HasGetter && singleInitProp.HasSetter,
+                "Expected ExtractMemberFromInterfaceSource parity for { get; init; } property.");
+
+            var skippedDefaultProp = resolver.ExtractMemberFromInterfaceSource(
+                complexInterfaceSource,
+                "Complex.Contracts.@interface<InvoiceDto>",
+                "DefaultComputedBlock",
+                "");
+            Assert(skippedDefaultProp == null, "Expected default property with body to be rejected by ExtractMemberFromInterfaceSource.");
+
+            var skippedStaticProp = resolver.ExtractMemberFromInterfaceSource(
+                complexInterfaceSource,
+                "Complex.Contracts.@interface<InvoiceDto>",
+                "DefaultTimeoutSeconds",
+                "");
+            Assert(skippedStaticProp == null, "Expected static property with initializer to be rejected by ExtractMemberFromInterfaceSource.");
+        }
+
+        static void Test_InterfaceDefinitionResolver_ResolveRequiredInterfaceMembers_DownstreamMockParity()
+        {
+            WithTempDirectory("downstream_mock_parity", tempDir =>
+            {
+                string contractsDir = Path.Combine(tempDir, "Contracts");
+                string servicesDir = Path.Combine(tempDir, "Services");
+                string testsDir = Path.Combine(tempDir, "Tests");
+                Directory.CreateDirectory(contractsDir);
+                Directory.CreateDirectory(servicesDir);
+                Directory.CreateDirectory(testsDir);
+
+                string ifaceFile = Path.Combine(contractsDir, "IDispatchStore.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace DemoApp.Contracts
+{
+    public interface IDispatchStore<TPayload>
+    {
+        Task<TResult> ExecuteAsync<TResult>(TPayload payload, CancellationToken cancellationToken = default) where TResult : class, new();
+        void @event(TPayload item);
+        (TPayload Item, int Attempts) FetchLatest((string Queue, int Partition) route);
+        TPayload CurrentSnapshot { get; init; }
+        void AuditDefault(TPayload item) { }
+    }
+}
+");
+
+                string primaryFile = Path.Combine(servicesDir, "SqlDispatchStore.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+using DemoApp.Contracts;
+
+namespace DemoApp.Services
+{
+    public class SqlDispatchStore : IDispatchStore<OrderRecord>
+    {
+        public Task<TResult> ExecuteAsync<TResult>(OrderRecord payload, CancellationToken cancellationToken = default) where TResult : class, new()
+            => Task.FromResult(new TResult());
+
+        public void @event(OrderRecord item) { }
+
+        public OrderRecord CurrentSnapshot { get; init; } = default!;
+    }
+}
+");
+
+                // Downstream mock already implements generic ExecuteAsync<TResult> and @event,
+                // while missing FetchLatest and CurrentSnapshot.
+                string mockFile = Path.Combine(testsDir, "MockDispatchStore.cs");
+                File.WriteAllText(mockFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+using DemoApp.Contracts;
+
+namespace DemoApp.Tests
+{
+    public class MockDispatchStore : IDispatchStore<OrderRecord>
+    {
+        public Task<TResult> ExecuteAsync<TResult>(OrderRecord payload, CancellationToken cancellationToken = default) where TResult : class, new()
+            => Task.FromResult(new TResult());
+
+        public void @event(OrderRecord item) { }
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 7,
+                        ColumnNumber = 18,
+                        Message = "'SqlDispatchStore' does not implement interface member 'IDispatchStore<OrderRecord>.FetchLatest((string, int))'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var primaryPatch = patches.FirstOrDefault(p => p.TargetTypeName == "SqlDispatchStore");
+                var mockPatch = patches.FirstOrDefault(p => p.TargetTypeName == "MockDispatchStore");
+
+                Assert(primaryPatch != null, "Expected primary patch for SqlDispatchStore.");
+                Assert(mockPatch != null, "Expected downstream patch for MockDispatchStore.");
+
+                Assert(primaryPatch!.GeneratedCode.Contains("(OrderRecord Item, int Attempts) FetchLatest((string Queue, int Partition) route)", StringComparison.Ordinal),
+                    $"Expected substituted tuple FetchLatest stub in primary patch, got:\n{primaryPatch.GeneratedCode}");
+
+                // Downstream mock must NOT receive duplicate stubs for already-implemented generic ExecuteAsync<TResult> or @event, nor default AuditDefault
+                Assert(!mockPatch!.GeneratedCode.Contains("ExecuteAsync", StringComparison.Ordinal),
+                    $"Expected already-implemented generic method ExecuteAsync<TResult> to be recognized as implemented in downstream mock, got:\n{mockPatch.GeneratedCode}");
+                Assert(!mockPatch.GeneratedCode.Contains("event(", StringComparison.Ordinal),
+                    $"Expected already-implemented @event method to be recognized as implemented in downstream mock, got:\n{mockPatch.GeneratedCode}");
+                Assert(!mockPatch.GeneratedCode.Contains("AuditDefault", StringComparison.Ordinal),
+                    $"Expected default interface method AuditDefault to be excluded from downstream mock patch, got:\n{mockPatch.GeneratedCode}");
+
+                // Downstream mock MUST receive substituted stubs for both missing members: FetchLatest and CurrentSnapshot
+                Assert(mockPatch.GeneratedCode.Contains("(OrderRecord Item, int Attempts) FetchLatest((string Queue, int Partition) route)", StringComparison.Ordinal),
+                    $"Expected substituted FetchLatest stub in downstream mock patch, got:\n{mockPatch.GeneratedCode}");
+                Assert(mockPatch.GeneratedCode.Contains("public virtual OrderRecord CurrentSnapshot", StringComparison.Ordinal) &&
+                       mockPatch.GeneratedCode.Contains("get => throw new NotImplementedException();", StringComparison.Ordinal) &&
+                       mockPatch.GeneratedCode.Contains("set => throw new NotImplementedException();", StringComparison.Ordinal),
+                    $"Expected substituted CurrentSnapshot property stub with get/set in downstream mock patch, got:\n{mockPatch.GeneratedCode}");
+            });
         }
     }
 }

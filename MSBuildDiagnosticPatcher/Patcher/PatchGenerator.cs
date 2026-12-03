@@ -808,15 +808,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
             List<(string Name, List<string> ParamTypes)> implementedMethods,
             HashSet<string> implementedProperties)
         {
+            string requiredMemberName = CSharpLexer.StripGenericArity(required.MemberName).TrimStart('@');
             if (required.IsProperty)
             {
-                return implementedProperties.Contains(required.MemberName);
+                return implementedProperties.Contains(requiredMemberName);
             }
 
             var reqTypes = CSharpSourceSanitizer.ExtractNormalizedParameterTypes(required.ParameterList, hasParameterNames: true);
             foreach (var (name, implTypes) in implementedMethods)
             {
-                if (!name.Equals(required.MemberName, StringComparison.Ordinal))
+                if (!name.Equals(requiredMemberName, StringComparison.Ordinal))
                 {
                     continue;
                 }
