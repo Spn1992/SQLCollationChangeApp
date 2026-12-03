@@ -671,7 +671,15 @@ namespace CollationModifier.Tests
                 Assert(surface.Contains("InventoryDb", StringComparison.Ordinal), "Database name must be preserved");
                 Assert(surface.Contains("ConnectAsync", StringComparison.Ordinal), "Operation name must be preserved");
             }
-            Assert(detailedError.Contains("Stack Trace:", StringComparison.Ordinal), "Detailed error must preserve stack trace");
+            Assert(!detailedError.Contains("Stack Trace:", StringComparison.Ordinal), "Detailed error must omit stack trace from UI");
+            Assert(!detailedError.Contains("Error Type:", StringComparison.Ordinal), "Detailed error must omit Error Type header");
+            Assert(!detailedError.Contains("System.InvalidOperationException", StringComparison.Ordinal) &&
+                   !detailedError.Contains("System.Exception", StringComparison.Ordinal),
+                "Detailed error must omit CLR full type names");
+            Assert(detailedError.Contains("Cause:", StringComparison.Ordinal) &&
+                   detailedError.Contains("Recommended actions:", StringComparison.Ordinal) &&
+                   detailedError.Contains("Diagnostic log:", StringComparison.Ordinal),
+                $"Detailed error must include Cause, Recommended actions, and Diagnostic log sections:\n{detailedError}");
 
             // AggregateException formatting in GetSafeErrorMessage, GetDetailedErrorText, and FormatProcessError
             string aggConn = new SqlConnectionStringBuilder
@@ -700,6 +708,10 @@ namespace CollationModifier.Tests
                     $"FormatProcessError leaked credentials: {procSurface}");
                 Assert(procSurface.Contains("SINGLE_USER", StringComparison.Ordinal),
                     "SINGLE_USER lock warning must remain intact");
+                Assert(!procSurface.Contains("Stack Trace:", StringComparison.Ordinal) &&
+                       !procSurface.Contains("System.InvalidOperationException", StringComparison.Ordinal) &&
+                       !procSurface.Contains("System.AggregateException", StringComparison.Ordinal),
+                    $"FormatProcessError must not expose CLR full type names or stack traces: {procSurface}");
             }
 
             // PreflightValidationException formatting
@@ -728,19 +740,24 @@ namespace CollationModifier.Tests
             var emptyAgg = new AggregateException("Empty aggregate");
             Assert(CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(emptyAgg) == "Empty aggregate",
                 "Empty AggregateException safe message mismatch");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(emptyAgg) == $"Error Type: System.AggregateException{nl}Message: Empty aggregate",
-                "Empty AggregateException detailed text mismatch");
+            string emptyAggDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(emptyAgg);
+            Assert(emptyAggDetailed.StartsWith($"Cause: Empty aggregate{nl}{nl}Recommended actions:", StringComparison.Ordinal) &&
+                   emptyAggDetailed.Contains("Diagnostic log: Full sanitized technical stack traces were written to ", StringComparison.Ordinal) &&
+                   !emptyAggDetailed.Contains("System.AggregateException", StringComparison.Ordinal) &&
+                   !emptyAggDetailed.Contains("Error Type:", StringComparison.Ordinal) &&
+                   !emptyAggDetailed.Contains("Stack Trace:", StringComparison.Ordinal),
+                $"Empty AggregateException detailed text mismatch:\n{emptyAggDetailed}");
 
             var emptyNestedAgg = new AggregateException("Empty aggregate wrapper", new AggregateException("Inner empty"));
             Assert(CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(emptyNestedAgg) == "Empty aggregate wrapper (Inner empty)",
                 $"Empty nested AggregateException safe message mismatch: '{CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(emptyNestedAgg)}'");
-            string expectedEmptyAggDetailed = string.Join(nl,
-                "Error Type: System.AggregateException",
-                "Message: Empty aggregate wrapper (Inner empty)");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(emptyNestedAgg) == expectedEmptyAggDetailed,
-                $"Empty nested AggregateException detailed text mismatch:\n{CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(emptyNestedAgg)}");
+            string emptyNestedAggDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(emptyNestedAgg);
+            Assert(emptyNestedAggDetailed.StartsWith($"Cause: Empty aggregate wrapper (Inner empty){nl}{nl}Recommended actions:", StringComparison.Ordinal) &&
+                   !emptyNestedAggDetailed.Contains("System.AggregateException", StringComparison.Ordinal) &&
+                   !emptyNestedAggDetailed.Contains("Stack Trace:", StringComparison.Ordinal),
+                $"Empty nested AggregateException detailed text mismatch:\n{emptyNestedAggDetailed}");
 
-            // 1. Linear chain exact output (with credential redaction)
+            // 1. Linear chain plain-language output (with credential redaction and zero CLR type names)
             var linearChain = new ApplicationException(
                 "Outer step failed Password=OuterLinearSecret1",
                 new InvalidOperationException(
@@ -752,15 +769,20 @@ namespace CollationModifier.Tests
             Assert(CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(linearChain) == expectedLinearSafe,
                 $"Linear chain safe message mismatch: '{CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(linearChain)}'");
 
-            string expectedLinearDetailed = string.Join(nl,
-                "Error Type: System.ApplicationException",
-                "Message: Outer step failed Password=********",
+            string linearDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(linearChain);
+            string expectedLinearPrefix = string.Join(nl,
+                "Cause: Outer step failed Password=********",
                 "",
-                "Inner Exception:",
-                "  System.InvalidOperationException: Middle step failed UID=********",
-                "  System.ArgumentException: Leaf step failed Pwd=********");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(linearChain) == expectedLinearDetailed,
-                $"Linear chain detailed text mismatch:\n{CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(linearChain)}");
+                "Additional details:",
+                "- Middle step failed UID=********",
+                "- Leaf step failed Pwd=********",
+                "",
+                "Recommended actions:");
+            Assert(linearDetailed.StartsWith(expectedLinearPrefix, StringComparison.Ordinal) &&
+                   linearDetailed.Contains("Diagnostic log: Full sanitized technical stack traces were written to ", StringComparison.Ordinal) &&
+                   !linearDetailed.Contains("System.", StringComparison.Ordinal) &&
+                   !linearDetailed.Contains("Stack Trace:", StringComparison.Ordinal),
+                $"Linear chain detailed text mismatch:\n{linearDetailed}");
 
             // Linear chain hitting a nested AggregateException (prints unindexed 2-space node first, then starts index at 1)
             Exception thrownLeafWithStack;
@@ -788,12 +810,13 @@ namespace CollationModifier.Tests
 
             var chainedIntoAgg = new InvalidOperationException("Top non-aggregate failure", thrownChainedAgg);
             string chainedAggDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(chainedIntoAgg);
-            Assert(chainedAggDetailed.Contains($"{nl}Inner Exception:{nl}  System.AggregateException: Chained aggregate header (Thrown indexed leaf Password=********;) (Second chained branch){nl}  Stack Trace:\n", StringComparison.Ordinal),
-                $"Chained AggregateException must print unindexed 2-space entry and 2-space stack trace before indexed children:\n{chainedAggDetailed}");
-            Assert(chainedAggDetailed.Contains($"{nl}  [1] System.FormatException: Thrown indexed leaf Password=********;{nl}      Stack Trace:\n", StringComparison.Ordinal),
-                $"First flattened child under chained AggregateException must start at [1] with 6-space stack trace:\n{chainedAggDetailed}");
-            Assert(chainedAggDetailed.Contains($"{nl}  [2] System.TimeoutException: Second chained branch", StringComparison.Ordinal),
-                $"Second flattened child under chained AggregateException must be [2]:\n{chainedAggDetailed}");
+            Assert(!chainedAggDetailed.Contains("StackLeafSecret", StringComparison.Ordinal),
+                $"Chained AggregateException leaked leaf secret:\n{chainedAggDetailed}");
+            Assert(chainedAggDetailed.Contains($"- Chained aggregate header (Thrown indexed leaf Password=********;) (Second chained branch){nl}- Thrown indexed leaf Password=********;{nl}- Second chained branch", StringComparison.Ordinal),
+                $"Chained AggregateException must include sanitized plain-language details:\n{chainedAggDetailed}");
+            Assert(!chainedAggDetailed.Contains("Stack Trace:", StringComparison.Ordinal) &&
+                   !chainedAggDetailed.Contains("System.", StringComparison.Ordinal),
+                $"Chained AggregateException must omit CLR type names and stack traces:\n{chainedAggDetailed}");
 
             // 2. Nested AggregateException tree (shared ref index across chained inner exceptions and hidden nested AggregateException wrapper)
             var nestedAggInChain = new AggregateException(
@@ -814,18 +837,22 @@ namespace CollationModifier.Tests
             Assert(CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(nestedAggTree) == expectedNestedTreeSafe,
                 $"Nested AggregateException safe message mismatch: '{CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(nestedAggTree)}'");
 
-            string expectedNestedTreeDetailed = string.Join(nl,
-                "Error Type: System.AggregateException",
-                "Message: Top batch failure (Branch 1 root) (Flattened sibling wrapper (Branch 2 leaf))",
+            string nestedTreeDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(nestedAggTree);
+            string expectedNestedTreePrefix = string.Join(nl,
+                "Cause: Top batch failure (Branch 1 root) (Flattened sibling wrapper (Branch 2 leaf))",
                 "",
-                "Inner Exceptions:",
-                "  [1] System.InvalidOperationException: Branch 1 root",
-                "  [2] System.ApplicationException: Branch 1 child",
-                "  [3] System.ArgumentException: Deep leaf A",
-                "  [4] System.FormatException: Deep leaf B",
-                "  [5] System.TimeoutException: Branch 2 leaf");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(nestedAggTree) == expectedNestedTreeDetailed,
-                $"Nested AggregateException detailed text mismatch:\n{CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(nestedAggTree)}");
+                "Additional details:",
+                "- Branch 1 root",
+                "- Branch 1 child",
+                "- Deep leaf A",
+                "- Deep leaf B",
+                "- Branch 2 leaf",
+                "",
+                "Recommended actions:");
+            Assert(nestedTreeDetailed.StartsWith(expectedNestedTreePrefix, StringComparison.Ordinal) &&
+                   !nestedTreeDetailed.Contains("System.", StringComparison.Ordinal) &&
+                   !nestedTreeDetailed.Contains("Stack Trace:", StringComparison.Ordinal),
+                $"Nested AggregateException detailed text mismatch:\n{nestedTreeDetailed}");
 
             // 3. Duplicate messages (Ordinal containment deduplication vs case-sensitive preservation)
             var duplicateChain = new InvalidOperationException(
@@ -836,15 +863,18 @@ namespace CollationModifier.Tests
             Assert(CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(duplicateChain) == "Connection reset by peer (connection reset)",
                 $"Duplicate/ordinal safe message mismatch: '{CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(duplicateChain)}'");
 
-            string expectedDuplicateDetailed = string.Join(nl,
-                "Error Type: System.InvalidOperationException",
-                "Message: Connection reset by peer",
+            string duplicateDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(duplicateChain);
+            string expectedDuplicatePrefix = string.Join(nl,
+                "Cause: Connection reset by peer",
                 "",
-                "Inner Exception:",
-                "  System.ApplicationException: Connection reset",
-                "  System.Exception: connection reset");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(duplicateChain) == expectedDuplicateDetailed,
-                $"Duplicate chain detailed text must preserve all nodes:\n{CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(duplicateChain)}");
+                "Additional details:",
+                "- Connection reset",
+                "- connection reset",
+                "",
+                "Recommended actions:");
+            Assert(duplicateDetailed.StartsWith(expectedDuplicatePrefix, StringComparison.Ordinal) &&
+                   !duplicateDetailed.Contains("System.", StringComparison.Ordinal),
+                $"Duplicate chain detailed text must preserve all plain nodes:\n{duplicateDetailed}");
 
             // 4. Shared references and cyclic InnerException graphs (ReferenceEqualityComparer.Instance)
             var sharedLeaf = new InvalidOperationException("Shared root cause");
@@ -854,15 +884,18 @@ namespace CollationModifier.Tests
                 sharedLeaf,
                 new ApplicationException("Branch referencing shared leaf", sharedLeaf));
 
-            string expectedSharedDetailed = string.Join(nl,
-                "Error Type: System.AggregateException",
-                "Message: Shared graph (Shared root cause) (Shared root cause) (Branch referencing shared leaf)",
+            string sharedDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(sharedAgg);
+            string expectedSharedPrefix = string.Join(nl,
+                "Cause: Shared graph (Shared root cause) (Shared root cause) (Branch referencing shared leaf)",
                 "",
-                "Inner Exceptions:",
-                "  [1] System.InvalidOperationException: Shared root cause",
-                "  [2] System.ApplicationException: Branch referencing shared leaf");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(sharedAgg) == expectedSharedDetailed,
-                $"Shared reference AggregateException detailed text mismatch:\n{CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(sharedAgg)}");
+                "Additional details:",
+                "- Shared root cause",
+                "- Branch referencing shared leaf",
+                "",
+                "Recommended actions:");
+            Assert(sharedDetailed.StartsWith(expectedSharedPrefix, StringComparison.Ordinal) &&
+                   !sharedDetailed.Contains("System.", StringComparison.Ordinal),
+                $"Shared reference AggregateException detailed text mismatch:\n{sharedDetailed}");
 
             var cycleNodeA = new Exception("Cycle node A");
             var cycleNodeB = new InvalidOperationException("Cycle node B", cycleNodeA);
@@ -873,25 +906,31 @@ namespace CollationModifier.Tests
             Assert(CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(cycleNodeA) == "Cycle node A (Cycle node B)",
                 $"Cyclic exception safe message mismatch: '{CollationModifier.ErrorFormattingHelper.GetSafeErrorMessage(cycleNodeA)}'");
 
-            string expectedCycleDetailed = string.Join(nl,
-                "Error Type: System.Exception",
-                "Message: Cycle node A",
+            string cycleDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(cycleNodeA);
+            string expectedCyclePrefix = string.Join(nl,
+                "Cause: Cycle node A",
                 "",
-                "Inner Exception:",
-                "  System.InvalidOperationException: Cycle node B");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(cycleNodeA) == expectedCycleDetailed,
-                $"Cyclic exception detailed text mismatch:\n{CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(cycleNodeA)}");
+                "Additional details:",
+                "- Cycle node B",
+                "",
+                "Recommended actions:");
+            Assert(cycleDetailed.StartsWith(expectedCyclePrefix, StringComparison.Ordinal) &&
+                   !cycleDetailed.Contains("System.", StringComparison.Ordinal),
+                $"Cyclic exception detailed text mismatch:\n{cycleDetailed}");
 
             var aggWithCycle = new AggregateException("Aggregate with cyclic child", cycleNodeA);
-            string expectedAggCycleDetailed = string.Join(nl,
-                "Error Type: System.AggregateException",
-                "Message: Aggregate with cyclic child (Cycle node A)",
+            string aggCycleDetailed = CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(aggWithCycle);
+            string expectedAggCyclePrefix = string.Join(nl,
+                "Cause: Aggregate with cyclic child (Cycle node A)",
                 "",
-                "Inner Exceptions:",
-                "  [1] System.Exception: Cycle node A",
-                "  [2] System.InvalidOperationException: Cycle node B");
-            Assert(CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(aggWithCycle) == expectedAggCycleDetailed,
-                $"AggregateException with cyclic child detailed text mismatch:\n{CollationModifier.ErrorFormattingHelper.GetDetailedErrorText(aggWithCycle)}");
+                "Additional details:",
+                "- Cycle node A",
+                "- Cycle node B",
+                "",
+                "Recommended actions:");
+            Assert(aggCycleDetailed.StartsWith(expectedAggCyclePrefix, StringComparison.Ordinal) &&
+                   !aggCycleDetailed.Contains("System.", StringComparison.Ordinal),
+                $"AggregateException with cyclic child detailed text mismatch:\n{aggCycleDetailed}");
         }
 
         private static string ResolveCollationModifierSourcePath(string relativePath)
