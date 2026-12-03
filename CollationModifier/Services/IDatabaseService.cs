@@ -25,4 +25,10 @@ namespace CollationModifier.Services
             CancellationToken cancellationToken = default);
         Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default);
     }
+
+    internal interface IRollbackPhaseProgress : IProgress<int>
+    {
+        void OnRollbackRestoreStarting();
+        void OnRollbackRestoreCompleted();
+    }
 }

@@ -1298,6 +1298,8 @@ namespace CollationModifier.Services
             Exception primaryEx)
         {
             SqlConnection? recoveryConnection = null;
+            var phaseProgress = restoreProgress as IRollbackPhaseProgress;
+            phaseProgress?.OnRollbackRestoreStarting();
             try
             {
                 SqlConnection activeConnection;
@@ -1463,6 +1465,7 @@ namespace CollationModifier.Services
             }
             finally
             {
+                phaseProgress?.OnRollbackRestoreCompleted();
                 recoveryConnection?.Dispose();
             }
         }
