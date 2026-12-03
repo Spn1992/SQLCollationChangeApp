@@ -6,15 +6,44 @@ using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
+using CollationModifier.Models;
 using CollationModifier.Services;
 using CollationModifier.ViewModels;
 
 namespace CollationModifier
 {
+    public class DecorativeTextBlock : TextBlock
+    {
+        public DecorativeTextBlock()
+        {
+            SetResourceReference(StyleProperty, typeof(TextBlock));
+        }
+
+        protected override AutomationPeer OnCreateAutomationPeer()
+        {
+            return new DecorativeTextBlockAutomationPeer(this);
+        }
+    }
+
+    public class DecorativeTextBlockAutomationPeer : TextBlockAutomationPeer
+    {
+        public DecorativeTextBlockAutomationPeer(DecorativeTextBlock owner)
+            : base(owner)
+        {
+        }
+
+        protected override bool IsControlElementCore() => false;
+
+        protected override bool IsContentElementCore() => false;
+    }
+
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private MainViewModel? _subscribedViewModel;
+        private DatabaseInfo? _subscribedDatabase;
 
         public MainWindow()
             : this((Application.Current as App)?.Logger)
@@ -62,35 +91,54 @@ namespace CollationModifier
             viewModel.CloseBannerFocusRequested += ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow += ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged += ViewModel_PropertyChanged;
+            UpdateSelectedDatabaseSubscription(viewModel.SelectedDatabase);
         }
 
         private void DetachViewModelHandlers(MainViewModel viewModel)
         {
+            UpdateSelectedDatabaseSubscription(null);
             viewModel.CloseBannerFocusRequested -= ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow -= ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         }
 
-        private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
+        private void UpdateSelectedDatabaseSubscription(DatabaseInfo? database)
         {
-            if (sender is not MainViewModel viewModel || !AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            if (ReferenceEquals(_subscribedDatabase, database))
             {
                 return;
             }
 
-            TextBlock? errorElement = e.PropertyName switch
+            if (_subscribedDatabase != null)
             {
-                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
-                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
-                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
-                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
-                _ => null
-            };
+                _subscribedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;
+                _subscribedDatabase = null;
+            }
 
-            if (errorElement != null)
+            if (database != null)
             {
-                var peer = UIElementAutomationPeer.FromElement(errorElement) ?? UIElementAutomationPeer.CreatePeerForElement(errorElement);
-                peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+                _subscribedDatabase = database;
+                _subscribedDatabase.PropertyChanged += SelectedDatabase_PropertyChanged;
+            }
+        }
+
+        private void SelectedDatabase_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (sender is not DatabaseInfo database ||
+                DataContext is not MainViewModel viewModel ||
+                !ReferenceEquals(viewModel.SelectedDatabase, database))
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.Collation))
+            {
+                RaiseLiveRegionChanged(txtDatabaseCollationValue);
+            }
+
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.UserCharacterColumns))
+            {
+                RaiseLiveRegionChanged(txtUserCharacterColumnsValue);
             }
         }
 
@@ -106,6 +154,36 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.SelectedDatabase))
+            {
+                UpdateSelectedDatabaseSubscription(viewModel.SelectedDatabase);
+                if (viewModel.SelectedDatabase != null)
+                {
+                    RaiseLiveRegionChanged(txtDatabaseCollationValue);
+                    RaiseLiveRegionChanged(txtUserCharacterColumnsValue);
+                }
+            }
+
+            if ((string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.MetadataScopeStatusMessage)) &&
+                !string.IsNullOrWhiteSpace(viewModel.MetadataScopeStatusMessage))
+            {
+                RaiseLiveRegionChanged(txtMetadataScopeStatus);
+            }
+
+            if ((string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.StatusMessage)) &&
+                !string.IsNullOrWhiteSpace(viewModel.StatusMessage))
+            {
+                RaiseLiveRegionChanged(StatusTextBlock);
+            }
+
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            {
+                if (viewModel.CurrentPreflightReport != null)
+                {
+                    QueuePreflightLiveRegionAnnouncement(viewModel);
+                }
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +191,40 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -174,19 +286,8 @@ namespace CollationModifier
 
         private void RaiseCloseBannerLiveRegionChanged()
         {
-            if (CloseProtectionBanner != null)
-            {
-                var bannerPeer = UIElementAutomationPeer.FromElement(CloseProtectionBanner)
-                    ?? UIElementAutomationPeer.CreatePeerForElement(CloseProtectionBanner);
-                bannerPeer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-            }
-
-            if (CloseBannerMessageTextBlock != null)
-            {
-                var messagePeer = UIElementAutomationPeer.FromElement(CloseBannerMessageTextBlock)
-                    ?? UIElementAutomationPeer.CreatePeerForElement(CloseBannerMessageTextBlock);
-                messagePeer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-            }
+            RaiseLiveRegionChanged(CloseProtectionBanner);
+            RaiseLiveRegionChanged(CloseBannerMessageTextBlock);
         }
 
         private void ViewModel_RequestCloseWindow(object? sender, EventArgs e)
@@ -227,6 +328,14 @@ namespace CollationModifier
 
         private async void MainWindow_Closed(object? sender, EventArgs e)
         {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+
+            UpdateSelectedDatabaseSubscription(null);
+
             if (_subscribedViewModel != null)
             {
                 DetachViewModelHandlers(_subscribedViewModel);
