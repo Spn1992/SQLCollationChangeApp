@@ -3472,29 +3472,45 @@ namespace CollationModifier.Tests
 
                 string content = System.IO.File.ReadAllText(mainWindowXamlPath);
                 var doc = System.Xml.Linq.XDocument.Parse(content);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                System.Xml.Linq.XNamespace localNs = "clr-namespace:CollationModifier";
+
+                var root = doc.Root!;
+                var localNsAttr = root.Attributes().FirstOrDefault(a => a.IsNamespaceDeclaration && a.Name.LocalName == "local");
+                Assert(localNsAttr != null && localNsAttr.Value == "clr-namespace:CollationModifier",
+                    "MainWindow.xaml root Window must declare xmlns:local='clr-namespace:CollationModifier'");
+
                 var textBlocks = doc.Descendants().Where(e => e.Name.LocalName == "TextBlock").ToList();
 
                 // 1. Database Default Collation
                 var collationValueTb = textBlocks.FirstOrDefault(tb =>
                     tb.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.Collation") == true);
                 Assert(collationValueTb != null, "Collation value TextBlock should have AutomationProperties.Name bound to SelectedDatabase.Collation");
-                string collationNameAttr = collationValueTb!.Attribute("AutomationProperties.Name")!.Value;
+                Assert(collationValueTb!.Attribute(xNs + "Name")?.Value == "txtDatabaseCollationValue",
+                    "Collation value TextBlock must be named 'txtDatabaseCollationValue'");
+                Assert(collationValueTb.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "txtDatabaseCollationValue must set AutomationProperties.LiveSetting='Polite'");
+                string collationNameAttr = collationValueTb.Attribute("AutomationProperties.Name")!.Value;
                 Assert(collationNameAttr.Contains("StringFormat='Database Default Collation: {0}'"), "Collation value TextBlock should format with 'Database Default Collation: {0}'");
                 Assert(collationNameAttr.Contains("FallbackValue='Database Default Collation: -'"), "Collation value TextBlock should have FallbackValue='Database Default Collation: -'");
                 Assert(collationNameAttr.Contains("TargetNullValue='Database Default Collation: -'"), "Collation value TextBlock should have TargetNullValue='Database Default Collation: -'");
-                string collationLabeledBy = collationValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(collationLabeledBy.Contains("ElementName=DatabaseDefaultCollationLabel"), "Collation value TextBlock should bind LabeledBy to DatabaseDefaultCollationLabel");
+                Assert(collationValueTb.Attribute("AutomationProperties.LabeledBy") == null,
+                    "Collation value TextBlock must omit AutomationProperties.LabeledBy to prevent double-announcement");
 
                 // 1b. User Character Columns
                 var userColumnsValueTb = textBlocks.FirstOrDefault(tb =>
                     tb.Attribute("AutomationProperties.Name")?.Value.Contains("SelectedDatabase.UserCharacterColumns") == true);
                 Assert(userColumnsValueTb != null, "User Character Columns value TextBlock should have AutomationProperties.Name bound to SelectedDatabase.UserCharacterColumns");
-                string userColumnsNameAttr = userColumnsValueTb!.Attribute("AutomationProperties.Name")!.Value;
+                Assert(userColumnsValueTb!.Attribute(xNs + "Name")?.Value == "txtUserCharacterColumnsValue",
+                    "User Character Columns value TextBlock must be named 'txtUserCharacterColumnsValue'");
+                Assert(userColumnsValueTb.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "txtUserCharacterColumnsValue must set AutomationProperties.LiveSetting='Polite'");
+                string userColumnsNameAttr = userColumnsValueTb.Attribute("AutomationProperties.Name")!.Value;
                 Assert(userColumnsNameAttr.Contains("StringFormat='User Character Columns: {0}'"), "User Character Columns value TextBlock should format with 'User Character Columns: {0}'");
                 Assert(userColumnsNameAttr.Contains("FallbackValue='User Character Columns: -'"), "User Character Columns value TextBlock should have FallbackValue='User Character Columns: -'");
                 Assert(userColumnsNameAttr.Contains("TargetNullValue='User Character Columns: -'"), "User Character Columns value TextBlock should have TargetNullValue='User Character Columns: -'");
-                string userColumnsLabeledBy = userColumnsValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(userColumnsLabeledBy.Contains("ElementName=UserCharacterColumnsLabel"), "User Character Columns value TextBlock should bind LabeledBy to UserCharacterColumnsLabel");
+                Assert(userColumnsValueTb.Attribute("AutomationProperties.LabeledBy") == null,
+                    "User Character Columns value TextBlock must omit AutomationProperties.LabeledBy to prevent double-announcement");
 
                 // 2. Compatibility Level
                 var compatValueTb = textBlocks.FirstOrDefault(tb =>
@@ -3504,8 +3520,8 @@ namespace CollationModifier.Tests
                 Assert(compatNameAttr.Contains("StringFormat='Compatibility Level: {0}'"), "Compatibility Level value TextBlock should format with 'Compatibility Level: {0}'");
                 Assert(compatNameAttr.Contains("FallbackValue='Compatibility Level: -'"), "Compatibility Level value TextBlock should have FallbackValue='Compatibility Level: -'");
                 Assert(compatNameAttr.Contains("TargetNullValue='Compatibility Level: -'"), "Compatibility Level value TextBlock should have TargetNullValue='Compatibility Level: -'");
-                string compatLabeledBy = compatValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(compatLabeledBy.Contains("ElementName=CompatibilityLevelLabel"), "Compatibility Level value TextBlock should retain LabeledBy binding to CompatibilityLevelLabel");
+                Assert(compatValueTb.Attribute("AutomationProperties.LabeledBy") == null,
+                    "Compatibility Level value TextBlock must omit AutomationProperties.LabeledBy to prevent double-announcement");
 
                 // 3. Owner
                 var ownerValueTb = textBlocks.FirstOrDefault(tb =>
@@ -3515,8 +3531,8 @@ namespace CollationModifier.Tests
                 Assert(ownerNameAttr.Contains("StringFormat='Owner: {0}'"), "Owner value TextBlock should format with 'Owner: {0}'");
                 Assert(ownerNameAttr.Contains("FallbackValue='Owner: -'"), "Owner value TextBlock should have FallbackValue='Owner: -'");
                 Assert(ownerNameAttr.Contains("TargetNullValue='Owner: -'"), "Owner value TextBlock should have TargetNullValue='Owner: -'");
-                string ownerLabeledBy = ownerValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(ownerLabeledBy.Contains("ElementName=OwnerLabel"), "Owner value TextBlock should retain LabeledBy binding to OwnerLabel");
+                Assert(ownerValueTb.Attribute("AutomationProperties.LabeledBy") == null,
+                    "Owner value TextBlock must omit AutomationProperties.LabeledBy to prevent double-announcement");
 
                 // 4. Size
                 var sizeValueTb = textBlocks.FirstOrDefault(tb =>
@@ -3526,8 +3542,57 @@ namespace CollationModifier.Tests
                 Assert(sizeNameAttr.Contains("StringFormat='Size: {0}'"), "Size value TextBlock should format with 'Size: {0}'");
                 Assert(sizeNameAttr.Contains("FallbackValue='Size: -'"), "Size value TextBlock should have FallbackValue='Size: -'");
                 Assert(sizeNameAttr.Contains("TargetNullValue='Size: -'"), "Size value TextBlock should have TargetNullValue='Size: -'");
-                string sizeLabeledBy = sizeValueTb.Attribute("AutomationProperties.LabeledBy")?.Value ?? "";
-                Assert(sizeLabeledBy.Contains("ElementName=SizeLabel"), "Size value TextBlock should retain LabeledBy binding to SizeLabel");
+                Assert(sizeValueTb.Attribute("AutomationProperties.LabeledBy") == null,
+                    "Size value TextBlock must omit AutomationProperties.LabeledBy to prevent double-announcement");
+
+                // 5. WCAG G57 interleaved row sequence (each DecorativeTextBlock label precedes its value) + polite txtMetadataScopeStatus in row 5
+                var metadataPropertyGrid = doc.Descendants().First(e => e.Name.LocalName == "Grid" && e.Attribute(xNs + "Name")?.Value == "MetadataPropertyGrid");
+                var rowDefs = metadataPropertyGrid.Elements().FirstOrDefault(e => e.Name.LocalName == "Grid.RowDefinitions")
+                    ?.Elements().Where(e => e.Name.LocalName == "RowDefinition").ToList();
+                Assert(rowDefs != null && rowDefs.Count == 6 && rowDefs.All(r => r.Attribute("Height")?.Value == "Auto"),
+                    "MetadataPropertyGrid must declare 6 Auto RowDefinitions (rows 0-4 for metadata pairs, row 5 for scope status)");
+
+                var gridVisualChildren = metadataPropertyGrid.Elements()
+                    .Where(e => !e.Name.LocalName.StartsWith("Grid.", StringComparison.Ordinal))
+                    .ToList();
+                Assert(gridVisualChildren.Count == 11,
+                    $"Expected 11 visual child elements in MetadataPropertyGrid (5 DecorativeTextBlock + 5 value TextBlocks + txtMetadataScopeStatus), got {gridVisualChildren.Count}");
+
+                var expectedLabelNames = new[]
+                {
+                    "DatabaseDefaultCollationLabel",
+                    "UserCharacterColumnsLabel",
+                    "CompatibilityLevelLabel",
+                    "OwnerLabel",
+                    "SizeLabel"
+                };
+                for (int row = 0; row < 5; row++)
+                {
+                    var labelEl = gridVisualChildren[row * 2];
+                    var valueEl = gridVisualChildren[row * 2 + 1];
+                    Assert(labelEl.Name == localNs + "DecorativeTextBlock",
+                        $"Element {row * 2} in MetadataPropertyGrid must be local:DecorativeTextBlock, got {labelEl.Name}");
+                    Assert(labelEl.Attribute(xNs + "Name")?.Value == expectedLabelNames[row],
+                        $"Row {row} label must have x:Name='{expectedLabelNames[row]}'");
+                    Assert(labelEl.Attribute("Grid.Row")?.Value == row.ToString() && labelEl.Attribute("Grid.Column")?.Value == "0",
+                        $"Row {row} DecorativeTextBlock must sit at Grid.Row='{row}', Grid.Column='0'");
+                    Assert(valueEl.Name.LocalName == "TextBlock",
+                        $"Element {row * 2 + 1} in MetadataPropertyGrid must be value TextBlock, got {valueEl.Name}");
+                    Assert(valueEl.Attribute("Grid.Row")?.Value == row.ToString() && valueEl.Attribute("Grid.Column")?.Value == "1",
+                        $"Row {row} value TextBlock must sit immediately after its label at Grid.Row='{row}', Grid.Column='1'");
+                }
+
+                var scopeStatusTb = gridVisualChildren[10];
+                Assert(scopeStatusTb.Name.LocalName == "TextBlock" && scopeStatusTb.Attribute(xNs + "Name")?.Value == "txtMetadataScopeStatus",
+                    "11th child in MetadataPropertyGrid must be TextBlock x:Name='txtMetadataScopeStatus'");
+                Assert(scopeStatusTb.Attribute("Grid.Row")?.Value == "5" &&
+                       scopeStatusTb.Attribute("Grid.Column")?.Value == "0" &&
+                       scopeStatusTb.Attribute("Grid.ColumnSpan")?.Value == "2",
+                    "txtMetadataScopeStatus must span both columns in Grid.Row='5'");
+                Assert(scopeStatusTb.Attribute("Text")?.Value == "{Binding MetadataScopeStatusMessage}" &&
+                       scopeStatusTb.Attribute("AutomationProperties.Name")?.Value == "{Binding MetadataScopeStatusMessage}" &&
+                       scopeStatusTb.Attribute("AutomationProperties.LiveSetting")?.Value == "Polite",
+                    "txtMetadataScopeStatus must bind Text and AutomationProperties.Name to MetadataScopeStatusMessage with LiveSetting='Polite'");
             });
 
             RunSyncTest("MainWindowXaml_MetadataEmptyState_BindingsTriggersAndContrast_Configured", () =>
@@ -3564,8 +3629,21 @@ namespace CollationModifier.Tests
                 Assert(propGridTriggerSetter?.Attribute("Value")?.Value == "Visible",
                     "MetadataPropertyGrid DataTrigger must set Visibility to Visible when HasSelectedDatabase is True");
 
+                var propGridDecorativeLabels = metadataPropertyGrid.Elements().Where(e => e.Name.LocalName == "DecorativeTextBlock").ToList();
                 var propGridTextBlocks = metadataPropertyGrid.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
-                Assert(propGridTextBlocks.Count == 10, $"MetadataPropertyGrid should contain all 10 label and value TextBlocks, got {propGridTextBlocks.Count}");
+                Assert(propGridDecorativeLabels.Count == 5, $"MetadataPropertyGrid should contain 5 DecorativeTextBlock labels, got {propGridDecorativeLabels.Count}");
+                Assert(propGridTextBlocks.Count == 6, $"MetadataPropertyGrid should contain 6 TextBlocks (5 values + txtMetadataScopeStatus), got {propGridTextBlocks.Count}");
+                Assert(metadataPropertyGrid.Attribute("Grid.Row")?.Value == "1",
+                    "MetadataPropertyGrid must sit in Grid.Row='1' below MetadataCardTitle");
+
+                var metadataCardTitle = metadataPropertyGrid.Parent?.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Label" && e.Attribute(xName)?.Value == "MetadataCardTitle");
+                Assert(metadataCardTitle != null &&
+                       metadataCardTitle.Attribute("Grid.Row")?.Value == "0" &&
+                       metadataCardTitle.Attribute("Content")?.Value == "Database Metadata" &&
+                       metadataCardTitle.Attribute("Style")?.Value == "{StaticResource CardHeader}" &&
+                       metadataCardTitle.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2",
+                    "Metadata card inner Grid must declare Level2 CardHeader Label x:Name='MetadataCardTitle' in Grid.Row='0'");
 
                 // 2. MetadataEmptyStateContainer sits beside MetadataPropertyGrid inside the metadata Border Grid
                 var metadataEmptyStateContainer = mainDoc.Descendants().FirstOrDefault(e =>
@@ -3573,6 +3651,8 @@ namespace CollationModifier.Tests
                 Assert(metadataEmptyStateContainer != null, "MainWindow.xaml must define StackPanel x:Name='MetadataEmptyStateContainer'");
                 Assert(metadataEmptyStateContainer!.Parent == metadataPropertyGrid.Parent,
                     "MetadataEmptyStateContainer and MetadataPropertyGrid must share the same parent Grid inside the metadata Border");
+                Assert(metadataEmptyStateContainer.Attribute("Grid.Row")?.Value == "1",
+                    "MetadataEmptyStateContainer must sit in Grid.Row='1' below MetadataCardTitle");
                 Assert(metadataEmptyStateContainer.Attribute("Margin")?.Value == "12",
                     "MetadataEmptyStateContainer must specify valid Margin='12' on StackPanel");
                 Assert(metadataEmptyStateContainer.Attribute("Padding") == null,
@@ -5076,6 +5156,12 @@ namespace CollationModifier.Tests
                        authHeader!.Attribute("Style")?.Value.Contains("CardHeader") == true,
                     "Authentication section header must expose AutomationProperties.HeadingLevel Level2 directly or via CardHeader style");
 
+                var metadataHeader = labels.FirstOrDefault(l => l.Attribute("Content")?.Value == "Database Metadata");
+                Assert(metadataHeader != null, "MainWindow.xaml should contain 'Database Metadata' Label");
+                Assert(metadataHeader!.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2" &&
+                       metadataHeader.Attribute("Style")?.Value.Contains("CardHeader") == true,
+                    "Database Metadata section header must expose AutomationProperties.HeadingLevel='Level2' with CardHeader style");
+
                 var targetConfigHeader = labels.FirstOrDefault(l => l.Attribute("Content")?.Value == "Target Configuration");
                 Assert(targetConfigHeader != null, "MainWindow.xaml should contain 'Target Configuration' Label");
                 Assert(targetConfigHeader!.Attribute("AutomationProperties.HeadingLevel")?.Value == "Level2" ||
@@ -6342,6 +6428,9 @@ namespace CollationModifier.Tests
                     "Headless net8.0 CollationModifier assembly must not reference PresentationFramework.");
                 Assert(headlessAsm.GetType("CollationModifier.MainWindow") == null,
                     "Headless net8.0 CollationModifier assembly must exclude MainWindow WPF view.");
+                Assert(headlessAsm.GetType("CollationModifier.DecorativeTextBlock") == null &&
+                       headlessAsm.GetType("CollationModifier.DecorativeTextBlockAutomationPeer") == null,
+                    "Headless net8.0 CollationModifier assembly must exclude DecorativeTextBlock and DecorativeTextBlockAutomationPeer WPF types.");
 
                 // 2. When net8.0-windows output is built on disk, inspect its PE/CLI metadata without loading PresentationCore
                 string collationModifierDir = Path.GetDirectoryName(ResolveCollationModifierFilePath("CollationModifier.csproj"))!;
@@ -6367,6 +6456,8 @@ namespace CollationModifier.Tests
 
                     Assert(definedTypes.Contains("CollationModifier.App"), "net8.0-windows assembly must contain CollationModifier.App.");
                     Assert(definedTypes.Contains("CollationModifier.MainWindow"), "net8.0-windows assembly must contain CollationModifier.MainWindow.");
+                    Assert(definedTypes.Contains("CollationModifier.DecorativeTextBlock"), "net8.0-windows assembly must contain CollationModifier.DecorativeTextBlock.");
+                    Assert(definedTypes.Contains("CollationModifier.DecorativeTextBlockAutomationPeer"), "net8.0-windows assembly must contain CollationModifier.DecorativeTextBlockAutomationPeer.");
                     Assert(definedTypes.Contains("CollationModifier.ErrorDetailsWindow"), "net8.0-windows assembly must contain CollationModifier.ErrorDetailsWindow.");
 
                     var manifestResources = metadataReader.ManifestResources
@@ -6462,8 +6553,8 @@ namespace CollationModifier.Tests
                     ))
                     .ToList();
 
-                Assert(headingLabels.Count == 5,
-                    $"Expected 5 section heading Labels in MainWindow.xaml, found {headingLabels.Count}: {string.Join(", ", headingLabels.Select(h => $"{h.Content} ({h.Level})"))}");
+                Assert(headingLabels.Count == 6,
+                    $"Expected 6 section heading Labels in MainWindow.xaml, found {headingLabels.Count}: {string.Join(", ", headingLabels.Select(h => $"{h.Content} ({h.Level})"))}");
 
                 Assert(headingLabels[0].Content == "Collation Modifier Utility" && headingLabels[0].Level == "Level1",
                     "First heading in document order must be Level1 'Collation Modifier Utility' before Authentication.");
@@ -6471,10 +6562,12 @@ namespace CollationModifier.Tests
                     "Second heading in document order must be Level2 'Authentication' with CardHeader style.");
                 Assert(headingLabels[2].Content == "Database Operations" && headingLabels[2].Level == "Level1" && headingLabels[2].Style == "{StaticResource CardHeaderLevel1}",
                     "Third heading in document order must be Level1 'Database Operations' with CardHeaderLevel1 style.");
-                Assert(headingLabels[3].Content == "Target Configuration" && headingLabels[3].Level == "Level2" && headingLabels[3].Style == "{StaticResource CardHeader}",
-                    "Fourth heading in document order must be Level2 'Target Configuration' with CardHeader style.");
-                Assert(headingLabels[4].Content == "Pre-flight Readiness" && headingLabels[4].Level == "Level2" && headingLabels[4].Style == "{StaticResource CardHeader}",
-                    "Fifth heading in document order must be Level2 'Pre-flight Readiness' with CardHeader style.");
+                Assert(headingLabels[3].Content == "Database Metadata" && headingLabels[3].Level == "Level2" && headingLabels[3].Style == "{StaticResource CardHeader}",
+                    "Fourth heading in document order must be Level2 'Database Metadata' with CardHeader style.");
+                Assert(headingLabels[4].Content == "Target Configuration" && headingLabels[4].Level == "Level2" && headingLabels[4].Style == "{StaticResource CardHeader}",
+                    "Fifth heading in document order must be Level2 'Target Configuration' with CardHeader style.");
+                Assert(headingLabels[5].Content == "Pre-flight Readiness" && headingLabels[5].Level == "Level2" && headingLabels[5].Style == "{StaticResource CardHeader}",
+                    "Sixth heading in document order must be Level2 'Pre-flight Readiness' with CardHeader style.");
 
                 int prevRank = 0;
                 foreach (var h in headingLabels)
@@ -9129,13 +9222,124 @@ namespace CollationModifier.Tests
                 Assert(offlineDb.RetainedColumnCount == 0, $"Expected RetainedColumnCount 0, got {offlineDb.RetainedColumnCount}.");
                 Assert(offlineDb.UserCharacterColumns == "Unknown",
                     $"Expected UserCharacterColumns 'Unknown' for offline/restricted database, got '{offlineDb.UserCharacterColumns}'.");
+                Assert(vm.HasMetadataScopeStatus && vm.HasMetadataScopeWarning,
+                    "Offline database inspection failure must set HasMetadataScopeStatus and HasMetadataScopeWarning.");
+                Assert(vm.MetadataScopeStatusMessage.Contains("Unable to inspect character column scope for 'OfflineArchiveDB'", StringComparison.Ordinal) &&
+                       vm.MetadataScopeStatusMessage.Contains("Column count remains Unknown.", StringComparison.Ordinal),
+                    $"Expected sanitized scope warning in MetadataScopeStatusMessage, got '{vm.MetadataScopeStatusMessage}'.");
+                Assert(vm.StatusMessage == vm.MetadataScopeStatusMessage,
+                    $"Idle selection scope failure must announce warning via StatusMessage, got '{vm.StatusMessage}'.");
                 Assert(vm.RefreshDatabasesCommand.CanExecute(null),
                     "Workspace actions like RefreshDatabasesCommand must remain enabled after offline scope failure.");
 
-                // Switching to an online accessible database still updates normally
+                // Switching to an online accessible database clears warning and updates normally
                 vm.SelectedDatabase = onlineDb;
                 Assert(onlineDb.UserCharacterColumns == "15" && onlineDb.UserCharacterColumnCount == 15,
                     $"Expected OnlineDB UserCharacterColumns '15', got '{onlineDb.UserCharacterColumns}'.");
+                Assert(!vm.HasMetadataScopeStatus && !vm.HasMetadataScopeWarning && string.IsNullOrEmpty(vm.MetadataScopeStatusMessage),
+                    $"Successful scope inspection must clear MetadataScopeStatusMessage and HasMetadataScopeWarning, got '{vm.MetadataScopeStatusMessage}'.");
+            });
+
+            await RunAsyncTest("MetadataScopeStatusMessage_ReportsActiveProgressSanitizesErrorsAndPreservesBusyRefreshStatus", async () =>
+            {
+                var pendingDb = new DatabaseInfo { Name = "PendingScopeDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var restrictedDb = new DatabaseInfo { Name = "RestrictedScopeDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var pendingTcs = new TaskCompletionSource<(int, int)>();
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { pendingDb, restrictedDb },
+                    OnGetColumnCollationScope = (dbName, _, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (dbName == "PendingScopeDB")
+                        {
+                            return pendingTcs.Task;
+                        }
+                        throw new InvalidOperationException("Login failed for Server=prod;User ID=sa;Password=SuperSecret123!;Database=RestrictedScopeDB.");
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+
+                // 1. Active in-flight scan publishes non-blocking progress message
+                vm.SelectedDatabase = pendingDb;
+                Assert(!vm.IsBusy && !vm.HasDetailedError, "In-flight scope scan must not set IsBusy or HasDetailedError.");
+                Assert(vm.HasMetadataScopeStatus && !vm.HasMetadataScopeWarning,
+                    "In-flight scope scan must set HasMetadataScopeStatus=true and HasMetadataScopeWarning=false.");
+                Assert(vm.MetadataScopeStatusMessage == "Inspecting character column scope for 'PendingScopeDB'...",
+                    $"Unexpected in-flight MetadataScopeStatusMessage: '{vm.MetadataScopeStatusMessage}'");
+
+                pendingTcs.SetResult((27, 9));
+                await Task.Yield();
+                Assert(!vm.HasMetadataScopeStatus && string.IsNullOrEmpty(vm.MetadataScopeStatusMessage),
+                    "Completing scope scan must clear MetadataScopeStatusMessage.");
+
+                // 2. Sensitive error strings are redacted in both MetadataScopeStatusMessage and StatusMessage
+                vm.SelectedDatabase = restrictedDb;
+                Assert(vm.HasMetadataScopeWarning && vm.HasMetadataScopeStatus,
+                    "Failed scope scan must set HasMetadataScopeWarning and HasMetadataScopeStatus.");
+                Assert(!vm.MetadataScopeStatusMessage.Contains("SuperSecret123!", StringComparison.Ordinal) &&
+                       !vm.StatusMessage.Contains("SuperSecret123!", StringComparison.Ordinal),
+                    "Scope warning must redact sensitive connection string passwords.");
+                Assert(restrictedDb.UserCharacterColumns == "Unknown",
+                    "Restricted database UserCharacterColumns must remain 'Unknown'.");
+
+                // 3.Busy RefreshDatabasesAsync preserves catalog refresh confirmation in StatusMessage while updating inline MetadataScopeStatusMessage
+                mockService.DatabasesToReturn = new List<DatabaseInfo>
+                {
+                    new DatabaseInfo { Name = "RestrictedScopeDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                };
+                await vm.RefreshDatabasesAsync();
+                Assert(vm.StatusMessage == "Database catalog refreshed (1 databases found).",
+                    $"RefreshDatabasesAsync must preserve refresh confirmation in StatusMessage during busy catalog load, got '{vm.StatusMessage}'.");
+                Assert(vm.HasMetadataScopeWarning && vm.MetadataScopeStatusMessage.Contains("Unable to inspect character column scope for 'RestrictedScopeDB'", StringComparison.Ordinal),
+                    $"Inline MetadataScopeStatusMessage must still report scope warning after catalog refresh, got '{vm.MetadataScopeStatusMessage}'.");
+
+                // 4. Disconnect clears stale MetadataScopeStatusMessage and HasMetadataScopeWarning
+                vm.Disconnect();
+                Assert(!vm.HasMetadataScopeStatus && !vm.HasMetadataScopeWarning && string.IsNullOrEmpty(vm.MetadataScopeStatusMessage),
+                    "Disconnect must clear MetadataScopeStatusMessage and HasMetadataScopeWarning.");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_DecorativePeerAndLiveRegionWiring_Configured", () =>
+            {
+                string codeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string source = System.IO.File.ReadAllText(codeBehindPath);
+
+                // 1. DecorativeTextBlock & DecorativeTextBlockAutomationPeer
+                Assert(source.Contains("public class DecorativeTextBlock : TextBlock", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must define DecorativeTextBlock : TextBlock.");
+                Assert(source.Contains("SetResourceReference(StyleProperty, typeof(TextBlock))", StringComparison.Ordinal),
+                    "DecorativeTextBlock constructor must call SetResourceReference(StyleProperty, typeof(TextBlock)) so App.xaml's implicit #334155 TextBlock style applies.");
+                Assert(source.Contains("public class DecorativeTextBlockAutomationPeer : TextBlockAutomationPeer", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must define DecorativeTextBlockAutomationPeer : TextBlockAutomationPeer.");
+                Assert(source.Contains("IsControlElementCore() => false", StringComparison.Ordinal) &&
+                       source.Contains("IsContentElementCore() => false", StringComparison.Ordinal),
+                    "DecorativeTextBlockAutomationPeer must return false from IsControlElementCore and IsContentElementCore.");
+
+                // 2. SelectedDatabase.PropertyChanged subscription lifecycle (initial attach, swap, detach, MainWindow_Closed)
+                Assert(source.Contains("UpdateSelectedDatabaseSubscription(viewModel.SelectedDatabase)", StringComparison.Ordinal),
+                    "MainWindow must subscribe to SelectedDatabase on initial attach and selection changes.");
+                Assert(source.Contains("_subscribedDatabase.PropertyChanged -= SelectedDatabase_PropertyChanged;", StringComparison.Ordinal) &&
+                       source.Contains("_subscribedDatabase.PropertyChanged += SelectedDatabase_PropertyChanged;", StringComparison.Ordinal),
+                    "UpdateSelectedDatabaseSubscription must detach old DatabaseInfo.PropertyChanged handler and attach new handler.");
+                Assert(source.Contains("UpdateSelectedDatabaseSubscription(null);", StringComparison.Ordinal),
+                    "DetachViewModelHandlers and MainWindow_Closed must detach SelectedDatabase_PropertyChanged.");
+
+                // 3. UI Automation LiveRegionChanged notifications for metadata values, scope status, and status bar
+                Assert(source.Contains("AutomationEvents.LiveRegionChanged", StringComparison.Ordinal) &&
+                       source.Contains("UIElementAutomationPeer", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must raise AutomationEvents.LiveRegionChanged via UIElementAutomationPeer.");
+                Assert(source.Contains("RaiseLiveRegionChanged(txtDatabaseCollationValue)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must raise LiveRegionChanged on txtDatabaseCollationValue.");
+                Assert(source.Contains("RaiseLiveRegionChanged(txtUserCharacterColumnsValue)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must raise LiveRegionChanged on txtUserCharacterColumnsValue.");
+                Assert(source.Contains("RaiseLiveRegionChanged(txtMetadataScopeStatus)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must raise LiveRegionChanged on txtMetadataScopeStatus.");
+                Assert(source.Contains("RaiseLiveRegionChanged(StatusTextBlock)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must raise LiveRegionChanged on StatusTextBlock.");
             });
 
             await RunAsyncTest("Disconnect_AndDispose_CancelAndDisposeActiveSelectionCancellationTokenSource", async () =>
@@ -9414,14 +9618,16 @@ namespace CollationModifier.Tests
                 Assert(preflightButton?.Parent == processButton.Parent && cancelOpButton?.Parent == processButton.Parent,
                     "Run Pre-flight Check, Process Collation Change, and btnCancel must share the same action WrapPanel.");
 
-                // Requirement 8: Metadata label and value TextBlocks set TextWrapping="Wrap"
+                // Requirement 8: Metadata DecorativeTextBlock labels and value/status TextBlocks set TextWrapping="Wrap"
                 var metadataGrid = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Grid" && e.Attribute(xNs + "Name")?.Value == "MetadataPropertyGrid");
                 Assert(metadataGrid != null, "MetadataPropertyGrid must exist in MainWindow.xaml.");
-                var metadataTextBlocks = metadataGrid!.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
-                Assert(metadataTextBlocks.Count == 10, $"Expected 10 metadata TextBlocks, found {metadataTextBlocks.Count}.");
-                Assert(metadataTextBlocks.All(tb => tb.Attribute("TextWrapping")?.Value == "Wrap"),
-                    "Every metadata label and value TextBlock in MetadataPropertyGrid must set TextWrapping=\"Wrap\".");
+                var metadataDecorativeLabels = metadataGrid!.Elements().Where(e => e.Name.LocalName == "DecorativeTextBlock").ToList();
+                var metadataTextBlocks = metadataGrid.Elements().Where(e => e.Name.LocalName == "TextBlock").ToList();
+                Assert(metadataDecorativeLabels.Count == 5, $"Expected 5 metadata DecorativeTextBlocks, found {metadataDecorativeLabels.Count}.");
+                Assert(metadataTextBlocks.Count == 6, $"Expected 6 metadata TextBlocks (5 values + txtMetadataScopeStatus), found {metadataTextBlocks.Count}.");
+                Assert(metadataDecorativeLabels.Concat(metadataTextBlocks).All(tb => tb.Attribute("TextWrapping")?.Value == "Wrap"),
+                    "Every metadata label, value, and scope status element in MetadataPropertyGrid must set TextWrapping=\"Wrap\".");
             });
 
             RunSyncTest("ErrorDetailsWindowXaml_MinBounds_WrappingHeader_AndFluidFooterButtons_Configured", () =>

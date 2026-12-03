@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:CollationModifier"
         mc:Ignorable="d"
         xml:lang="en"
         Language="en-US"
@@ -251,8 +252,19 @@
                                     <DropShadowEffect Color="#CBD5E1" BlurRadius="10" ShadowDepth="2" Opacity="0.3" />
                                 </Border.Effect>
                                 <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <Label x:Name="MetadataCardTitle"
+                                           Grid.Row="0"
+                                           Content="Database Metadata"
+                                           Style="{StaticResource CardHeader}"
+                                           AutomationProperties.HeadingLevel="Level2" />
+
                                     <!-- Property Grid (Visible when a database is selected) -->
-                                    <Grid x:Name="MetadataPropertyGrid">
+                                    <Grid x:Name="MetadataPropertyGrid" Grid.Row="1">
                                         <Grid.Style>
                                             <Style TargetType="Grid">
                                                 <Setter Property="Visibility" Value="Collapsed" />
@@ -273,35 +285,59 @@
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
 
-                                        <!-- Labels -->
-                                        <TextBlock x:Name="DatabaseDefaultCollationLabel" Grid.Row="0" Grid.Column="0" Text="Database Default Collation:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="UserCharacterColumnsLabel" Grid.Row="1" Grid.Column="0" Text="User Character Columns:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="CompatibilityLevelLabel" Grid.Row="2" Grid.Column="0" Text="Compatibility Level:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="OwnerLabel" Grid.Row="3" Grid.Column="0" Text="Owner:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
-                                        <TextBlock x:Name="SizeLabel" Grid.Row="4" Grid.Column="0" Text="Size:" FontWeight="SemiBold" TextWrapping="Wrap" />
-
-                                        <!-- Values -->
-                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding SelectedDatabase.Collation, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=DatabaseDefaultCollationLabel}"
+                                        <!-- Interleaved Label-Value Rows (WCAG 2.2 SC 1.3.2 / Technique G57) -->
+                                        <local:DecorativeTextBlock x:Name="DatabaseDefaultCollationLabel" Grid.Row="0" Grid.Column="0" Text="Database Default Collation:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
+                                        <TextBlock x:Name="txtDatabaseCollationValue" Grid.Row="0" Grid.Column="1" Text="{Binding SelectedDatabase.Collation, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
+                                                   AutomationProperties.LiveSetting="Polite"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Collation, StringFormat='Database Default Collation: {0}', FallbackValue='Database Default Collation: -', TargetNullValue='Database Default Collation: -'}" />
-                                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SelectedDatabase.UserCharacterColumns, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=UserCharacterColumnsLabel}"
+
+                                        <local:DecorativeTextBlock x:Name="UserCharacterColumnsLabel" Grid.Row="1" Grid.Column="0" Text="User Character Columns:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
+                                        <TextBlock x:Name="txtUserCharacterColumnsValue" Grid.Row="1" Grid.Column="1" Text="{Binding SelectedDatabase.UserCharacterColumns, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
+                                                   AutomationProperties.LiveSetting="Polite"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.UserCharacterColumns, StringFormat='User Character Columns: {0}', FallbackValue='User Character Columns: -', TargetNullValue='User Character Columns: -'}" />
+
+                                        <local:DecorativeTextBlock x:Name="CompatibilityLevelLabel" Grid.Row="2" Grid.Column="0" Text="Compatibility Level:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
                                         <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SelectedDatabase.CompatibilityLevel, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=CompatibilityLevelLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.CompatibilityLevel, StringFormat='Compatibility Level: {0}', FallbackValue='Compatibility Level: -', TargetNullValue='Compatibility Level: -'}" />
+
+                                        <local:DecorativeTextBlock x:Name="OwnerLabel" Grid.Row="3" Grid.Column="0" Text="Owner:" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,16,12" />
                                         <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding SelectedDatabase.Owner, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,12"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=OwnerLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Owner, StringFormat='Owner: {0}', FallbackValue='Owner: -', TargetNullValue='Owner: -'}" />
+
+                                        <local:DecorativeTextBlock x:Name="SizeLabel" Grid.Row="4" Grid.Column="0" Text="Size:" FontWeight="SemiBold" TextWrapping="Wrap" />
                                         <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding SelectedDatabase.Size, FallbackValue='-'}" Foreground="#475569" TextWrapping="Wrap"
-                                                   AutomationProperties.LabeledBy="{Binding ElementName=SizeLabel}"
                                                    AutomationProperties.Name="{Binding SelectedDatabase.Size, StringFormat='Size: {0}', FallbackValue='Size: -', TargetNullValue='Size: -'}" />
+
+                                        <TextBlock x:Name="txtMetadataScopeStatus"
+                                                   Grid.Row="5"
+                                                   Grid.Column="0"
+                                                   Grid.ColumnSpan="2"
+                                                   Text="{Binding MetadataScopeStatusMessage}"
+                                                   AutomationProperties.Name="{Binding MetadataScopeStatusMessage}"
+                                                   AutomationProperties.LiveSetting="Polite"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,12,0,0"
+                                                   Visibility="{Binding HasMetadataScopeStatus, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+                                                    <Setter Property="Foreground" Value="{StaticResource CardSecondaryTextBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding HasMetadataScopeWarning}" Value="True">
+                                                            <Setter Property="Foreground" Value="{StaticResource StatusErrorBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                     </Grid>
 
                                     <!-- Empty State Guidance Panel (Visible when no database is selected) -->
-                                    <StackPanel x:Name="MetadataEmptyStateContainer" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="12">
+                                    <StackPanel x:Name="MetadataEmptyStateContainer" Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="12">
                                         <StackPanel.Style>
                                             <Style TargetType="StackPanel">
                                                 <Setter Property="Visibility" Value="Visible" />
@@ -429,7 +465,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"
