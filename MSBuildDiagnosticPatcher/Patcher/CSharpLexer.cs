@@ -51,8 +51,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal static class CSharpLexer
+    internal abstract class CSharpLexerBase
     {
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters)
+        {
+            return CSharpLexer.ScanCore(source, preserveQuoteDelimiters, incrementScanCount: true);
+        }
+    }
+
+    internal sealed class CSharpLexer : CSharpLexerBase
+    {
+        private CSharpLexer() { }
+
         private static readonly HashSet<string> TypeModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
             "public", "private", "protected", "internal", "file",
@@ -76,12 +86,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static ScannedSource Scan(string source)
         {
+            return ScanCore(source, preserveQuoteDelimiters: true, incrementScanCount: true);
+        }
+
+        internal static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters, bool incrementScanCount)
+        {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
-            _scanCount++;
+            if (incrementScanCount)
+            {
+                _scanCount++;
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -123,7 +141,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanCore(source, preserveQuoteDelimiters, incrementScanCount: false).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(

@@ -9121,21 +9121,47 @@ namespace CollationModifier.Tests
                 using var vm = new MainViewModel(mockService);
                 await vm.ConnectAsync();
 
+                var observedColumnTexts = new List<string>();
+                offlineDb.PropertyChanged += (_, e) =>
+                {
+                    if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(DatabaseInfo.UserCharacterColumns))
+                    {
+                        observedColumnTexts.Add(offlineDb.UserCharacterColumns);
+                    }
+                };
+
                 vm.SelectedDatabase = offlineDb;
 
                 Assert(!vm.IsBusy, "Offline database inspection failure must not leave IsBusy true.");
-                Assert(!vm.HasDetailedError, $"Offline database inspection failure must not set blocking DetailedError, got '{vm.DetailedError}'.");
+                Assert(vm.HasDetailedError, "Offline database inspection failure must populate DetailedError so Error Details is available.");
+                Assert(vm.ShowErrorDetailsCommand.CanExecute(null), "ShowErrorDetailsCommand must be enabled after offline scope failure.");
+                Assert(vm.StatusMessage.Contains("OfflineArchiveDB", StringComparison.Ordinal),
+                    $"StatusMessage must identify failing database 'OfflineArchiveDB', got '{vm.StatusMessage}'.");
+                Assert(offlineDb.ScopeInspectionState == ColumnScopeInspectionState.AccessError && offlineDb.HasScopeAccessError,
+                    $"Expected AccessError state for offline database, got '{offlineDb.ScopeInspectionState}'.");
+                Assert(vm.HasSelectedDatabaseScopeError, "HasSelectedDatabaseScopeError must be true when selected database has an access error.");
                 Assert(offlineDb.UserCharacterColumnCount == 0, $"Expected UserCharacterColumnCount 0, got {offlineDb.UserCharacterColumnCount}.");
                 Assert(offlineDb.RetainedColumnCount == 0, $"Expected RetainedColumnCount 0, got {offlineDb.RetainedColumnCount}.");
-                Assert(offlineDb.UserCharacterColumns == "Unknown",
-                    $"Expected UserCharacterColumns 'Unknown' for offline/restricted database, got '{offlineDb.UserCharacterColumns}'.");
+                Assert(offlineDb.UserCharacterColumns == "Unavailable (access error)",
+                    $"Expected UserCharacterColumns 'Unavailable (access error)' for offline/restricted database, got '{offlineDb.UserCharacterColumns}'.");
+                Assert(!observedColumnTexts.Contains("0", StringComparer.Ordinal),
+                    $"UserCharacterColumns must never flicker through '0' on access error; observed: [{string.Join(", ", observedColumnTexts)}].");
+                Assert(offlineDb.RetainedColumnsSummary == "Unavailable until database is online",
+                    $"Expected offline RetainedColumnsSummary, got '{offlineDb.RetainedColumnsSummary}'.");
+                Assert(offlineDb.ScopeAccessWarningMessage.Contains("OfflineArchiveDB", StringComparison.Ordinal),
+                    $"Inline warning must identify 'OfflineArchiveDB', got '{offlineDb.ScopeAccessWarningMessage}'.");
                 Assert(vm.RefreshDatabasesCommand.CanExecute(null),
                     "Workspace actions like RefreshDatabasesCommand must remain enabled after offline scope failure.");
 
-                // Switching to an online accessible database still updates normally
+                // Switching to an online accessible database clears diagnostics and updates normally
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
                 vm.SelectedDatabase = onlineDb;
+                Assert(!vm.HasDetailedError && !vm.HasSelectedDatabaseScopeError,
+                    "Switching to an accessible database must clear prior scope error diagnostics.");
                 Assert(onlineDb.UserCharacterColumns == "15" && onlineDb.UserCharacterColumnCount == 15,
                     $"Expected OnlineDB UserCharacterColumns '15', got '{onlineDb.UserCharacterColumns}'.");
+                Assert(onlineDb.RetainedColumnCount == 5 && onlineDb.RetainedColumnsSummary == "5 of 15 columns retain prior collation",
+                    $"Expected OnlineDB RetainedColumnsSummary '5 of 15 columns retain prior collation', got '{onlineDb.RetainedColumnsSummary}'.");
             });
 
             await RunAsyncTest("Disconnect_AndDispose_CancelAndDisposeActiveSelectionCancellationTokenSource", async () =>
@@ -10162,6 +10188,474 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("DatabaseInfo_AtomicScopeTransitions_NeverFlickerThroughZero", () =>
+            {
+                var db = new DatabaseInfo { Name = "InventoryDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var observedColumnStrings = new List<string>();
+
+                db.PropertyChanged += (_, _) =>
+                {
+                    observedColumnStrings.Add(db.UserCharacterColumns);
+                };
+
+                Assert(db.ScopeInspectionState == ColumnScopeInspectionState.Uninspected, "Initial state must be Uninspected.");
+                Assert(db.UserCharacterColumns == "Unknown", $"Initial UserCharacterColumns must be 'Unknown', got '{db.UserCharacterColumns}'.");
+                Assert(db.RetainedColumnsSummary == "Unknown", $"Initial RetainedColumnsSummary must be 'Unknown', got '{db.RetainedColumnsSummary}'.");
+
+                db.BeginScopeInspection();
+                Assert(db.IsScopeInspecting && db.UserCharacterColumns == "Inspecting...",
+                    $"Expected Inspecting state with 'Inspecting...', got '{db.UserCharacterColumns}'.");
+                Assert(db.RetainedColumnsSummary == "Inspecting...",
+                    $"Expected inspecting summary 'Inspecting...', got '{db.RetainedColumnsSummary}'.");
+
+                db.ApplyScopeAccessError("Unable to inspect character columns in 'InventoryDB'.");
+                Assert(db.HasScopeAccessError && db.UserCharacterColumns == "Unavailable (access error)",
+                    $"Expected 'Unavailable (access error)', got '{db.UserCharacterColumns}'.");
+                Assert(db.RetainedColumnsSummary == "Unavailable until database is online",
+                    $"Expected offline retained summary, got '{db.RetainedColumnsSummary}'.");
+
+                db.BeginScopeInspection();
+                db.CancelScopeInspection();
+                Assert(db.ScopeInspectionState == ColumnScopeInspectionState.Uninspected && db.UserCharacterColumns == "Unknown",
+                    $"Expected CancelScopeInspection without resolved counts to restore 'Unknown', got '{db.UserCharacterColumns}'.");
+
+                db.ApplyResolvedScope(1, 1, "Latin1_General_100_CI_AS");
+                Assert(db.HasResolvedColumnScope && db.UserCharacterColumns == "1", $"Expected '1', got '{db.UserCharacterColumns}'.");
+                Assert(db.RetainedColumnsSummary == "1 of 1 column retains prior collation",
+                    $"Expected singular summary, got '{db.RetainedColumnsSummary}'.");
+
+                db.ApplyResolvedScope(42, 9, "Latin1_General_100_CI_AS");
+                Assert(db.RetainedColumnsSummary == "9 of 42 columns retain prior collation",
+                    $"Expected plural summary, got '{db.RetainedColumnsSummary}'.");
+
+                db.BeginScopeInspection(preserveResolvedCounts: true);
+                Assert(db.IsScopeInspecting && db.HasResolvedColumnScope && db.UserCharacterColumns == "42",
+                    $"Expected preserved count '42' while re-inspecting, got '{db.UserCharacterColumns}'.");
+                Assert(db.RetainedColumnsSummary == "9 of 42 columns retain prior collation",
+                    $"Expected preserved retained summary during background refresh, got '{db.RetainedColumnsSummary}'.");
+
+                db.CancelScopeInspection();
+                Assert(!db.IsScopeInspecting && db.HasResolvedColumnScope && db.UserCharacterColumns == "42" && db.RetainedColumnCount == 9,
+                    "CancelScopeInspection with preserved counts must restore Resolved state without losing counts.");
+
+                db.ResetScopeState();
+                Assert(db.ScopeInspectionState == ColumnScopeInspectionState.Uninspected && db.UserCharacterColumns == "Unknown",
+                    $"ResetScopeState must atomically set 'Unknown', got '{db.UserCharacterColumns}'.");
+
+                Assert(!observedColumnStrings.Contains("0", StringComparer.Ordinal),
+                    $"Atomic scope transitions must never emit intermediate '0' in UserCharacterColumns; observed: [{string.Join(", ", observedColumnStrings)}].");
+            });
+
+            await RunAsyncTest("RefreshDatabasesAsync_PreservesPriorResolvedColumnCounts_DuringBackgroundReinspection", async () =>
+            {
+                var initialDb = new DatabaseInfo { Name = "SalesCatalogDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var refreshedDb = new DatabaseInfo { Name = "SalesCatalogDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var reinspectTcs = new TaskCompletionSource<(int, int)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int scopeCallCount = 0;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { initialDb },
+                    OnGetColumnCollationScope = (_, _, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        scopeCallCount++;
+                        if (scopeCallCount == 1)
+                        {
+                            return Task.FromResult((34, 8));
+                        }
+                        return reinspectTcs.Task;
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                await vm.ConnectAsync();
+
+                vm.SelectedDatabase = initialDb;
+                Assert(initialDb.HasResolvedColumnScope && initialDb.UserCharacterColumns == "34" && initialDb.RetainedColumnCount == 8,
+                    "Initial database selection must resolve scope (34, 8).");
+
+                var observedTextsOnRefreshedInstance = new List<string>();
+                refreshedDb.PropertyChanged += (_, _) =>
+                {
+                    observedTextsOnRefreshedInstance.Add(refreshedDb.UserCharacterColumns);
+                };
+
+                mockService.DatabasesToReturn = new List<DatabaseInfo> { refreshedDb };
+                await vm.RefreshDatabasesAsync();
+
+                Assert(ReferenceEquals(vm.SelectedDatabase, refreshedDb), "Refresh must select the refreshed DatabaseInfo instance.");
+                Assert(refreshedDb.HasResolvedColumnScope && refreshedDb.IsScopeInspecting,
+                    "Refreshed database must preserve HasResolvedColumnScope while background re-inspection is in flight.");
+                Assert(refreshedDb.UserCharacterColumnCount == 34 && refreshedDb.RetainedColumnCount == 8 && refreshedDb.UserCharacterColumns == "34",
+                    $"Refreshed database must retain count '34' and retained '8' while re-inspecting, got '{refreshedDb.UserCharacterColumns}' / {refreshedDb.RetainedColumnCount}.");
+                Assert(refreshedDb.RetainedColumnsSummary == "8 of 34 columns retain prior collation",
+                    $"Expected preserved retained summary, got '{refreshedDb.RetainedColumnsSummary}'.");
+                Assert(!observedTextsOnRefreshedInstance.Contains("Unknown", StringComparer.Ordinal) &&
+                       !observedTextsOnRefreshedInstance.Contains("0", StringComparer.Ordinal),
+                    $"Refreshed instance must never flicker through 'Unknown' or '0'; observed: [{string.Join(", ", observedTextsOnRefreshedInstance)}].");
+
+                reinspectTcs.SetResult((36, 10));
+                await Task.Delay(30);
+
+                Assert(!refreshedDb.IsScopeInspecting && refreshedDb.UserCharacterColumns == "36" && refreshedDb.RetainedColumnCount == 10,
+                    $"Completed re-inspection must update counts to (36, 10), got '{refreshedDb.UserCharacterColumns}' / {refreshedDb.RetainedColumnCount}.");
+                Assert(refreshedDb.RetainedColumnsSummary == "10 of 36 columns retain prior collation",
+                    $"Unexpected final RetainedColumnsSummary '{refreshedDb.RetainedColumnsSummary}'.");
+            });
+
+            await RunAsyncTest("InspectSelectedDatabaseScopeAsync_SanitizesCredentialsInInlineWarningStatusAndDetailedError", async () =>
+            {
+                var restrictedDb = new DatabaseInfo { Name = "VaultPayrollDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { restrictedDb },
+                    OnGetColumnCollationScope = (_, _, _) =>
+                    {
+                        throw new InvalidOperationException(
+                            "Login failed for Server=tcp:sql.internal;Database=VaultPayrollDB;User Id=sa;Password=TopSecretPass123!;Pwd=BackupSecret456!;Encrypt=True.");
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = restrictedDb;
+
+                string combinedOutput = string.Join("\n",
+                    vm.StatusMessage,
+                    vm.StatusToolTip,
+                    vm.DetailedError,
+                    restrictedDb.ScopeAccessWarningMessage);
+
+                Assert(!combinedOutput.Contains("TopSecretPass123!", StringComparison.Ordinal) &&
+                       !combinedOutput.Contains("BackupSecret456!", StringComparison.Ordinal),
+                    $"Sensitive credentials must be redacted from all diagnostic surfaces, got: {combinedOutput}");
+                Assert(restrictedDb.ScopeAccessWarningMessage.Contains("VaultPayrollDB", StringComparison.Ordinal),
+                    $"Inline warning must still name 'VaultPayrollDB', got '{restrictedDb.ScopeAccessWarningMessage}'.");
+                Assert(vm.HasDetailedError && vm.ShowErrorDetailsCommand.CanExecute(null),
+                    "ShowErrorDetailsCommand must be enabled with sanitized DetailedError.");
+            });
+
+            await RunAsyncTest("TargetCollation_RapidEdits_DebounceAndCancelStaleScopeQueries_UpdatingRetainedColumns", async () =>
+            {
+                var db = new DatabaseInfo { Name = "AnalyticsDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var queriedCollations = new List<string>();
+                var slowFirstEditTcs = new TaskCompletionSource<(int, int)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                CancellationToken slowFirstEditToken = default;
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    OnGetColumnCollationScope = (_, targetCollation, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        lock (queriedCollations)
+                        {
+                            queriedCollations.Add(targetCollation);
+                        }
+
+                        if (targetCollation == "Latin1_General_CS_AS")
+                        {
+                            slowFirstEditToken = ct;
+                            return slowFirstEditTcs.Task;
+                        }
+
+                        if (targetCollation == "Latin1_General_100_BIN2")
+                        {
+                            return Task.FromResult((25, 12));
+                        }
+
+                        return Task.FromResult((25, 0));
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                vm.TargetCollationScopeDebounceDelay = TimeSpan.FromMilliseconds(25);
+                await vm.ConnectAsync();
+
+                vm.SelectedDatabase = db;
+                Assert(db.UserCharacterColumns == "25" && db.RetainedColumnCount == 0,
+                    "Initial selection must resolve baseline (25, 0).");
+
+                // Rapid keystrokes within debounce window coalesce to only the latest ('Latin1_General_CS_AS')
+                vm.TargetCollation = "Latin1_G";
+                vm.TargetCollation = "Latin1_General";
+                vm.TargetCollation = "Latin1_General_CS_AS";
+
+                await Task.Delay(60);
+                lock (queriedCollations)
+                {
+                    Assert(!queriedCollations.Contains("Latin1_G", StringComparer.Ordinal) &&
+                           !queriedCollations.Contains("Latin1_General", StringComparer.Ordinal) &&
+                           queriedCollations.Contains("Latin1_General_CS_AS", StringComparer.Ordinal),
+                        $"Rapid edits must coalesce during debounce window; queried: [{string.Join(", ", queriedCollations)}].");
+                }
+
+                // Now edit TargetCollation again while 'Latin1_General_CS_AS' query is still in flight
+                Assert(slowFirstEditToken.CanBeCanceled && !slowFirstEditToken.IsCancellationRequested,
+                    "In-flight debounced query must hold an active cancellation token.");
+                vm.TargetCollation = "Latin1_General_100_BIN2";
+                Assert(slowFirstEditToken.IsCancellationRequested,
+                    "Changing TargetCollation must immediately cancel the stale in-flight scope query token.");
+
+                slowFirstEditTcs.TrySetResult((25, 3));
+                await Task.Delay(75);
+
+                Assert(db.RetainedColumnCount == 12 && db.UserCharacterColumnCount == 25,
+                    $"Expected latest TargetCollation scope (25, 12) to win over cancelled stale query, got ({db.UserCharacterColumnCount}, {db.RetainedColumnCount}).");
+                Assert(db.RetainedColumnsSummary == "12 of 25 columns retain prior collation",
+                    $"Expected updated RetainedColumnsSummary, got '{db.RetainedColumnsSummary}'.");
+            });
+
+            await RunAsyncTest("PreflightAndExecution_CancelInFlightScopeInspection_PreventingStaleOverwriteOfRetainedColumnCount", async () =>
+            {
+                // Part 1: RunPreflightCheckAsync cancels slow background scope query
+                var db1 = new DatabaseInfo { Name = "OrderLedgerDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var staleScopeTcs1 = new TaskCompletionSource<(int, int)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                CancellationToken staleScopeToken1 = default;
+
+                var mockService1 = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db1 },
+                    OnGetColumnCollationScope = (_, _, ct) =>
+                    {
+                        staleScopeToken1 = ct;
+                        return staleScopeTcs1.Task;
+                    },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "OrderLedgerDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        BackupDirectory = @"C:\SQLBackups",
+                        CollationVerified = true,
+                        PermissionsVerified = true,
+                        BackupDirectoryVerified = true,
+                        ActiveSessionsVerified = true,
+                        SchemaDependenciesVerified = true,
+                        UserCharacterColumnCount = 48,
+                        RetainedColumnCount = 17
+                    }
+                };
+
+                using (var vm1 = new MainViewModel(mockService1))
+                {
+                    await vm1.ConnectAsync();
+                    vm1.SelectedDatabase = db1;
+                    vm1.BackupDirectory = @"C:\SQLBackups";
+                    vm1.TargetCollationScopeDebounceDelay = TimeSpan.FromSeconds(5);
+                    vm1.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    var preflightTask = vm1.RunPreflightCheckAsync();
+                    Assert(staleScopeToken1.IsCancellationRequested,
+                        "RunPreflightCheckAsync must cancel any in-flight selection/collation scope query before preflight runs.");
+                    await preflightTask;
+
+                    // Let the stale query complete with (48, 0) AFTER preflight resolved (48, 17)
+                    staleScopeTcs1.TrySetResult((48, 0));
+                    await Task.Delay(30);
+
+                    Assert(db1.UserCharacterColumnCount == 48 && db1.RetainedColumnCount == 17,
+                        $"Stale background scope query must never overwrite preflight RetainedColumnCount (17), got {db1.RetainedColumnCount}.");
+                    Assert(!db1.IsScopeInspecting && db1.UserCharacterColumns == "48",
+                        $"Expected Resolved '48' after preflight, got '{db1.UserCharacterColumns}' (IsScopeInspecting={db1.IsScopeInspecting}).");
+                }
+
+                // Part 2: ProcessCollationChangeAsync cancels slow background scope query before confirmation
+                var db2 = new DatabaseInfo { Name = "BillingLedgerDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var staleScopeTcs2 = new TaskCompletionSource<(int, int)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                CancellationToken staleScopeToken2 = default;
+                int confirmedRetainedCount = -1;
+
+                var mockService2 = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db2 },
+                    OnGetColumnCollationScope = (_, _, ct) =>
+                    {
+                        staleScopeToken2 = ct;
+                        return staleScopeTcs2.Task;
+                    },
+                    PreflightReportToReturn = new PreflightReport
+                    {
+                        DatabaseName = "BillingLedgerDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        BackupDirectory = @"C:\SQLBackups",
+                        CollationVerified = true,
+                        PermissionsVerified = true,
+                        BackupDirectoryVerified = true,
+                        ActiveSessionsVerified = true,
+                        SchemaDependenciesVerified = true,
+                        UserCharacterColumnCount = 48,
+                        RetainedColumnCount = 17
+                    },
+                    OnPreflightCheck = _ =>
+                    {
+                        // Resolve stale background task mid-preflight to test race resilience
+                        staleScopeTcs2.TrySetResult((48, 0));
+                        return Task.CompletedTask;
+                    }
+                };
+
+                using (var vm2 = new MainViewModel(mockService2))
+                {
+                    vm2.ConfirmCollationChangeWithScopeHandler = (_, _, retained, _) =>
+                    {
+                        confirmedRetainedCount = retained;
+                        return false; // Cancel cleanly at confirmation dialog after verifying scope
+                    };
+
+                    await vm2.ConnectAsync();
+                    vm2.SelectedDatabase = db2;
+                    vm2.BackupDirectory = @"C:\SQLBackups";
+                    vm2.TargetCollationScopeDebounceDelay = TimeSpan.FromSeconds(5);
+                    vm2.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    await vm2.ProcessCollationChangeAsync();
+                    await Task.Delay(30);
+
+                    Assert(staleScopeToken2.IsCancellationRequested,
+                        "ProcessCollationChangeAsync must cancel in-flight selection/collation scope inspection.");
+                    Assert(confirmedRetainedCount == 17,
+                        $"Confirmation handler must receive authoritative RetainedColumnCount 17, got {confirmedRetainedCount}.");
+                    Assert(db2.RetainedColumnCount == 17 && db2.RetainedColumnsSummary == "17 of 48 columns retain prior collation",
+                        $"SelectedDatabase.RetainedColumnCount must remain 17 after stale task completes, got {db2.RetainedColumnCount}.");
+                }
+            });
+
+            await RunAsyncTest("EmptyDatabaseCatalog_DisablesDatabaseSelector_WhileKeepingRefreshEnabled", async () =>
+            {
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>()
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+
+                Assert(vm.IsConnected, "ViewModel must be connected even when 0 user databases exist.");
+                Assert(!vm.HasDatabases, "HasDatabases must be false when catalog is empty.");
+                Assert(!vm.CanSelectDatabase, "CanSelectDatabase must be false when 0 candidate databases exist.");
+                Assert(vm.RefreshDatabasesCommand.CanExecute(null),
+                    "RefreshDatabasesCommand must remain enabled when catalog is empty.");
+                Assert(vm.MetadataEmptyStateText == "No candidate databases found on this server.",
+                    $"Unexpected MetadataEmptyStateText: '{vm.MetadataEmptyStateText}'.");
+
+                mockService.DatabasesToReturn = new List<DatabaseInfo>
+                {
+                    new DatabaseInfo { Name = "NewlyCreatedDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                };
+
+                await vm.RefreshDatabasesAsync();
+                Assert(vm.HasDatabases && vm.CanSelectDatabase,
+                    "CanSelectDatabase must become true as soon as RefreshDatabasesAsync discovers a database.");
+            });
+
+            RunSyncTest("MainWindowXaml_ColumnScopeStatesLiveRegionsAndContrast_MeetAccessibilityAndStructuralInvariants", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string codeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                string viewModelPath = ResolveCollationModifierFilePath(System.IO.Path.Combine("ViewModels", "MainViewModel.cs"));
+                string databaseInfoPath = ResolveCollationModifierFilePath(System.IO.Path.Combine("Models", "DatabaseInfo.cs"));
+
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                var appDoc = System.Xml.Linq.XDocument.Load(appXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. SelectDatabaseInput bound to CanSelectDatabase
+                var selectDbCombo = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ComboBox" &&
+                                         (string?)e.Attribute(xNs + "Name") == "SelectDatabaseInput");
+                Assert(selectDbCombo != null, "SelectDatabaseInput ComboBox must exist in MainWindow.xaml.");
+                Assert((string?)selectDbCombo!.Attribute("IsEnabled") == "{Binding CanSelectDatabase}",
+                    $"SelectDatabaseInput.IsEnabled must bind to CanSelectDatabase, got '{selectDbCombo.Attribute("IsEnabled")?.Value}'.");
+
+                // 2. Structural invariants: exact 10 direct TextBlocks in MetadataPropertyGrid & exact 5 HeadingLevel Labels
+                var metadataGrid = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Grid" &&
+                                         (string?)e.Attribute(xNs + "Name") == "MetadataPropertyGrid");
+                Assert(metadataGrid != null, "MetadataPropertyGrid must exist in MainWindow.xaml.");
+                int directTextBlocks = metadataGrid!.Elements().Count(e => e.Name.LocalName == "TextBlock");
+                Assert(directTextBlocks == 10,
+                    $"MetadataPropertyGrid must preserve exact 10 direct TextBlock children, found {directTextBlocks}.");
+
+                int headingLabels = doc.Descendants()
+                    .Count(e => e.Name.LocalName == "Label" && e.Attribute("AutomationProperties.HeadingLevel") != null);
+                Assert(headingLabels == 5,
+                    $"MainWindow.xaml must preserve exact 5 Label elements with AutomationProperties.HeadingLevel, found {headingLabels}.");
+
+                // 3. Retained columns row & polite live regions
+                var retainedLabel = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" &&
+                                         (string?)e.Attribute(xNs + "Name") == "RetainedColumnsLabel");
+                Assert(retainedLabel != null && (string?)retainedLabel.Attribute("Text") == "Columns Retaining Prior Collation:",
+                    "RetainedColumnsLabel must exist with text 'Columns Retaining Prior Collation:'.");
+
+                foreach (string liveElementName in new[] { "UserCharacterColumnsValueText", "RetainedColumnsValueText", "ScopeAccessWarningBanner" })
+                {
+                    var el = doc.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == liveElementName);
+                    Assert(el != null, $"Element '{liveElementName}' must exist in MainWindow.xaml.");
+                    Assert((string?)el!.Attribute("AutomationProperties.LiveSetting") == "Polite",
+                        $"Element '{liveElementName}' must set AutomationProperties.LiveSetting='Polite'.");
+                }
+
+                // 4. WCAG AA >= 4.5:1 contrast check on warning callout (#B91C1C on #FEF2F2) and retained text (#475569 on #FFFFFF)
+                var warningBanner = doc.Descendants()
+                    .First(e => (string?)e.Attribute(xNs + "Name") == "ScopeAccessWarningBanner");
+                string bannerBgHex = (string?)warningBanner.Attribute("Background") ?? string.Empty;
+                Assert(bannerBgHex == "#FEF2F2", $"ScopeAccessWarningBanner Background must be '#FEF2F2', got '{bannerBgHex}'.");
+
+                var statusErrorBrush = appDoc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "SolidColorBrush" &&
+                                         (string?)e.Attribute(xNs + "Key") == "StatusErrorBrush");
+                string statusErrorHex = (string?)statusErrorBrush?.Attribute("Color") ?? string.Empty;
+                Assert(statusErrorHex == "#B91C1C", $"StatusErrorBrush must be '#B91C1C', got '{statusErrorHex}'.");
+
+                double warningContrast = ComputeContrastRatio(statusErrorHex, bannerBgHex);
+                Assert(warningContrast >= 4.5,
+                    $"ScopeAccessWarningBanner text contrast must be >= 4.5:1 (WCAG AA), got {warningContrast:F2}:1.");
+
+                double retainedContrast = ComputeContrastRatio("#475569", "#FFFFFF");
+                Assert(retainedContrast >= 4.5,
+                    $"RetainedColumnsValueText slate contrast must be >= 4.5:1 (WCAG AA), got {retainedContrast:F2}:1.");
+
+                // 5. Code-behind raises AutomationEvents.LiveRegionChanged without stealing keyboard focus
+                string codeBehind = System.IO.File.ReadAllText(codeBehindPath);
+                Assert(codeBehind.Contains("AutomationEvents.LiveRegionChanged", StringComparison.Ordinal) &&
+                       codeBehind.Contains("RaiseLiveRegionChanged(UserCharacterColumnsValueText)", StringComparison.Ordinal) &&
+                       codeBehind.Contains("RaiseLiveRegionChanged(RetainedColumnsValueText)", StringComparison.Ordinal) &&
+                       codeBehind.Contains("RaiseLiveRegionChanged(ScopeAccessWarningBanner)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must raise AutomationEvents.LiveRegionChanged for column scope and warning live regions.");
+
+                // 6. Headless isolation & #if guard count invariants
+                string vmSource = System.IO.File.ReadAllText(viewModelPath);
+                string dbInfoSource = System.IO.File.ReadAllText(databaseInfoPath);
+                int guardCount = CountOccurrences(vmSource, "#if NETFRAMEWORK || WINDOWS");
+                Assert(guardCount == 3, $"MainViewModel.cs must preserve exact 3 '#if NETFRAMEWORK || WINDOWS' guards, found {guardCount}.");
+                Assert(!vmSource.Contains("System.Windows.Automation", StringComparison.Ordinal) &&
+                       !dbInfoSource.Contains("System.Windows", StringComparison.Ordinal),
+                    "MainViewModel.cs and DatabaseInfo.cs must remain free of WPF UI/Automation references.");
+
+                static double ComputeContrastRatio(string hex1, string hex2)
+                {
+                    double l1 = RelativeLuminance(hex1);
+                    double l2 = RelativeLuminance(hex2);
+                    double lighter = Math.Max(l1, l2);
+                    double darker = Math.Min(l1, l2);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                static double RelativeLuminance(string hex)
+                {
+                    string clean = hex.TrimStart('#');
+                    double r = Convert.ToInt32(clean.Substring(0, 2), 16) / 255.0;
+                    double g = Convert.ToInt32(clean.Substring(2, 2), 16) / 255.0;
+                    double b = Convert.ToInt32(clean.Substring(4, 2), 16) / 255.0;
+                    static double Channel(double c) => c <= 0.03928 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+                    return 0.2126 * Channel(r) + 0.7152 * Channel(g) + 0.0722 * Channel(b);
+                }
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
