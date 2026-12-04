@@ -197,6 +197,67 @@ namespace CollationModifier
             return ("Failed to load databases.", $"Failed to load databases: {summary}", detailed);
         }
 
+        public static (string StatusText, string ToolTipText, string DetailedError, string InlineWarning) FormatColumnScopeError(
+            string? databaseName,
+            Exception? ex)
+        {
+            string safeDbName = string.IsNullOrWhiteSpace(databaseName)
+                ? "selected database"
+                : CollapseToSingleLine(GlobalExceptionHandler.SanitizeExceptionMessage(databaseName.Trim()));
+
+            string rawSummary = ex == null
+                ? "Database is inaccessible."
+                : GetSafeErrorMessage(ex);
+            string normalizedSummary = CollapseToSingleLine(rawSummary);
+            if (string.IsNullOrWhiteSpace(normalizedSummary))
+            {
+                normalizedSummary = "Database is inaccessible.";
+            }
+
+            string summarySentence = normalizedSummary.EndsWith(".", StringComparison.Ordinal)
+                ? normalizedSummary
+                : normalizedSummary + ".";
+
+            string statusText = $"Column scope unavailable for '{safeDbName}': {summarySentence} Click Details... for diagnostics.";
+            string toolTipText = statusText;
+            string inlineWarning = $"Cannot inspect column scope for '{safeDbName}': {summarySentence} Bring the database online or grant catalog access, then click Refresh or Details... for SQL diagnostics.";
+            string detailedText = ex != null
+                ? GetDetailedErrorText(ex)
+                : GlobalExceptionHandler.SanitizeExceptionMessage(inlineWarning);
+
+            return (statusText, toolTipText, detailedText, inlineWarning);
+        }
+
+        private static string CollapseToSingleLine(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(value.Length);
+            bool previousWasWhitespace = false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!previousWasWhitespace)
+                    {
+                        sb.Append(' ');
+                        previousWasWhitespace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                    previousWasWhitespace = false;
+                }
+            }
+
+            return sb.ToString().Trim();
+        }
+
         public static bool IsSingleUserLockState(Exception? ex)
         {
             if (ex == null || ex is PreflightValidationException) return false;
