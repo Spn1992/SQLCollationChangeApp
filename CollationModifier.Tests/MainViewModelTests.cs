@@ -10164,6 +10164,585 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
             });
 
+            await RunAsyncTest("IncrementalCollationFilter_ProgressiveTypingDeletionPasteReloadDisconnect_MatchesBaselineExactReferences", async () =>
+            {
+                static List<CollationInfo> BuildRealisticCatalog(int totalCount)
+                {
+                    var prefixes = new[]
+                    {
+                        ("SQL_Latin1_General_CP1", "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252 for non-Unicode Data"),
+                        ("Latin1_General_100", "Latin1-General-100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF-8"),
+                        ("Japanese_XJIS_140", "Japanese-XJIS-140, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, UTF-8"),
+                        ("French_100", "French-100, case-sensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
+                        ("Cyrillic_General_100", "Cyrillic-General-100, case-insensitive, accent-insensitive, kanatype-insensitive, width-insensitive"),
+                        ("Chinese_Simplified_Pinyin_100", "Chinese-Simplified-Pinyin-100, case-insensitive, accent-sensitive, UTF-8")
+                    };
+                    var suffixes = new[] { "CI_AS", "CS_AS", "CI_AI", "CS_AI", "CI_AS_SC", "CI_AS_SC_UTF8", "BIN2" };
+
+                    var list = new List<CollationInfo>(totalCount);
+                    list.Add(new CollationInfo
+                    {
+                        Name = "SQL_Latin1_General_CP1_CI_AS",
+                        Description = prefixes[0].Item2
+                    });
+                    list.Add(new CollationInfo
+                    {
+                        Name = "Latin1_General_100_CI_AS_SC_UTF8",
+                        Description = prefixes[1].Item2
+                    });
+                    list.Add(new CollationInfo
+                    {
+                        Name = "Japanese_XJIS_140_CI_AS",
+                        Description = prefixes[2].Item2
+                    });
+                    list.Add(new CollationInfo
+                    {
+                        Name = "Latin1CI_Contiguous_Custom",
+                        Description = "Custom contiguous Latin1CI test entry"
+                    });
+
+                    int idx = 0;
+                    while (list.Count < totalCount)
+                    {
+                        var prefix = prefixes[idx % prefixes.Length];
+                        string suffix = suffixes[(idx / prefixes.Length) % suffixes.Length];
+                        int serial = idx + 1;
+                        list.Add(new CollationInfo
+                        {
+                            Name = $"{prefix.Item1}_{serial:D4}_{suffix}",
+                            Description = $"{prefix.Item2} (variant {serial})"
+                        });
+                        idx++;
+                    }
+
+                    return list;
+                }
+
+                static List<CollationInfo> BaselineFilter(IReadOnlyList<CollationInfo> catalog, string? rawQuery)
+                {
+                    if (catalog.Count == 0)
+                    {
+                        return new List<CollationInfo>();
+                    }
+
+                    string query = rawQuery?.Trim() ?? string.Empty;
+                    if (query.Length == 0)
+                    {
+                        return catalog.ToList();
+                    }
+
+                    string[] tokens = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (tokens.Length == 0)
+                    {
+                        return catalog.ToList();
+                    }
+
+                    var results = new List<CollationInfo>();
+                    for (int i = 0; i < catalog.Count; i++)
+                    {
+                        var item = catalog[i];
+                        bool allMatch = true;
+                        for (int t = 0; t < tokens.Length; t++)
+                        {
+                            string token = tokens[t];
+                            bool matches = item.Name.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                                           (!string.IsNullOrEmpty(item.Description) &&
+                                            item.Description.Contains(token, StringComparison.OrdinalIgnoreCase));
+                            if (!matches)
+                            {
+                                allMatch = false;
+                                break;
+                            }
+                        }
+
+                        if (allMatch)
+                        {
+                            results.Add(item);
+                        }
+                    }
+
+                    return results;
+                }
+
+                void AssertExactReferenceSequence(IList<CollationInfo> actual, IList<CollationInfo> expected, string stepLabel)
+                {
+                    Assert(actual.Count == expected.Count,
+                        $"[{stepLabel}] Expected {expected.Count} filtered collations, got {actual.Count}.");
+                    for (int i = 0; i < expected.Count; i++)
+                    {
+                        Assert(ReferenceEquals(actual[i], expected[i]),
+                            $"[{stepLabel}] FilteredCollations[{i}] reference mismatch: expected '{expected[i].Name}', got '{actual[i].Name}'.");
+                    }
+                }
+
+                var sourceCatalog = BuildRealisticCatalog(3885);
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "AppDB", Collation = "French_CI_AS" }
+                    },
+                    CollationsToReturn = sourceCatalog.Select(c => c.Name).ToList(),
+                    CollationCatalogToReturn = sourceCatalog
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+
+                // Capture the internal CollationInfo instances created by MainViewModel when TargetCollation is empty
+                var vmCatalogReferences = vm.FilteredCollations.ToList();
+                Assert(vmCatalogReferences.Count == 3885, $"Expected 3,885 catalog items, got {vmCatalogReferences.Count}.");
+
+                // 1. Progressive 32-keystroke typing of a single-token collation name
+                string typedName = "Latin1_General_100_CI_AS_SC_UTF8";
+                int fullScansBefore = vm.FullCatalogFilterScanCount;
+                int narrowScansBefore = vm.IncrementalFilterNarrowScanCount;
+
+                for (int len = 1; len <= typedName.Length; len++)
+                {
+                    string sub = typedName.Substring(0, len);
+                    vm.TargetCollation = sub;
+                    var expected = BaselineFilter(vmCatalogReferences, sub);
+                    AssertExactReferenceSequence(vm.FilteredCollations, expected, $"SingleToken[{len}]='{sub}'");
+                }
+
+                Assert(vm.FullCatalogFilterScanCount - fullScansBefore == 1,
+                    $"First keystroke should scan full catalog once; expected +1 full scan, got +{vm.FullCatalogFilterScanCount - fullScansBefore}.");
+                Assert(vm.IncrementalFilterNarrowScanCount - narrowScansBefore == typedName.Length - 1,
+                    $"Subsequent 31 keystrokes must narrow incrementally; expected +{typedName.Length - 1}, got +{vm.IncrementalFilterNarrowScanCount - narrowScansBefore}.");
+
+                // 2. Clearing input restores full catalog
+                vm.TargetCollation = string.Empty;
+                AssertExactReferenceSequence(vm.FilteredCollations, vmCatalogReferences, "ClearToEmpty");
+
+                // 3. Progressive multi-word description typing (including trailing space and adding new tokens)
+                var multiWordSteps = new[]
+                {
+                    "latin1",
+                    "latin1 ",
+                    "latin1 case",
+                    "latin1 case-insensitive",
+                    "latin1 case-insensitive ",
+                    "latin1 case-insensitive utf-8"
+                };
+
+                fullScansBefore = vm.FullCatalogFilterScanCount;
+                narrowScansBefore = vm.IncrementalFilterNarrowScanCount;
+                foreach (string step in multiWordSteps)
+                {
+                    vm.TargetCollation = step;
+                    var expected = BaselineFilter(vmCatalogReferences, step);
+                    AssertExactReferenceSequence(vm.FilteredCollations, expected, $"MultiWord='{step}'");
+                }
+
+                Assert(vm.FullCatalogFilterScanCount - fullScansBefore == 1,
+                    "Multi-word progressive extension must scan full catalog only on initial token.");
+                Assert(vm.IncrementalFilterNarrowScanCount - narrowScansBefore == multiWordSteps.Length - 1,
+                    "Multi-word token additions and extensions must narrow incrementally.");
+
+                // 4. Deleting characters / widening query triggers full catalog scan and restores all matches
+                fullScansBefore = vm.FullCatalogFilterScanCount;
+                vm.TargetCollation = "latin1 case";
+                Assert(vm.FullCatalogFilterScanCount == fullScansBefore + 1,
+                    "Deleting characters from a token must trigger a full catalog scan.");
+                AssertExactReferenceSequence(vm.FilteredCollations, BaselineFilter(vmCatalogReferences, "latin1 case"), "DeleteChars");
+
+                vm.TargetCollation = "latin1";
+                Assert(vm.FullCatalogFilterScanCount == fullScansBefore + 2,
+                    "Deleting an entire token must trigger a full catalog scan.");
+                AssertExactReferenceSequence(vm.FilteredCollations, BaselineFilter(vmCatalogReferences, "latin1"), "DeleteToken");
+
+                // 5. Splitting a contiguous token into shorter separate tokens ("Latin1CI" -> "Latin1 CI") widens results -> full scan
+                vm.TargetCollation = "Latin1CI";
+                var contiguousMatches = BaselineFilter(vmCatalogReferences, "Latin1CI");
+                AssertExactReferenceSequence(vm.FilteredCollations, contiguousMatches, "ContiguousToken");
+                Assert(contiguousMatches.Count == 1, $"Expected 1 match for 'Latin1CI', got {contiguousMatches.Count}.");
+
+                fullScansBefore = vm.FullCatalogFilterScanCount;
+                vm.TargetCollation = "Latin1 CI";
+                var splitWidenedMatches = BaselineFilter(vmCatalogReferences, "Latin1 CI");
+                Assert(vm.FullCatalogFilterScanCount == fullScansBefore + 1,
+                    "Splitting 'Latin1CI' into 'Latin1 CI' widens candidate set and must scan full catalog.");
+                Assert(splitWidenedMatches.Count > contiguousMatches.Count,
+                    "Widened query 'Latin1 CI' must return more matches than 'Latin1CI'.");
+                AssertExactReferenceSequence(vm.FilteredCollations, splitWidenedMatches, "SplitWidenedToken");
+
+                // 6. Pasting an unrelated collation name triggers full catalog scan
+                fullScansBefore = vm.FullCatalogFilterScanCount;
+                vm.TargetCollation = "Japanese_XJIS_140_CI_AS";
+                Assert(vm.FullCatalogFilterScanCount == fullScansBefore + 1,
+                    "Pasting an unrelated collation must scan the full catalog.");
+                AssertExactReferenceSequence(vm.FilteredCollations, BaselineFilter(vmCatalogReferences, "Japanese_XJIS_140_CI_AS"), "PasteUnrelated");
+
+                // 7. Reloading the catalog while a query is active rescans the new catalog
+                var reloadedCatalog = sourceCatalog.Take(250).ToList();
+                vm.LoadCollationCatalog(reloadedCatalog);
+                Assert(vm.TotalCollationCount == 250, $"Expected TotalCollationCount 250 after reload, got {vm.TotalCollationCount}.");
+                Assert(vm.FilteredCollations.Count == 1 && vm.FilteredCollations[0].Name == "Japanese_XJIS_140_CI_AS",
+                    "Catalog reload must preserve and re-evaluate active TargetCollation filter.");
+
+                // 8. Disconnect clears catalog, filtered collations, and target collation cleanly
+                vm.Disconnect();
+                Assert(vm.TargetCollation == string.Empty, "Disconnect must clear TargetCollation.");
+                Assert(vm.SupportedCollations.Count == 0 && vm.FilteredCollations.Count == 0,
+                    "Disconnect must clear SupportedCollations and FilteredCollations.");
+            });
+
+            RunSyncTest("ObservableRangeCollection_AndFilteredCollations_BoundedRemoveAtDiffsWithoutReset_AndThresholdFallback", () =>
+            {
+                // 1. Direct boundary verification on ObservableRangeCollection<CollationInfo> (512 cap)
+                var items600 = Enumerable.Range(0, 600)
+                    .Select(i => new CollationInfo { Name = $"Collation_{i:D4}_CI_AS", Description = $"Desc {i}" })
+                    .ToList();
+
+                var rangeCollection = new CollationModifier.Collections.ObservableRangeCollection<CollationInfo>(items600);
+                var recordedActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+                var recordedRemoveIndices = new List<int>();
+
+                rangeCollection.CollectionChanged += (_, e) =>
+                {
+                    recordedActions.Add(e.Action);
+                    if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Remove)
+                    {
+                        recordedRemoveIndices.Add(e.OldStartingIndex);
+                    }
+                };
+
+                // Exact 512 removals (600 -> 88 surviving items in original order): must emit 512 Remove events, 0 Reset
+                var surviving88 = Enumerable.Range(0, 88).Select(idx => items600[idx * 6]).ToList();
+                Assert(items600.Count - surviving88.Count == 512, "Test setup must remove exactly 512 items.");
+
+                rangeCollection.SyncNarrowedOrReplace(surviving88);
+                Assert(recordedActions.Count == 512 &&
+                       recordedActions.All(a => a == System.Collections.Specialized.NotifyCollectionChangedAction.Remove),
+                    $"Removing exactly 512 items must emit 512 Remove events without Reset; got {recordedActions.Count} events.");
+                for (int i = 1; i < recordedRemoveIndices.Count; i++)
+                {
+                    Assert(recordedRemoveIndices[i] < recordedRemoveIndices[i - 1],
+                        "RemoveAt indices must be emitted in strictly descending order to preserve earlier indices.");
+                }
+                Assert(rangeCollection.SequenceEqual(surviving88),
+                    "Surviving items after 512 RemoveAt calls must match expected ordered subsequence.");
+
+                // Zero removals (88 -> same 88 items): 0 events
+                recordedActions.Clear();
+                rangeCollection.SyncNarrowedOrReplace(surviving88);
+                Assert(recordedActions.Count == 0, $"Unchanged subsequence must emit 0 CollectionChanged events, got {recordedActions.Count}.");
+
+                // Narrowing down to 0 items from <= 512 (88 -> 0): emits 88 Remove events, 0 Reset
+                recordedActions.Clear();
+                rangeCollection.SyncNarrowedOrReplace(Array.Empty<CollationInfo>());
+                Assert(recordedActions.Count == 88 &&
+                       recordedActions.All(a => a == System.Collections.Specialized.NotifyCollectionChangedAction.Remove),
+                    "Narrowing 88 items down to 0 must emit 88 Remove events without Reset.");
+                Assert(rangeCollection.Count == 0, "Collection must be empty after removing all 88 items.");
+
+                // Expansion (0 -> 600): single Reset
+                recordedActions.Clear();
+                rangeCollection.SyncNarrowedOrReplace(items600);
+                Assert(recordedActions.Count == 1 &&
+                       recordedActions[0] == System.Collections.Specialized.NotifyCollectionChangedAction.Reset,
+                    "Expanding collection from 0 to 600 items must emit a single Reset.");
+
+                // 513 removals (600 -> 87 items, exceeding 512 cap): single Reset
+                recordedActions.Clear();
+                var surviving87 = surviving88.Take(87).ToList();
+                Assert(items600.Count - surviving87.Count == 513, "Test setup must remove 513 items.");
+                rangeCollection.SyncNarrowedOrReplace(surviving87);
+                Assert(recordedActions.Count == 1 &&
+                       recordedActions[0] == System.Collections.Specialized.NotifyCollectionChangedAction.Reset,
+                    "Removing 513 items (> 512 cap) must batch-replace with a single Reset.");
+                Assert(rangeCollection.SequenceEqual(surviving87), "Batch replace must set exact 87 items.");
+
+                // Reordered items of smaller/equal count: single Reset
+                recordedActions.Clear();
+                var reversed = surviving87.AsEnumerable().Reverse().ToList();
+                rangeCollection.SyncNarrowedOrReplace(reversed);
+                Assert(recordedActions.Count == 1 &&
+                       recordedActions[0] == System.Collections.Specialized.NotifyCollectionChangedAction.Reset,
+                    "Reordered items that are not an ordered subsequence must batch-replace with a single Reset.");
+
+                // 2. End-to-end MainViewModel.FilteredCollations narrowing notifications
+                var vm = new MainViewModel(new MockDatabaseService());
+                var catalog400 = Enumerable.Range(0, 400)
+                    .Select(i => new CollationInfo
+                    {
+                        Name = i < 150
+                            ? (i < 25 ? $"Latin1_General_100_UTF8_{i:D3}_CI_AS" : $"Latin1_General_100_{i:D3}_CI_AS")
+                            : $"Japanese_XJIS_140_{i:D3}_CI_AS",
+                        Description = "Test catalog entry"
+                    })
+                    .ToList();
+                vm.LoadCollationCatalog(catalog400);
+
+                var vmCollectionActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+                vm.FilteredCollations.CollectionChanged += (_, e) => vmCollectionActions.Add(e.Action);
+
+                // 400 -> 150 (250 removals <= 512): Remove events only, no Reset
+                vm.TargetCollation = "Latin1_General";
+                Assert(vm.FilteredCollations.Count == 150, $"Expected 150 matches, got {vm.FilteredCollations.Count}.");
+                Assert(vmCollectionActions.Count == 250 &&
+                       !vmCollectionActions.Contains(System.Collections.Specialized.NotifyCollectionChangedAction.Reset),
+                    "Narrowing FilteredCollations by 250 items must emit Remove events without Reset.");
+
+                // 150 -> 25 (125 removals <= 512): Remove events only, no Reset
+                vmCollectionActions.Clear();
+                vm.TargetCollation = "Latin1_General_100_UTF8";
+                Assert(vm.FilteredCollations.Count == 25, $"Expected 25 matches, got {vm.FilteredCollations.Count}.");
+                Assert(vmCollectionActions.Count == 125 &&
+                       !vmCollectionActions.Contains(System.Collections.Specialized.NotifyCollectionChangedAction.Reset),
+                    "Subsequent narrowing by 125 items must emit Remove events without Reset.");
+            });
+
+            await RunAsyncTest("TargetCollationValidation_CachesOutputsPerEdit_EvaluatesRegexAndLookupAtMostOnce_AndMatchesBaselineCopy", async () =>
+            {
+                var catalog = new List<CollationInfo>
+                {
+                    new CollationInfo { Name = "SQL_Latin1_General_CP1_CI_AS", Description = "Latin1-General case-insensitive" },
+                    new CollationInfo { Name = "Latin1_General_100_CI_AS", Description = "Latin1-General-100 case-insensitive" },
+                    new CollationInfo { Name = "Latin1_General_100_CI_AS_SC_UTF8", Description = "Latin1-General-100 UTF-8" },
+                    new CollationInfo { Name = "Japanese_XJIS_140_CI_AS", Description = "Japanese XJIS case-insensitive" }
+                };
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "SalesDB", Collation = "SQL_Latin1_General_CP1_CI_AS" },
+                        new DatabaseInfo { Name = "UnknownCollationDB", Collation = "Unknown" }
+                    },
+                    CollationsToReturn = catalog.Select(c => c.Name).ToList(),
+                    CollationCatalogToReturn = catalog
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"D:\Backups";
+
+                void ReadAllBindingsRepeatedly()
+                {
+                    for (int r = 0; r < 5; r++)
+                    {
+                        _ = vm.IsTargetCollationValid;
+                        _ = vm.TargetCollationValidationMessage;
+                        _ = vm.HasTargetCollationValidationError;
+                        _ = vm.ShowTargetCollationValidConfirmation;
+                        _ = vm.TargetCollationValidMessage;
+                        _ = vm.CollationMatchCountText;
+                        _ = vm.FilteredCollationCount;
+                        _ = vm.TotalCollationCount;
+                        _ = vm.HasSupportedCollations;
+                        _ = vm.ProcessCommand.CanExecute(null);
+                    }
+                }
+
+                // 1. Empty and whitespace inputs
+                int syntaxBefore = vm.TargetCollationSyntaxValidationCount;
+                int lookupBefore = vm.SupportedCollationLookupCount;
+                vm.TargetCollation = "   ";
+                ReadAllBindingsRepeatedly();
+                Assert(!vm.IsTargetCollationValid && !vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage == string.Empty &&
+                       !vm.ShowTargetCollationValidConfirmation &&
+                       vm.TargetCollationValidMessage == string.Empty,
+                    "Whitespace TargetCollation must produce empty validation state without errors or confirmation.");
+                Assert(vm.TargetCollationSyntaxValidationCount == syntaxBefore &&
+                       vm.SupportedCollationLookupCount == lookupBefore,
+                    "Empty/whitespace TargetCollation must not invoke regex or catalog lookup.");
+
+                // 2. Invalid syntax with 2 matching collations (via description 'case-insensitive') vs 1 match vs 0 matches
+                syntaxBefore = vm.TargetCollationSyntaxValidationCount;
+                lookupBefore = vm.SupportedCollationLookupCount;
+                vm.TargetCollation = "case-insensitive";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.FilteredCollationCount == 3, $"Expected 3 matches for 'case-insensitive', got {vm.FilteredCollationCount}.");
+                Assert(!vm.IsTargetCollationValid && vm.HasTargetCollationValidationError && !vm.ShowTargetCollationValidConfirmation,
+                    "Hyphenated description query must report invalid identifier syntax.");
+                Assert(vm.TargetCollationValidationMessage ==
+                       "Invalid collation identifier syntax ('case-insensitive'). Select one of the 3 matching collations from the dropdown, or enter letters, numbers, and underscores only.",
+                    $"Unexpected plural invalid syntax message: '{vm.TargetCollationValidationMessage}'");
+                Assert(vm.TargetCollationSyntaxValidationCount - syntaxBefore == 1 &&
+                       vm.SupportedCollationLookupCount - lookupBefore == 0,
+                    "Invalid syntax edit must evaluate IsValidCollationName exactly once and skip HashSet lookup.");
+
+                vm.TargetCollation = "UTF-8";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.FilteredCollationCount == 1, $"Expected 1 match for 'UTF-8', got {vm.FilteredCollationCount}.");
+                Assert(vm.TargetCollationValidationMessage ==
+                       "Invalid collation identifier syntax ('UTF-8'). Select one of the 1 matching collation from the dropdown, or enter letters, numbers, and underscores only.",
+                    $"Unexpected singular invalid syntax message: '{vm.TargetCollationValidationMessage}'");
+
+                vm.TargetCollation = "Bad;Drop!";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.FilteredCollationCount == 0, "Expected 0 matches for 'Bad;Drop!'.");
+                Assert(vm.TargetCollationValidationMessage ==
+                       "Invalid collation format ('Bad;Drop!'). Collation names may contain only letters, numbers, and underscores.",
+                    $"Unexpected 0-match invalid syntax message: '{vm.TargetCollationValidationMessage}'");
+
+                // 3. Duplicate of SelectedDatabase.Collation (case-insensitive + whitespace)
+                syntaxBefore = vm.TargetCollationSyntaxValidationCount;
+                lookupBefore = vm.SupportedCollationLookupCount;
+                vm.TargetCollation = "  sql_latin1_general_cp1_ci_as  ";
+                ReadAllBindingsRepeatedly();
+                Assert(!vm.IsTargetCollationValid && vm.HasTargetCollationValidationError && !vm.ShowTargetCollationValidConfirmation,
+                    "Duplicate database collation must be marked invalid.");
+                Assert(vm.TargetCollationValidationMessage ==
+                       "Target collation 'sql_latin1_general_cp1_ci_as' matches the current database collation (SQL_Latin1_General_CP1_CI_AS). Select a different collation to proceed.",
+                    $"Unexpected duplicate collation message: '{vm.TargetCollationValidationMessage}'");
+                Assert(vm.TargetCollationSyntaxValidationCount - syntaxBefore == 1 &&
+                       vm.SupportedCollationLookupCount - lookupBefore == 0,
+                    "Duplicate database collation must evaluate regex once and short-circuit before HashSet lookup.");
+
+                // 4. Incomplete / unsupported identifier with plural matches, singular match, and 0 matches
+                syntaxBefore = vm.TargetCollationSyntaxValidationCount;
+                lookupBefore = vm.SupportedCollationLookupCount;
+                vm.TargetCollation = "Latin1_General_100";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.FilteredCollationCount == 2, $"Expected 2 matches for 'Latin1_General_100', got {vm.FilteredCollationCount}.");
+                Assert(vm.TargetCollationValidationMessage ==
+                       "'Latin1_General_100' is incomplete or not an exact collation name (2 matching collations). Select a supported collation from the dropdown list.",
+                    $"Unexpected plural incomplete message: '{vm.TargetCollationValidationMessage}'");
+                Assert(vm.TargetCollationSyntaxValidationCount - syntaxBefore == 1 &&
+                       vm.SupportedCollationLookupCount - lookupBefore == 1,
+                    "Incomplete collation must evaluate regex once and _supportedCollationLookup.Contains once despite repeated property reads.");
+
+                vm.TargetCollation = "Japanese_XJIS";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.FilteredCollationCount == 1, "Expected 1 match for 'Japanese_XJIS'.");
+                Assert(vm.TargetCollationValidationMessage ==
+                       "'Japanese_XJIS' is incomplete or not an exact collation name (1 matching collation). Select a supported collation from the dropdown list.",
+                    $"Unexpected singular incomplete message: '{vm.TargetCollationValidationMessage}'");
+
+                vm.TargetCollation = "NonExistent_Collation_CI_AS";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.FilteredCollationCount == 0, "Expected 0 matches for 'NonExistent_Collation_CI_AS'.");
+                Assert(vm.TargetCollationValidationMessage ==
+                       "'NonExistent_Collation_CI_AS' is not recognized in the server's supported collation catalog (4 collations). Check spelling or search by keyword (e.g., UTF8, CI_AS, case-insensitive).",
+                    $"Unexpected unrecognized collation message: '{vm.TargetCollationValidationMessage}'");
+
+                // 5. Valid supported collation across database selection, Unknown collation, disconnected state, and empty catalog
+                syntaxBefore = vm.TargetCollationSyntaxValidationCount;
+                lookupBefore = vm.SupportedCollationLookupCount;
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.IsTargetCollationValid && !vm.HasTargetCollationValidationError &&
+                       vm.TargetCollationValidationMessage == string.Empty &&
+                       vm.ShowTargetCollationValidConfirmation &&
+                       vm.TargetCollationValidMessage == "Valid target collation selected (differs from SQL_Latin1_General_CP1_CI_AS).",
+                    $"Unexpected valid message for SalesDB: '{vm.TargetCollationValidMessage}'");
+                Assert(vm.TargetCollationSyntaxValidationCount - syntaxBefore == 1 &&
+                       vm.SupportedCollationLookupCount - lookupBefore == 1,
+                    "Valid collation edit must evaluate regex and lookup exactly once.");
+
+                // Switching SelectedDatabase to UnknownCollationDB updates valid confirmation message
+                vm.SelectedDatabase = vm.Databases[1];
+                ReadAllBindingsRepeatedly();
+                Assert(vm.IsTargetCollationValid && vm.ShowTargetCollationValidConfirmation &&
+                       vm.TargetCollationValidMessage == "Valid target collation selected.",
+                    $"Expected generic valid message when DB collation is Unknown, got '{vm.TargetCollationValidMessage}'.");
+
+                // Empty catalog when disconnected hides ShowTargetCollationValidConfirmation and uses format-only valid message
+                vm.Disconnect();
+                vm.TargetCollation = "Custom_Disconnected_CI_AS";
+                ReadAllBindingsRepeatedly();
+                Assert(vm.IsTargetCollationValid && !vm.ShowTargetCollationValidConfirmation &&
+                       vm.TargetCollationValidMessage == "Valid collation identifier format.",
+                    $"Unexpected disconnected empty-catalog valid state: Valid={vm.IsTargetCollationValid}, Show={vm.ShowTargetCollationValidConfirmation}, Msg='{vm.TargetCollationValidMessage}'");
+            });
+
+            await RunAsyncTest("TargetCollationEdits_SelectivePropertyChanged_AndTransitionOnlyProcessCommandCanExecuteChanged", async () =>
+            {
+                var catalog = new List<CollationInfo>
+                {
+                    new CollationInfo { Name = "SQL_Latin1_General_CP1_CI_AS", Description = "Default" },
+                    new CollationInfo { Name = "Latin1_General_100_CI_AS", Description = "Latin1 100" },
+                    new CollationInfo { Name = "Latin1_General_100_CI_AS_SC_UTF8", Description = "Latin1 100 UTF8" }
+                };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "CoreDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    CollationsToReturn = catalog.Select(c => c.Name).ToList(),
+                    CollationCatalogToReturn = catalog
+                };
+
+                var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.BackupDirectory = @"D:\Backups";
+
+                var changedProperties = new List<string>();
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (!string.IsNullOrEmpty(e.PropertyName))
+                    {
+                        changedProperties.Add(e.PropertyName);
+                    }
+                };
+
+                int processCanExecuteChangedCount = 0;
+                int otherCommandsCanExecuteChangedCount = 0;
+                vm.ProcessCommand.CanExecuteChanged += (_, _) => processCanExecuteChangedCount++;
+                vm.ConnectCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+                vm.RefreshDatabasesCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+                vm.RunPreflightCheckCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+                vm.CancelCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+                vm.OpenLogCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+                vm.ShowErrorDetailsCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+                vm.KeepRunningCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+                vm.CancelAndExitSafelyCommand.CanExecuteChanged += (_, _) => otherCommandsCanExecuteChangedCount++;
+
+                // Type progressive incomplete characters: CanProcess stays false -> 0 ProcessCommand.CanExecuteChanged
+                string target = "Latin1_General_100_CI_AS";
+                for (int len = 1; len < target.Length; len++)
+                {
+                    vm.TargetCollation = target.Substring(0, len);
+                }
+
+                Assert(processCanExecuteChangedCount == 0,
+                    $"ProcessCommand.CanExecuteChanged must not fire while CanProcessCollationChange remains false; fired {processCanExecuteChangedCount} times.");
+                Assert(otherCommandsCanExecuteChangedCount == 0,
+                    $"Unrelated commands must not fire CanExecuteChanged during TargetCollation typing; fired {otherCommandsCanExecuteChangedCount} times.");
+                Assert(!changedProperties.Contains(nameof(MainViewModel.HasSupportedCollations)),
+                    "HasSupportedCollations must skip PropertyChanged during TargetCollation edits.");
+                Assert(!changedProperties.Contains(nameof(MainViewModel.TotalCollationCount)),
+                    "TotalCollationCount must skip PropertyChanged during TargetCollation edits.");
+
+                // Complete valid collation: CanProcess transitions false -> true (exactly 1 notification)
+                vm.TargetCollation = target;
+                Assert(vm.ProcessCommand.CanExecute(null), "ProcessCommand must be enabled for valid TargetCollation.");
+                Assert(processCanExecuteChangedCount == 1,
+                    $"Expected ProcessCommand.CanExecuteChanged to fire once on false->true transition, got {processCanExecuteChangedCount}.");
+
+                // Switch directly to another valid collation: CanProcess stays true (0 additional notifications)
+                vm.TargetCollation = "Latin1_General_100_CI_AS_SC_UTF8";
+                Assert(vm.ProcessCommand.CanExecute(null), "ProcessCommand must remain enabled for second valid TargetCollation.");
+                Assert(processCanExecuteChangedCount == 1,
+                    $"Switching valid->valid must not fire ProcessCommand.CanExecuteChanged; count was {processCanExecuteChangedCount}.");
+
+                // Append character making it invalid: CanProcess transitions true -> false (1 notification, total 2)
+                vm.TargetCollation = "Latin1_General_100_CI_AS_SC_UTF8_X";
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must disable when TargetCollation becomes unsupported.");
+                Assert(processCanExecuteChangedCount == 2,
+                    $"Expected ProcessCommand.CanExecuteChanged to fire once on true->false transition (total 2), got {processCanExecuteChangedCount}.");
+                Assert(otherCommandsCanExecuteChangedCount == 0,
+                    $"Other commands must still have 0 CanExecuteChanged events during typing, got {otherCommandsCanExecuteChangedCount}.");
+                Assert(!changedProperties.Contains(nameof(MainViewModel.HasSupportedCollations)) &&
+                       !changedProperties.Contains(nameof(MainViewModel.TotalCollationCount)),
+                    "HasSupportedCollations and TotalCollationCount must still have 0 PropertyChanged events while SupportedCollations is unchanged.");
+
+                // Changing SupportedCollations DOES notify TotalCollationCount and HasSupportedCollations when appropriate
+                changedProperties.Clear();
+                vm.SupportedCollations.Clear();
+                Assert(changedProperties.Contains(nameof(MainViewModel.HasSupportedCollations)) &&
+                       changedProperties.Contains(nameof(MainViewModel.TotalCollationCount)),
+                    "Clearing SupportedCollations must raise PropertyChanged for HasSupportedCollations and TotalCollationCount.");
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
 

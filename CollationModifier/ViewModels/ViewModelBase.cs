@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
@@ -9,6 +10,10 @@ namespace CollationModifier.ViewModels
 {
     public abstract class ViewModelBase : INotifyPropertyChanged, INotifyDataErrorInfo
     {
+        private static readonly ConcurrentDictionary<string, PropertyChangedEventArgs> CachedPropertyChangedArgs =
+            new(StringComparer.Ordinal);
+        private static readonly PropertyChangedEventArgs NullPropertyChangedArgs = new(null);
+
         private readonly Dictionary<string, List<string>> _errorsByPropertyName = new(StringComparer.Ordinal);
 
         public event PropertyChangedEventHandler? PropertyChanged;
@@ -38,7 +43,8 @@ namespace CollationModifier.ViewModels
 
         protected string GetFirstError(string propertyName)
         {
-            if (!string.IsNullOrEmpty(propertyName) &&
+            if (_errorsByPropertyName.Count > 0 &&
+                !string.IsNullOrEmpty(propertyName) &&
                 _errorsByPropertyName.TryGetValue(propertyName, out var propertyErrors) &&
                 propertyErrors.Count > 0)
             {
@@ -80,7 +86,7 @@ namespace CollationModifier.ViewModels
 
         protected bool ClearErrors(string propertyName)
         {
-            if (string.IsNullOrEmpty(propertyName) || !_errorsByPropertyName.Remove(propertyName))
+            if (_errorsByPropertyName.Count == 0 || string.IsNullOrEmpty(propertyName) || !_errorsByPropertyName.Remove(propertyName))
             {
                 return false;
             }
@@ -101,7 +107,16 @@ namespace CollationModifier.ViewModels
 
         protected void OnPropertyChanged([CallerMemberName] string? propertyName = null)
         {
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+            var handler = PropertyChanged;
+            if (handler == null)
+            {
+                return;
+            }
+
+            PropertyChangedEventArgs args = propertyName == null
+                ? NullPropertyChangedArgs
+                : CachedPropertyChangedArgs.GetOrAdd(propertyName, static name => new PropertyChangedEventArgs(name));
+            handler.Invoke(this, args);
         }
 
         protected bool SetProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
