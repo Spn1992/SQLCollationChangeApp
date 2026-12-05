@@ -17,11 +17,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
         public bool HasSetter { get; set; }
     }
 
-    public class InterfaceDefinitionResolver
+    public partial class InterfaceDefinitionResolver
     {
-        private static readonly Regex Cs0535OuterRegex = new Regex(
+        [GeneratedRegex(
             @"^'(?<class>[^']+)'\s+does not implement interface member\s+'(?<memberSpec>[^']+)'",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.IgnoreCase)]
+        private static partial Regex Cs0535OuterRegex();
 
         private static readonly HashSet<string> MemberLeadingModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -61,7 +62,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return null;
             }
 
-            var match = Cs0535OuterRegex.Match(message.Trim());
+            var match = Cs0535OuterRegex().Match(message.Trim());
             if (!match.Success)
             {
                 return null;
@@ -329,7 +330,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
             var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
             if (!ifaceMatch.Success)
             {
@@ -394,7 +395,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string headerSan = sanDecl.Substring(0, openParen).Trim();
                     string headerOrig = origDecl.Substring(0, openParen).Trim();
 
-                    if (Regex.IsMatch(headerSan, @"\b(?:static|event|const|delegate|operator)\b"))
+                    if (NonMethodInterfaceMemberKeywordRegex().IsMatch(headerSan))
                     {
                         continue;
                     }
@@ -432,8 +433,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string headerOrig = origDecl.Substring(0, openAccBrace).Trim();
 
                     // Skip static members, events, indexers, and nested types
-                    if (Regex.IsMatch(headerSan, @"\b(?:static|event|class|struct|interface|enum|record)\b") ||
-                        Regex.IsMatch(headerSan, @"\bthis\s*\["))
+                    if (NonPropertyInterfaceMemberKeywordRegex().IsMatch(headerSan) ||
+                        IndexerHeaderRegex().IsMatch(headerSan))
                     {
                         continue;
                     }
@@ -445,8 +446,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
 
-                    bool hasGetter = Regex.IsMatch(sanAccessors, @"\bget\s*;");
-                    bool hasSetter = Regex.IsMatch(sanAccessors, @"\b(?:set|init)\s*;");
+                    bool hasGetter = AutoGetterAccessorRegex().IsMatch(sanAccessors);
+                    bool hasSetter = AutoSetterOrInitAccessorRegex().IsMatch(sanAccessors);
                     if (!hasGetter && !hasSetter)
                     {
                         continue;
@@ -529,10 +530,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             memberName = string.Empty;
 
             // Strip interface member modifiers
-            string cleaned = Regex.Replace(
-                headerOrig.Trim(),
-                @"^(?:(?:public|internal|protected|private|new|abstract|virtual|unsafe|partial)\s+)+",
-                "");
+            string cleaned = InterfaceMemberModifiersRegex().Replace(headerOrig.Trim(), "");
 
             // Strip generic method type parameter list if present (e.g. QueryAsync<T>)
             if (cleaned.EndsWith(">", StringComparison.Ordinal))
@@ -553,7 +551,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            var nameMatch = Regex.Match(cleaned, @"(?<=[\s>\?\)\]])(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$");
+            var nameMatch = TrailingMemberNameRegex().Match(cleaned);
             if (!nameMatch.Success)
             {
                 return false;
@@ -1051,7 +1049,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 int prevClose = parenGroups[paramGroupIdx - 1].Close;
                 int thisOpen = parenGroups[paramGroupIdx].Open;
                 string between = declMasked.Substring(prevClose + 1, thisOpen - prevClose - 1);
-                if (Regex.IsMatch(between, @"\bwhere\b"))
+                if (WhereKeywordRegex().IsMatch(between))
                 {
                     paramGroupIdx--;
                 }
@@ -1231,8 +1229,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 MemberName = parsedName,
                 ReturnType = returnType,
                 IsProperty = true,
-                HasGetter = Regex.IsMatch(access, @"\bget\b"),
-                HasSetter = Regex.IsMatch(access, @"\bset\b")
+                HasGetter = GetKeywordRegex().IsMatch(access),
+                HasSetter = SetKeywordRegex().IsMatch(access)
             };
             return true;
         }
@@ -1650,7 +1648,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     foreach (var tp in CSharpLexer.SplitTopLevelCommas(rawParams))
                     {
                         // Strip variance modifiers 'in' / 'out'
-                        string cleanTp = Regex.Replace(tp.Trim(), @"^(?:in|out)\s+", "");
+                        string cleanTp = VarianceModifierRegex().Replace(tp.Trim(), "");
                         if (cleanTp.Length > 0) declaredTypeParams.Add(cleanTp);
                     }
                 }
@@ -1739,5 +1737,38 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
             return result;
         }
+
+        [GeneratedRegex(@"\b(?:static|event|const|delegate|operator)\b")]
+        private static partial Regex NonMethodInterfaceMemberKeywordRegex();
+
+        [GeneratedRegex(@"\b(?:static|event|class|struct|interface|enum|record)\b")]
+        private static partial Regex NonPropertyInterfaceMemberKeywordRegex();
+
+        [GeneratedRegex(@"\bthis\s*\[")]
+        private static partial Regex IndexerHeaderRegex();
+
+        [GeneratedRegex(@"\bget\s*;")]
+        private static partial Regex AutoGetterAccessorRegex();
+
+        [GeneratedRegex(@"\b(?:set|init)\s*;")]
+        private static partial Regex AutoSetterOrInitAccessorRegex();
+
+        [GeneratedRegex(@"^(?:(?:public|internal|protected|private|new|abstract|virtual|unsafe|partial)\s+)+")]
+        private static partial Regex InterfaceMemberModifiersRegex();
+
+        [GeneratedRegex(@"(?<=[\s>\?\)\]])(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$")]
+        private static partial Regex TrailingMemberNameRegex();
+
+        [GeneratedRegex(@"\bwhere\b")]
+        private static partial Regex WhereKeywordRegex();
+
+        [GeneratedRegex(@"\bget\b")]
+        private static partial Regex GetKeywordRegex();
+
+        [GeneratedRegex(@"\bset\b")]
+        private static partial Regex SetKeywordRegex();
+
+        [GeneratedRegex(@"^(?:in|out)\s+")]
+        private static partial Regex VarianceModifierRegex();
     }
 }

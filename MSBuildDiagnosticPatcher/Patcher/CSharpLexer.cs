@@ -51,7 +51,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    internal static class CSharpLexer
+    internal static partial class CSharpLexer
     {
         private static readonly HashSet<string> TypeModifiers = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -74,14 +74,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal static void ResetScanCount() => _scanCount = 0;
 
-        public static ScannedSource Scan(string source)
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters = true)
+        {
+            return ScanCore(source, preserveQuoteDelimiters, trackScanCount: true);
+        }
+
+        private static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters, bool trackScanCount)
         {
             if (string.IsNullOrEmpty(source))
             {
                 return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
             }
 
-            _scanCount++;
+            if (trackScanCount)
+            {
+                _scanCount++;
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -123,7 +131,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanCore(source, preserveQuoteDelimiters, trackScanCount: false).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(
@@ -952,8 +960,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             ref int searchStart,
             ref int searchEnd)
         {
-            var nsRegex = new Regex(@"\bnamespace\s+(?<ns>[A-Za-z_@\w\.]*)\s*(?<term>[{;])");
-            var matches = nsRegex.Matches(masked, searchStart);
+            var matches = NamespaceDeclarationRegex().Matches(masked, searchStart);
 
             foreach (Match m in matches)
             {
@@ -1283,5 +1290,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
             return i;
         }
+
+        [GeneratedRegex(@"\bnamespace\s+(?<ns>[A-Za-z_@\w\.]*)\s*(?<term>[{;])")]
+        private static partial Regex NamespaceDeclarationRegex();
     }
 }

@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
-    internal static class CSharpSourceSanitizer
+    internal static partial class CSharpSourceSanitizer
     {
         private static readonly Dictionary<string, string> BuiltInTypeAliases = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -146,12 +146,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 // Strip parameter modifiers
-                clean = Regex.Replace(clean, @"^(?:(?:this|ref|out|in|params|scoped|readonly)\s+)+", "");
+                clean = ParameterModifiersRegex().Replace(clean, "");
 
                 string typePart = clean;
                 if (hasParameterNames)
                 {
-                    var trailingNameMatch = Regex.Match(clean, @"(?<=[\s>\?\)\]])@?[A-Za-z_][A-Za-z0-9_]*\s*$");
+                    var trailingNameMatch = TrailingIdentifierRegex().Match(clean);
                     if (trailingNameMatch.Success)
                     {
                         typePart = clean.Substring(0, trailingNameMatch.Index).Trim();
@@ -172,15 +172,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             // Collapse whitespace and nullable annotations
-            string t = Regex.Replace(rawType, @"\s+", "");
+            string t = WhitespaceRegex().Replace(rawType, "");
             t = t.Replace("?", "");
             t = t.Replace("global::", "");
 
             // Strip namespace prefixes: e.g. System.Threading.CancellationToken -> CancellationToken
-            t = Regex.Replace(t, @"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)", "$1");
+            t = NamespacePrefixRegex().Replace(t, "$1");
 
             // Normalize CLR type names to C# keyword aliases
-            t = Regex.Replace(t, @"\b[A-Za-z_][A-Za-z0-9_]*\b", match =>
+            t = IdentifierTokenRegex().Replace(t, match =>
             {
                 return BuiltInTypeAliases.TryGetValue(match.Value, out string? alias) ? alias : match.Value;
             });
@@ -260,5 +260,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             return -1;
         }
+
+        [GeneratedRegex(@"^(?:(?:this|ref|out|in|params|scoped|readonly)\s+)+")]
+        private static partial Regex ParameterModifiersRegex();
+
+        [GeneratedRegex(@"(?<=[\s>\?\)\]])@?[A-Za-z_][A-Za-z0-9_]*\s*$")]
+        private static partial Regex TrailingIdentifierRegex();
+
+        [GeneratedRegex(@"\s+")]
+        private static partial Regex WhitespaceRegex();
+
+        [GeneratedRegex(@"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)")]
+        private static partial Regex NamespacePrefixRegex();
+
+        [GeneratedRegex(@"\b[A-Za-z_][A-Za-z0-9_]*\b")]
+        private static partial Regex IdentifierTokenRegex();
     }
 }

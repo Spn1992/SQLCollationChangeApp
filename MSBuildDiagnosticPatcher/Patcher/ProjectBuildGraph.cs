@@ -30,11 +30,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
         }
     }
 
-    public static class ProjectBuildGraph
+    public static partial class ProjectBuildGraph
     {
-        private static readonly Regex PreprocessorIfDirectiveRegex = new Regex(
-            @"^[ \t]*#[ \t]*(?:if|elif)\b",
-            RegexOptions.Multiline | RegexOptions.Compiled);
+        [GeneratedRegex(@"^[ \t]*#[ \t]*(?:if|elif)\b", RegexOptions.Multiline)]
+        private static partial Regex PreprocessorIfDirectiveRegex();
+
+        [GeneratedRegex(@"^\s*'\$\(TargetFramework\)'\s*==\s*'(?<tfm>[^']+)'\s*$", RegexOptions.IgnoreCase)]
+        private static partial Regex TargetFrameworkConditionEqualityRegex();
+
+        [GeneratedRegex(@"^(?<name>[a-z]+)(?<ver>\d+(?:\.\d+)+)?$")]
+        private static partial Regex PlatformMonikerRegex();
 
         public static StringComparer PathComparer =>
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -458,7 +463,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string masked = CSharpLexer.MaskCommentsAndLiterals(source);
-            return PreprocessorIfDirectiveRegex.IsMatch(masked);
+            return PreprocessorIfDirectiveRegex().IsMatch(masked);
         }
 
         private static bool MatchesAnyConditionalItemRule(ProjectMetadata meta, string fullTargetFilePath)
@@ -703,10 +708,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             // Simple equality check support: '$(TargetFramework)' == 'net8.0'
-            var eqMatch = Regex.Match(
-                condition,
-                @"^\s*'\$\(TargetFramework\)'\s*==\s*'(?<tfm>[^']+)'\s*$",
-                RegexOptions.IgnoreCase);
+            var eqMatch = TargetFrameworkConditionEqualityRegex().Match(condition);
             if (eqMatch.Success)
             {
                 string requiredTfm = eqMatch.Groups["tfm"].Value.Trim();
@@ -969,7 +971,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     Version? platformVer = null;
                     if (!string.IsNullOrEmpty(platPart))
                     {
-                        var platMatch = Regex.Match(platPart, @"^(?<name>[a-z]+)(?<ver>\d+(?:\.\d+)+)?$");
+                        var platMatch = PlatformMonikerRegex().Match(platPart);
                         if (!platMatch.Success)
                         {
                             return false;

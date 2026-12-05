@@ -422,9 +422,11 @@ namespace CollationModifier.Tests
 
         private static void Test_SanitizeExceptionMessage_MasksQuotedDelimiterAndEscapedCredentials()
         {
-            // 1. Verify compiled, culture-invariant regex configuration and 250ms timeout
-            Assert((GlobalExceptionHandler.CredentialRedactionRegex.Options & RegexOptions.Compiled) != 0,
-                "CredentialRedactionRegex must use RegexOptions.Compiled");
+            // 1. Verify source-generated, case-insensitive, culture-invariant regex configuration and 250ms timeout
+            Assert(GlobalExceptionHandler.CredentialRedactionRegex.GetType().IsSubclassOf(typeof(Regex)),
+                "CredentialRedactionRegex must use a source-generated Regex subclass");
+            Assert((GlobalExceptionHandler.CredentialRedactionRegex.Options & RegexOptions.IgnoreCase) != 0,
+                "CredentialRedactionRegex must use RegexOptions.IgnoreCase");
             Assert((GlobalExceptionHandler.CredentialRedactionRegex.Options & RegexOptions.CultureInvariant) != 0,
                 "CredentialRedactionRegex must use RegexOptions.CultureInvariant");
             Assert(GlobalExceptionHandler.CredentialRedactionRegex.MatchTimeout == TimeSpan.FromMilliseconds(250),

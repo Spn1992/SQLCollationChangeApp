@@ -9,9 +9,10 @@ using MSBuildDiagnosticPatcher.Models;
 
 namespace MSBuildDiagnosticPatcher.Reporting
 {
-    public class ReportGenerator
+    public partial class ReportGenerator
     {
-        private static readonly Regex LineBreakRegex = new Regex(@"\r\n|\r|\n", RegexOptions.Compiled);
+        [GeneratedRegex(@"\r\n|\r|\n")]
+        private static partial Regex LineBreakRegex();
 
         private static readonly char[] InvalidPatchFileNameChars = { '/', '\\', ':', '\0' };
 
@@ -171,7 +172,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 return "` `";
             }
 
-            string sanitized = LineBreakRegex.Replace(value, " ");
+            string sanitized = LineBreakRegex().Replace(value, " ");
             if (escapePipes && sanitized.IndexOf('|') >= 0)
             {
                 var pipeBuilder = new StringBuilder(sanitized.Length + 4);
@@ -236,7 +237,7 @@ namespace MSBuildDiagnosticPatcher.Reporting
                 return string.Empty;
             }
 
-            string singleLine = LineBreakRegex.Replace(value, " ").Trim();
+            string singleLine = LineBreakRegex().Replace(value, " ").Trim();
             if (singleLine.Length == 0)
             {
                 return string.Empty;
