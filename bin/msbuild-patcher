@@ -16,7 +16,11 @@ elif [ -n "$(find "$PATCHER_DIR" \( -path "$PATCHER_DIR/bin" -o -path "$PATCHER_
 fi
 
 if [ "$needs_build" -eq 1 ]; then
-  dotnet build "$PATCHER_PROJECT" -c Debug -p:UseSharedCompilation=false --nologo -v quiet >&2
+  restore_flag=""
+  if [ -f "$PATCHER_DIR/obj/project.assets.json" ]; then
+    restore_flag="--no-restore"
+  fi
+  MSBUILDDISABLENODEREUSE=1 dotnet build "$PATCHER_PROJECT" -c Debug -p:UseSharedCompilation=false $restore_flag --nologo -v quiet >&2
   touch -c "$PATCHER_DLL"
 fi
 

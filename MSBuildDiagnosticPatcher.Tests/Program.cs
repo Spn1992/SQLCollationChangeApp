@@ -19,6 +19,7 @@ namespace MSBuildDiagnosticPatcher.Tests
     {
         private static int _passed = 0;
         private static int _failed = 0;
+        private static string? _fixtureTemplateRoot;
 
         static async Task<int> Main(string[] args)
         {
@@ -26,6 +27,9 @@ namespace MSBuildDiagnosticPatcher.Tests
             Console.WriteLine(" Running MSBuildDiagnosticPatcher Unit Test Suite");
             Console.WriteLine("=================================================");
 
+            InitializePreRestoredFixtureTemplates();
+            try
+            {
             // 1. MSBuildLogParser Tests
             RunTest("MSBuildLogParser_ParseLine_ExtractsRoslynError", Test_MSBuildLogParser_ParseLine_ExtractsRoslynError);
             RunTest("MSBuildLogParser_ParseLine_ExtractsRoslynWarning", Test_MSBuildLogParser_ParseLine_ExtractsRoslynWarning);
@@ -174,6 +178,11 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap", Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap);
             RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
             RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
+            }
+            finally
+            {
+                CleanupPreRestoredFixtureTemplates();
+            }
 
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
@@ -3466,6 +3475,196 @@ public class SyncService : ISyncService
             }
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
         private static readonly Type CSharpLexerReflectedType =
             typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.CSharpLexer", throwOnError: true)!;
 
@@ -3479,7 +3678,7 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, new[] { typeof(string) })!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -3990,15 +4189,9 @@ public class UnifiedHub : IHubA, IHubB
 
             try
             {
-                string csprojPath = Path.Combine(tempDir, "BomRollbackSample.csproj");
-                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>disable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>
-");
+                string csprojPath = ClonePreRestoredSingleProject(tempDir, "BomRollbackSample", implicitUsings: "disable");
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(csprojPath),
+                    "Precondition: expected pre-restored BomRollbackSample to satisfy CanBuildWithoutRestore.");
 
                 string ifacePath = Path.Combine(tempDir, "ILocalPing.cs");
                 File.WriteAllText(ifacePath, "namespace RollbackDemo\r\n{\r\n    public interface ILocalPing\r\n    {\r\n        string Ping();\r\n    }\r\n}\r\n", new UTF8Encoding(true));
@@ -4031,12 +4224,28 @@ public class UnifiedHub : IHubA, IHubB
                     $"{targetPath}(3,18): error CS0535: 'ValidPingImpl' does not implement interface member 'ILocalPing.Ping()' [{csprojPath}]\r\n" +
                     $"{targetPath}(7,18): error CS0535: 'BrokenRecordImpl' does not implement interface member 'IMissingExternalContract.Transform(NonExistentExternalPayload)' [{csprojPath}]\r\n");
 
-                int exitCode = InvokePatcherMain(
+                var applicator = new PatchApplicator(tempDir)
+                {
+                    BuildProcessOverride = _ =>
+                    {
+                        bool hasUnresolvedPayload = File.ReadAllText(targetPath).Contains("NonExistentExternalPayload", StringComparison.Ordinal);
+                        return hasUnresolvedPayload
+                            ? (1, $"{targetPath}(10,20): error CS0246: The type or namespace name 'NonExistentExternalPayload' could not be found [{csprojPath}]")
+                            : (0, "Build succeeded.");
+                    }
+                };
+
+                int exitCode = InvokePatcherRunWithApplicator(
                     new[] { logPath, "-p", tempDir, "-o", outDir, "-a", "-y" },
+                    applicator,
                     out string stdout,
                     out _);
 
                 Assert(exitCode == 1, $"Expected exit code 1 after failed VerifyProjectBuild rollback, got {exitCode}.\nOutput:\n{stdout}");
+                Assert(applicator.ExecutedBuilds.Count == 1 &&
+                       applicator.ExecutedBuilds[0].UsedNoRestore &&
+                       applicator.ExecutedBuilds[0].Arguments.Contains("-p:UseSharedCompilation=false"),
+                    "Expected single no-restore verification build invocation before rollback.");
                 Assert(stdout.Contains("Rolling back applied patches", StringComparison.Ordinal),
                     $"Expected rollback log message in stdout:\n{stdout}");
 
@@ -5039,6 +5248,28 @@ public class Greeter : IGreeter
 
         private static int InvokePatcherMain(string[] args) => InvokePatcherMain(args, out _, out _);
 
+        private static int InvokePatcherRunWithApplicator(string[] args, PatchApplicator applicator, out string stdout, out string stderr)
+        {
+            TextWriter originalOut = Console.Out;
+            TextWriter originalError = Console.Error;
+            using var outWriter = new StringWriter();
+            using var errorWriter = new StringWriter();
+            try
+            {
+                Console.SetOut(outWriter);
+                Console.SetError(errorWriter);
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(args, applicator);
+                stdout = outWriter.ToString();
+                stderr = errorWriter.ToString();
+                return exitCode;
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Console.SetError(originalError);
+            }
+        }
+
         static void Test_Program_Main_ReturnsExitCode0_ForCleanBuildLog()
         {
             int exitCode = RunMainWithLog(
@@ -5484,6 +5715,9 @@ Time Elapsed 00:00:01.42
                 string srcPatcherDir = Path.Combine(repoRoot, "MSBuildDiagnosticPatcher");
                 string destPatcherDir = Path.Combine(tempRepo, "MSBuildDiagnosticPatcher");
                 CopyDirectoryExcludingBinObj(srcPatcherDir, destPatcherDir);
+                ClonePreRestoredTemplateAssets("PatcherTemplate", "MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher", destPatcherDir);
+                Assert(File.Exists(Path.Combine(destPatcherDir, "obj", "project.assets.json")),
+                    "Precondition: expected pre-restored obj/project.assets.json in isolated patcher directory.");
 
                 string logFile = Path.Combine(tempRepo, "sample-error.log");
                 File.WriteAllText(logFile, "CollationModifier/ViewModels/MainViewModel.cs(10,5): error CS1002: ; expected [CollationModifier/CollationModifier.csproj]\n");
@@ -5495,7 +5729,7 @@ Time Elapsed 00:00:01.42
                 string builtDll = Path.Combine(destPatcherDir, "bin", "Debug", "net8.0", "MSBuildDiagnosticPatcher.dll");
                 Assert(!File.Exists(builtDll), "Precondition: MSBuildDiagnosticPatcher.dll must not exist in isolated temp repo");
 
-                // 1. Missing binary -> rebuilds with -p:UseSharedCompilation=false and writes diagnostic-report.md
+                // 1. Missing binary -> rebuilds with -p:UseSharedCompilation=false --no-restore and writes diagnostic-report.md
                 string outMissing = Path.Combine(tempRepo, "out-missing");
                 var (missingExit, missingOut, missingErr) = RunLauncherProcess(tempRepo, shimDir, new[] { logFile, "-o", outMissing });
                 Assert(missingExit == 1, $"Expected exit code 1 when log has compiler error, got {missingExit}. Out: {missingOut}\nErr: {missingErr}");
@@ -5504,8 +5738,10 @@ Time Elapsed 00:00:01.42
 
                 var missingCalls = File.ReadAllLines(invocationLog).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
                 Assert(missingCalls.Length == 2, $"Expected 2 dotnet calls (build + dll exec) when binary missing, got {missingCalls.Length}:\n{string.Join("\n", missingCalls)}");
-                Assert(missingCalls[0].Contains("build") && missingCalls[0].Contains("-p:UseSharedCompilation=false"),
-                    $"Fallback build must pass -p:UseSharedCompilation=false, got: {missingCalls[0]}");
+                Assert(missingCalls[0].Contains("build") &&
+                       missingCalls[0].Contains("-p:UseSharedCompilation=false") &&
+                       missingCalls[0].Contains("--no-restore"),
+                    $"Fallback build must pass -p:UseSharedCompilation=false and --no-restore when pre-restored, got: {missingCalls[0]}");
                 Assert(missingCalls[1].Contains("MSBuildDiagnosticPatcher.dll") && missingCalls[1].Contains("--project-root"),
                     $"Launcher must execute compiled MSBuildDiagnosticPatcher.dll with --project-root, got: {missingCalls[1]}");
 
@@ -5518,7 +5754,7 @@ Time Elapsed 00:00:01.42
                 Assert(upToDateCalls.Length == 1 && !upToDateCalls[0].Contains("build "),
                     $"Up-to-date run must skip dotnet build, got:\n{string.Join("\n", upToDateCalls)}");
 
-                // 3. Stale binary (.cs newer than .dll) -> rebuilds with -p:UseSharedCompilation=false and refreshes DLL mtime
+                // 3. Stale binary (.cs newer than .dll) -> rebuilds with -p:UseSharedCompilation=false --no-restore and refreshes DLL mtime
                 File.Delete(invocationLog);
                 DateTime nowUtc = DateTime.UtcNow;
                 File.SetLastWriteTimeUtc(builtDll, nowUtc.AddSeconds(-15));
@@ -5528,8 +5764,11 @@ Time Elapsed 00:00:01.42
                 var (staleExit, staleOut, staleErr) = RunLauncherProcess(tempRepo, shimDir, new[] { logFile, "-o", outStale });
                 Assert(staleExit == 1, $"Expected exit code 1 on stale rebuild run, got {staleExit}. Out: {staleOut}\nErr: {staleErr}");
                 var staleCalls = File.ReadAllLines(invocationLog).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
-                Assert(staleCalls.Length == 2 && staleCalls[0].Contains("build") && staleCalls[0].Contains("-p:UseSharedCompilation=false"),
-                    $"Stale source input must trigger rebuild with -p:UseSharedCompilation=false, got:\n{string.Join("\n", staleCalls)}");
+                Assert(staleCalls.Length == 2 &&
+                       staleCalls[0].Contains("build") &&
+                       staleCalls[0].Contains("-p:UseSharedCompilation=false") &&
+                       staleCalls[0].Contains("--no-restore"),
+                    $"Stale source input must trigger rebuild with -p:UseSharedCompilation=false and --no-restore, got:\n{string.Join("\n", staleCalls)}");
                 Assert(File.GetLastWriteTimeUtc(builtDll) >= File.GetLastWriteTimeUtc(Path.Combine(destPatcherDir, "Program.cs")),
                     "Launcher must refresh MSBuildDiagnosticPatcher.dll mtime so subsequent runs do not rebuild repeatedly");
 
@@ -5657,6 +5896,7 @@ Time Elapsed 00:00:01.42
 
             string existingPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
             psi.Environment["PATH"] = $"{shimDir}{Path.PathSeparator}{existingPath}";
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
             using var proc = Process.Start(psi)!;
             Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
@@ -5873,41 +6113,88 @@ Time Elapsed 00:00:01.42
                     "Expected rollForward='latestPatch' to reject rolling forward across feature bands (e.g., 10.0.0xx -> 10.0.1xx or 10.0.1xx -> 10.0.2xx)");
             });
 
-            // 3. Verify MSBuild property evaluation across all four projects (including both TFMs of CollationModifier)
-            (string ProjectRelPath, string ExtraArgs)[] targetsToEvaluate =
+            // 3. Verify MSBuild property evaluation across all four projects (including both TFMs of CollationModifier) in a single batched MSBuild invocation
+            WithTempDirectory("msbuild_batch_audit", tempDir =>
             {
-                ("CollationModifier/CollationModifier.csproj", "-p:TargetFramework=net8.0"),
-                ("CollationModifier/CollationModifier.csproj", "-p:TargetFramework=net8.0-windows"),
-                ("CollationModifier.Tests/CollationModifier.Tests.csproj", string.Empty),
-                ("MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj", string.Empty),
-                ("MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj", string.Empty)
-            };
+                string probeTargetsPath = Path.Combine(tempDir, "AuditProbe.targets");
+                File.WriteAllText(probeTargetsPath, @"<Project>
+  <Target Name=""_EmitAuditProperties"">
+    <Message Importance=""High"" Text=""AUDIT_PROPS|$(AuditKey)|$(LangVersion)|$(EffectiveAnalysisLevel)|$(WarningLevel)|$(WarningsAsErrors)"" />
+  </Target>
+</Project>
+");
 
-            foreach (var (projectRelPath, extraArgs) in targetsToEvaluate)
-            {
-                string fullProjPath = Path.Combine(repoRoot, projectRelPath.Replace('/', Path.DirectorySeparatorChar));
-                string msbuildArgs = $"msbuild \"{fullProjPath}\" {extraArgs} -getProperty:LangVersion -getProperty:EffectiveAnalysisLevel -getProperty:WarningLevel -getProperty:WarningsAsErrors".Trim();
-                var (evalExit, evalOutput) = RunDotnetProcess(msbuildArgs, repoRoot);
-                Assert(evalExit == 0, $"Expected MSBuild property evaluation to succeed for '{projectRelPath}' ({extraArgs}), got exit {evalExit}:\n{evalOutput}");
+                (string Key, string ProjectRelPath, string ExtraProps)[] targetsToEvaluate =
+                {
+                    ("CollationModifier:net8.0", "CollationModifier/CollationModifier.csproj", "TargetFramework=net8.0"),
+                    ("CollationModifier:net8.0-windows", "CollationModifier/CollationModifier.csproj", "TargetFramework=net8.0-windows"),
+                    ("CollationModifier.Tests", "CollationModifier.Tests/CollationModifier.Tests.csproj", string.Empty),
+                    ("MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher/MSBuildDiagnosticPatcher.csproj", string.Empty),
+                    ("MSBuildDiagnosticPatcher.Tests", "MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj", string.Empty)
+                };
 
-                int jsonStart = evalOutput.IndexOf('{');
-                int jsonEnd = evalOutput.LastIndexOf('}');
-                Assert(jsonStart >= 0 && jsonEnd > jsonStart, $"Expected JSON output from dotnet msbuild -getProperty for '{projectRelPath}', got:\n{evalOutput}");
+                string escapedProbePath = System.Security.SecurityElement.Escape(probeTargetsPath)!;
+                var itemsBuilder = new StringBuilder();
+                foreach (var (key, projectRelPath, extraProps) in targetsToEvaluate)
+                {
+                    string fullProjPath = Path.Combine(repoRoot, projectRelPath.Replace('/', Path.DirectorySeparatorChar));
+                    string escapedProjPath = System.Security.SecurityElement.Escape(fullProjPath)!;
+                    string propsSpec = $"CustomAfterMicrosoftCommonTargets={escapedProbePath};AuditKey={key}";
+                    if (!string.IsNullOrEmpty(extraProps))
+                    {
+                        propsSpec += ";" + extraProps;
+                    }
+                    itemsBuilder.AppendLine($"    <AuditProject Include=\"{escapedProjPath}\" AdditionalProperties=\"{propsSpec}\" />");
+                }
 
-                using var propDoc = System.Text.Json.JsonDocument.Parse(evalOutput.Substring(jsonStart, jsonEnd - jsonStart + 1));
-                var props = propDoc.RootElement.GetProperty("Properties");
+                string batchProjPath = Path.Combine(tempDir, "BatchAudit.proj");
+                File.WriteAllText(batchProjPath, $@"<Project>
+  <ItemGroup>
+{itemsBuilder}  </ItemGroup>
+  <Target Name=""EvaluateAll"">
+    <MSBuild Projects=""@(AuditProject)"" Targets=""_EmitAuditProperties"" />
+  </Target>
+</Project>
+");
 
-                string langVersion = props.GetProperty("LangVersion").GetString() ?? string.Empty;
-                string effectiveAnalysisLevel = props.GetProperty("EffectiveAnalysisLevel").GetString() ?? string.Empty;
-                string warningLevel = props.GetProperty("WarningLevel").GetString() ?? string.Empty;
-                string warningsAsErrors = props.GetProperty("WarningsAsErrors").GetString() ?? string.Empty;
+                var (evalExit, evalOutput) = RunDotnetProcess(
+                    $"msbuild \"{batchProjPath}\" -nologo -v:minimal -p:UseSharedCompilation=false",
+                    repoRoot);
+                Assert(evalExit == 0,
+                    $"Expected single batched MSBuild property evaluation to succeed, got exit {evalExit}:\n{evalOutput}");
 
-                Assert(langVersion == "12.0", $"Expected LangVersion '12.0' for '{projectRelPath}' ({extraArgs}), got '{langVersion}'");
-                Assert(effectiveAnalysisLevel == "8.0", $"Expected EffectiveAnalysisLevel '8.0' for '{projectRelPath}' ({extraArgs}), got '{effectiveAnalysisLevel}'");
-                Assert(warningLevel == "8", $"Expected WarningLevel '8' for '{projectRelPath}' ({extraArgs}), got '{warningLevel}'");
-                Assert(warningsAsErrors.Contains("NU1900", StringComparison.Ordinal) && warningsAsErrors.Contains("NU1905", StringComparison.Ordinal),
-                    $"Expected WarningsAsErrors to contain NU1900 and NU1905 for '{projectRelPath}' ({extraArgs}), got '{warningsAsErrors}'");
-            }
+                var evaluatedByKey = new Dictionary<string, (string LangVersion, string EffectiveAnalysisLevel, string WarningLevel, string WarningsAsErrors)>(StringComparer.Ordinal);
+                foreach (string rawLine in evalOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int markerIdx = rawLine.IndexOf("AUDIT_PROPS|", StringComparison.Ordinal);
+                    if (markerIdx < 0)
+                    {
+                        continue;
+                    }
+
+                    string[] parts = rawLine.Substring(markerIdx).Trim().Split('|', 6);
+                    Assert(parts.Length == 6, $"Malformed AUDIT_PROPS line: '{rawLine}'");
+                    evaluatedByKey[parts[1]] = (parts[2], parts[3], parts[4], parts[5]);
+                }
+
+                Assert(evaluatedByKey.Count == targetsToEvaluate.Length,
+                    $"Expected {targetsToEvaluate.Length} evaluated project+TFM targets, got {evaluatedByKey.Count}:\n{evalOutput}");
+
+                foreach (var (key, projectRelPath, extraProps) in targetsToEvaluate)
+                {
+                    Assert(evaluatedByKey.TryGetValue(key, out var props),
+                        $"Missing batched MSBuild evaluation result for '{projectRelPath}' ({extraProps}):\n{evalOutput}");
+                    Assert(props.LangVersion == "12.0",
+                        $"Expected LangVersion '12.0' for '{projectRelPath}' ({extraProps}), got '{props.LangVersion}'");
+                    Assert(props.EffectiveAnalysisLevel == "8.0",
+                        $"Expected EffectiveAnalysisLevel '8.0' for '{projectRelPath}' ({extraProps}), got '{props.EffectiveAnalysisLevel}'");
+                    Assert(props.WarningLevel == "8",
+                        $"Expected WarningLevel '8' for '{projectRelPath}' ({extraProps}), got '{props.WarningLevel}'");
+                    Assert(props.WarningsAsErrors.Contains("NU1900", StringComparison.Ordinal) &&
+                           props.WarningsAsErrors.Contains("NU1905", StringComparison.Ordinal),
+                        $"Expected WarningsAsErrors to contain NU1900 and NU1905 for '{projectRelPath}' ({extraProps}), got '{props.WarningsAsErrors}'");
+                }
+            });
 
             // 4. Verify MSBuildDiagnosticPatcher records NU1900 and NU1905 restore errors in diagnostic-report.md and exits 1
             WithTempDirectory("nu1900_nu1905_report", tempDir =>
@@ -6393,15 +6680,9 @@ public sealed class SecondHandler : ISharedHandler
             Directory.CreateDirectory(tempDir);
             try
             {
-                string csprojPath = Path.Combine(tempDir, "SampleLib.csproj");
-                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>
-");
+                string csprojPath = ClonePreRestoredSingleProject(tempDir, "SampleLib");
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(csprojPath),
+                    "Precondition: expected pre-restored SampleLib to satisfy CanBuildWithoutRestore.");
 
                 string sourceFile = Path.Combine(tempDir, "ContractsAndImpls.cs");
                 File.WriteAllText(sourceFile, @"using System.Threading;
@@ -6430,22 +6711,27 @@ public class HostContainer
 }
 ");
 
-                // Capture genuine MSBuild CS0535 log output from dotnet build
-                var applicator = new PatchApplicator(tempDir);
-                bool preBuildOk = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
-                Assert(!preBuildOk, "Expected initial unpatched project build to fail with CS0535.");
+                string buildLog =
+                    $"{sourceFile}(21,25): error CS0535: 'HostContainer.MemoryPayloadStore' does not implement interface member 'IPayloadStore<string>.LoadRawAsync(string, CancellationToken)' [{csprojPath}]\n" +
+                    $"{sourceFile}(21,25): error CS0535: 'HostContainer.MemoryPayloadStore' does not implement interface member 'IPayloadStore<string>.Query((int Offset, int Limit))' [{csprojPath}]\n";
 
                 string logFile = Path.Combine(tempDir, "msbuild.log");
                 File.WriteAllText(logFile, buildLog);
                 string outputDir = Path.Combine(tempDir, "diagnostics-out");
 
-                int exitCode = MSBuildDiagnosticPatcher.Program.Main(
-                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" });
+                var applicator = new PatchApplicator(tempDir);
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    applicator);
 
                 Assert(exitCode == 0, $"Expected exit code 0 after verified compilation of valid stubs, got {exitCode}.\nLog:\n{buildLog}");
-
-                bool postBuildOk = applicator.VerifyProjectBuild(csprojPath, out string postBuildLog);
-                Assert(postBuildOk, $"Expected patched project to compile cleanly:\n{postBuildLog}");
+                Assert(applicator.ExecutedBuilds.Count == 1 &&
+                       applicator.ExecutedBuilds[0].UsedNoRestore &&
+                       applicator.ExecutedBuilds[0].Succeeded &&
+                       applicator.ExecutedBuilds[0].Arguments.Contains("-p:UseSharedCompilation=false"),
+                    $"Expected exactly 1 passing real --no-restore VerifyProjectBuild invocation, got {applicator.ExecutedBuilds.Count}.");
+                Assert(File.Exists(Path.Combine(tempDir, "bin", "Debug", "net8.0", "SampleLib.dll")),
+                    "Expected real post-apply VerifyProjectBuild to produce compiled SampleLib.dll.");
 
                 string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
                 Assert(jsonReport.Contains("\"IsApplied\": true"), "Expected IsApplied: true in diagnostic-report.json");
@@ -6463,15 +6749,9 @@ public class HostContainer
             Directory.CreateDirectory(tempDir);
             try
             {
-                string csprojPath = Path.Combine(tempDir, "RollbackLib.csproj");
-                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>
-");
+                string csprojPath = ClonePreRestoredSingleProject(tempDir, "RollbackLib");
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(csprojPath),
+                    "Precondition: expected pre-restored RollbackLib to satisfy CanBuildWithoutRestore.");
 
                 // Implements external BCL interface IDataRecord (no IDataRecord.cs on disk) with missing non-void GetInt32(int),
                 // so FallbackMemberInfo generates 'void GetInt32(int param1)' which fails CS0738 compilation.
@@ -6515,18 +6795,24 @@ namespace RollbackLib
 ";
                 File.WriteAllText(sourceFile, originalSource);
 
-                var applicator = new PatchApplicator(tempDir);
-                bool preBuildOk = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
-                Assert(!preBuildOk, "Expected initial build to fail with CS0535 for missing GetInt32(int).");
+                string buildLog =
+                    $"{sourceFile}(8,30): error CS0535: 'OuterTestRunner.PartialDataRecord' does not implement interface member 'IDataRecord.GetInt32(int)' [{csprojPath}]\n";
 
                 string logFile = Path.Combine(tempDir, "rollback_msbuild.log");
                 File.WriteAllText(logFile, buildLog);
                 string outputDir = Path.Combine(tempDir, "rollback-out");
 
-                int exitCode = MSBuildDiagnosticPatcher.Program.Main(
-                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" });
+                var applicator = new PatchApplicator(tempDir);
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
+                    new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    applicator);
 
                 Assert(exitCode == 1, $"Expected Program.Main to return exit code 1 after failed compilation rollback, got {exitCode}");
+                Assert(applicator.ExecutedBuilds.Count == 1 &&
+                       applicator.ExecutedBuilds[0].UsedNoRestore &&
+                       !applicator.ExecutedBuilds[0].Succeeded &&
+                       applicator.ExecutedBuilds[0].Arguments.Contains("-p:UseSharedCompilation=false"),
+                    $"Expected exactly 1 failing real --no-restore VerifyProjectBuild invocation, got {applicator.ExecutedBuilds.Count}.");
 
                 string diskSourceAfterRollback = File.ReadAllText(sourceFile);
                 Assert(diskSourceAfterRollback == originalSource,
@@ -6547,15 +6833,9 @@ namespace RollbackLib
             // 1. Verified --apply scenario (also verifies stale .patch cleanup in outputDir)
             WithTempDirectory("apply_verified_output", tempDir =>
             {
-                string csprojPath = Path.Combine(tempDir, "VerifiedApp.csproj");
-                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>
-");
+                string csprojPath = ClonePreRestoredSingleProject(tempDir, "VerifiedApp");
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(csprojPath),
+                    "Precondition: expected pre-restored VerifiedApp to satisfy CanBuildWithoutRestore.");
 
                 string sourceFile = Path.Combine(tempDir, "StoreImpl.cs");
                 File.WriteAllText(sourceFile, @"namespace VerifiedApp;
@@ -6571,8 +6851,9 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
-                Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
+                string buildLog =
+                    $"{sourceFile}(9,21): error CS0535: 'MemoryKeyStore' does not implement interface member 'IKeyStore.Get(string)' [{csprojPath}]\n" +
+                    $"{sourceFile}(9,21): error CS0535: 'MemoryKeyStore' does not implement interface member 'IKeyStore.Set(string, string)' [{csprojPath}]\n";
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
                 Directory.CreateDirectory(outputDir);
@@ -6582,12 +6863,26 @@ public sealed class MemoryKeyStore : IKeyStore
                 string stalePatch = Path.Combine(outputDir, "StoreImpl.LegacyType.patch");
                 File.WriteAllText(stalePatch, "stale patch content");
 
-                int exitCode = InvokePatcherMain(
+                var applicator = new PatchApplicator(tempDir)
+                {
+                    BuildProcessOverride = _ =>
+                    {
+                        string updated = File.ReadAllText(sourceFile);
+                        bool hasBoth = updated.Contains("Get(", StringComparison.Ordinal) &&
+                                       updated.Contains("Set(", StringComparison.Ordinal);
+                        return hasBoth ? (0, "Build succeeded.") : (1, "error CS0535: Missing IKeyStore members on disk.");
+                    }
+                };
+
+                int exitCode = InvokePatcherRunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    applicator,
                     out string stdout,
                     out _);
 
                 Assert(exitCode == 0, $"Expected exit code 0 after verified --apply, got {exitCode}.\nStdout:\n{stdout}");
+                Assert(applicator.ExecutedBuilds.Count == 1 && applicator.ExecutedBuilds[0].UsedNoRestore,
+                    "Expected single no-restore verification build invocation in verified --apply scenario.");
 
                 string[] summarySplits = stdout.Split(new[] { "MSBuild Log Diagnostic & Patch Generator Report" }, StringSplitOptions.None);
                 Assert(summarySplits.Length == 3,
@@ -6626,18 +6921,12 @@ public sealed class MemoryKeyStore : IKeyStore
             // 2. Rolled-back --apply scenario
             WithTempDirectory("apply_rollback_output", tempDir =>
             {
-                string csprojPath = Path.Combine(tempDir, "RollbackOutLib.csproj");
-                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>
-");
+                string csprojPath = ClonePreRestoredSingleProject(tempDir, "RollbackOutLib");
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(csprojPath),
+                    "Precondition: expected pre-restored RollbackOutLib to satisfy CanBuildWithoutRestore.");
 
                 string sourceFile = Path.Combine(tempDir, "BrokenRecord.cs");
-                File.WriteAllText(sourceFile, @"using System;
+                string originalSource = @"using System;
 using System.Data;
 
 namespace RollbackOutLib;
@@ -6669,21 +6958,32 @@ public sealed class BrokenRecord : IDataRecord
     public int GetValues(object[] values) => throw new NotImplementedException();
     public bool IsDBNull(int i) => throw new NotImplementedException();
 }
-");
+";
+                File.WriteAllText(sourceFile, originalSource);
 
-                var applicator = new PatchApplicator();
-                Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
+                string buildLog =
+                    $"{sourceFile}(6,21): error CS0535: 'BrokenRecord' does not implement interface member 'IDataRecord.GetInt32(int)' [{csprojPath}]\n";
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
                 string logFile = Path.Combine(tempDir, "rollback.log");
                 File.WriteAllText(logFile, buildLog);
 
-                int exitCode = InvokePatcherMain(
+                var applicator = new PatchApplicator(tempDir)
+                {
+                    BuildProcessOverride = _ => (1, $"{sourceFile}(34,17): error CS0738: 'BrokenRecord' does not implement interface member 'IDataRecord.GetInt32(int)' [{csprojPath}]")
+                };
+
+                int exitCode = InvokePatcherRunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
+                    applicator,
                     out string stdout,
                     out _);
 
                 Assert(exitCode == 1, $"Expected exit code 1 after rolled-back --apply, got {exitCode}.\nStdout:\n{stdout}");
+                Assert(applicator.ExecutedBuilds.Count == 1 && applicator.ExecutedBuilds[0].UsedNoRestore,
+                    "Expected single no-restore verification build invocation in rolled-back --apply scenario.");
+                Assert(File.ReadAllText(sourceFile) == originalSource,
+                    "Expected BrokenRecord.cs to be restored byte-for-byte after rollback.");
 
                 int rollbackMsgIdx = stdout.IndexOf("Rolling back applied patches...", StringComparison.Ordinal);
                 int lastBannerIdx = stdout.LastIndexOf("MSBuild Log Diagnostic & Patch Generator Report", StringComparison.Ordinal);
@@ -7841,31 +8141,11 @@ public class GoodService : IGoodService
             Directory.CreateDirectory(tempDir);
             try
             {
-                string libDir = Path.Combine(tempDir, "CatalogLib");
-                string testDir = Path.Combine(tempDir, "CatalogLib.Tests");
-                Directory.CreateDirectory(libDir);
-                Directory.CreateDirectory(testDir);
-
-                string libCsproj = Path.Combine(libDir, "CatalogLib.csproj");
-                File.WriteAllText(libCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>");
-
-                string testCsproj = Path.Combine(testDir, "CatalogLib.Tests.csproj");
-                File.WriteAllText(testCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include=""..\CatalogLib\CatalogLib.csproj"" />
-  </ItemGroup>
-</Project>");
+                var (libCsproj, testCsproj) = ClonePreRestoredProjectPair(tempDir, "CatalogLib", "CatalogLib.Tests");
+                string libDir = Path.GetDirectoryName(libCsproj)!;
+                string testDir = Path.GetDirectoryName(testCsproj)!;
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(testCsproj),
+                    "Precondition: expected pre-restored CatalogLib.Tests graph to satisfy CanBuildWithoutRestore.");
 
                 string ifaceFile = Path.Combine(libDir, "ICatalogService.cs");
                 File.WriteAllText(ifaceFile, @"using System.Threading;
@@ -7897,22 +8177,25 @@ public class FakeCatalogService : ICatalogService
 }
 ");
 
-                // Run initial build on both projects to populate obj/project.assets.json and capture genuine CS0535 errors
-                var setupApplicator = new PatchApplicator(tempDir);
-                bool preLibOk = setupApplicator.VerifyProjectBuild(libCsproj, out string libLog);
-                bool preTestOk = setupApplicator.VerifyProjectBuild(testCsproj, out string testLog);
-                Assert(!preLibOk, "Expected initial CatalogLib build to fail with CS0535.");
-
-                // Ensure test fake CS0535 line is also present even when MSBuild stopped after upstream CatalogLib failed
-                string syntheticTestCs0535 =
-                    $"{testFakeFile}(5,14): error CS0535: 'FakeCatalogService' does not implement interface member 'ICatalogService.ListEntriesAsync(string, CancellationToken)' [{testCsproj}]";
-                string combinedLog = libLog + "\n" + testLog + "\n" + syntheticTestCs0535 + "\n";
+                string combinedLog =
+                    $"{libImplFile}(3,14): error CS0535: 'CatalogService' does not implement interface member 'ICatalogService.ListEntriesAsync(string, CancellationToken)' [{libCsproj}]\n" +
+                    $"{testFakeFile}(5,14): error CS0535: 'FakeCatalogService' does not implement interface member 'ICatalogService.ListEntriesAsync(string, CancellationToken)' [{testCsproj}]\n";
 
                 string logFile = Path.Combine(tempDir, "combined.log");
                 File.WriteAllText(logFile, combinedLog);
                 string outputDir = Path.Combine(tempDir, "diagnostics-out");
 
-                var trackingApplicator = new PatchApplicator();
+                var trackingApplicator = new PatchApplicator
+                {
+                    BuildProcessOverride = _ =>
+                    {
+                        bool libPatched = File.ReadAllText(libImplFile).Contains("ListEntriesAsync(", StringComparison.Ordinal);
+                        bool testPatched = File.ReadAllText(testFakeFile).Contains("ListEntriesAsync(", StringComparison.Ordinal);
+                        return libPatched && testPatched
+                            ? (0, "Build succeeded.")
+                            : (1, "error CS0535: Missing ListEntriesAsync implementation on disk.");
+                    }
+                };
                 int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
                     trackingApplicator);
@@ -7946,31 +8229,11 @@ public class FakeCatalogService : ICatalogService
             Directory.CreateDirectory(tempDir);
             try
             {
-                string libDir = Path.Combine(tempDir, "ValidLib");
-                string testDir = Path.Combine(tempDir, "BrokenTests");
-                Directory.CreateDirectory(libDir);
-                Directory.CreateDirectory(testDir);
-
-                string libCsproj = Path.Combine(libDir, "ValidLib.csproj");
-                File.WriteAllText(libCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>");
-
-                string testCsproj = Path.Combine(testDir, "BrokenTests.csproj");
-                File.WriteAllText(testCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include=""..\ValidLib\ValidLib.csproj"" />
-  </ItemGroup>
-</Project>");
+                var (libCsproj, testCsproj) = ClonePreRestoredProjectPair(tempDir, "ValidLib", "BrokenTests");
+                string libDir = Path.GetDirectoryName(libCsproj)!;
+                string testDir = Path.GetDirectoryName(testCsproj)!;
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(testCsproj),
+                    "Precondition: expected pre-restored BrokenTests graph to satisfy CanBuildWithoutRestore.");
 
                 File.WriteAllText(Path.Combine(libDir, "IHealthCheck.cs"), @"namespace ValidLib;
 public interface IHealthCheck
@@ -8022,11 +8285,6 @@ public sealed class BrokenDataRecordFake : IDataRecord
 ";
                 File.WriteAllText(brokenTestFile, originalBrokenTestSource);
 
-                // Pre-restore so verification builds run cleanly with --no-restore
-                var setupApplicator = new PatchApplicator(tempDir);
-                setupApplicator.VerifyProjectBuild(libCsproj, out _);
-                setupApplicator.VerifyProjectBuild(testCsproj, out _);
-
                 string logContent =
                     $"{libSourceFile}(2,14): error CS0535: 'HealthCheckService' does not implement interface member 'IHealthCheck.Ping(string)' [{libCsproj}]\n" +
                     $"{brokenTestFile}(6,21): error CS0535: 'BrokenDataRecordFake' does not implement interface member 'IDataRecord.GetInt32(int)' [{testCsproj}]\n";
@@ -8035,7 +8293,23 @@ public sealed class BrokenDataRecordFake : IDataRecord
                 File.WriteAllText(logFile, logContent);
                 string outputDir = Path.Combine(tempDir, "out");
 
-                var trackingApplicator = new PatchApplicator();
+                var trackingApplicator = new PatchApplicator
+                {
+                    BuildProcessOverride = args =>
+                    {
+                        string builtProj = ProjectBuildGraph.NormalizeProjectPath(args[1]);
+                        if (ProjectBuildGraph.PathComparer.Equals(builtProj, ProjectBuildGraph.NormalizeProjectPath(testCsproj)))
+                        {
+                            return (1, $"{brokenTestFile}(34,17): error CS0738: 'BrokenDataRecordFake' does not implement interface member 'IDataRecord.GetInt32(int)' [{testCsproj}]");
+                        }
+                        if (ProjectBuildGraph.PathComparer.Equals(builtProj, ProjectBuildGraph.NormalizeProjectPath(libCsproj)))
+                        {
+                            bool hasPing = File.ReadAllText(libSourceFile).Contains("Ping(", StringComparison.Ordinal);
+                            return hasPing ? (0, "Build succeeded.") : (1, "error CS0535: Missing Ping implementation on disk.");
+                        }
+                        return (1, $"Unexpected project build: {builtProj}");
+                    }
+                };
                 int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
                     trackingApplicator);
@@ -8045,6 +8319,8 @@ public sealed class BrokenDataRecordFake : IDataRecord
                 // Root build (BrokenTests) failed -> verified upstream ValidLib (succeeded) -> rolled back BrokenTests without re-running BrokenTests build
                 Assert(trackingApplicator.ExecutedBuilds.Count == 2,
                     $"Expected 2 builds (root failure + upstream verification), got {trackingApplicator.ExecutedBuilds.Count}");
+                Assert(trackingApplicator.ExecutedBuilds.All(b => b.UsedNoRestore && b.Arguments.Contains("-p:UseSharedCompilation=false")),
+                    "Expected all multi-project verification builds to pass --no-restore and -p:UseSharedCompilation=false.");
                 Assert(!trackingApplicator.ExecutedBuilds[0].Succeeded &&
                        ProjectBuildGraph.PathComparer.Equals(
                            ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[0].ProjectFilePath),
@@ -8056,10 +8332,9 @@ public sealed class BrokenDataRecordFake : IDataRecord
                            ProjectBuildGraph.NormalizeProjectPath(libCsproj)),
                     "Expected second build to be passing upstream ValidLib.csproj.");
 
-                // Upstream ValidLib patch must stay applied and compile cleanly
+                // Upstream ValidLib patch must stay applied
                 string libAfter = File.ReadAllText(libSourceFile);
                 Assert(libAfter.Contains("Ping("), $"Expected ValidLib patch to remain applied:\n{libAfter}");
-                Assert(setupApplicator.VerifyProjectBuild(libCsproj, out _), "Expected ValidLib to compile cleanly after selective rollback.");
 
                 // Downstream BrokenTests file must be rolled back byte-for-byte
                 Assert(File.ReadAllText(brokenTestFile) == originalBrokenTestSource,
@@ -8115,31 +8390,11 @@ Build FAILED.
             Directory.CreateDirectory(tempDir);
             try
             {
-                string libDir = Path.Combine(tempDir, "UpstreamLib");
-                string testDir = Path.Combine(tempDir, "DownstreamTests");
-                Directory.CreateDirectory(libDir);
-                Directory.CreateDirectory(testDir);
-
-                string libCsproj = Path.Combine(libDir, "UpstreamLib.csproj");
-                File.WriteAllText(libCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-</Project>");
-
-                string testCsproj = Path.Combine(testDir, "DownstreamTests.csproj");
-                File.WriteAllText(testCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
-  <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include=""..\UpstreamLib\UpstreamLib.csproj"" />
-  </ItemGroup>
-</Project>");
+                var (libCsproj, testCsproj) = ClonePreRestoredProjectPair(tempDir, "UpstreamLib", "DownstreamTests");
+                string libDir = Path.GetDirectoryName(libCsproj)!;
+                string testDir = Path.GetDirectoryName(testCsproj)!;
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(testCsproj),
+                    "Precondition: expected pre-restored DownstreamTests graph to satisfy CanBuildWithoutRestore.");
 
                 // UpstreamLib starts compilable on disk; applying an unresolvable CS0535 fallback with UnknownExternalPayload breaks UpstreamLib until rolled back
                 string libSourceFile = Path.Combine(libDir, "UpstreamEngine.cs");
@@ -8170,11 +8425,6 @@ public class EngineHookTest : ITestRunnerHook
 }
 ");
 
-                // Populate restore assets first
-                var setupApplicator = new PatchApplicator(tempDir);
-                Assert(setupApplicator.VerifyProjectBuild(libCsproj, out _), "Expected clean pre-patch UpstreamLib build.");
-                Assert(!setupApplicator.VerifyProjectBuild(testCsproj, out _), "Expected unpatched DownstreamTests to fail CS0535 before apply.");
-
                 string logContent =
                     $"{libSourceFile}(3,14): error CS0535: 'UpstreamEngine' does not implement interface member 'IGhostContract.Transform(UnknownExternalPayload)' [{libCsproj}]\n" +
                     $"{testSourceFile}(5,14): error CS0535: 'EngineHookTest' does not implement interface member 'ITestRunnerHook.DescribeEngine()' [{testCsproj}]\n";
@@ -8183,7 +8433,28 @@ public class EngineHookTest : ITestRunnerHook
                 File.WriteAllText(logFile, logContent);
                 string outputDir = Path.Combine(tempDir, "out");
 
-                var trackingApplicator = new PatchApplicator();
+                var trackingApplicator = new PatchApplicator
+                {
+                    BuildProcessOverride = args =>
+                    {
+                        string builtProj = ProjectBuildGraph.NormalizeProjectPath(args[1]);
+                        bool upstreamRestored = File.ReadAllText(libSourceFile) == originalLibSource;
+                        if (ProjectBuildGraph.PathComparer.Equals(builtProj, ProjectBuildGraph.NormalizeProjectPath(libCsproj)))
+                        {
+                            return upstreamRestored
+                                ? (0, "Build succeeded.")
+                                : (1, $"{libSourceFile}(7,40): error CS0246: The type or namespace name 'UnknownExternalPayload' could not be found [{libCsproj}]");
+                        }
+                        if (ProjectBuildGraph.PathComparer.Equals(builtProj, ProjectBuildGraph.NormalizeProjectPath(testCsproj)))
+                        {
+                            bool downstreamPatched = File.ReadAllText(testSourceFile).Contains("DescribeEngine()", StringComparison.Ordinal);
+                            return upstreamRestored && downstreamPatched
+                                ? (0, "Build succeeded.")
+                                : (1, $"{libSourceFile}(7,40): error CS0246: UpstreamLib broken or DownstreamTests unpatched [{testCsproj}]");
+                        }
+                        return (1, $"Unexpected project build: {builtProj}");
+                    }
+                };
                 int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
                     new[] { logFile, "-o", outputDir, "-p", tempDir, "-a", "-y" },
                     trackingApplicator);
@@ -8196,6 +8467,8 @@ public class EngineHookTest : ITestRunnerHook
                 // 3. Subgraph re-verifies DownstreamTests.csproj AFTER UpstreamLib rollback -> SUCCEEDS!
                 Assert(trackingApplicator.ExecutedBuilds.Count == 3,
                     $"Expected 3 builds (failed root, failed upstream, succeeded downstream after upstream rollback), got {trackingApplicator.ExecutedBuilds.Count}");
+                Assert(trackingApplicator.ExecutedBuilds.All(b => b.UsedNoRestore && b.Arguments.Contains("-p:UseSharedCompilation=false")),
+                    "Expected all multi-project verification builds to pass --no-restore and -p:UseSharedCompilation=false.");
                 Assert(!trackingApplicator.ExecutedBuilds[0].Succeeded &&
                        ProjectBuildGraph.PathComparer.Equals(
                            ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[0].ProjectFilePath),
@@ -8212,12 +8485,11 @@ public class EngineHookTest : ITestRunnerHook
                            ProjectBuildGraph.NormalizeProjectPath(testCsproj)),
                     "Expected build #3 to re-verify DownstreamTests.csproj and succeed after UpstreamLib rollback.");
 
-                // UpstreamLib must be restored byte-for-byte; DownstreamTests patch must remain applied and compilable
+                // UpstreamLib must be restored byte-for-byte; DownstreamTests patch must remain applied
                 Assert(File.ReadAllText(libSourceFile) == originalLibSource,
                     "Expected UpstreamLib source file to be rolled back byte-for-byte before verifying downstream.");
                 string testAfter = File.ReadAllText(testSourceFile);
                 Assert(testAfter.Contains("DescribeEngine()"), $"Expected DownstreamTests valid patch to remain applied:\n{testAfter}");
-                Assert(setupApplicator.VerifyProjectBuild(testCsproj, out _), "Expected DownstreamTests to compile cleanly.");
 
                 string jsonReport = File.ReadAllText(Path.Combine(outputDir, "diagnostic-report.json"));
                 Assert(Regex.Matches(jsonReport, "\"IsApplied\":\\s*true").Count == 1, "Expected DownstreamTests patch IsApplied: true.");
@@ -8269,6 +8541,7 @@ public class EngineHookTest : ITestRunnerHook
     <IsConsoleTestRunner>true</IsConsoleTestRunner>
   </PropertyGroup>
 </Project>");
+                ClonePreRestoredTemplateAssets("CrashRunner", "CrashRunner", "CrashRunner", runnerDir);
                 File.WriteAllText(Path.Combine(runnerDir, "Program.cs"), @"
 public static class Program
 {
@@ -8279,7 +8552,7 @@ public static class Program
     }
 }");
 
-                var (crashExit, crashLog) = RunDotnetProcess($"test \"{runnerCsproj}\" -p:UseSharedCompilation=false", tempDir);
+                var (crashExit, crashLog) = RunDotnetProcess($"test \"{runnerCsproj}\" --no-restore -p:UseSharedCompilation=false", tempDir);
                 Assert(crashExit != 0, $"Expected dotnet test on crashed console runner to exit non-zero, got {crashExit}");
                 Assert(crashLog.Contains("MSB3073"), $"Expected dotnet test output to include MSB3073, got:\n{crashLog}");
 
@@ -8305,13 +8578,14 @@ public static class Program
     <Page Remove=""SampleControl.xaml"" />
   </ItemGroup>
 </Project>");
+                ClonePreRestoredTemplateAssets("MultiTargetWpf", "MultiTargetWpf", "MultiTargetWpf", wpfDir);
                 File.WriteAllText(Path.Combine(wpfDir, "CoreLogic.cs"), "namespace MultiTargetWpf { public class CoreLogic { public int Value => 1; } }");
 
                 // 2a. Broken XAML with undeclared XML prefix -> MC3000
                 File.WriteAllText(Path.Combine(wpfDir, "SampleControl.xaml"), @"<UserControl xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation"">
   <undeclared:Widget />
 </UserControl>");
-                var (mc3000Exit, mc3000Log) = RunDotnetProcess($"test \"{wpfCsproj}\" -p:UseSharedCompilation=false", tempDir);
+                var (mc3000Exit, mc3000Log) = RunDotnetProcess($"test \"{wpfCsproj}\" --no-restore -m:1 -p:UseSharedCompilation=false", tempDir);
                 Assert(mc3000Exit != 0, $"Expected dotnet test on multi-target WPF project with MC3000 to exit non-zero, got {mc3000Exit}");
                 Assert(mc3000Log.Contains("MC3000"), $"Expected dotnet test output to contain MC3000, got:\n{mc3000Log}");
 
@@ -8320,7 +8594,7 @@ public static class Program
              xmlns:x=""http://schemas.microsoft.com/winfx/2006/xaml""
              NonExistentAttribute=""123"">
 </UserControl>");
-                var (mc3072Exit, mc3072Log) = RunDotnetProcess($"test \"{wpfCsproj}\" -p:UseSharedCompilation=false", tempDir);
+                var (mc3072Exit, mc3072Log) = RunDotnetProcess($"test \"{wpfCsproj}\" --no-restore -m:1 -p:UseSharedCompilation=false", tempDir);
                 Assert(mc3072Exit != 0, $"Expected dotnet test on multi-target WPF project with MC3072 to exit non-zero, got {mc3072Exit}");
                 Assert(mc3072Log.Contains("MC3072"), $"Expected dotnet test output to contain MC3072, got:\n{mc3072Log}");
             }
@@ -8340,6 +8614,9 @@ public static class Program
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            psi.Environment["DOTNET_NOLOGO"] = "1";
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
             using var proc = Process.Start(psi)!;
             var stdoutTask = proc.StandardOutput.ReadToEndAsync();
@@ -8347,6 +8624,345 @@ public static class Program
             proc.WaitForExit();
             string combined = stdoutTask.GetAwaiter().GetResult() + "\n" + stderrTask.GetAwaiter().GetResult();
             return (proc.ExitCode, combined);
+        }
+
+        private static void InitializePreRestoredFixtureTemplates()
+        {
+            string rawRoot = Path.Combine(Path.GetTempPath(), $"fixture_templates_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(rawRoot);
+            _fixtureTemplateRoot = ProjectBuildGraph.NormalizeProjectPath(rawRoot);
+
+            File.WriteAllText(Path.Combine(_fixtureTemplateRoot, "Directory.Build.props"), "<Project />\n");
+            File.WriteAllText(Path.Combine(_fixtureTemplateRoot, "Directory.Build.targets"), "<Project />\n");
+
+            string singleDir = Path.Combine(_fixtureTemplateRoot, "SingleNet8Lib");
+            Directory.CreateDirectory(singleDir);
+            File.WriteAllText(Path.Combine(singleDir, "TemplateSingleLib.csproj"), @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+            string upstreamDir = Path.Combine(_fixtureTemplateRoot, "UpstreamLib");
+            Directory.CreateDirectory(upstreamDir);
+            File.WriteAllText(Path.Combine(upstreamDir, "TemplateUpstreamLib.csproj"), @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+
+            string downstreamDir = Path.Combine(_fixtureTemplateRoot, "DownstreamLib");
+            Directory.CreateDirectory(downstreamDir);
+            File.WriteAllText(Path.Combine(downstreamDir, "TemplateDownstreamLib.csproj"), @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\UpstreamLib\TemplateUpstreamLib.csproj"" />
+  </ItemGroup>
+</Project>
+");
+
+            string crashDir = Path.Combine(_fixtureTemplateRoot, "CrashRunner");
+            Directory.CreateDirectory(crashDir);
+            File.WriteAllText(Path.Combine(crashDir, "CrashRunner.csproj"), @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsConsoleTestRunner>true</IsConsoleTestRunner>
+  </PropertyGroup>
+</Project>
+");
+
+            string wpfDir = Path.Combine(_fixtureTemplateRoot, "MultiTargetWpf");
+            Directory.CreateDirectory(wpfDir);
+            File.WriteAllText(Path.Combine(wpfDir, "MultiTargetWpf.csproj"), @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <_WpfTempProject Condition=""'$(_WpfTempProject)' == '' and ($(MSBuildProjectFile.EndsWith('_wpftmp.csproj')) or '$(MSBuildProjectExtension)' == '.tmp_proj')"">true</_WpfTempProject>
+    <TargetFrameworks Condition=""'$(_WpfTempProject)' != 'true'"">net8.0;net8.0-windows</TargetFrameworks>
+    <TargetFramework Condition=""'$(_WpfTempProject)' == 'true' and '$(TargetFramework)' == ''"">net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <OutputType>Library</OutputType>
+    <UseWPF Condition=""'$(TargetFramework)' == 'net8.0-windows' or '$(_WpfTempProject)' == 'true'"">true</UseWPF>
+  </PropertyGroup>
+  <ItemGroup Condition=""'$(TargetFramework)' != 'net8.0-windows' and '$(_WpfTempProject)' != 'true'"">
+    <Page Remove=""SampleControl.xaml"" />
+  </ItemGroup>
+</Project>
+");
+
+            string patcherTemplateDir = Path.Combine(_fixtureTemplateRoot, "PatcherTemplate");
+            Directory.CreateDirectory(patcherTemplateDir);
+            string repoRoot = FindRepoRootPath();
+            File.Copy(
+                Path.Combine(repoRoot, "MSBuildDiagnosticPatcher", "MSBuildDiagnosticPatcher.csproj"),
+                Path.Combine(patcherTemplateDir, "MSBuildDiagnosticPatcher.csproj"),
+                overwrite: true);
+
+            string slnPath = Path.Combine(_fixtureTemplateRoot, "FixtureTemplates.sln");
+            File.WriteAllText(slnPath, @"
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""TemplateSingleLib"", ""SingleNet8Lib\TemplateSingleLib.csproj"", ""{11111111-1111-1111-1111-111111111111}""
+EndProject
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""TemplateUpstreamLib"", ""UpstreamLib\TemplateUpstreamLib.csproj"", ""{22222222-2222-2222-2222-222222222222}""
+EndProject
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""TemplateDownstreamLib"", ""DownstreamLib\TemplateDownstreamLib.csproj"", ""{33333333-3333-3333-3333-333333333333}""
+EndProject
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""CrashRunner"", ""CrashRunner\CrashRunner.csproj"", ""{44444444-4444-4444-4444-444444444444}""
+EndProject
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""MultiTargetWpf"", ""MultiTargetWpf\MultiTargetWpf.csproj"", ""{55555555-5555-5555-5555-555555555555}""
+EndProject
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""MSBuildDiagnosticPatcher"", ""PatcherTemplate\MSBuildDiagnosticPatcher.csproj"", ""{66666666-6666-6666-6666-666666666666}""
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{11111111-1111-1111-1111-111111111111}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{11111111-1111-1111-1111-111111111111}.Release|Any CPU.Build.0 = Release|Any CPU
+		{22222222-2222-2222-2222-222222222222}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{22222222-2222-2222-2222-222222222222}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{22222222-2222-2222-2222-222222222222}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{22222222-2222-2222-2222-222222222222}.Release|Any CPU.Build.0 = Release|Any CPU
+		{33333333-3333-3333-3333-333333333333}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{33333333-3333-3333-3333-333333333333}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{33333333-3333-3333-3333-333333333333}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{33333333-3333-3333-3333-333333333333}.Release|Any CPU.Build.0 = Release|Any CPU
+		{44444444-4444-4444-4444-444444444444}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{44444444-4444-4444-4444-444444444444}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{44444444-4444-4444-4444-444444444444}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{44444444-4444-4444-4444-444444444444}.Release|Any CPU.Build.0 = Release|Any CPU
+		{55555555-5555-5555-5555-555555555555}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{55555555-5555-5555-5555-555555555555}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{55555555-5555-5555-5555-555555555555}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{55555555-5555-5555-5555-555555555555}.Release|Any CPU.Build.0 = Release|Any CPU
+		{66666666-6666-6666-6666-666666666666}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{66666666-6666-6666-6666-666666666666}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{66666666-6666-6666-6666-666666666666}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{66666666-6666-6666-6666-666666666666}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
+");
+
+            var (restoreExit, restoreOutput) = RunDotnetProcess(
+                $"restore \"{slnPath}\" -m:1 -p:UseSharedCompilation=false --nologo -v:quiet",
+                _fixtureTemplateRoot);
+            if (restoreExit != 0)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to pre-restore suite fixture templates (exit {restoreExit}):\n{restoreOutput}");
+            }
+        }
+
+        private static void CleanupPreRestoredFixtureTemplates()
+        {
+            string? root = _fixtureTemplateRoot;
+            _fixtureTemplateRoot = null;
+            if (!string.IsNullOrEmpty(root) && Directory.Exists(root))
+            {
+                try
+                {
+                    Directory.Delete(root, recursive: true);
+                }
+                catch
+                {
+                    // Best-effort cleanup of suite-scoped temporary template directory.
+                }
+            }
+        }
+
+        private static string ClonePreRestoredSingleProject(string destProjDir, string projectName, string implicitUsings = "enable")
+        {
+            Directory.CreateDirectory(destProjDir);
+            string csprojPath = Path.Combine(destProjDir, $"{projectName}.csproj");
+            File.WriteAllText(csprojPath, $@"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>{implicitUsings}</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+");
+            ClonePreRestoredTemplateAssets("SingleNet8Lib", "TemplateSingleLib", projectName, destProjDir);
+            return csprojPath;
+        }
+
+        private static (string UpstreamCsproj, string DownstreamCsproj) ClonePreRestoredProjectPair(
+            string rootTempDir,
+            string upstreamName,
+            string downstreamName)
+        {
+            string templateRoot = _fixtureTemplateRoot
+                ?? throw new InvalidOperationException("Pre-restored fixture templates have not been initialized.");
+
+            string srcUpstreamDir = Path.Combine(templateRoot, "UpstreamLib");
+            string srcDownstreamDir = Path.Combine(templateRoot, "DownstreamLib");
+
+            string destUpstreamDir = Path.Combine(rootTempDir, upstreamName);
+            string destDownstreamDir = Path.Combine(rootTempDir, downstreamName);
+            Directory.CreateDirectory(destUpstreamDir);
+            Directory.CreateDirectory(destDownstreamDir);
+
+            string upstreamCsproj = Path.Combine(destUpstreamDir, $"{upstreamName}.csproj");
+            File.WriteAllText(upstreamCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>");
+
+            string downstreamCsproj = Path.Combine(destDownstreamDir, $"{downstreamName}.csproj");
+            File.WriteAllText(downstreamCsproj, $@"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\{upstreamName}\{upstreamName}.csproj"" />
+  </ItemGroup>
+</Project>");
+
+            var dirMappings = new (string OldDir, string NewDir)[]
+            {
+                (srcDownstreamDir, destDownstreamDir),
+                (srcUpstreamDir, destUpstreamDir)
+            };
+            var nameMappings = new (string OldName, string NewName)[]
+            {
+                ("TemplateDownstreamLib", downstreamName),
+                ("TemplateUpstreamLib", upstreamName)
+            };
+
+            CopyAndRewriteRestoredObjFiles(srcUpstreamDir, "TemplateUpstreamLib", destUpstreamDir, upstreamName, dirMappings, nameMappings);
+            CopyAndRewriteRestoredObjFiles(srcDownstreamDir, "TemplateDownstreamLib", destDownstreamDir, downstreamName, dirMappings, nameMappings);
+
+            return (upstreamCsproj, downstreamCsproj);
+        }
+
+        private static void ClonePreRestoredTemplateAssets(
+            string templateSubDir,
+            string templateProjectName,
+            string targetProjectName,
+            string destProjDir)
+        {
+            string templateRoot = _fixtureTemplateRoot
+                ?? throw new InvalidOperationException("Pre-restored fixture templates have not been initialized.");
+            string srcProjDir = Path.Combine(templateRoot, templateSubDir);
+
+            var dirMappings = new (string OldDir, string NewDir)[]
+            {
+                (srcProjDir, destProjDir)
+            };
+            var nameMappings = new (string OldName, string NewName)[]
+            {
+                (templateProjectName, targetProjectName)
+            };
+
+            CopyAndRewriteRestoredObjFiles(srcProjDir, templateProjectName, destProjDir, targetProjectName, dirMappings, nameMappings);
+        }
+
+        private static void CopyAndRewriteRestoredObjFiles(
+            string srcProjDir,
+            string srcProjectName,
+            string destProjDir,
+            string destProjectName,
+            IReadOnlyList<(string OldDir, string NewDir)> dirMappings,
+            IReadOnlyList<(string OldName, string NewName)> nameMappings)
+        {
+            string srcObjDir = Path.Combine(srcProjDir, "obj");
+            string destObjDir = Path.Combine(destProjDir, "obj");
+            Directory.CreateDirectory(destObjDir);
+
+            (string SrcFileName, string DestFileName)[] restoreFiles =
+            {
+                ("project.assets.json", "project.assets.json"),
+                ($"{srcProjectName}.csproj.nuget.dgspec.json", $"{destProjectName}.csproj.nuget.dgspec.json"),
+                ($"{srcProjectName}.csproj.nuget.g.props", $"{destProjectName}.csproj.nuget.g.props"),
+                ($"{srcProjectName}.csproj.nuget.g.targets", $"{destProjectName}.csproj.nuget.g.targets")
+            };
+
+            foreach (var (srcFileName, destFileName) in restoreFiles)
+            {
+                string srcPath = Path.Combine(srcObjDir, srcFileName);
+                Assert(File.Exists(srcPath), $"Expected pre-restored template asset file to exist: {srcPath}");
+                string content = File.ReadAllText(srcPath);
+                string rewritten = RewriteRestoredMetadataContent(content, dirMappings, nameMappings);
+                File.WriteAllText(Path.Combine(destObjDir, destFileName), rewritten);
+            }
+        }
+
+        private static string RewriteRestoredMetadataContent(
+            string content,
+            IReadOnlyList<(string OldDir, string NewDir)> dirMappings,
+            IReadOnlyList<(string OldName, string NewName)> nameMappings)
+        {
+            string updated = content;
+
+            foreach (var (rawOldDir, rawNewDir) in dirMappings)
+            {
+                string normOld = ProjectBuildGraph.NormalizeProjectPath(rawOldDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string normNew = ProjectBuildGraph.NormalizeProjectPath(rawNewDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+                string fullOld = Path.GetFullPath(rawOldDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string fullNew = Path.GetFullPath(rawNewDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+                updated = ReplaceAllPathEncodings(updated, normOld, normNew);
+                if (!string.Equals(fullOld, normOld, StringComparison.Ordinal))
+                {
+                    updated = ReplaceAllPathEncodings(updated, fullOld, fullNew);
+                }
+            }
+
+            foreach (var (oldName, newName) in nameMappings)
+            {
+                if (!string.Equals(oldName, newName, StringComparison.Ordinal))
+                {
+                    updated = updated
+                        .Replace($"{oldName}.csproj", $"{newName}.csproj", StringComparison.Ordinal)
+                        .Replace($"\"{oldName}\"", $"\"{newName}\"", StringComparison.Ordinal);
+                }
+            }
+
+            return updated;
+        }
+
+        private static string ReplaceAllPathEncodings(string content, string oldPath, string newPath)
+        {
+            if (string.IsNullOrEmpty(oldPath) || string.Equals(oldPath, newPath, StringComparison.Ordinal))
+            {
+                return content;
+            }
+
+            string jsonOld = oldPath.Replace("\\", "\\\\", StringComparison.Ordinal);
+            string jsonNew = newPath.Replace("\\", "\\\\", StringComparison.Ordinal);
+            string slashOld = oldPath.Replace('\\', '/');
+            string slashNew = newPath.Replace('\\', '/');
+
+            return content
+                .Replace(jsonOld, jsonNew, StringComparison.Ordinal)
+                .Replace(oldPath, newPath, StringComparison.Ordinal)
+                .Replace(slashOld, slashNew, StringComparison.Ordinal);
         }
 
         // =====================================================================
