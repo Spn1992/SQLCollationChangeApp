@@ -19,10 +19,50 @@ namespace CollationModifier.Collections
 
             CheckReentrancy();
 
-            Items.Clear();
-            foreach (var item in collection)
+            if (ReferenceEquals(this, collection) || ReferenceEquals(Items, collection))
             {
-                Items.Add(item);
+                return;
+            }
+
+            Items.Clear();
+
+            if (Items is List<T> itemsList)
+            {
+                if (collection is ICollection<T> sizedCollection)
+                {
+                    int count = sizedCollection.Count;
+                    if (count > 0)
+                    {
+                        if (itemsList.Capacity < count)
+                        {
+                            itemsList.Capacity = count;
+                        }
+                        itemsList.AddRange(sizedCollection);
+                    }
+                }
+                else if (collection is IReadOnlyCollection<T> readOnlyCollection)
+                {
+                    int count = readOnlyCollection.Count;
+                    if (count > 0)
+                    {
+                        if (itemsList.Capacity < count)
+                        {
+                            itemsList.Capacity = count;
+                        }
+                        itemsList.AddRange(collection);
+                    }
+                }
+                else
+                {
+                    itemsList.AddRange(collection);
+                }
+            }
+            else
+            {
+                foreach (var item in collection)
+                {
+                    Items.Add(item);
+                }
             }
 
             OnPropertyChanged(new PropertyChangedEventArgs("Count"));

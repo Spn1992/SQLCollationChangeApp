@@ -32,6 +32,7 @@ namespace CollationModifier.Services
                         WHERE d.database_id > 4";
 
         internal const string SupportedCollationsQuery = "SELECT name, ISNULL(description, N'') AS description FROM sys.fn_helpcollations() ORDER BY name;";
+        private const int DefaultCollationCatalogCapacity = 4000;
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
         private const string DefaultBackupDirectoryQuery = @"
                         DECLARE @path NVARCHAR(4000) = NULL;
@@ -78,6 +79,15 @@ namespace CollationModifier.Services
                         END;
 
                         SELECT ISNULL(@path, '') AS DefaultBackupPath;";
+        private static readonly string ServerInitializationBatchedQuery = $@"
+                        -- 1. Default Backup Directory
+{DefaultBackupDirectoryQuery}
+
+                        -- 2. Databases Catalog
+                        {DatabaseCatalogQuery};
+
+                        -- 3. Supported Collations
+                        {SupportedCollationsQuery}";
         private readonly LoggerService _logger;
         private string _connectionString = string.Empty;
         private string _serverName = string.Empty;
@@ -103,9 +113,29 @@ namespace CollationModifier.Services
                 return;
             }
 
+            if (collations is HashSet<string> existingLookup &&
+                Equals(existingLookup.Comparer, StringComparer.OrdinalIgnoreCase))
+            {
+                SetCachedSupportedCollations(existingLookup);
+                return;
+            }
+
             lock (_collationCacheLock)
             {
                 _cachedSupportedCollations = new HashSet<string>(collations, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        internal void SetCachedSupportedCollations(HashSet<string>? lookup)
+        {
+            if (lookup == null)
+            {
+                return;
+            }
+
+            lock (_collationCacheLock)
+            {
+                _cachedSupportedCollations = lookup;
             }
         }
 
@@ -140,7 +170,6 @@ namespace CollationModifier.Services
             {
                 lock (_collationCacheLock)
                 {
-                    _cachedSupportedCollations?.Clear();
                     _cachedSupportedCollations = null;
                 }
             }
@@ -246,6 +275,7 @@ namespace CollationModifier.Services
         public virtual async Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
             var collations = new List<string>();
+            var supportedCollationLookup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 using (var connection = new SqlConnection(_connectionString))
@@ -253,20 +283,29 @@ namespace CollationModifier.Services
                     await OpenConnectionAsync(connection, cancellationToken);
 
                     using (var command = new SqlCommand(SupportedCollationsQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    using (var reader = await ExecuteReaderAsync(command, cancellationToken))
                     {
                         while (await reader.ReadAsync(cancellationToken))
                         {
-                            var collationInfo = MapCollationInfo(reader);
-                            if (!string.IsNullOrEmpty(collationInfo.Name))
+                            string collationName = reader.FieldCount > 0 && !reader.IsDBNull(0)
+                                ? reader.GetString(0)
+                                : string.Empty;
+                            if (!string.IsNullOrEmpty(collationName))
                             {
-                                collations.Add(collationInfo.Name);
+                                if (collations.Count == 0)
+                                {
+                                    collations.EnsureCapacity(DefaultCollationCatalogCapacity);
+                                    supportedCollationLookup.EnsureCapacity(DefaultCollationCatalogCapacity);
+                                }
+
+                                collations.Add(collationName);
+                                supportedCollationLookup.Add(collationName.Trim());
                             }
                         }
                     }
                 }
 
-                CacheSupportedCollations(collations);
+                SetCachedSupportedCollations(supportedCollationLookup);
             }
             catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -297,18 +336,8 @@ namespace CollationModifier.Services
                 {
                     await OpenConnectionAsync(connection, cancellationToken);
 
-                    var batchedQuery = $@"
-                        -- 1. Default Backup Directory
-{DefaultBackupDirectoryQuery}
-
-                        -- 2. Databases Catalog
-                        {DatabaseCatalogQuery};
-
-                        -- 3. Supported Collations
-                        {SupportedCollationsQuery}";
-
-                    using (var command = new SqlCommand(batchedQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    using (var command = new SqlCommand(ServerInitializationBatchedQuery, connection))
+                    using (var reader = await ExecuteReaderAsync(command, cancellationToken))
                     {
                         // Result Set 1: Default Backup Directory
                         if (await reader.ReadAsync(cancellationToken))
@@ -337,17 +366,28 @@ namespace CollationModifier.Services
                         // Result Set 3: Supported Collations
                         if (await reader.NextResultAsync(cancellationToken))
                         {
+                            var supportedCollationLookup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                             while (await reader.ReadAsync(cancellationToken))
                             {
                                 var collationInfo = MapCollationInfo(reader);
                                 if (!string.IsNullOrEmpty(collationInfo.Name))
                                 {
+                                    if (initData.CollationCatalog.Count == 0)
+                                    {
+                                        initData.SupportedCollations.EnsureCapacity(DefaultCollationCatalogCapacity);
+                                        initData.CollationCatalog.EnsureCapacity(DefaultCollationCatalogCapacity);
+                                        supportedCollationLookup.EnsureCapacity(DefaultCollationCatalogCapacity);
+                                    }
+
                                     initData.SupportedCollations.Add(collationInfo.Name);
                                     initData.CollationCatalog.Add(collationInfo);
-                                    initData.CollationDescriptions[collationInfo.Name] = collationInfo.Description;
+                                    supportedCollationLookup.Add(collationInfo.Name.Trim());
                                 }
                             }
-                            CacheSupportedCollations(initData.SupportedCollations);
+
+                            initData.SupportedCollationLookup = supportedCollationLookup;
+                            initData.IsCanonicalCatalog = true;
+                            SetCachedSupportedCollations(supportedCollationLookup);
                             _logger.LogInfo($"Retrieved {initData.SupportedCollations.Count} supported collations.");
                         }
                     }
