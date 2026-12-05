@@ -47,7 +47,7 @@ namespace CollationModifier.ViewModels
             add
             {
                 _canExecuteChanged += value;
-#if NETFRAMEWORK || WINDOWS
+#if WINDOWS
                 try
                 {
                     CommandManager.RequerySuggested += value;
@@ -61,7 +61,7 @@ namespace CollationModifier.ViewModels
             remove
             {
                 _canExecuteChanged -= value;
-#if NETFRAMEWORK || WINDOWS
+#if WINDOWS
                 try
                 {
                     CommandManager.RequerySuggested -= value;
