@@ -8,7 +8,7 @@ using MSBuildDiagnosticPatcher.Models;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
-    public class PatchGenerator
+    public partial class PatchGenerator
     {
         internal const int MaxTypeNormalizationDepth = 64;
 
@@ -143,8 +143,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 patchedClasses.Add($"{verifiedTargetPath}|{targetClassName}");
 
-                var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(verifiedTargetPath);
-                string newline = DetectNewline(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(group.Key.FileKey, out var cachedFile))
+                {
+                    var (readContent, _, readBom) = ReadFileWithEncoding(verifiedTargetPath);
+                    string readNewline = DetectNewline(readContent);
+                    var readScanned = CSharpLexer.Scan(readContent);
+                    cachedFile = (readContent, readBom, readNewline, readScanned);
+                    scannedFileCache[group.Key.FileKey] = cachedFile;
+                }
+
+                string contentWithoutBom = cachedFile.ContentWithoutBom;
+                bool hasUtf8Bom = cachedFile.HasUtf8Bom;
+                string newline = cachedFile.Newline;
+                ScannedSource scanned = cachedFile.Scanned;
 
                 var memberInfos = new List<InterfaceMemberInfo>();
                 var seenMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -210,10 +221,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                var scannedClass = CSharpLexer.Scan(contentWithoutBom);
                 bool omitVirtual = false;
-                string searchScopeSource = scannedClass.CommentStripped;
-                if (CSharpLexer.TryFindTypeScopeFromMasked(scannedClass.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
+                string searchScopeSource = scanned.CommentStripped;
+                if (CSharpLexer.TryFindTypeScopeFromMasked(scanned.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
                 {
                     omitVirtual = targetScope.IsSealed || targetScope.IsStruct;
                     if (!string.IsNullOrWhiteSpace(targetClassName) && targetScope.CloseBraceIndex > targetScope.OpenBraceIndex)
@@ -250,7 +260,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
                 string patchFileName = BuildUniquePatchFileName(verifiedTargetPath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
+                var patchCandidate = CreatePatchForFileCore(
                     verifiedTargetPath,
                     diffSourceContent,
                     hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
@@ -543,7 +553,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var targetSet = new HashSet<string>(targetInterfaces, StringComparer.Ordinal);
             var results = new List<(string, List<string>, string, string)>();
 
-            var classMatches = Regex.Matches(sanitized, @"\bclass\s+(?<name>@?[A-Za-z_][A-Za-z0-9_]*)");
+            var classMatches = ClassDeclarationRegex().Matches(sanitized);
             foreach (Match match in classMatches)
             {
                 // Ignore generic constraints such as 'where T : class'
@@ -611,7 +621,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
 
                 string baseClause = sanitized.Substring(colonIdx + 1, openBrace - colonIdx - 1);
-                var whereMatch = Regex.Match(baseClause, @"\bwhere\b");
+                var whereMatch = WhereKeywordRegex().Match(baseClause);
                 if (whereMatch.Success)
                 {
                     baseClause = baseClause.Substring(0, whereMatch.Index);
@@ -620,7 +630,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 var matchedInterfaces = new List<string>();
                 foreach (string rawBaseType in SplitBaseTypes(baseClause))
                 {
-                    string cleanBase = Regex.Replace(rawBaseType.Trim(), @"\s+", "");
+                    string cleanBase = WhitespaceRegex().Replace(rawBaseType.Trim(), "");
                     cleanBase = cleanBase.Replace("global::", "");
                     int lt = cleanBase.IndexOf('<');
                     string outerPart = lt >= 0 ? cleanBase.Substring(0, lt) : cleanBase;
@@ -755,8 +765,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
                 else if (delimiterKind == "{" || delimiterKind == "=>")
                 {
-                    if (Regex.IsMatch(headerSan, @"\b(?:class|struct|interface|enum|record|event)\b") ||
-                        Regex.IsMatch(headerSan, @"\bthis\s*\["))
+                    if (NonPropertyClassMemberKeywordRegex().IsMatch(headerSan) ||
+                        IndexerHeaderRegex().IsMatch(headerSan))
                     {
                         continue;
                     }
@@ -794,7 +804,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            var match = Regex.Match(cleaned, @"(?:[A-Za-z_][A-Za-z0-9_<>]*\.)?(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$");
+            var match = DeclarationMemberNameRegex().Match(cleaned);
             if (!match.Success)
             {
                 return null;
@@ -1146,20 +1156,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-            for (int i = 0; i < masked.Length; i++)
-            {
-                char c = masked[i];
-                if (c == '<') angle++;
-                else if (c == '>' && angle > 0) angle--;
-                else if (c == '[') bracket++;
-                else if (c == ']' && bracket > 0) bracket--;
-                else if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '=' && angle == 0 && bracket == 0 && paren == 0)
+                var tokens = clean.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length >= 2)
                 {
-                    hasDefault = true;
-                    defaultValue = paramText.Substring(i + 1).Trim();
-                    return paramText.Substring(0, i).Trim();
+                    string name = tokens[tokens.Length - 1];
+                    string type = string.Join(" ", tokens.Take(tokens.Length - 1));
+                    result.Add((type, name, hasDefault, defVal));
                 }
             }
 
@@ -1170,6 +1172,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
         {
             hasDefault = false;
             defaultValue = string.Empty;
+
+            if (!paramText.Contains('='))
+            {
+                return paramText;
+            }
 
             string masked = CSharpLexer.MaskCommentsAndLiterals(paramText);
             int angle = 0;
@@ -1206,9 +1213,58 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            string effectiveOriginal = !originalContent.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath)
-                ? "\uFEFF" + originalContent
-                : originalContent;
+            return CreatePatchForFileCore(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride)
+        {
+            if (string.IsNullOrWhiteSpace(className) || !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
+            string effectiveOriginal = originalContent;
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
+            }
 
             // Find insertion point before class closing brace
             int insertPos = effectiveMasked != null
@@ -1300,7 +1356,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
+            {
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
                 return -1;
             }
@@ -1788,7 +1850,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return null;
             }
 
-            if (Regex.IsMatch(clean, @"\b(?:class|struct|interface|record|enum|event|delegate|namespace)\b"))
+            if (NonCallableOrPropertyKeywordRegex().IsMatch(clean))
             {
                 return null;
             }
@@ -1839,7 +1901,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             {
                 if (clean.Contains('=') || clean.Contains('['))
                 {
-                    if (Regex.IsMatch(clean, @"\bthis\s*\["))
+                    if (IndexerHeaderRegex().IsMatch(clean))
                     {
                         return null;
                     }
@@ -1984,7 +2046,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string afterParen = header.Substring(closeParen + 1);
-            var whereMatch = Regex.Match(afterParen, @"^\s+where\s+\w+\s*:");
+            var whereMatch = TrailingGenericConstraintRegex().Match(afterParen);
             if (whereMatch.Success)
             {
                 return header.Substring(0, closeParen + 1);
@@ -2292,7 +2354,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static string StripNamespaceAndMapBuiltin(string typeName)
         {
-            string clean = Regex.Replace(typeName, @"\s+", "");
+            string clean = WhitespaceRegex().Replace(typeName, "");
             if (clean.StartsWith("global::", StringComparison.Ordinal))
             {
                 clean = clean.Substring(8);
@@ -2371,6 +2433,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static int FindTopLevelEquals(string param)
         {
+            if (!param.Contains('='))
+            {
+                return -1;
+            }
+
             string masked = CSharpLexer.MaskCommentsAndLiterals(param);
             int angleDepth = 0;
             int parenDepth = 0;
@@ -2610,5 +2677,29 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             return null;
         }
+
+        [GeneratedRegex(@"\bclass\s+(?<name>@?[A-Za-z_][A-Za-z0-9_]*)")]
+        private static partial Regex ClassDeclarationRegex();
+
+        [GeneratedRegex(@"\bwhere\b")]
+        private static partial Regex WhereKeywordRegex();
+
+        [GeneratedRegex(@"\s+")]
+        private static partial Regex WhitespaceRegex();
+
+        [GeneratedRegex(@"\b(?:class|struct|interface|enum|record|event)\b")]
+        private static partial Regex NonPropertyClassMemberKeywordRegex();
+
+        [GeneratedRegex(@"\bthis\s*\[")]
+        private static partial Regex IndexerHeaderRegex();
+
+        [GeneratedRegex(@"(?:[A-Za-z_][A-Za-z0-9_<>]*\.)?(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$")]
+        private static partial Regex DeclarationMemberNameRegex();
+
+        [GeneratedRegex(@"\b(?:class|struct|interface|record|enum|event|delegate|namespace)\b")]
+        private static partial Regex NonCallableOrPropertyKeywordRegex();
+
+        [GeneratedRegex(@"^\s+where\s+\w+\s*:")]
+        private static partial Regex TrailingGenericConstraintRegex();
     }
 }

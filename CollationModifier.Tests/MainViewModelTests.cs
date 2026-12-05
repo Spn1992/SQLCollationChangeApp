@@ -9406,7 +9406,10 @@ namespace CollationModifier.Tests
                 var preflightButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
                 var processButton = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" &&
+                        (e.Attribute(xNs + "Name")?.Value == "btnProcessCollationChange" ||
+                         e.Attribute("Content")?.Value == "Process Collation Change" ||
+                         e.Attribute("Content")?.Value == "_Process Collation Change"));
                 var cancelOpButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
                 Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",

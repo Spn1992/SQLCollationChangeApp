@@ -3,11 +3,12 @@ using System.Text.RegularExpressions;
 
 namespace MSBuildDiagnosticPatcher.Parsers
 {
-    public static class AnsiCleaner
+    public static partial class AnsiCleaner
     {
-        public static readonly Regex AnsiRegex = new Regex(
-            @"\x1B\[[^@-~]*[@-~]",
-            RegexOptions.Compiled);
+        public static readonly Regex AnsiRegex = CreateAnsiRegex();
+
+        [GeneratedRegex(@"\x1B\[[^@-~]*[@-~]")]
+        private static partial Regex CreateAnsiRegex();
 
         public static string Clean(string? input)
         {

@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 
 namespace CollationModifier.Services
 {
-    public class DatabaseService : IDatabaseService
+    public partial class DatabaseService : IDatabaseService
     {
         internal const string DatabaseCatalogQuery = @"
                         SELECT
@@ -32,7 +32,6 @@ namespace CollationModifier.Services
                         WHERE d.database_id > 4";
 
         internal const string SupportedCollationsQuery = "SELECT name, ISNULL(description, N'') AS description FROM sys.fn_helpcollations() ORDER BY name;";
-        private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
         private const string DefaultBackupDirectoryQuery = @"
                         DECLARE @path NVARCHAR(4000) = NULL;
 
@@ -389,7 +388,7 @@ namespace CollationModifier.Services
                 throw new ArgumentException($"Backup directory path contains invalid path characters: '{backupDirectory}'");
             }
 
-            bool isWindowsDrive = System.Text.RegularExpressions.Regex.IsMatch(trimmedPath, @"^[a-zA-Z]:[\\/]");
+            bool isWindowsDrive = WindowsDrivePrefixRegex().IsMatch(trimmedPath);
             bool isUncShare = trimmedPath.StartsWith(@"\\") || trimmedPath.StartsWith("//");
             bool isLinuxRoot = trimmedPath.StartsWith("/");
 
@@ -407,12 +406,12 @@ namespace CollationModifier.Services
             }
 
             string trimmed = backupDirectory.Trim();
-            if (Regex.IsMatch(trimmed, @"^[a-zA-Z]:[\\/]+$"))
+            if (WindowsDriveRootRegex().IsMatch(trimmed))
             {
                 return trimmed.Substring(0, 2) + @"\";
             }
 
-            if (Regex.IsMatch(trimmed, @"^/+$"))
+            if (UnixRootSlashesRegex().IsMatch(trimmed))
             {
                 return "/";
             }
@@ -427,7 +426,7 @@ namespace CollationModifier.Services
                 return false;
             }
 
-            return CollationRegex.IsMatch(collation);
+            return CollationRegex().IsMatch(collation);
         }
 
         public static void ValidateCollationFormat(string? collation)
@@ -1662,7 +1661,7 @@ namespace CollationModifier.Services
             {
                 if (!string.IsNullOrEmpty(e.Message))
                 {
-                    var match = System.Text.RegularExpressions.Regex.Match(e.Message, @"(\d+)\s*percent\s+processed", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    var match = PercentProcessedRegex().Match(e.Message);
                     if (match.Success && int.TryParse(match.Groups[1].Value, out int percent))
                     {
                         progress.Report(percent);
@@ -1670,5 +1669,20 @@ namespace CollationModifier.Services
                 }
             };
         }
+
+        [GeneratedRegex(@"^[a-zA-Z0-9_]+$")]
+        private static partial Regex CollationRegex();
+
+        [GeneratedRegex(@"^[a-zA-Z]:[\\/]")]
+        private static partial Regex WindowsDrivePrefixRegex();
+
+        [GeneratedRegex(@"^[a-zA-Z]:[\\/]+$")]
+        private static partial Regex WindowsDriveRootRegex();
+
+        [GeneratedRegex(@"^/+$")]
+        private static partial Regex UnixRootSlashesRegex();
+
+        [GeneratedRegex(@"(\d+)\s*percent\s+processed", RegexOptions.IgnoreCase)]
+        private static partial Regex PercentProcessedRegex();
     }
 }

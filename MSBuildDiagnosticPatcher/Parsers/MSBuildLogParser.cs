@@ -6,15 +6,17 @@ using MSBuildDiagnosticPatcher.Models;
 
 namespace MSBuildDiagnosticPatcher.Parsers
 {
-    public class MSBuildLogParser
+    public partial class MSBuildLogParser
     {
-        private static readonly Regex CompilerDiagnosticRegex = new Regex(
+        [GeneratedRegex(
             @"^(?>\d+(?::\d+)?>\s*|)(?<file>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~][a-zA-Z0-9_\-./\\ ()@+~]*?)\((?<line>\d+)(?:,(?<col>\d+)(?:,\d+){0,2})?\):\s*(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>[A-Za-z]{1,8}\d{4,5}[a-zA-Z]?):\s*(?<message>.*?)(?:\s+\[(?<project>[^\]]+)\])?\s*$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.IgnoreCase)]
+        private static partial Regex CompilerDiagnosticRegex();
 
-        private static readonly Regex MSBuildErrorRegex = new Regex(
+        [GeneratedRegex(
             @"^(?>\d+(?::\d+)?>\s*|)(?:(?!(?:[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?:fatal error|error|warning|info|message)\s+[A-Za-z]{1,8}\d{3,5}[a-zA-Z]?\s*:)(?<file>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~][a-zA-Z0-9_\-./\\ ()@+~]*?)\s*:\s*)?(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>(?:CS|BC|FS|MSB|NETSDK|NU|MC|CA|SYSLIB)\d{4,5}[a-zA-Z]?):\s*(?<message>.*?)(?:\s+\[(?<project>[^\]]+)\])?\s*$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.IgnoreCase)]
+        private static partial Regex MSBuildErrorRegex();
 
         public List<CompilerDiagnostic> ParseText(string logContent)
         {
@@ -74,7 +76,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             if (cleanLine.Contains("):", StringComparison.Ordinal))
             {
-                var match = CompilerDiagnosticRegex.Match(cleanLine);
+                var match = CompilerDiagnosticRegex().Match(cleanLine);
                 if (match.Success)
                 {
                     return CreateFromMatch(match, rawLine);
@@ -83,7 +85,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             if (HasMSBuildDiagnosticCode(cleanLine))
             {
-                var msbMatch = MSBuildErrorRegex.Match(cleanLine);
+                var msbMatch = MSBuildErrorRegex().Match(cleanLine);
                 if (msbMatch.Success)
                 {
                     return CreateFromMatch(msbMatch, rawLine);

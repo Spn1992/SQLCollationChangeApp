@@ -5,14 +5,17 @@ using System.Threading.Tasks;
 
 namespace CollationModifier.Services
 {
-    public static class GlobalExceptionHandler
+    public static partial class GlobalExceptionHandler
     {
         internal static readonly TimeSpan RedactionRegexTimeout = TimeSpan.FromMilliseconds(250);
 
-        internal static readonly Regex CredentialRedactionRegex = new Regex(
+        internal static readonly Regex CredentialRedactionRegex = CreateCredentialRedactionRegex();
+
+        [GeneratedRegex(
             @"\b(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^;'""\r\n]+|[^;'""\r\n]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^,\r\n'""]+|[^,\r\n'""]*))",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant,
-            RedactionRegexTimeout);
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            matchTimeoutMilliseconds: 250)]
+        private static partial Regex CreateCredentialRedactionRegex();
 
         public static string SanitizeExceptionMessage(string? message)
         {
