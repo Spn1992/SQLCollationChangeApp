@@ -11,6 +11,9 @@ jobs:
   verify-build-and-test:
     name: Verify Build and Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      MSBUILDDISABLENODEREUSE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +60,7 @@ jobs:
           } 2>&1 | tee build-diagnostics/build-and-test.log
 
       - name: Restore solution dependencies
+        timeout-minutes: 5
         run: dotnet restore SQLCollationChangeApp.sln --locked-mode 2>&1 | tee -a build-diagnostics/build-and-test.log
 
       - name: Verify lockfiles remain clean after restore
@@ -86,17 +90,21 @@ jobs:
           } 2>&1 | tee -a build-diagnostics/build-and-test.log
 
       - name: Build solution
+        timeout-minutes: 5
         run: dotnet build SQLCollationChangeApp.sln --no-restore -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log
 
       - name: Run solution unit tests
+        timeout-minutes: 10
         run: dotnet test SQLCollationChangeApp.sln --no-build -p:UseSharedCompilation=false 2>&1 | tee -a build-diagnostics/build-and-test.log
 
       - name: Generate diagnostics and candidate patches
-        if: failure()
+        if: failure() || cancelled()
+        timeout-minutes: 5
         run: bin/msbuild-patcher build-diagnostics/build-and-test.log
 
       - name: Append diagnostic report to step summary
-        if: failure()
+        if: failure() || cancelled()
+        timeout-minutes: 2
         run: |
           if [ -f "build-diagnostics/diagnostic-report.md" ]; then
             max_size=1048576
@@ -131,7 +139,8 @@ jobs:
           fi
 
       - name: Upload diagnostic reports and logs
-        if: failure()
+        if: failure() || cancelled()
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: build-diagnostics-report-${{ matrix.os }}

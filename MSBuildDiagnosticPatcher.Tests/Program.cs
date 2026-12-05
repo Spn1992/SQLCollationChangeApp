@@ -169,11 +169,27 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits", Test_Workflow_PostMergeBuildVerification_PinsNet10SdkAndEnforcesNu1900Audits);
             RunTest("DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild", Test_DirectoryBuildTargets_VSTestScoping_EmitsMSB3073OnCrashAndPreservesCrossTargetingXamlBuild);
 
-            // 10. Bounded Recursion & Iterative Lexer State Hardening Tests
+            // 10. Path Confinement & Identifier Security Tests
+            RunTest("PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot", Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot);
+            RunTest("PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal", Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal);
+            RunTest("PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops", Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops);
+            RunTest("PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure", Test_PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure);
+            RunTest("PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot", Test_PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot);
+            RunTest("WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint", Test_WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint);
+            RunTest("InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot", Test_InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot);
+            RunTest("PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot", Test_PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot);
+            RunTest("Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly", Test_Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly);
+
+            // 11. Bounded Recursion & Iterative Lexer State Hardening Tests
             RunTest("CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks", Test_CSharpLexer_DeepNestedInterpolatedAndRawStrings_BoundedHeapStackAndExactMasks);
             RunTest("CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap", Test_CSharpLexer_DeepNestedNamespacesAndTypes_IterativeWorklistAndDepthCap);
             RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
             RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
+
+            // 12. Suite Log Buffering, Heavy Stderr Draining & Bounded Process Tree Tests
+            RunTest("ConsoleTestRunner_ParallelMultiNodeFailingSuites_BuffersNonInterleavedBlocksAndExtractsAllDiagnostics", Test_ConsoleTestRunner_ParallelMultiNodeFailingSuites_BuffersNonInterleavedBlocksAndExtractsAllDiagnostics);
+            RunTest("ProcessHelpers_HeavyStderrOver128KB_CompletesUnder2SecondsWithoutDeadlock", Test_ProcessHelpers_HeavyStderrOver128KB_CompletesUnder2SecondsWithoutDeadlock);
+            RunTest("BoundedProcessRunner_OpenPipeChildProcess_TimesOutAndStopsProcessTree", Test_BoundedProcessRunner_OpenPipeChildProcess_TimesOutAndStopsProcessTree);
 
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
@@ -3097,49 +3113,16 @@ public class AuditSink : IAuditSink
                     "Help invocation must not create build-diagnostics directory");
 
                 // 2. Execute launcher process from outside REPO_ROOT
-                (int ExitCode, string Output) RunLauncher(params string[] launcherArgs)
-                {
-                    var psi = new ProcessStartInfo
-                    {
-                        WorkingDirectory = outsideCwd,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-
-                    if (OperatingSystem.IsWindows())
-                    {
-                        psi.FileName = "cmd.exe";
-                        string quotedArgs = string.Join(" ", launcherArgs.Select(a => $"\"{a}\""));
-                        psi.Arguments = launcherArgs.Length == 0
-                            ? $"/c \"\"{cmdLauncherPath}\"\""
-                            : $"/c \"\"{cmdLauncherPath}\" {quotedArgs}\"";
-                    }
-                    else
-                    {
-                        psi.FileName = "bash";
-                        psi.ArgumentList.Add(launcherPath);
-                        foreach (var arg in launcherArgs)
-                        {
-                            psi.ArgumentList.Add(arg);
-                        }
-                    }
-
-                    using var proc = Process.Start(psi)!;
-                    string stdout = proc.StandardOutput.ReadToEnd();
-                    string stderr = proc.StandardError.ReadToEnd();
-                    proc.WaitForExit();
-                    return (proc.ExitCode, stdout + "\n" + stderr);
-                }
+                (int ExitCode, string Output) RunLauncherLocal(params string[] launcherArgs) =>
+                    RunLauncher(outsideCwd, launcherPath, cmdLauncherPath, launcherArgs, DefaultChildProcessTimeoutMs);
 
                 // 2a. Empty arguments invocation prints help and returns 0
-                var emptyRun = RunLauncher();
+                var emptyRun = RunLauncherLocal();
                 Assert(emptyRun.ExitCode == 0, $"Expected exit code 0 for empty-arg launcher run, got {emptyRun.ExitCode}:\n{emptyRun.Output}");
                 Assert(emptyRun.Output.Contains("Usage:"), $"Expected help output for empty-arg launcher run, got:\n{emptyRun.Output}");
 
                 // 2b. -h invocation through launcher prints help and returns 0
-                var helpRun = RunLauncher("-h");
+                var helpRun = RunLauncherLocal("-h");
                 Assert(helpRun.ExitCode == 0, $"Expected exit code 0 for -h launcher run, got {helpRun.ExitCode}:\n{helpRun.Output}");
                 Assert(helpRun.Output.Contains("Usage:"), $"Expected help output for -h launcher run, got:\n{helpRun.Output}");
 
@@ -3148,7 +3131,7 @@ public class AuditSink : IAuditSink
                 File.WriteAllText(repoRelativeLog,
                     "Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member 'IDatabaseService.AlterCollationAsync(string, string, CancellationToken)' [CollationModifier/CollationModifier.csproj]\n");
 
-                var repoRelRun = RunLauncher(repoRelativeLog);
+                var repoRelRun = RunLauncherLocal(repoRelativeLog);
                 Assert(repoRelRun.ExitCode == 1, $"Expected exit code 1 without -a when error is unpatched, got {repoRelRun.ExitCode}:\n{repoRelRun.Output}");
 
                 string generatedPatchPath = Path.Combine(outsideCwd, "build-diagnostics", "DatabaseService.patch");
@@ -3177,7 +3160,7 @@ public class CustomTask : ICustomTask
                 File.WriteAllText(customLog,
                     "CustomTask.cs(2,14): error CS0535: 'CustomTask' does not implement interface member 'ICustomTask.ExecuteCustom(int)'\n");
 
-                var overrideRun = RunLauncher(customLog, "-p", customProjectRoot, "-a", "-y");
+                var overrideRun = RunLauncherLocal(customLog, "-p", customProjectRoot, "-a", "-y");
                 Assert(overrideRun.ExitCode == 0, $"Expected exit code 0 when explicit -p remedies custom project error, got {overrideRun.ExitCode}:\n{overrideRun.Output}");
                 Assert(File.ReadAllText(customClassFile).Contains("public virtual string ExecuteCustom(int retries)"),
                     "Expected CustomTask.cs in customProjectRoot to be patched via -p override");
@@ -3479,7 +3462,7 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, new[] { typeof(string) })!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -3551,6 +3534,196 @@ public class SyncService : ISyncService
             Assert(fallbackPublic == fallbackFromMasked, $"Expected empty-class fallback {fallbackFromMasked}, got {fallbackPublic}");
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator(Path.GetDirectoryName(tempFile)!);
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
         static void Test_PatchApplicator_ApplyPatches_BatchesMultiTypeInSingleReadScanAndWrite()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"patch_batch_multi_{Guid.NewGuid():N}");
@@ -3595,7 +3768,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3745,7 +3918,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3937,7 +4110,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4118,7 +4291,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -4209,7 +4382,59 @@ public class UnifiedHub : IHubA, IHubB
             Console.WriteLine($"    [Perf] MainViewModelTests 1-type: {oneTypeMs:F3} ms, {oneTypeBytes:N0} bytes, {oneTypeScans} scan(s); 10-type: {tenTypeMs:F3} ms, {tenTypeBytes:N0} bytes, {tenTypeScans} scan(s)");
         }
 
-        private static void RunGitCommand(string workingDirectory, string arguments)
+        private const int DefaultChildProcessTimeoutMs = 120_000;
+
+        private static (int ExitCode, string Output) RunLauncher(
+            string workingDirectory,
+            string bashLauncherPath,
+            string windowsCmdLauncherPath,
+            string[] launcherArgs,
+            int timeoutMs = DefaultChildProcessTimeoutMs) =>
+            RunLauncherWithTimeout(workingDirectory, bashLauncherPath, windowsCmdLauncherPath, launcherArgs, timeoutMs);
+
+        private static (int ExitCode, string Output) RunLauncherWithTimeout(
+            string workingDirectory,
+            string bashLauncherPath,
+            string windowsCmdLauncherPath,
+            string[] launcherArgs,
+            int timeoutMs = DefaultChildProcessTimeoutMs)
+        {
+            var psi = new ProcessStartInfo
+            {
+                WorkingDirectory = workingDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+
+            if (OperatingSystem.IsWindows())
+            {
+                psi.FileName = "cmd.exe";
+                string quotedArgs = string.Join(" ", launcherArgs.Select(a => $"\"{a}\""));
+                psi.Arguments = launcherArgs.Length == 0
+                    ? $"/c \"\"{windowsCmdLauncherPath}\"\""
+                    : $"/c \"\"{windowsCmdLauncherPath}\" {quotedArgs}\"";
+            }
+            else
+            {
+                psi.FileName = "bash";
+                psi.ArgumentList.Add(bashLauncherPath);
+                foreach (var arg in launcherArgs)
+                {
+                    psi.ArgumentList.Add(arg);
+                }
+            }
+
+            var result = BoundedProcessRunner.Run(psi, TimeSpan.FromMilliseconds(timeoutMs));
+            Assert(result.Started, "Failed to start launcher process.");
+            Assert(!result.TimedOut, $"Launcher process timed out after {timeoutMs} ms.\nSTDOUT: {result.Stdout}\nSTDERR: {result.Stderr}");
+            return (result.ExitCode, result.Stdout + "\n" + result.Stderr);
+        }
+
+        private static void RunGitCommand(string workingDirectory, string arguments, int timeoutMs = DefaultChildProcessTimeoutMs)
         {
             var psi = new ProcessStartInfo("git", arguments)
             {
@@ -4219,13 +4444,12 @@ public class UnifiedHub : IHubA, IHubB
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
-            using var proc = Process.Start(psi);
-            Assert(proc != null, $"Failed to start git {arguments}");
-            string stdout = proc!.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
-            Assert(proc.ExitCode == 0, $"git {arguments} failed (exit {proc.ExitCode}):\nSTDOUT: {stdout}\nSTDERR: {stderr}");
+            var result = BoundedProcessRunner.Run(psi, TimeSpan.FromMilliseconds(timeoutMs));
+            Assert(result.Started, $"Failed to start git {arguments}");
+            Assert(!result.TimedOut, $"git {arguments} timed out after {timeoutMs} ms:\nSTDOUT: {result.Stdout}\nSTDERR: {result.Stderr}");
+            Assert(result.ExitCode == 0, $"git {arguments} failed (exit {result.ExitCode}):\nSTDOUT: {result.Stdout}\nSTDERR: {result.Stderr}");
         }
 
         private static void AssertNoBareLf(string text, string context)
@@ -5330,17 +5554,26 @@ Time Elapsed 00:00:01.42
             string launcherContent = File.ReadAllText(launcherPath);
             Assert(launcherContent.Contains("MSBuildDiagnosticPatcher.dll"), "Launcher script bin/msbuild-patcher must execute prebuilt MSBuildDiagnosticPatcher.dll");
             Assert(launcherContent.Contains("-p:UseSharedCompilation=false"), "Launcher script bin/msbuild-patcher must pass -p:UseSharedCompilation=false on fallback build");
+            Assert(launcherContent.Contains("MSBUILDDISABLENODEREUSE=1"), "Launcher script bin/msbuild-patcher must set MSBUILDDISABLENODEREUSE=1");
             Assert(!Regex.IsMatch(launcherContent, @"\bdotnet\s+run\b"), "Launcher script bin/msbuild-patcher must not invoke dotnet run");
 
             string cmdLauncherPath = FindLauncherCmdPath();
             string cmdLauncherContent = File.ReadAllText(cmdLauncherPath);
             Assert(cmdLauncherContent.Contains("MSBuildDiagnosticPatcher.dll"), "Launcher script bin/msbuild-patcher.cmd must execute prebuilt MSBuildDiagnosticPatcher.dll");
             Assert(cmdLauncherContent.Contains("-p:UseSharedCompilation=false"), "Launcher script bin/msbuild-patcher.cmd must pass -p:UseSharedCompilation=false on fallback build");
+            Assert(cmdLauncherContent.Contains("MSBUILDDISABLENODEREUSE=1"), "Launcher script bin/msbuild-patcher.cmd must set MSBUILDDISABLENODEREUSE=1");
             Assert(!Regex.IsMatch(cmdLauncherContent, @"\bdotnet\s+run\b"), "Launcher script bin/msbuild-patcher.cmd must not invoke dotnet run");
 
-            // Requirement 2: Invoke bin/msbuild-patcher on build-diagnostics/build-and-test.log under if: failure()
+            // Job and step timeout + node reuse environment requirements
+            Assert(Regex.IsMatch(content, @"(?m)^    timeout-minutes:\s*\d+"), "Workflow job must declare explicit timeout-minutes");
+            Assert(Regex.IsMatch(content, @"(?m)^        timeout-minutes:\s*\d+"), "Workflow steps must declare explicit timeout-minutes");
+            Assert(Regex.IsMatch(content, @"MSBUILDDISABLENODEREUSE:\s*[""']?1[""']?"), "Workflow must set MSBUILDDISABLENODEREUSE=1");
+
+            // Requirement 2: Invoke bin/msbuild-patcher on build-diagnostics/build-and-test.log under if: failure() || cancelled()
             Assert(content.Contains("bin/msbuild-patcher build-diagnostics/build-and-test.log"), "Workflow must invoke bin/msbuild-patcher build-diagnostics/build-and-test.log");
-            Assert(content.Contains("if: failure()"), "Diagnostic reporting steps must run under if: failure()");
+            int diagConditionCount = Regex.Matches(content, @"(?m)^\s*if:\s*failure\(\)\s*\|\|\s*cancelled\(\)\s*$").Count;
+            Assert(diagConditionCount == 3, $"All 3 diagnostic and artifact steps must run under 'if: failure() || cancelled()', found {diagConditionCount}");
+            Assert(!Regex.IsMatch(content, @"(?m)^\s*if:\s*failure\(\)\s*$"), "Workflow must not leave diagnostic steps gated solely on 'if: failure()'");
 
             // Verify diagnostic-report.md exists and 1048576-byte truncation is preserved before writing to $GITHUB_STEP_SUMMARY
             Assert(content.Contains("build-diagnostics/diagnostic-report.md"), "Workflow must reference build-diagnostics/diagnostic-report.md");
@@ -5622,7 +5855,8 @@ Time Elapsed 00:00:01.42
         private static (int ExitCode, string Stdout, string Stderr) RunLauncherProcess(
             string targetRepoRoot,
             string shimDir,
-            string[] args)
+            string[] args,
+            int timeoutMs = DefaultChildProcessTimeoutMs)
         {
             ProcessStartInfo psi;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -5657,12 +5891,12 @@ Time Elapsed 00:00:01.42
 
             string existingPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
             psi.Environment["PATH"] = $"{shimDir}{Path.PathSeparator}{existingPath}";
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
-            using var proc = Process.Start(psi)!;
-            Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
-            Task<string> errTask = proc.StandardError.ReadToEndAsync();
-            proc.WaitForExit();
-            return (proc.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+            var result = BoundedProcessRunner.Run(psi, TimeSpan.FromMilliseconds(timeoutMs));
+            Assert(result.Started, "Failed to start launcher process.");
+            Assert(!result.TimedOut, $"Launcher process timed out after {timeoutMs} ms.\nStdout: {result.Stdout}\nStderr: {result.Stderr}");
+            return (result.ExitCode, result.Stdout, result.Stderr);
         }
 
         static void Test_Workflow_PostMergeBuildVerification_EnforcesLockedRestoresAndUnifiedLockfiles()
@@ -6571,7 +6805,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6671,7 +6905,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
@@ -8330,7 +8564,20 @@ public static class Program
             }
         }
 
-        private static (int ExitCode, string Output) RunDotnetProcess(string arguments, string workingDirectory)
+        private static (int ExitCode, string Output) RunDotnetProcess(
+            string arguments,
+            string workingDirectory,
+            int timeoutMs = DefaultChildProcessTimeoutMs)
+        {
+            var result = RunDotnetProcessBounded(arguments, workingDirectory, timeoutMs);
+            Assert(!result.TimedOut, $"dotnet {arguments} timed out after {timeoutMs} ms.\nOutput:\n{result.Output}");
+            return (result.ExitCode, result.Output);
+        }
+
+        private static (int ExitCode, string Output, bool TimedOut) RunDotnetProcessBounded(
+            string arguments,
+            string workingDirectory,
+            int timeoutMs = DefaultChildProcessTimeoutMs)
         {
             var psi = new ProcessStartInfo("dotnet", arguments)
             {
@@ -8340,13 +8587,14 @@ public static class Program
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            psi.Environment["DOTNET_NOLOGO"] = "1";
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
-            using var proc = Process.Start(psi)!;
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-            var stderrTask = proc.StandardError.ReadToEndAsync();
-            proc.WaitForExit();
-            string combined = stdoutTask.GetAwaiter().GetResult() + "\n" + stderrTask.GetAwaiter().GetResult();
-            return (proc.ExitCode, combined);
+            var result = BoundedProcessRunner.Run(psi, TimeSpan.FromMilliseconds(timeoutMs));
+            Assert(result.Started, $"Failed to start dotnet {arguments}");
+            string combined = result.Stdout + "\n" + result.Stderr;
+            return (result.ExitCode, combined, result.TimedOut);
         }
 
         // =====================================================================
@@ -8648,6 +8896,470 @@ public static class Program
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        // =====================================================================
+        // 12. Suite Log Buffering, Heavy Stderr Draining & Bounded Process Tree Tests
+        // =====================================================================
+
+        static void Test_ConsoleTestRunner_ParallelMultiNodeFailingSuites_BuffersNonInterleavedBlocksAndExtractsAllDiagnostics()
+        {
+            string workflowPath = FindWorkflowPath();
+            string repoRoot = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(workflowPath)))!;
+            string dirBuildTargetsPath = Path.Combine(repoRoot, "Directory.Build.targets");
+            string consoleTargetsPath = Path.Combine(repoRoot, "Directory.ConsoleTestRunner.targets");
+
+            string tempDir = Path.Combine(Path.GetTempPath(), $"parallel_suites_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                File.Copy(dirBuildTargetsPath, Path.Combine(tempDir, "Directory.Build.targets"));
+                File.Copy(consoleTargetsPath, Path.Combine(tempDir, "Directory.ConsoleTestRunner.targets"));
+
+                string alphaDir = Path.Combine(tempDir, "SuiteAlpha");
+                string betaDir = Path.Combine(tempDir, "SuiteBeta");
+                Directory.CreateDirectory(alphaDir);
+                Directory.CreateDirectory(betaDir);
+
+                const string runnerCsprojXml = @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsConsoleTestRunner>true</IsConsoleTestRunner>
+  </PropertyGroup>
+</Project>";
+                File.WriteAllText(Path.Combine(alphaDir, "SuiteAlpha.csproj"), runnerCsprojXml);
+                File.WriteAllText(Path.Combine(betaDir, "SuiteBeta.csproj"), runnerCsprojXml);
+
+                File.WriteAllText(Path.Combine(alphaDir, "Program.cs"), @"using System;
+using System.Threading;
+
+namespace SuiteAlpha
+{
+    public static class Program
+    {
+        public static int Main()
+        {
+            Console.WriteLine(""=== Running SuiteAlpha ==="");
+            Thread.Sleep(40);
+            Console.WriteLine(""  [PASS] AlphaWarmup_Passes"");
+            Thread.Sleep(40);
+            Console.WriteLine(""  [FAIL] SuiteAlpha.ContractTests.VerifyMultilineAssertion - Assertion Failed: Expected collation match"");
+            Thread.Sleep(40);
+            Console.WriteLine(""  Expected: SQL_Latin1_General_CP1_CI_AS (%20 literal preserved)"");
+            Thread.Sleep(40);
+            Console.WriteLine(""  Actual:   Latin1_General_100_CI_AS_SC_UTF8"");
+            Thread.Sleep(40);
+            Console.WriteLine(""   at SuiteAlpha.ContractTests.AssertEqualStrings(String expected, String actual) in /tmp/SuiteAlpha/ContractTests.cs:line 21"");
+            Thread.Sleep(40);
+            Console.WriteLine(""   at SuiteAlpha.ContractTests.VerifyMultilineAssertion() in /tmp/SuiteAlpha/ContractTests.cs:line 14"");
+            Thread.Sleep(40);
+            Console.WriteLine(""   at SuiteAlpha.Program.Main() in /tmp/SuiteAlpha/Program.cs:line 8"");
+            Console.WriteLine(""Test Suite Summary: 1 Passed, 1 Failed"");
+            return 1;
+        }
+    }
+}");
+
+                File.WriteAllText(Path.Combine(betaDir, "Program.cs"), @"using System;
+using System.Threading;
+
+namespace SuiteBeta
+{
+    public static class Program
+    {
+        public static int Main()
+        {
+            Console.WriteLine(""=== Running SuiteBeta ==="");
+            Thread.Sleep(35);
+            Console.WriteLine(""  [PASS] BetaWarmup_Passes"");
+            Thread.Sleep(35);
+            Console.WriteLine(""    [Perf] Beta throughput: 4500 ops/sec"");
+            Thread.Sleep(35);
+            Console.WriteLine(""  [FAIL] SuiteBeta.EngineTests.VerifyBatchFailure - System.InvalidOperationException: Batch failed on step 2"");
+            Thread.Sleep(35);
+            Console.WriteLine(""  Detail line 2: connection dropped during SINGLE_USER transition"");
+            Thread.Sleep(35);
+            Console.WriteLine(""   at SuiteBeta.EngineTests.ExecuteStep2() in /tmp/SuiteBeta/EngineTests.cs:line 44"");
+            Thread.Sleep(35);
+            Console.WriteLine(""   at SuiteBeta.EngineTests.VerifyBatchFailure() in /tmp/SuiteBeta/EngineTests.cs:line 30"");
+            Thread.Sleep(35);
+            Console.Error.WriteLine(""Unhandled exception. System.NullReferenceException: Object reference not set to an instance of an object."");
+            Thread.Sleep(35);
+            Console.Error.WriteLine(""   at SuiteBeta.CrashOrigin.TriggerFatalCrash() in /tmp/SuiteBeta/CrashOrigin.cs:line 55"");
+            Thread.Sleep(35);
+            Console.Error.WriteLine(""   at SuiteBeta.Program.Main() in /tmp/SuiteBeta/Program.cs:line 19"");
+            return 134;
+        }
+    }
+}");
+
+                string slnPath = Path.Combine(tempDir, "ParallelSuites.sln");
+                File.WriteAllText(slnPath, @"
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""SuiteAlpha"", ""SuiteAlpha\SuiteAlpha.csproj"", ""{11111111-1111-1111-1111-111111111111}""
+EndProject
+Project(""{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}"") = ""SuiteBeta"", ""SuiteBeta\SuiteBeta.csproj"", ""{22222222-2222-2222-2222-222222222222}""
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{22222222-2222-2222-2222-222222222222}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{22222222-2222-2222-2222-222222222222}.Debug|Any CPU.Build.0 = Debug|Any CPU
+	EndGlobalSection
+EndGlobal
+");
+
+                var (buildExit, buildOutput) = RunDotnetProcess($"build \"{slnPath}\" -p:UseSharedCompilation=false", tempDir);
+                Assert(buildExit == 0, $"Expected ParallelSuites.sln build to succeed, got exit {buildExit}:\n{buildOutput}");
+
+                var (testExit, testOutput) = RunDotnetProcess($"test \"{slnPath}\" --no-build -m:2 -p:UseSharedCompilation=false", tempDir);
+                Assert(testExit != 0, $"Expected parallel dotnet test across two failing suites to exit non-zero, got {testExit}");
+                Assert(testOutput.Contains("MSB3073", StringComparison.Ordinal),
+                    $"Expected MSB3073 diagnostic in parallel dotnet test output, got:\n{testOutput}");
+
+                // Verify per-project log files exist under IntermediateOutputPath (obj/Debug/net8.0/)
+                string alphaLogFile = Path.Combine(alphaDir, "obj", "Debug", "net8.0", "SuiteAlpha.console-test.log");
+                string betaLogFile = Path.Combine(betaDir, "obj", "Debug", "net8.0", "SuiteBeta.console-test.log");
+                Assert(File.Exists(alphaLogFile), $"Expected per-project log file at '{alphaLogFile}'");
+                Assert(File.Exists(betaLogFile), $"Expected per-project log file at '{betaLogFile}'");
+                Assert(File.ReadAllText(betaLogFile).Contains("Unhandled exception. System.NullReferenceException", StringComparison.Ordinal),
+                    "Expected per-project log file to capture both stdout and stderr.");
+
+                // Verify the two suite blocks are contiguous and strictly non-interleaved
+                int alphaStart = testOutput.IndexOf("=== Console Test Suite Start: SuiteAlpha ===", StringComparison.Ordinal);
+                int alphaEnd = testOutput.IndexOf("=== Console Test Suite End: SuiteAlpha (Exit Code: 1) ===", StringComparison.Ordinal);
+                int betaStart = testOutput.IndexOf("=== Console Test Suite Start: SuiteBeta ===", StringComparison.Ordinal);
+                int betaEnd = testOutput.IndexOf("=== Console Test Suite End: SuiteBeta (Exit Code: 134) ===", StringComparison.Ordinal);
+
+                Assert(alphaStart >= 0 && alphaEnd > alphaStart,
+                    $"Expected contiguous SuiteAlpha start/end markers in output:\n{testOutput}");
+                Assert(betaStart >= 0 && betaEnd > betaStart,
+                    $"Expected contiguous SuiteBeta start/end markers in output:\n{testOutput}");
+                Assert(alphaEnd < betaStart || betaEnd < alphaStart,
+                    $"Expected SuiteAlpha [{alphaStart}..{alphaEnd}] and SuiteBeta [{betaStart}..{betaEnd}] blocks not to overlap:\n{testOutput}");
+
+                // Verify [MSBuild]::Escape preserved literal %20 in SuiteAlpha's output
+                Assert(testOutput.Contains("%20 literal preserved", StringComparison.Ordinal),
+                    $"Expected literal '%20' to be preserved without MSBuild unescaping, got:\n{testOutput}");
+
+                // Verify TestExecutionLogParser extracts every multiline assertion line, stack frame, and unhandled crash origin
+                var parser = new TestExecutionLogParser();
+                var failures = parser.ParseText(testOutput);
+                Assert(failures.Count == 3,
+                    $"Expected exactly 3 extracted failures (2 [FAIL] + 1 Unhandled exception crash), got {failures.Count}:\n{string.Join("\n---\n", failures.Select(f => $"{f.TestClass}.{f.TestMethod}: {f.AssertionFailureMessage}\nSTACK:\n{f.StackTrace}"))}");
+
+                var alphaFailure = failures.FirstOrDefault(f => f.TestClass == "SuiteAlpha.ContractTests" && f.TestMethod == "VerifyMultilineAssertion");
+                Assert(alphaFailure != null, "Expected SuiteAlpha.ContractTests.VerifyMultilineAssertion failure.");
+                Assert(alphaFailure!.AssertionFailureMessage.Contains("Expected collation match", StringComparison.Ordinal) &&
+                       alphaFailure.AssertionFailureMessage.Contains("Expected: SQL_Latin1_General_CP1_CI_AS (%20 literal preserved)", StringComparison.Ordinal) &&
+                       alphaFailure.AssertionFailureMessage.Contains("Actual:   Latin1_General_100_CI_AS_SC_UTF8", StringComparison.Ordinal),
+                    $"Expected all 3 multiline assertion lines in SuiteAlpha failure, got:\n{alphaFailure.AssertionFailureMessage}");
+                int alphaFrames = alphaFailure.StackTrace.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Count(l => l.TrimStart().StartsWith("at SuiteAlpha.", StringComparison.Ordinal));
+                Assert(alphaFrames == 3,
+                    $"Expected all 3 stack frames for SuiteAlpha failure, got {alphaFrames}:\n{alphaFailure.StackTrace}");
+
+                var betaFailure = failures.FirstOrDefault(f => f.TestClass == "SuiteBeta.EngineTests" && f.TestMethod == "VerifyBatchFailure");
+                Assert(betaFailure != null, "Expected SuiteBeta.EngineTests.VerifyBatchFailure failure.");
+                Assert(betaFailure!.AssertionFailureMessage.Contains("Batch failed on step 2", StringComparison.Ordinal) &&
+                       betaFailure.AssertionFailureMessage.Contains("Detail line 2: connection dropped during SINGLE_USER transition", StringComparison.Ordinal),
+                    $"Expected both multiline error lines in SuiteBeta failure, got:\n{betaFailure.AssertionFailureMessage}");
+                int betaFrames = betaFailure.StackTrace.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Count(l => l.TrimStart().StartsWith("at SuiteBeta.EngineTests.", StringComparison.Ordinal));
+                Assert(betaFrames == 2,
+                    $"Expected both stack frames for SuiteBeta failure, got {betaFrames}:\n{betaFailure.StackTrace}");
+
+                var crashFailure = failures.FirstOrDefault(f => f.TestClass == "SuiteBeta.CrashOrigin" && f.TestMethod == "TriggerFatalCrash");
+                Assert(crashFailure != null,
+                    $"Expected crash origin 'SuiteBeta.CrashOrigin.TriggerFatalCrash', got: [{string.Join(", ", failures.Select(f => $"{f.TestClass}.{f.TestMethod}"))}]");
+                Assert(crashFailure!.AssertionFailureMessage.Contains("Unhandled exception. System.NullReferenceException", StringComparison.Ordinal),
+                    $"Expected Unhandled exception message in crash failure, got:\n{crashFailure.AssertionFailureMessage}");
+                int crashFrames = crashFailure.StackTrace.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Count(l => l.TrimStart().StartsWith("at SuiteBeta.", StringComparison.Ordinal));
+                Assert(crashFrames == 2,
+                    $"Expected both crash stack frames, got {crashFrames}:\n{crashFailure.StackTrace}");
+                Assert(!crashFailure.StackTrace.Contains("Console Test Suite End", StringComparison.Ordinal),
+                    $"Suite end marker must terminate crash block cleanly rather than leaking into stack trace:\n{crashFailure.StackTrace}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_ProcessHelpers_HeavyStderrOver128KB_CompletesUnder2SecondsWithoutDeadlock()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"heavy_stderr_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // 1. RunLauncher writing ~192 KB (>128 KB) to stderr + markers to stdout finishes within 2 seconds
+                string bashScript = Path.Combine(tempDir, "heavy-launcher.sh");
+                string cmdScript = Path.Combine(tempDir, "heavy-launcher.cmd");
+
+                File.WriteAllText(bashScript, "#!/usr/bin/env bash\n" +
+                    "printf 'STDOUT_START:%s\\n' \"$1\"\n" +
+                    "awk 'BEGIN { pad = sprintf(\"%0100d\", 0); for (i = 0; i < 1600; i++) print \"STDERR_LINE_\" i \"_\" pad }' >&2\n" +
+                    "printf 'STDOUT_END\\n'\n");
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(
+                        bashScript,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                }
+
+                File.WriteAllText(cmdScript, "@echo off\r\n" +
+                    "echo STDOUT_START:%~1\r\n" +
+                    "powershell -NoProfile -Command \"$line = 'STDERR_LINE_1599_' + ('0' * 100) + [Environment]::NewLine; [Console]::Error.Write($line * 1600)\"\r\n" +
+                    "echo STDOUT_END\r\n");
+
+                // Warm shell startup once so timing measures pipe draining rather than cold binary load
+                RunLauncher(tempDir, bashScript, cmdScript, new[] { "warmup" });
+
+                var swLauncher = Stopwatch.StartNew();
+                var (launcherExit, launcherOutput) = RunLauncher(tempDir, bashScript, cmdScript, new[] { "measured" });
+                swLauncher.Stop();
+
+                Assert(launcherExit == 0, $"Expected heavy-stderr RunLauncher to exit 0, got {launcherExit}");
+                Assert(launcherOutput.Length > 131_072,
+                    $"Expected RunLauncher combined output to exceed 128 KB (131072 chars), got {launcherOutput.Length}");
+                Assert(launcherOutput.Contains("STDOUT_START:measured", StringComparison.Ordinal) &&
+                       launcherOutput.Contains("STDOUT_END", StringComparison.Ordinal) &&
+                       launcherOutput.Contains("STDERR_LINE_1599_", StringComparison.Ordinal),
+                    "Expected RunLauncher to preserve both stdout markers and final stderr lines without truncation.");
+                Assert(swLauncher.ElapsedMilliseconds < 2000,
+                    $"Expected RunLauncher with >128 KB stderr to finish within 2000 ms without deadlock, took {swLauncher.ElapsedMilliseconds} ms");
+
+                // 2. RunGitCommand writing ~192 KB (>128 KB) to stderr finishes within 2 seconds
+                string gitDir = Path.Combine(tempDir, "git-repo");
+                Directory.CreateDirectory(gitDir);
+                RunGitCommand(gitDir, "init");
+
+                string heavyGitArgs = OperatingSystem.IsWindows()
+                    ? "-c \"alias.heavyerr=!powershell -NoProfile -Command \\\"[Console]::Error.Write(('GIT_ERR_' + ('0'*110) + [Environment]::NewLine) * 1600)\\\"\" heavyerr"
+                    : "-c \"alias.heavyerr=!awk 'BEGIN { pad = sprintf(\\\"%0100d\\\", 0); for (i = 0; i < 1600; i++) print \\\"GIT_ERR_\\\" i \\\"_\\\" pad }' >&2\" heavyerr";
+
+                var swGit = Stopwatch.StartNew();
+                RunGitCommand(gitDir, heavyGitArgs);
+                swGit.Stop();
+
+                Assert(swGit.ElapsedMilliseconds < 2000,
+                    $"Expected RunGitCommand with >128 KB stderr to finish within 2000 ms without pipe deadlock, took {swGit.ElapsedMilliseconds} ms");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_BoundedProcessRunner_OpenPipeChildProcess_TimesOutAndStopsProcessTree()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"open_pipe_timeout_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // Build a cross-platform helper executable that spawns a grandchild inheriting open stdout/stderr pipes
+                string helperDir = Path.Combine(tempDir, "PipeHolder");
+                Directory.CreateDirectory(helperDir);
+                string helperCsproj = Path.Combine(helperDir, "PipeHolder.csproj");
+                File.WriteAllText(helperCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+</Project>");
+
+                File.WriteAllText(Path.Combine(helperDir, "Program.cs"), @"using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        if (args.Length >= 1 && args[0] == ""hold"")
+        {
+            Console.WriteLine(""PIPE_HOLDER_CHILD_HOLDING"");
+            Console.Out.Flush();
+            Thread.Sleep(60_000);
+            return 0;
+        }
+
+        string mode = args[0];
+        string pidFile = args[1];
+        string dllPath = typeof(Program).Assembly.Location;
+        var psi = new ProcessStartInfo(""dotnet"")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = false,
+            RedirectStandardError = false,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add(dllPath);
+        psi.ArgumentList.Add(""hold"");
+
+        var child = Process.Start(psi)!;
+        File.WriteAllText(pidFile, child.Id.ToString());
+        Console.WriteLine($""SPAWNED_PIPE_HOLDER_PID={child.Id}"");
+        Console.Out.Flush();
+
+        if (mode == ""wait"")
+        {
+            child.WaitForExit();
+        }
+        else
+        {
+            Thread.Sleep(150);
+        }
+        return 0;
+    }
+}");
+
+                var (helperBuildExit, helperBuildOut) = RunDotnetProcess($"build \"{helperCsproj}\" -p:UseSharedCompilation=false", tempDir);
+                Assert(helperBuildExit == 0, $"Expected PipeHolder helper build to succeed, got {helperBuildExit}:\n{helperBuildOut}");
+                string helperDll = Path.Combine(helperDir, "bin", "Debug", "net8.0", "PipeHolder.dll");
+                Assert(File.Exists(helperDll), $"Expected built helper DLL at '{helperDll}'");
+
+                // 1. PatchApplicator.VerifyProjectBuild times out promptly and stops child/grandchild holding open pipe
+                string verifyDir = Path.Combine(tempDir, "HungVerify");
+                Directory.CreateDirectory(verifyDir);
+                Directory.CreateDirectory(Path.Combine(verifyDir, "obj"));
+                File.WriteAllText(Path.Combine(verifyDir, "obj", "project.assets.json"), "{}");
+                string pidFile1 = Path.Combine(tempDir, "verify_holder.pid");
+                string verifyMode = OperatingSystem.IsLinux() ? "detach" : "wait";
+                string hungVerifyCsproj = Path.Combine(verifyDir, "HungVerify.csproj");
+                File.WriteAllText(hungVerifyCsproj, $@"<Project>
+  <Target Name=""Build"">
+    <Exec Command=""dotnet &quot;{helperDll}&quot; {verifyMode} &quot;{pidFile1}&quot;"" />
+  </Target>
+</Project>");
+
+                var applicator = new PatchApplicator(tempDir)
+                {
+                    BuildTimeout = TimeSpan.FromMilliseconds(1500)
+                };
+
+                var swVerify = Stopwatch.StartNew();
+                bool verifyOk = applicator.VerifyProjectBuild(hungVerifyCsproj, out string verifyOutput);
+                swVerify.Stop();
+
+                Assert(!verifyOk, "Expected VerifyProjectBuild to return false when child process holds open pipe past BuildTimeout.");
+                Assert(verifyOutput.Contains("timed out", StringComparison.OrdinalIgnoreCase),
+                    $"Expected VerifyProjectBuild output to report timeout, got:\n{verifyOutput}");
+                Assert(swVerify.ElapsedMilliseconds < 10_000,
+                    $"Expected VerifyProjectBuild timeout (1500 ms) to return promptly without waiting 60s, took {swVerify.ElapsedMilliseconds} ms");
+                int holderPid1 = 0;
+                Assert(File.Exists(pidFile1) && int.TryParse(File.ReadAllText(pidFile1).Trim(), out holderPid1),
+                    "Expected spawned pipe-holder PID file from HungVerify target.");
+                Assert(WaitForProcessStopped(holderPid1, 3000),
+                    $"Expected open-pipe child process {holderPid1} to be terminated after VerifyProjectBuild timeout.");
+
+                // 2. RunDotnetProcessBounded times out promptly and stops hung process tree with open pipes
+                string hungDotnetDir = Path.Combine(tempDir, "HungDotnet");
+                Directory.CreateDirectory(hungDotnetDir);
+                string pidFile2 = Path.Combine(tempDir, "dotnet_holder.pid");
+                string hungDotnetCsproj = Path.Combine(hungDotnetDir, "HungDotnet.csproj");
+                File.WriteAllText(hungDotnetCsproj, $@"<Project>
+  <Target Name=""Build"">
+    <Exec Command=""dotnet &quot;{helperDll}&quot; wait &quot;{pidFile2}&quot;"" />
+  </Target>
+</Project>");
+
+                var swDotnet = Stopwatch.StartNew();
+                var boundedResult = RunDotnetProcessBounded(
+                    $"build \"{hungDotnetCsproj}\" -p:UseSharedCompilation=false",
+                    tempDir,
+                    timeoutMs: 1500);
+                swDotnet.Stop();
+
+                Assert(boundedResult.TimedOut, "Expected RunDotnetProcessBounded to report TimedOut=true for hung child process tree.");
+                Assert(swDotnet.ElapsedMilliseconds < 10_000,
+                    $"Expected RunDotnetProcessBounded timeout (1500 ms) to return promptly without waiting 60s, took {swDotnet.ElapsedMilliseconds} ms");
+                int holderPid2 = 0;
+                Assert(File.Exists(pidFile2) && int.TryParse(File.ReadAllText(pidFile2).Trim(), out holderPid2),
+                    "Expected spawned pipe-holder PID file from HungDotnet target.");
+                Assert(WaitForProcessStopped(holderPid2, 3000),
+                    $"Expected child process tree {holderPid2} to be terminated after RunDotnetProcessBounded timeout.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        private static bool WaitForProcessStopped(int pid, int maxWaitMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (true)
+            {
+                if (!IsProcessAliveAndNonZombie(pid))
+                {
+                    return true;
+                }
+
+                if (sw.ElapsedMilliseconds >= maxWaitMs)
+                {
+                    return false;
+                }
+
+                System.Threading.Thread.Sleep(50);
+            }
+        }
+
+        private static bool IsProcessAliveAndNonZombie(int pid)
+        {
+            try
+            {
+                using var proc = Process.GetProcessById(pid);
+                if (proc.HasExited)
+                {
+                    return false;
+                }
+
+                if (OperatingSystem.IsLinux())
+                {
+                    string statusPath = $"/proc/{pid}/status";
+                    if (!File.Exists(statusPath))
+                    {
+                        return false;
+                    }
+
+                    foreach (string line in File.ReadLines(statusPath))
+                    {
+                        if (line.StartsWith("State:", StringComparison.Ordinal))
+                        {
+                            string stateVal = line.Substring("State:".Length).TrimStart();
+                            if (stateVal.StartsWith("Z", StringComparison.Ordinal) ||
+                                stateVal.StartsWith("X", StringComparison.Ordinal))
+                            {
+                                return false;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
             }
         }
     }

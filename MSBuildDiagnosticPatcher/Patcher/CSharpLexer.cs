@@ -82,6 +82,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             _scanCount++;
+            return ScanCore(source, preserveQuoteDelimiters: true);
+        }
+
+        public static ScannedSource Scan(string source, bool preserveQuoteDelimiters)
+        {
+            return preserveQuoteDelimiters
+                ? Scan(source)
+                : ScanCore(source, preserveQuoteDelimiters: false);
+        }
+
+        private static ScannedSource ScanCore(string source, bool preserveQuoteDelimiters)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return new ScannedSource(string.Empty, string.Empty, string.Empty, Array.Empty<bool>());
+            }
 
             char[] stripped = source.ToCharArray();
             char[] masked = source.ToCharArray();
@@ -123,7 +139,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string MaskCommentsAndLiterals(string source, bool preserveQuoteDelimiters = true)
         {
-            return Scan(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
+            return ScanCore(source, preserveQuoteDelimiters).CommentsAndLiteralsMasked;
         }
 
         private static void ScanRange(

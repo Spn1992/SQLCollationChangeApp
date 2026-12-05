@@ -67,6 +67,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public IReadOnlyList<BuildVerificationInvocation> ExecutedBuilds => _executedBuilds;
 
+        public static readonly TimeSpan DefaultBuildTimeout = TimeSpan.FromSeconds(120);
+
+        public TimeSpan BuildTimeout { get; set; } = DefaultBuildTimeout;
+
         internal Func<IReadOnlyList<string>, (int ExitCode, string Output)>? BuildProcessOverride { get; set; }
 
         public void ClearDirectoryCache()
@@ -99,48 +103,57 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return ApplyPatches(new[] { candidate }, requireConfirmation) > 0;
         }
 
-            if (!_hasValidRoot || string.IsNullOrEmpty(_projectRoot))
-            {
-                Console.WriteLine("[ERROR] Invalid project root configured for PatchApplicator.");
-                return false;
-            }
+        public int ApplyPatches(
+            IEnumerable<PatchCandidate> candidates,
+            bool requireConfirmation = true,
+            IDictionary<string, (string Content, Encoding Encoding)>? originalFileSnapshots = null)
+        {
+            if (candidates == null) throw new ArgumentNullException(nameof(candidates));
 
-            if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
-                !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs") ||
-                !PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot, out string confinedTargetPath) ||
-                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            var candidateList = candidates as IList<PatchCandidate> ?? candidates.ToList();
+            for (int i = 0; i < candidateList.Count; i++)
             {
-                Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
-                return false;
-            }
-
-            if (!File.Exists(confinedTargetPath))
-            {
-                Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
-                return false;
-            }
-
-            var groupedIndices = new Dictionary<string, int>(pathComparer);
-            var fileGroups = new List<(string FullPath, List<PatchCandidate> Candidates)>();
-
-            foreach (var candidate in candidates)
-            {
-                Console.Write($"Apply patch to '{confinedTargetPath}'? [y/N]: ");
-                string? response = Console.ReadLine()?.Trim().ToLowerInvariant();
-                if (response != "y" && response != "yes")
+                if (candidateList[i] == null)
                 {
                     throw new ArgumentNullException(nameof(candidates), "Patch candidate cannot be null.");
                 }
+            }
 
-                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) || !File.Exists(candidate.TargetFilePath))
+            if (candidateList.Count == 0)
+            {
+                return 0;
+            }
+
+            if (!_hasValidRoot || string.IsNullOrEmpty(_projectRoot))
+            {
+                Console.WriteLine("[ERROR] Invalid project root configured for PatchApplicator.");
+                return 0;
+            }
+
+            var pathComparer = ProjectBuildGraph.PathComparer;
+            var groupedIndices = new Dictionary<string, int>(pathComparer);
+            var fileGroups = new List<(string FullPath, List<PatchCandidate> Candidates)>();
+
+            foreach (var candidate in candidateList)
+            {
+                if (string.IsNullOrWhiteSpace(candidate.TargetFilePath) ||
+                    !PathBoundary.HasExtension(candidate.TargetFilePath, ".cs") ||
+                    !PathBoundary.TryResolveConfinedPath(candidate.TargetFilePath, _projectRoot, out string confinedTargetPath) ||
+                    !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
                 {
-                    Console.WriteLine($"[ERROR] Target file not found: {candidate.TargetFilePath}");
+                    Console.WriteLine($"[ERROR] Target file is outside project root or not a .cs file: {candidate.TargetFilePath}");
+                    continue;
+                }
+
+                if (!File.Exists(confinedTargetPath))
+                {
+                    Console.WriteLine($"[ERROR] Target file not found: {confinedTargetPath}");
                     continue;
                 }
 
                 if (requireConfirmation)
                 {
-                    Console.Write($"Apply patch to '{candidate.TargetFilePath}'? [y/N]: ");
+                    Console.Write($"Apply patch to '{confinedTargetPath}'? [y/N]: ");
                     string? response = Console.ReadLine()?.Trim().ToLowerInvariant();
                     if (response != "y" && response != "yes")
                     {
@@ -149,12 +162,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-                string fullPath = Path.GetFullPath(candidate.TargetFilePath);
-                if (!groupedIndices.TryGetValue(fullPath, out int groupIdx))
+                if (!groupedIndices.TryGetValue(confinedTargetPath, out int groupIdx))
                 {
                     groupIdx = fileGroups.Count;
-                    groupedIndices[fullPath] = groupIdx;
-                    fileGroups.Add((fullPath, new List<PatchCandidate>()));
+                    groupedIndices[confinedTargetPath] = groupIdx;
+                    fileGroups.Add((confinedTargetPath, new List<PatchCandidate>()));
                 }
 
                 fileGroups[groupIdx].Candidates.Add(candidate);
@@ -180,7 +192,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 originalFileSnapshots[fullPath] = (source, encoding);
             }
 
-            var (source, encoding, _) = PatchGenerator.ReadFileWithEncoding(confinedTargetPath);
             string newline = PatchGenerator.DetectNewline(source);
             var scanned = CSharpLexer.Scan(source);
             string masked = scanned.CommentsAndLiteralsMasked;
@@ -200,9 +211,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         ? ExtractExistingMembersFromMaskedRange(masked, scopeInfo.OpenBraceIndex + 1, scopeInfo.CloseBraceIndex)
                         : new ExistingClassMembers();
 
-                    int insertPos = string.IsNullOrWhiteSpace(typeKey)
-                        ? PatchGenerator.FindClassInsertionPointFromMasked(source, masked, typeKey)
-                        : (foundScope ? PatchGenerator.ResolveScopeInsertionPoint(source, scopeInfo) : -1);
+                    int insertPos = foundScope
+                        ? PatchGenerator.ResolveScopeInsertionPoint(source, scopeInfo)
+                        : -1;
 
                     cachedScope = new CachedTypeScope(foundScope, scopeInfo, existingMembers, insertPos);
                     scopeCache[typeKey] = cachedScope;
@@ -292,23 +303,29 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             if (activeSplices.Count == 0)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                return appliedInFile;
             }
 
             // Sort in descending order of insertion offsets so earlier offsets remain valid
             activeSplices.Sort(static (a, b) => b.InsertPos.CompareTo(a.InsertPos));
 
             string updatedSource = SpliceInDescendingOrder(source, activeSplices, totalInsertedChars);
-            string writePath = confirmedCandidates[0].TargetFilePath;
-            File.WriteAllText(writePath, updatedSource, encoding);
+            File.WriteAllText(fullPath, updatedSource, encoding);
 
             // Preserve candidate order when logging and marking applied candidates
             foreach (var group in spliceGroups)
             {
-                Console.WriteLine($"[ERROR] Could not find class '{candidate.TargetTypeName}' insertion point in {confinedTargetPath}");
-                return false;
+                if (group.NormalizedStubs.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (var candidate in group.Candidates)
+                {
+                    candidate.IsApplied = true;
+                    appliedInFile++;
+                    Console.WriteLine($"[SUCCESS] Successfully applied patch to '{candidate.TargetFilePath}'.");
+                }
             }
 
             return appliedInFile;
@@ -321,17 +338,38 @@ namespace MSBuildDiagnosticPatcher.Patcher
         {
             if (descendingSplices.Count == 1)
             {
-                Console.WriteLine($"[INFO] Target file already contains implementation. Skipped: {confinedTargetPath}");
-                candidate.IsApplied = true;
-                return true;
+                var single = descendingSplices[0];
+                return source.Insert(single.InsertPos, single.InsertionText);
             }
 
-            string updatedSource = PatchGenerator.SpliceCodeAtInsertionPoint(source, insertPos, normalizedStubs, newline);
-            File.WriteAllText(confinedTargetPath, updatedSource, encoding);
+            int finalLength = checked(source.Length + totalInsertedChars);
+            return string.Create(finalLength, (Source: source, Splices: descendingSplices), static (dest, state) =>
+            {
+                ReadOnlySpan<char> src = state.Source.AsSpan();
+                int writePos = dest.Length;
+                int readEnd = src.Length;
 
-            candidate.IsApplied = true;
-            Console.WriteLine($"[SUCCESS] Successfully applied patch to '{confinedTargetPath}'.");
-            return true;
+                foreach (var splice in state.Splices)
+                {
+                    int tailLen = readEnd - splice.InsertPos;
+                    if (tailLen > 0)
+                    {
+                        writePos -= tailLen;
+                        src.Slice(splice.InsertPos, tailLen).CopyTo(dest.Slice(writePos, tailLen));
+                    }
+
+                    ReadOnlySpan<char> ins = splice.InsertionText.AsSpan();
+                    writePos -= ins.Length;
+                    ins.CopyTo(dest.Slice(writePos, ins.Length));
+
+                    readEnd = splice.InsertPos;
+                }
+
+                if (readEnd > 0)
+                {
+                    src.Slice(0, readEnd).CopyTo(dest.Slice(0, readEnd));
+                }
+            });
         }
 
         private static List<PatchMemberEntry> ResolveCandidateMembers(PatchCandidate candidate)
@@ -372,7 +410,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 }
             }
 
-            string collapsedRegion = PatchGenerator.CollapseWhitespace(checkRegion);
+            string collapsedRegion = cachedScope.GetOrComputeCollapsedRegion(rawSource);
+            if (string.IsNullOrEmpty(collapsedRegion))
+            {
+                return false;
+            }
 
             if (!string.IsNullOrWhiteSpace(entry.MemberSignature))
             {
@@ -844,20 +886,28 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
                 psi.Environment["DOTNET_NOLOGO"] = "1";
+                psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
-                using var process = Process.Start(psi);
-                if (process == null)
+                var runResult = BoundedProcessRunner.Run(psi, BuildTimeout);
+                if (!runResult.Started)
                 {
                     return false;
                 }
 
-                Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
-                Task<string> stderrTask = process.StandardError.ReadToEndAsync();
-                process.WaitForExit();
-                Task.WaitAll(stdoutTask, stderrTask);
+                string combined = (runResult.Stdout + "\n" + runResult.Stderr).Trim();
+                if (runResult.TimedOut)
+                {
+                    int timeoutMs = BuildTimeout <= TimeSpan.Zero
+                        ? 1
+                        : (int)Math.Min(int.MaxValue, Math.Ceiling(BuildTimeout.TotalMilliseconds));
+                    string timeoutMsg = $"[ERROR] Build verification timed out after {timeoutMs} ms.";
+                    buildOutput = string.IsNullOrEmpty(combined) ? timeoutMsg : combined + "\n" + timeoutMsg;
+                    _executedBuilds.Add(new BuildVerificationInvocation(confinedProjectPath, buildArgs, useNoRestore, succeeded: false));
+                    return false;
+                }
 
-                buildOutput = (stdoutTask.Result + "\n" + stderrTask.Result).Trim();
-                bool succeeded = process.ExitCode == 0;
+                buildOutput = combined;
+                bool succeeded = runResult.ExitCode == 0;
                 _executedBuilds.Add(new BuildVerificationInvocation(confinedProjectPath, buildArgs, useNoRestore, succeeded));
                 return succeeded;
             }
@@ -865,6 +915,360 @@ namespace MSBuildDiagnosticPatcher.Patcher
             {
                 buildOutput = ex.Message;
                 return false;
+            }
+        }
+    }
+
+    internal readonly struct BoundedProcessResult
+    {
+        public bool Started { get; }
+        public bool TimedOut { get; }
+        public int ExitCode { get; }
+        public string Stdout { get; }
+        public string Stderr { get; }
+
+        public BoundedProcessResult(bool started, bool timedOut, int exitCode, string stdout, string stderr)
+        {
+            Started = started;
+            TimedOut = timedOut;
+            ExitCode = exitCode;
+            Stdout = stdout;
+            Stderr = stderr;
+        }
+    }
+
+    internal static class BoundedProcessRunner
+    {
+        public static BoundedProcessResult Run(ProcessStartInfo psi, TimeSpan timeout)
+        {
+            if (psi == null) throw new ArgumentNullException(nameof(psi));
+
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+
+            using var process = Process.Start(psi);
+            if (process == null)
+            {
+                return new BoundedProcessResult(started: false, timedOut: false, exitCode: -1, stdout: string.Empty, stderr: string.Empty);
+            }
+
+            string? stdoutPipeToken = OperatingSystem.IsLinux() ? TryGetLinuxPipeToken(process.StandardOutput.BaseStream) : null;
+            string? stderrPipeToken = OperatingSystem.IsLinux() ? TryGetLinuxPipeToken(process.StandardError.BaseStream) : null;
+
+            var stdoutBuilder = new StringBuilder();
+            var stderrBuilder = new StringBuilder();
+            Task stdoutTask = DrainStreamAsync(process.StandardOutput, stdoutBuilder);
+            Task stderrTask = DrainStreamAsync(process.StandardError, stderrBuilder);
+
+            int totalTimeoutMs = timeout <= TimeSpan.Zero
+                ? 1
+                : (timeout.TotalMilliseconds >= int.MaxValue ? int.MaxValue : Math.Max(1, (int)Math.Ceiling(timeout.TotalMilliseconds)));
+
+            var sw = Stopwatch.StartNew();
+            bool exited = process.WaitForExit(totalTimeoutMs);
+            bool streamsCompleted = false;
+            if (exited)
+            {
+                int remainingMs = Math.Max(0, totalTimeoutMs - (int)sw.ElapsedMilliseconds);
+                streamsCompleted = Task.WaitAll(new[] { stdoutTask, stderrTask }, remainingMs);
+            }
+
+            bool timedOut = !exited || !streamsCompleted;
+            if (timedOut)
+            {
+                KillProcessTreeAndPipeHolders(process, stdoutPipeToken, stderrPipeToken);
+                try { process.StandardOutput.Close(); } catch { }
+                try { process.StandardError.Close(); } catch { }
+                try { Task.WaitAll(new[] { stdoutTask, stderrTask }, 250); } catch { }
+            }
+
+            string stdout;
+            lock (stdoutBuilder)
+            {
+                stdout = stdoutBuilder.ToString();
+            }
+
+            string stderr;
+            lock (stderrBuilder)
+            {
+                stderr = stderrBuilder.ToString();
+            }
+
+            int exitCode = timedOut ? -1 : SafeGetExitCode(process);
+            return new BoundedProcessResult(started: true, timedOut: timedOut, exitCode: exitCode, stdout: stdout, stderr: stderr);
+        }
+
+        private static int SafeGetExitCode(Process process)
+        {
+            try
+            {
+                return process.ExitCode;
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        private static async Task DrainStreamAsync(StreamReader reader, StringBuilder sink)
+        {
+            char[] buffer = new char[4096];
+            try
+            {
+                int read;
+                while ((read = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+                {
+                    lock (sink)
+                    {
+                        sink.Append(buffer, 0, read);
+                    }
+                }
+            }
+            catch
+            {
+                // Stream closed during timeout cleanup; keep buffered partial output.
+            }
+        }
+
+        private static void KillProcessTreeAndPipeHolders(Process process, string? stdoutPipeToken, string? stderrPipeToken)
+        {
+            HashSet<string>? targetPipes = null;
+            if (OperatingSystem.IsLinux())
+            {
+                stdoutPipeToken ??= TryGetLinuxPipeToken(process.StandardOutput.BaseStream);
+                stderrPipeToken ??= TryGetLinuxPipeToken(process.StandardError.BaseStream);
+                targetPipes = CollectLinuxSubtreePipeTokens(process, stdoutPipeToken, stderrPipeToken);
+            }
+
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+            }
+
+            if (OperatingSystem.IsLinux() && targetPipes != null && targetPipes.Count > 0)
+            {
+                KillLinuxPipeHolders(targetPipes);
+            }
+
+            try
+            {
+                process.WaitForExit(1000);
+            }
+            catch
+            {
+            }
+        }
+
+        private static string? TryGetLinuxPipeToken(Stream stream)
+        {
+            try
+            {
+                if (stream is FileStream fs)
+                {
+                    long handleVal = fs.SafeFileHandle.DangerousGetHandle().ToInt64();
+                    if (handleVal >= 0)
+                    {
+                        string? linkTarget = new FileInfo($"/proc/self/fd/{handleVal}").LinkTarget;
+                        if (!string.IsNullOrEmpty(linkTarget) && linkTarget.StartsWith("pipe:[", StringComparison.Ordinal))
+                        {
+                            return linkTarget;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
+        private static HashSet<string> CollectLinuxSubtreePipeTokens(Process rootProcess, string? stdoutPipeToken, string? stderrPipeToken)
+        {
+            var targetPipes = new HashSet<string>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(stdoutPipeToken)) targetPipes.Add(stdoutPipeToken);
+            if (!string.IsNullOrEmpty(stderrPipeToken)) targetPipes.Add(stderrPipeToken);
+
+            int selfPid = Environment.ProcessId;
+            int rootPid;
+            try
+            {
+                rootPid = rootProcess.Id;
+            }
+            catch
+            {
+                return targetPipes;
+            }
+
+            // Record pipes open in our own process so we never target inherited ancestor pipes (e.g. stdin).
+            var selfPipes = new HashSet<string>(StringComparer.Ordinal);
+            ReadProcessPipeTokens($"/proc/{selfPid}/fd", selfPipes);
+
+            var childrenByParent = new Dictionary<int, List<int>>();
+            var pipesByPid = new Dictionary<int, List<string>>();
+
+            try
+            {
+                foreach (string procEntry in Directory.EnumerateDirectories("/proc"))
+                {
+                    string dirName = Path.GetFileName(procEntry);
+                    if (!int.TryParse(dirName, out int pid) || pid <= 1 || pid == selfPid)
+                    {
+                        continue;
+                    }
+
+                    if (TryReadLinuxParentPid(procEntry, out int ppid))
+                    {
+                        if (!childrenByParent.TryGetValue(ppid, out var list))
+                        {
+                            list = new List<int>();
+                            childrenByParent[ppid] = list;
+                        }
+                        list.Add(pid);
+                    }
+
+                    var pidPipes = new List<string>();
+                    ReadProcessPipeTokens(Path.Combine(procEntry, "fd"), pidPipes);
+                    if (pidPipes.Count > 0)
+                    {
+                        pipesByPid[pid] = pidPipes;
+                    }
+                }
+            }
+            catch
+            {
+                return targetPipes;
+            }
+
+            var visitedPids = new HashSet<int>();
+            var queue = new Queue<int>();
+            visitedPids.Add(rootPid);
+            queue.Enqueue(rootPid);
+
+            while (queue.Count > 0)
+            {
+                int currentPid = queue.Dequeue();
+
+                if (childrenByParent.TryGetValue(currentPid, out var children))
+                {
+                    foreach (int childPid in children)
+                    {
+                        if (visitedPids.Add(childPid))
+                        {
+                            queue.Enqueue(childPid);
+                        }
+                    }
+                }
+
+                if (pipesByPid.TryGetValue(currentPid, out var currentPipes))
+                {
+                    foreach (string pipeToken in currentPipes)
+                    {
+                        if (!selfPipes.Contains(pipeToken) ||
+                            string.Equals(pipeToken, stdoutPipeToken, StringComparison.Ordinal) ||
+                            string.Equals(pipeToken, stderrPipeToken, StringComparison.Ordinal))
+                        {
+                            targetPipes.Add(pipeToken);
+                        }
+                    }
+                }
+            }
+
+            return targetPipes;
+        }
+
+        private static bool TryReadLinuxParentPid(string procEntry, out int ppid)
+        {
+            ppid = 0;
+            try
+            {
+                string statusPath = Path.Combine(procEntry, "status");
+                foreach (string line in File.ReadLines(statusPath))
+                {
+                    if (line.StartsWith("PPid:", StringComparison.Ordinal))
+                    {
+                        return int.TryParse(line.Substring("PPid:".Length).Trim(), out ppid);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
+        private static void ReadProcessPipeTokens(string fdDir, ICollection<string> destination)
+        {
+            try
+            {
+                foreach (string fdPath in Directory.EnumerateFileSystemEntries(fdDir))
+                {
+                    string? target = new FileInfo(fdPath).LinkTarget;
+                    if (!string.IsNullOrEmpty(target) && target.StartsWith("pipe:[", StringComparison.Ordinal))
+                    {
+                        destination.Add(target);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void KillLinuxPipeHolders(HashSet<string> targetPipes)
+        {
+            int selfPid = Environment.ProcessId;
+            try
+            {
+                foreach (string procEntry in Directory.EnumerateDirectories("/proc"))
+                {
+                    string dirName = Path.GetFileName(procEntry);
+                    if (!int.TryParse(dirName, out int pid) || pid <= 1 || pid == selfPid)
+                    {
+                        continue;
+                    }
+
+                    string fdDir = Path.Combine(procEntry, "fd");
+                    bool holdsPipe = false;
+                    try
+                    {
+                        foreach (string fdPath in Directory.EnumerateFileSystemEntries(fdDir))
+                        {
+                            string? target = new FileInfo(fdPath).LinkTarget;
+                            if (!string.IsNullOrEmpty(target) && targetPipes.Contains(target))
+                            {
+                                holdsPipe = true;
+                                break;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (holdsPipe)
+                    {
+                        try
+                        {
+                            using var holder = Process.GetProcessById(pid);
+                            holder.Kill(entireProcessTree: true);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
             }
         }
     }
