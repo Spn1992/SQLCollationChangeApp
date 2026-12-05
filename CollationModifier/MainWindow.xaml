@@ -100,9 +100,12 @@
                             Background="{StaticResource CloseBannerBackgroundBrush}"
                             BorderBrush="{StaticResource CloseBannerBorderBrush}"
                             BorderThickness="2"
+                            KeyboardNavigation.TabNavigation="Cycle"
+                            KeyboardNavigation.DirectionalNavigation="Cycle"
+                            KeyboardNavigation.ControlTabNavigation="Cycle"
                             Visibility="{Binding IsCloseConfirmationVisible, Converter={StaticResource BooleanToVisibilityConverter}}"
                             AutomationProperties.Name="{Binding CloseBannerMessage}"
-                            AutomationProperties.HelpText="Inline close-protection alert shown when attempting to close the window during an active database operation."
+                            AutomationProperties.HelpText="{Binding CloseBannerHelpText}"
                             AutomationProperties.LiveSetting="Assertive">
                         <Grid>
                             <Grid.ColumnDefinitions>
@@ -163,23 +166,27 @@
                                            Margin="0,6,0,12"
                                            AutomationProperties.LiveSetting="Assertive" />
 
-                                <WrapPanel Orientation="Horizontal">
+                                <WrapPanel x:Name="CloseBannerActionsPanel"
+                                           Orientation="Horizontal"
+                                           Visibility="{Binding CanInteractWithCloseBanner, Converter={StaticResource BooleanToVisibilityConverter}}">
                                     <Button x:Name="btnKeepRunning"
                                             Content="Keep Running"
                                             Command="{Binding KeepRunningCommand}"
+                                            IsCancel="True"
                                             Style="{StaticResource SecondaryButton}"
                                             MinHeight="36"
                                             Margin="0,0,12,4"
                                             AutomationProperties.Name="Keep Running"
-                                            AutomationProperties.HelpText="Dismiss close warning and keep the active database operation running" />
+                                            AutomationProperties.HelpText="Dismiss close prompt and keep the active database operation running"
+                                            ToolTip="Dismiss close prompt and keep the active operation running (Esc)" />
                                     <Button x:Name="btnCancelAndExitSafely"
-                                            Content="Cancel &amp; Exit Safely"
+                                            Content="{Binding CloseBannerExitButtonText}"
                                             Command="{Binding CancelAndExitSafelyCommand}"
                                             Style="{StaticResource DangerOutlineButton}"
                                             MinHeight="36"
                                             Margin="0,0,0,4"
-                                            AutomationProperties.Name="Cancel &amp; Exit Safely"
-                                            AutomationProperties.HelpText="Cancel the active operation, wait for database rollback and multi-user recovery, and close the window" />
+                                            AutomationProperties.Name="{Binding CloseBannerExitButtonText}"
+                                            AutomationProperties.HelpText="{Binding CloseBannerExitButtonHelpText}" />
                                 </WrapPanel>
                             </StackPanel>
                         </Grid>
@@ -429,7 +436,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"

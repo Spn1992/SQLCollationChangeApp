@@ -10164,6 +10164,544 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
             });
 
+            await RunAsyncTest("TryRequestClose_DuringReadOnlyWorkflows_CancelsToken_SkipsBanner_AndAllowsImmediateClosure", async () =>
+            {
+                // 1. ConnectAsync (read-only server initialization)
+                var connectEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var connectRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var mockConnect = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersProd", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    OnGetServerInitializationData = async token =>
+                    {
+                        connectEntered.TrySetResult(token);
+                        await connectRelease.Task;
+                    }
+                };
+
+                using (var vm = new MainViewModel(mockConnect))
+                {
+                    bool bannerFocusRequested = false;
+                    var observedVisibleBadges = new List<string>();
+                    vm.CloseBannerFocusRequested += (_, _) => bannerFocusRequested = true;
+                    vm.PropertyChanged += (_, e) =>
+                    {
+                        if (vm.IsCloseConfirmationVisible &&
+                            (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
+                             e.PropertyName == nameof(MainViewModel.CloseBannerBadgeText)))
+                        {
+                            observedVisibleBadges.Add(vm.CloseBannerBadgeText);
+                        }
+                    };
+
+                    var connectTask = vm.ConnectAsync();
+                    var activeToken = await connectEntered.Task;
+
+                    Assert(vm.IsBusy && vm.ActiveWorkflowPhase == WorkflowPhase.ReadOnly,
+                        $"ConnectAsync must enter WorkflowPhase.ReadOnly, got {vm.ActiveWorkflowPhase}.");
+                    Assert(!vm.IsInBackupPhase && !vm.IsInDestructivePhase,
+                        "ConnectAsync must keep IsInBackupPhase and IsInDestructivePhase false.");
+
+                    bool allowedToClose = vm.TryRequestClose();
+                    Assert(allowedToClose, "TryRequestClose must return true during ConnectAsync.");
+                    Assert(activeToken.IsCancellationRequested, "TryRequestClose must cancel the active ConnectAsync token.");
+                    Assert(!vm.IsCloseConfirmationVisible, "CloseProtectionBanner must stay hidden during ConnectAsync.");
+                    Assert(!bannerFocusRequested, "CloseBannerFocusRequested must not fire during ConnectAsync.");
+                    Assert(observedVisibleBadges.Count == 0,
+                        $"ConnectAsync must emit zero visible close banners, got [{string.Join(", ", observedVisibleBadges)}].");
+
+                    connectRelease.TrySetResult(true);
+                    await vm.WaitForActiveOperationAsync();
+                    await connectTask;
+                    Assert(!vm.IsBusy && vm.ActiveWorkflowPhase == WorkflowPhase.None,
+                        "ConnectAsync must reset ActiveWorkflowPhase to None after cancellation cleanup.");
+                }
+
+                // 2. RefreshDatabasesAsync (read-only catalog reload)
+                var refreshEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var refreshRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var mockRefresh = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersProd", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+
+                using (var vm = new MainViewModel(mockRefresh))
+                {
+                    await vm.ConnectAsync();
+                    mockRefresh.OnGetDatabases = async token =>
+                    {
+                        refreshEntered.TrySetResult(token);
+                        await refreshRelease.Task;
+                    };
+
+                    bool bannerEverVisible = false;
+                    vm.PropertyChanged += (_, _) =>
+                    {
+                        if (vm.IsCloseConfirmationVisible) bannerEverVisible = true;
+                    };
+
+                    var refreshTask = vm.RefreshDatabasesAsync();
+                    var refreshToken = await refreshEntered.Task;
+
+                    Assert(vm.ActiveWorkflowPhase == WorkflowPhase.ReadOnly,
+                        $"RefreshDatabasesAsync must run in WorkflowPhase.ReadOnly, got {vm.ActiveWorkflowPhase}.");
+
+                    bool allowedToClose = vm.TryRequestClose();
+                    Assert(allowedToClose, "TryRequestClose must return true during RefreshDatabasesAsync.");
+                    Assert(refreshToken.IsCancellationRequested, "TryRequestClose must cancel RefreshDatabasesAsync token.");
+                    Assert(!bannerEverVisible && !vm.IsCloseConfirmationVisible,
+                        "RefreshDatabasesAsync must never display CloseProtectionBanner on close.");
+
+                    refreshRelease.TrySetResult(true);
+                    await vm.WaitForActiveOperationAsync();
+                    await refreshTask;
+                    Assert(vm.ActiveWorkflowPhase == WorkflowPhase.None, "RefreshDatabasesAsync must reset phase to None.");
+                }
+
+                // 3. RunPreflightCheckAsync & pre-flight stage of ProcessCollationChangeAsync
+                var preflightEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var preflightRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var mockPreflight = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersProd", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    }
+                };
+
+                using (var vm = new MainViewModel(mockPreflight))
+                {
+                    await vm.ConnectAsync();
+                    vm.SelectedDatabase = vm.Databases[0];
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+                    vm.BackupDirectory = @"C:\SQLBackups";
+
+                    mockPreflight.OnPreflightCheck = async token =>
+                    {
+                        preflightEntered.TrySetResult(token);
+                        await preflightRelease.Task;
+                    };
+
+                    bool bannerEverVisible = false;
+                    vm.PropertyChanged += (_, _) =>
+                    {
+                        if (vm.IsCloseConfirmationVisible) bannerEverVisible = true;
+                    };
+
+                    var preflightTask = vm.RunPreflightCheckAsync();
+                    var preflightToken = await preflightEntered.Task;
+                    Assert(vm.ActiveWorkflowPhase == WorkflowPhase.ReadOnly,
+                        "RunPreflightCheckAsync must set WorkflowPhase.ReadOnly.");
+
+                    Assert(vm.TryRequestClose(), "TryRequestClose must return true during RunPreflightCheckAsync.");
+                    Assert(preflightToken.IsCancellationRequested, "TryRequestClose must cancel RunPreflightCheckAsync token.");
+                    Assert(!bannerEverVisible && !vm.IsCloseConfirmationVisible,
+                        "RunPreflightCheckAsync must emit zero close-protection banners.");
+
+                    preflightRelease.TrySetResult(true);
+                    await vm.WaitForActiveOperationAsync();
+                    await preflightTask;
+
+                    // Also verify pre-flight check stage inside ProcessCollationChangeAsync
+                    var processPreflightEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var processPreflightRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    mockPreflight.OnPreflightCheck = async token =>
+                    {
+                        processPreflightEntered.TrySetResult(token);
+                        await processPreflightRelease.Task;
+                    };
+
+                    var processTask = vm.ProcessCollationChangeAsync();
+                    var processPreflightToken = await processPreflightEntered.Task;
+                    Assert(vm.ActiveWorkflowPhase == WorkflowPhase.ReadOnly && !vm.IsInBackupPhase && !vm.IsInDestructivePhase,
+                        "Pre-flight stage of ProcessCollationChangeAsync must remain in WorkflowPhase.ReadOnly.");
+                    Assert(vm.TryRequestClose(),
+                        "TryRequestClose must allow immediate close during pre-flight stage of ProcessCollationChangeAsync.");
+                    Assert(processPreflightToken.IsCancellationRequested && !vm.IsCloseConfirmationVisible,
+                        "Pre-flight stage close must cancel token without showing CloseProtectionBanner.");
+
+                    processPreflightRelease.TrySetResult(true);
+                    await vm.WaitForActiveOperationAsync();
+                    await processTask;
+                    Assert(mockPreflight.BackupCount == 0 && mockPreflight.AlterCollationCount == 0,
+                        "Cancelled pre-flight stage must not proceed to backup or collation alteration.");
+                }
+            });
+
+            await RunAsyncTest("TryRequestClose_DuringBackupPhase_DisplaysBackupBannerWithoutSingleUserClaims_AndTransitionsToCancellingBackup", async () =>
+            {
+                var backupEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var cleanupHold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersProd", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    OnBackupDatabase = async token =>
+                    {
+                        backupEntered.TrySetResult(token);
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(30), token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            await cleanupHold.Task;
+                            throw;
+                        }
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true;
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"C:\SQLBackups";
+
+                bool focusRequested = false;
+                bool closeWindowRequested = false;
+                vm.CloseBannerFocusRequested += (_, _) => focusRequested = true;
+                vm.RequestCloseWindow += (_, _) => closeWindowRequested = true;
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                var backupToken = await backupEntered.Task;
+
+                Assert(vm.ActiveWorkflowPhase == WorkflowPhase.Backup && vm.IsInBackupPhase && !vm.IsInDestructivePhase,
+                    $"Expected WorkflowPhase.Backup with IsInDestructivePhase=false, got phase={vm.ActiveWorkflowPhase}, destructive={vm.IsInDestructivePhase}.");
+
+                bool canClose = vm.TryRequestClose();
+                Assert(!canClose, "TryRequestClose must return false during pre-alteration BackupDatabaseAsync.");
+                Assert(vm.IsCloseConfirmationVisible && vm.CanInteractWithCloseBanner,
+                    "Backup close interception must show interactive CloseProtectionBanner.");
+                Assert(focusRequested, "Backup close interception must request focus on CloseProtectionBanner.");
+                Assert(vm.CloseBannerBadgeText == "BACKUP IN PROGRESS",
+                    $"Expected 'BACKUP IN PROGRESS' badge during backup, got '{vm.CloseBannerBadgeText}'.");
+                Assert(vm.CloseBannerTitle == "Database backup in progress",
+                    $"Expected backup title 'Database backup in progress', got '{vm.CloseBannerTitle}'.");
+                Assert(vm.CloseBannerExitButtonText == "Cancel Backup & Exit",
+                    $"Expected 'Cancel Backup & Exit' button text, got '{vm.CloseBannerExitButtonText}'.");
+                Assert(vm.CloseBannerMessage.Contains("OrdersProd", StringComparison.Ordinal),
+                    $"Backup close message must name selected database 'OrdersProd', got '{vm.CloseBannerMessage}'.");
+
+                string[] forbiddenBackupTerms = { "SINGLE_USER", "MULTI_USER", "multi-user", "RESTORE DATABASE", "CRITICAL STATE", "ROLLING BACK" };
+                string[] backupTextsToCheck =
+                {
+                    vm.CloseBannerBadgeText,
+                    vm.CloseBannerTitle,
+                    vm.CloseBannerMessage,
+                    vm.CloseBannerHelpText,
+                    vm.CloseBannerExitButtonText,
+                    vm.CloseBannerExitButtonHelpText
+                };
+                foreach (string term in forbiddenBackupTerms)
+                {
+                    Assert(backupTextsToCheck.All(t => !t.Contains(term, StringComparison.OrdinalIgnoreCase)),
+                        $"Backup close banner copy must never mention '{term}', got texts: [{string.Join(" | ", backupTextsToCheck)}].");
+                }
+
+                // Dismiss via KeepRunning and verify backup continues undisturbed
+                vm.KeepRunning();
+                Assert(!vm.IsCloseConfirmationVisible && !backupToken.IsCancellationRequested,
+                    "KeepRunning must dismiss CloseProtectionBanner without cancelling BackupDatabaseAsync.");
+
+                // Re-open close banner and choose Cancel Backup & Exit
+                Assert(!vm.TryRequestClose() && vm.IsCloseConfirmationVisible && vm.CloseBannerBadgeText == "BACKUP IN PROGRESS",
+                    "Re-requesting close during active backup must re-open CloseProtectionBanner with BACKUP IN PROGRESS.");
+
+                var safeExitTask = vm.CancelAndExitSafelyAsync();
+                Assert(vm.IsPendingSafeExit && vm.IsCancelling && !vm.CanInteractWithCloseBanner,
+                    "CancelAndExitSafelyAsync must immediately set IsPendingSafeExit, IsCancelling, and CanInteractWithCloseBanner=false.");
+                Assert(!vm.KeepRunningCommand.CanExecute(null) && !vm.CancelAndExitSafelyCommand.CanExecute(null),
+                    "CancelAndExitSafelyAsync must immediately disable KeepRunningCommand and CancelAndExitSafelyCommand.");
+                Assert(vm.CloseBannerBadgeText == "CANCELLING BACKUP",
+                    $"Expected 'CANCELLING BACKUP' badge while awaiting backup cancellation, got '{vm.CloseBannerBadgeText}'.");
+                foreach (string term in forbiddenBackupTerms)
+                {
+                    Assert(!vm.CloseBannerTitle.Contains(term, StringComparison.OrdinalIgnoreCase) &&
+                           !vm.CloseBannerMessage.Contains(term, StringComparison.OrdinalIgnoreCase) &&
+                           !vm.CloseBannerBadgeText.Contains(term, StringComparison.OrdinalIgnoreCase),
+                        $"CANCELLING BACKUP copy must not mention '{term}'.");
+                }
+                Assert(backupToken.IsCancellationRequested, "CancelAndExitSafelyAsync must cancel active backup token.");
+
+                cleanupHold.TrySetResult(true);
+                await safeExitTask;
+                await processTask;
+
+                Assert(closeWindowRequested, "CancelAndExitSafelyAsync must raise RequestCloseWindow after backup cleanup completes.");
+                Assert(vm.TryRequestClose(), "Subsequent TryRequestClose from RequestCloseWindow must return true.");
+                Assert(mockService.AlterCollationCount == 0 && mockService.RestoreCount == 0,
+                    "Cancelling during pre-alteration backup must never enter AlterCollation or RestoreDatabase.");
+            });
+
+            await RunAsyncTest("TryRequestClose_DuringDestructivePhase_DisplaysCriticalStateWithSingleUserWarning_AndTransitionsToRollingBackOnSafeExit", async () =>
+            {
+                var alterEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var rollbackRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersProd", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    OnAlterCollation = async token =>
+                    {
+                        alterEntered.TrySetResult(token);
+                        await Task.Delay(TimeSpan.FromSeconds(30), token);
+                    },
+                    OnRestoreDatabase = async _ =>
+                    {
+                        await rollbackRelease.Task;
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true;
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"C:\SQLBackups";
+
+                var destructiveTransitions = new List<bool>();
+                bool closeWindowRequested = false;
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.IsInDestructivePhase))
+                    {
+                        destructiveTransitions.Add(vm.IsInDestructivePhase);
+                    }
+                };
+                vm.RequestCloseWindow += (_, _) => closeWindowRequested = true;
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await alterEntered.Task;
+
+                Assert(vm.IsInDestructivePhase && vm.ActiveWorkflowPhase == WorkflowPhase.Destructive && !vm.IsInBackupPhase,
+                    "AlterCollationWithRollbackAsync must set IsInDestructivePhase=true and ActiveWorkflowPhase=Destructive.");
+
+                Assert(!vm.TryRequestClose(), "TryRequestClose must block immediate closure during AlterCollationWithRollbackAsync.");
+                Assert(vm.IsCloseConfirmationVisible && vm.CanInteractWithCloseBanner,
+                    "CloseProtectionBanner must be visible and interactive during destructive phase.");
+                Assert(vm.CloseBannerBadgeText == "CRITICAL STATE",
+                    $"Expected 'CRITICAL STATE' badge during destructive phase, got '{vm.CloseBannerBadgeText}'.");
+                Assert(vm.CloseBannerMessage.Contains("SINGLE_USER", StringComparison.Ordinal) &&
+                       vm.CloseBannerMessage.Contains("OrdersProd", StringComparison.Ordinal),
+                    $"Destructive close message must warn about SINGLE_USER stranding on 'OrdersProd', got '{vm.CloseBannerMessage}'.");
+                Assert(vm.CloseBannerExitButtonText == "Cancel & Exit Safely",
+                    $"Expected 'Cancel & Exit Safely' exit button text during destructive phase, got '{vm.CloseBannerExitButtonText}'.");
+
+                var safeExitTask = vm.CancelAndExitSafelyAsync();
+                Assert(vm.IsPendingSafeExit && !vm.CanInteractWithCloseBanner && !vm.KeepRunningCommand.CanExecute(null),
+                    "CancelAndExitSafelyAsync must immediately disable banner buttons during destructive rollback.");
+                Assert(vm.CloseBannerBadgeText == "ROLLING BACK",
+                    $"Expected 'ROLLING BACK' badge during destructive safe exit, got '{vm.CloseBannerBadgeText}'.");
+                Assert(vm.CloseBannerMessage.Contains("MULTI_USER", StringComparison.Ordinal),
+                    $"Rolling back message must explain MULTI_USER recovery, got '{vm.CloseBannerMessage}'.");
+
+                rollbackRelease.TrySetResult(true);
+                await safeExitTask;
+                await processTask;
+
+                Assert(closeWindowRequested && mockService.RestoreCount == 1 && mockService.IsMultiUser,
+                    "Safe exit during destructive phase must complete restore + MULTI_USER recovery before closing.");
+                Assert(destructiveTransitions.SequenceEqual(new[] { true, false }),
+                    $"IsInDestructivePhase must transition strictly [true, false], got [{string.Join(", ", destructiveTransitions)}].");
+            });
+
+            await RunAsyncTest("CloseProtectionBanner_BackgroundCancelCommand_DisablesKeepRunningImmediately_AndBlocksKeepRunningWhileCancelling", async () =>
+            {
+                var backupEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var backupFinish = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "OrdersProd", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    OnBackupDatabase = async token =>
+                    {
+                        backupEntered.TrySetResult(token);
+                        await backupFinish.Task;
+                        token.ThrowIfCancellationRequested();
+                    }
+                };
+
+                using var vm = new MainViewModel(mockService);
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true;
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.BackupDirectory = @"C:\SQLBackups";
+
+                var processTask = vm.ProcessCollationChangeAsync();
+                await backupEntered.Task;
+
+                Assert(!vm.TryRequestClose() && vm.CanInteractWithCloseBanner && vm.KeepRunningCommand.CanExecute(null),
+                    "Banner must start with KeepRunningCommand enabled before background CancelCommand runs.");
+
+                // Trigger background CancelCommand while CloseProtectionBanner is open
+                Assert(vm.CancelCommand.CanExecute(null), "CancelCommand must be enabled while operation is running.");
+                vm.CancelCommand.Execute(null);
+
+                Assert(vm.IsCancelling, "CancelCommand must set IsCancelling=true immediately.");
+                Assert(!vm.CanInteractWithCloseBanner, "CanInteractWithCloseBanner must check !IsCancelling.");
+                Assert(!vm.KeepRunningCommand.CanExecute(null), "KeepRunningCommand must disable immediately when CancelCommand executes.");
+                Assert(!vm.CancelAndExitSafelyCommand.CanExecute(null), "CancelAndExitSafelyCommand must disable immediately when CancelCommand executes.");
+                Assert(vm.CloseBannerBadgeText == "CANCELLING BACKUP",
+                    $"Background CancelCommand during backup must transition badge to 'CANCELLING BACKUP', got '{vm.CloseBannerBadgeText}'.");
+
+                // Direct invocation of KeepRunning() must be ignored while IsCancelling is true
+                vm.KeepRunning();
+                Assert(vm.IsCloseConfirmationVisible, "KeepRunning() must check !IsCancelling and leave banner visible during active cancellation.");
+
+                backupFinish.TrySetResult(true);
+                await vm.WaitForActiveOperationAsync();
+                await processTask;
+
+                Assert(!vm.IsCloseConfirmationVisible && !vm.IsCancelling,
+                    "Banner and IsCancelling must clear once background cancellation completes.");
+            });
+
+            RunSyncTest("MainWindow_CloseProtectionBanner_FocusCycle_IsCancel_CollapsibleActions_PhaseHelpText_AndFocusRestore_Configured", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                string codeBehindPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+
+                var xamlDoc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var banner = xamlDoc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "CloseProtectionBanner");
+                Assert(banner != null, "MainWindow.xaml must declare CloseProtectionBanner Border.");
+                Assert((string?)banner!.Attribute("Grid.Row") == "0",
+                    "CloseProtectionBanner must remain inline in Grid.Row='0' of the dashboard panel.");
+                Assert(banner.Parent?.Parent?.Name.LocalName == "Border" &&
+                       (string?)banner.Parent.Parent.Attribute("Grid.Column") == "1",
+                    "CloseProtectionBanner must stay inside the right dashboard panel (Grid.Column='1').");
+
+                // Requirement 5: Tab and Directional cycle containment inside CloseProtectionBanner
+                Assert((string?)banner.Attribute("KeyboardNavigation.TabNavigation") == "Cycle",
+                    "CloseProtectionBanner must set KeyboardNavigation.TabNavigation='Cycle' so Tab/Shift+Tab never leak to background buttons.");
+                Assert((string?)banner.Attribute("KeyboardNavigation.DirectionalNavigation") == "Cycle",
+                    "CloseProtectionBanner must set KeyboardNavigation.DirectionalNavigation='Cycle' across banner buttons.");
+
+                // Verify background buttons exist outside CloseProtectionBanner so cycle containment isolates them
+                string[] outsideButtonNames = { "btnCancelConnect", "btnCancel", "btnOpenLog", "btnErrorDetails" };
+                foreach (string buttonName in outsideButtonNames)
+                {
+                    var outsideBtn = xamlDoc.Descendants()
+                        .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == buttonName);
+                    Assert(outsideBtn != null && !banner.Descendants().Contains(outsideBtn),
+                        $"{buttonName} must exist outside CloseProtectionBanner and remain isolated by TabNavigation='Cycle'.");
+                }
+
+                // Requirement 7: Phase-accurate AutomationProperties.HelpText bindings on banner and exit button
+                string? bannerHelpBinding = (string?)banner.Attribute("AutomationProperties.HelpText");
+                Assert(bannerHelpBinding != null && bannerHelpBinding.Contains("CloseBannerHelpText", StringComparison.Ordinal),
+                    $"CloseProtectionBanner must bind AutomationProperties.HelpText to CloseBannerHelpText, got '{bannerHelpBinding}'.");
+
+                // Requirement 6: Action WrapPanel collapses during IsPendingSafeExit or IsCancelling via CanInteractWithCloseBanner
+                var actionsWrapPanel = banner.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "WrapPanel" &&
+                                         e.Elements().Any(c => c.Name.LocalName == "Button" && (string?)c.Attribute(xNs + "Name") == "btnKeepRunning"));
+                Assert(actionsWrapPanel != null, "CloseProtectionBanner must wrap choice buttons in a WrapPanel.");
+                string? actionsVisibility = (string?)actionsWrapPanel!.Attribute("Visibility");
+                Assert(actionsVisibility != null &&
+                       actionsVisibility.Contains("CanInteractWithCloseBanner", StringComparison.Ordinal) &&
+                       actionsVisibility.Contains("BooleanToVisibilityConverter", StringComparison.Ordinal),
+                    $"Choice buttons WrapPanel must bind Visibility to CanInteractWithCloseBanner, got '{actionsVisibility}'.");
+
+                // Requirement 5 & 7: btnKeepRunning IsCancel="True" and btnCancelAndExitSafely phase-bound Content/Name/HelpText
+                var btnKeepRunning = actionsWrapPanel.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnKeepRunning");
+                Assert(btnKeepRunning != null, "CloseProtectionBanner must declare btnKeepRunning.");
+                Assert((string?)btnKeepRunning!.Attribute("IsCancel") == "True",
+                    "btnKeepRunning must set IsCancel='True' so Escape invokes KeepRunningCommand.");
+                Assert((string?)btnKeepRunning.Attribute("Content") == "Keep Running" &&
+                       (string?)btnKeepRunning.Attribute("AutomationProperties.Name") == "Keep Running",
+                    "btnKeepRunning must preserve WCAG 2.5.3 Label in Name ('Keep Running').");
+
+                var btnExit = actionsWrapPanel.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnCancelAndExitSafely");
+                Assert(btnExit != null, "CloseProtectionBanner must declare btnCancelAndExitSafely.");
+                string? exitContent = (string?)btnExit!.Attribute("Content");
+                string? exitAutoName = (string?)btnExit.Attribute("AutomationProperties.Name");
+                string? exitHelpText = (string?)btnExit.Attribute("AutomationProperties.HelpText");
+                Assert(exitContent != null && exitContent.Contains("CloseBannerExitButtonText", StringComparison.Ordinal),
+                    $"btnCancelAndExitSafely Content must bind to CloseBannerExitButtonText, got '{exitContent}'.");
+                Assert(exitAutoName != null && exitAutoName.Contains("CloseBannerExitButtonText", StringComparison.Ordinal),
+                    $"btnCancelAndExitSafely AutomationProperties.Name must bind to CloseBannerExitButtonText, got '{exitAutoName}'.");
+                Assert(exitHelpText != null && exitHelpText.Contains("CloseBannerExitButtonHelpText", StringComparison.Ordinal),
+                    $"btnCancelAndExitSafely AutomationProperties.HelpText must bind to CloseBannerExitButtonHelpText, got '{exitHelpText}'.");
+
+                // Verify MainWindow.xaml.cs focus capture, Escape dismissal, focus restoration, and legacy ConfirmCloseWhileBusyHandler
+                string codeBehind = File.ReadAllText(codeBehindPath);
+                Assert(codeBehind.Contains("_elementFocusedBeforeCloseBanner", StringComparison.Ordinal) &&
+                       codeBehind.Contains("CapturePriorFocusBeforeCloseBanner", StringComparison.Ordinal) &&
+                       codeBehind.Contains("RestoreFocusAfterCloseBanner", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must capture prior focus before focusing CloseProtectionBanner and restore it on dismissal.");
+                Assert(codeBehind.Contains("Key.Escape", StringComparison.Ordinal) &&
+                       codeBehind.Contains("KeepRunningCommand", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must handle Escape dismissal via KeepRunningCommand while CanInteractWithCloseBanner is true.");
+                Assert(codeBehind.Contains("ConfirmCloseWhileBusyHandler", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must preserve the legacy ConfirmCloseWhileBusyHandler hook.");
+
+                // Verify App.xaml CloseProtectionBanner palette contrast (>= 4.5:1 text, >= 3.0:1 component border)
+                var appDoc = System.Xml.Linq.XDocument.Load(appXamlPath);
+                string GetBrushHex(string key) =>
+                    appDoc.Descendants()
+                        .FirstOrDefault(e => e.Name.LocalName == "SolidColorBrush" && (string?)e.Attribute(xNs + "Key") == key)
+                        ?.Attribute("Color")?.Value ?? string.Empty;
+
+                static double SrgbChannelToLinear(byte channel)
+                {
+                    double c = channel / 255.0;
+                    return c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+                }
+
+                static double RelativeLuminance(string hex)
+                {
+                    string clean = hex.TrimStart('#');
+                    if (clean.Length == 8) clean = clean.Substring(2);
+                    byte r = Convert.ToByte(clean.Substring(0, 2), 16);
+                    byte g = Convert.ToByte(clean.Substring(2, 2), 16);
+                    byte b = Convert.ToByte(clean.Substring(4, 2), 16);
+                    return 0.2126 * SrgbChannelToLinear(r) + 0.7152 * SrgbChannelToLinear(g) + 0.0722 * SrgbChannelToLinear(b);
+                }
+
+                static double ContrastRatio(string hexA, string hexB)
+                {
+                    double l1 = RelativeLuminance(hexA);
+                    double l2 = RelativeLuminance(hexB);
+                    double lighter = Math.Max(l1, l2);
+                    double darker = Math.Min(l1, l2);
+                    return (lighter + 0.05) / (darker + 0.05);
+                }
+
+                double titleContrast = ContrastRatio(GetBrushHex("CloseBannerTitleBrush"), GetBrushHex("CloseBannerBackgroundBrush"));
+                double bodyContrast = ContrastRatio(GetBrushHex("CloseBannerBodyBrush"), GetBrushHex("CloseBannerBackgroundBrush"));
+                double badgeTextContrast = ContrastRatio(GetBrushHex("CloseBannerTitleBrush"), GetBrushHex("CloseBannerBadgeBackgroundBrush"));
+                double borderContrast = ContrastRatio(GetBrushHex("CloseBannerBorderBrush"), "#F8FAFC");
+                double exitButtonTextContrast = ContrastRatio(GetBrushHex("DangerOutlineButtonForegroundBrush"), GetBrushHex("DangerOutlineButtonBackgroundBrush"));
+
+                Assert(titleContrast >= 4.5 && bodyContrast >= 4.5 && badgeTextContrast >= 4.5 && exitButtonTextContrast >= 4.5,
+                    $"CloseProtectionBanner text contrast must meet >= 4.5:1 (title={titleContrast:F2}, body={bodyContrast:F2}, badge={badgeTextContrast:F2}, exitBtn={exitButtonTextContrast:F2}).");
+                Assert(borderContrast >= 3.0,
+                    $"CloseProtectionBanner border contrast against #F8FAFC must meet >= 3.0:1, got {borderContrast:F2}.");
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
 
