@@ -32,6 +32,15 @@ namespace CollationModifier.Services
                         WHERE d.database_id > 4";
 
         internal const string SupportedCollationsQuery = "SELECT name, ISNULL(description, N'') AS description FROM sys.fn_helpcollations() ORDER BY name;";
+
+        internal const string ColumnCollationScopeQuery = @"SELECT
+                            COUNT(*) AS user_character_column_count,
+                            ISNULL(SUM(CASE WHEN @TargetCollation <> N'' AND c.collation_name COLLATE Latin1_General_CI_AS <> @TargetCollation COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END), 0) AS retained_column_count
+                        FROM sys.columns c
+                        JOIN sys.tables t ON c.object_id = t.object_id
+                        WHERE t.is_ms_shipped = 0
+                          AND c.is_computed = 0
+                          AND c.collation_name IS NOT NULL;";
         private static readonly Regex CollationRegex = new Regex(@"^[a-zA-Z0-9_]+$", RegexOptions.Compiled);
         private const string DefaultBackupDirectoryQuery = @"
                         DECLARE @path NVARCHAR(4000) = NULL;
@@ -565,14 +574,7 @@ namespace CollationModifier.Services
 
                     var query = $@"
                         USE [{safeDbName}];
-                        SELECT
-                            COUNT(*) AS user_character_column_count,
-                            ISNULL(SUM(CASE WHEN @TargetCollation <> N'' AND c.collation_name COLLATE Latin1_General_CI_AS <> @TargetCollation COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END), 0) AS retained_column_count
-                        FROM sys.columns c
-                        JOIN sys.tables t ON c.object_id = t.object_id
-                        WHERE t.is_ms_shipped = 0
-                          AND c.is_computed = 0
-                          AND c.collation_name IS NOT NULL;";
+                        {ColumnCollationScopeQuery}";
 
                     using (var command = new SqlCommand(query, connection))
                     {
@@ -581,9 +583,7 @@ namespace CollationModifier.Services
                         {
                             if (await reader.ReadAsync(cancellationToken))
                             {
-                                int totalCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
-                                int retainedCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
-                                return (Math.Max(0, totalCount), Math.Max(0, retainedCount));
+                                return ReadColumnCollationCounts(reader);
                             }
                         }
                     }
@@ -614,8 +614,6 @@ namespace CollationModifier.Services
         internal static string BuildPreflightBatchedQuery(string safeDbName)
         {
             int topLimit = MaxPreflightSampleRows;
-            int maxDefLen = MaxPreflightDefinitionLength;
-            int probeDefLen = maxDefLen + 1;
 
             return $@"
                         USE [{safeDbName}];
@@ -655,11 +653,7 @@ namespace CollationModifier.Services
                             s.name AS schema_name,
                             t.name AS table_name,
                             c.name AS column_name,
-                            CASE
-                                WHEN LEN(LEFT(ISNULL(c.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
-                                    THEN LEFT(ISNULL(c.definition, N''), {maxDefLen}) + N'...'
-                                ELSE LEFT(ISNULL(c.definition, N''), {maxDefLen})
-                            END AS expression,
+                            {BuildTruncatedDefinitionSelectClause("c.definition")},
                             COUNT(*) OVER () AS total_count
                         FROM sys.computed_columns c
                         JOIN sys.tables t ON c.object_id = t.object_id
@@ -684,11 +678,7 @@ namespace CollationModifier.Services
                             s.name AS schema_name,
                             chk.name AS constraint_name,
                             t.name AS table_name,
-                            CASE
-                                WHEN LEN(LEFT(ISNULL(chk.definition, N''), {probeDefLen}) + N'.') > {probeDefLen}
-                                    THEN LEFT(ISNULL(chk.definition, N''), {maxDefLen}) + N'...'
-                                ELSE LEFT(ISNULL(chk.definition, N''), {maxDefLen})
-                            END AS expression,
+                            {BuildTruncatedDefinitionSelectClause("chk.definition")},
                             COUNT(*) OVER () AS total_count
                         FROM sys.check_constraints chk
                         JOIN sys.tables t ON chk.parent_object_id = t.object_id
@@ -699,14 +689,7 @@ namespace CollationModifier.Services
                         SELECT ISNULL(CONVERT(NVARCHAR(128), DATABASEPROPERTYEX(@DbName, 'Collation')), ISNULL((SELECT collation_name FROM sys.databases WHERE name = @DbName), ''));
 
                         -- 5. User table character column collation audit
-                        SELECT
-                            COUNT(*) AS user_character_column_count,
-                            ISNULL(SUM(CASE WHEN @TargetCollation <> N'' AND c.collation_name COLLATE Latin1_General_CI_AS <> @TargetCollation COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END), 0) AS retained_column_count
-                        FROM sys.columns c
-                        JOIN sys.tables t ON c.object_id = t.object_id
-                        WHERE t.is_ms_shipped = 0
-                          AND c.is_computed = 0
-                          AND c.collation_name IS NOT NULL;
+                        {ColumnCollationScopeQuery}
 
                         -- 6. Backup directory existence on SQL Server host
                         SELECT
@@ -714,6 +697,128 @@ namespace CollationModifier.Services
                             CAST(file_is_a_directory AS INT) AS file_is_a_directory,
                             CAST(parent_directory_exists AS INT) AS parent_directory_exists
                         FROM sys.dm_os_file_exists(@BackupDirectory);";
+        }
+
+        private static string BuildTruncatedDefinitionSelectClause(string definitionColumn)
+        {
+            int maxDefLen = MaxPreflightDefinitionLength;
+            int probeDefLen = maxDefLen + 1;
+
+            return $@"CASE
+                                WHEN LEN(LEFT(ISNULL({definitionColumn}, N''), {probeDefLen}) + N'.') > {probeDefLen}
+                                    THEN LEFT(ISNULL({definitionColumn}, N''), {maxDefLen}) + N'...'
+                                ELSE LEFT(ISNULL({definitionColumn}, N''), {maxDefLen})
+                            END AS expression";
+        }
+
+        private static (int UserCharacterColumnCount, int RetainedColumnCount) ReadColumnCollationCounts(IDataRecord record)
+        {
+            int userColumnCount = record.FieldCount > 0 && !record.IsDBNull(0)
+                ? Math.Max(0, Convert.ToInt32(record.GetValue(0)))
+                : 0;
+            int retainedColumnCount = record.FieldCount > 1 && !record.IsDBNull(1)
+                ? Math.Max(0, Convert.ToInt32(record.GetValue(1)))
+                : 0;
+            return (userColumnCount, retainedColumnCount);
+        }
+
+        private static async Task<(bool HasResultSet, int TotalCount)> ReadSampledResultSetAsync<T>(
+            DbDataReader reader,
+            int totalCountOrdinal,
+            IList<T> targetItems,
+            Func<IDataRecord, T> mapItem,
+            CancellationToken cancellationToken)
+        {
+            if (!await reader.NextResultAsync(cancellationToken))
+            {
+                return (false, 0);
+            }
+
+            int windowTotal = 0;
+            int observedRows = 0;
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                observedRows++;
+                if (reader.FieldCount > totalCountOrdinal && !reader.IsDBNull(totalCountOrdinal))
+                {
+                    windowTotal = Math.Max(windowTotal, Convert.ToInt32(reader.GetValue(totalCountOrdinal)));
+                }
+
+                if (targetItems.Count < MaxPreflightSampleRows)
+                {
+                    targetItems.Add(mapItem(reader));
+                }
+            }
+
+            return (true, Math.Max(windowTotal, observedRows));
+        }
+
+        private static string ReadStringOrEmpty(IDataRecord record, int ordinal)
+        {
+            return !record.IsDBNull(ordinal) ? record.GetString(ordinal) : string.Empty;
+        }
+
+        private static ActiveSessionInfo MapActiveSessionInfo(IDataRecord record)
+        {
+            return new ActiveSessionInfo
+            {
+                SessionId = !record.IsDBNull(0) ? Convert.ToInt32(record.GetValue(0)) : 0,
+                LoginName = ReadStringOrEmpty(record, 1),
+                HostName = ReadStringOrEmpty(record, 2),
+                ProgramName = ReadStringOrEmpty(record, 3),
+                Status = ReadStringOrEmpty(record, 4)
+            };
+        }
+
+        private static SchemaDependencyInfo MapSchemaBoundDependencyInfo(IDataRecord record)
+        {
+            return new SchemaDependencyInfo
+            {
+                SchemaName = ReadStringOrEmpty(record, 0),
+                ObjectName = ReadStringOrEmpty(record, 1),
+                ObjectType = "Schema-Bound Object",
+                Details = $"Definition is schema-bound ({ReadStringOrEmpty(record, 2)})."
+            };
+        }
+
+        private static SchemaDependencyInfo MapComputedColumnDependencyInfo(IDataRecord record)
+        {
+            string tableName = ReadStringOrEmpty(record, 1);
+            string columnName = ReadStringOrEmpty(record, 2);
+            string expression = ReadStringOrEmpty(record, 3);
+            return new SchemaDependencyInfo
+            {
+                SchemaName = ReadStringOrEmpty(record, 0),
+                ObjectName = $"{tableName}.{columnName}",
+                ObjectType = "Computed Column",
+                Details = $"Computed column expression: {expression}"
+            };
+        }
+
+        private static SchemaDependencyInfo MapForeignKeyDependencyInfo(IDataRecord record)
+        {
+            string parentTable = ReadStringOrEmpty(record, 2);
+            string referencedTable = ReadStringOrEmpty(record, 3);
+            return new SchemaDependencyInfo
+            {
+                SchemaName = ReadStringOrEmpty(record, 0),
+                ObjectName = ReadStringOrEmpty(record, 1),
+                ObjectType = "Foreign Key Constraint",
+                Details = $"Table '{parentTable}' references '{referencedTable}'."
+            };
+        }
+
+        private static SchemaDependencyInfo MapCheckConstraintDependencyInfo(IDataRecord record)
+        {
+            string tableName = ReadStringOrEmpty(record, 2);
+            string expression = ReadStringOrEmpty(record, 3);
+            return new SchemaDependencyInfo
+            {
+                SchemaName = ReadStringOrEmpty(record, 0),
+                ObjectName = ReadStringOrEmpty(record, 1),
+                ObjectType = "Check Constraint",
+                Details = $"Check constraint on table '{tableName}': {expression}"
+            };
         }
 
         internal static async Task PopulatePreflightReportFromReaderAsync(
@@ -740,150 +845,51 @@ namespace CollationModifier.Services
             EvaluatePermissions(permissions, report);
 
             // 2. Active User Sessions
-            if (await reader.NextResultAsync(cancellationToken))
+            var (hasActiveSessionsResult, totalSessions) = await ReadSampledResultSetAsync(
+                reader,
+                totalCountOrdinal: 5,
+                report.ActiveSessions,
+                MapActiveSessionInfo,
+                cancellationToken);
+            if (hasActiveSessionsResult)
             {
-                int totalSessions = 0;
-                int observedSessions = 0;
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    observedSessions++;
-                    if (reader.FieldCount > 5 && !reader.IsDBNull(5))
-                    {
-                        totalSessions = Math.Max(totalSessions, Convert.ToInt32(reader.GetValue(5)));
-                    }
-
-                    if (report.ActiveSessions.Count < MaxPreflightSampleRows)
-                    {
-                        report.ActiveSessions.Add(new ActiveSessionInfo
-                        {
-                            SessionId = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0,
-                            LoginName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            HostName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty,
-                            ProgramName = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty,
-                            Status = !reader.IsDBNull(4) ? reader.GetString(4) : string.Empty
-                        });
-                    }
-                }
-                report.TotalActiveSessionCount = Math.Max(totalSessions, observedSessions);
+                report.TotalActiveSessionCount = totalSessions;
                 report.ActiveSessionsVerified = !report.HasActiveSessions;
             }
 
             int totalSchemaDependencies = 0;
 
             // 3a. Schema-bound views / modules
-            if (await reader.NextResultAsync(cancellationToken))
-            {
-                int sectionTotal = 0;
-                int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    sectionObserved++;
-                    if (reader.FieldCount > 3 && !reader.IsDBNull(3))
-                    {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(3)));
-                    }
-
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
-                    {
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
-                        {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Schema-Bound Object",
-                            Details = $"Definition is schema-bound ({(!reader.IsDBNull(2) ? reader.GetString(2) : string.Empty)})."
-                        });
-                    }
-                }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
-            }
+            totalSchemaDependencies += (await ReadSampledResultSetAsync(
+                reader,
+                totalCountOrdinal: 3,
+                report.SchemaDependencies,
+                MapSchemaBoundDependencyInfo,
+                cancellationToken)).TotalCount;
 
             // 3b. Computed columns
-            if (await reader.NextResultAsync(cancellationToken))
-            {
-                int sectionTotal = 0;
-                int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    sectionObserved++;
-                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
-                    {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
-                    }
-
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
-                    {
-                        string tableName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty;
-                        string columnName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
-                        {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = $"{tableName}.{columnName}",
-                            ObjectType = "Computed Column",
-                            Details = $"Computed column expression: {expression}"
-                        });
-                    }
-                }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
-            }
+            totalSchemaDependencies += (await ReadSampledResultSetAsync(
+                reader,
+                totalCountOrdinal: 4,
+                report.SchemaDependencies,
+                MapComputedColumnDependencyInfo,
+                cancellationToken)).TotalCount;
 
             // 3c. Foreign Keys
-            if (await reader.NextResultAsync(cancellationToken))
-            {
-                int sectionTotal = 0;
-                int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    sectionObserved++;
-                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
-                    {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
-                    }
-
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
-                    {
-                        string parentTable = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string referencedTable = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
-                        {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Foreign Key Constraint",
-                            Details = $"Table '{parentTable}' references '{referencedTable}'."
-                        });
-                    }
-                }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
-            }
+            totalSchemaDependencies += (await ReadSampledResultSetAsync(
+                reader,
+                totalCountOrdinal: 4,
+                report.SchemaDependencies,
+                MapForeignKeyDependencyInfo,
+                cancellationToken)).TotalCount;
 
             // 3d. Check Constraints
-            if (await reader.NextResultAsync(cancellationToken))
-            {
-                int sectionTotal = 0;
-                int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    sectionObserved++;
-                    if (reader.FieldCount > 4 && !reader.IsDBNull(4))
-                    {
-                        sectionTotal = Math.Max(sectionTotal, Convert.ToInt32(reader.GetValue(4)));
-                    }
-
-                    if (report.SchemaDependencies.Count < MaxPreflightSampleRows)
-                    {
-                        string tableName = !reader.IsDBNull(2) ? reader.GetString(2) : string.Empty;
-                        string expression = !reader.IsDBNull(3) ? reader.GetString(3) : string.Empty;
-                        report.SchemaDependencies.Add(new SchemaDependencyInfo
-                        {
-                            SchemaName = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty,
-                            ObjectName = !reader.IsDBNull(1) ? reader.GetString(1) : string.Empty,
-                            ObjectType = "Check Constraint",
-                            Details = $"Check constraint on table '{tableName}': {expression}"
-                        });
-                    }
-                }
-                totalSchemaDependencies += Math.Max(sectionTotal, sectionObserved);
-            }
+            totalSchemaDependencies += (await ReadSampledResultSetAsync(
+                reader,
+                totalCountOrdinal: 4,
+                report.SchemaDependencies,
+                MapCheckConstraintDependencyInfo,
+                cancellationToken)).TotalCount;
 
             report.TotalSchemaDependencyCount = Math.Max(totalSchemaDependencies, report.SchemaDependencies.Count);
             report.SchemaDependenciesVerified = !report.HasSchemaDependencies;
@@ -907,8 +913,7 @@ namespace CollationModifier.Services
             {
                 if (await reader.ReadAsync(cancellationToken))
                 {
-                    int userColumnCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
-                    int retainedColumnCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
+                    var (userColumnCount, retainedColumnCount) = ReadColumnCollationCounts(reader);
                     EvaluateColumnCollationCounts(userColumnCount, retainedColumnCount, targetCollation, report);
                 }
             }
