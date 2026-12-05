@@ -41,6 +41,7 @@
             <!-- Authentication Panel (Left) -->
             <Border Grid.Column="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,0,1,0" Padding="24">
                 <ScrollViewer x:Name="AuthenticationScrollViewer"
+                              IsEnabled="{Binding IsBackgroundInteractionEnabled}"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
@@ -91,42 +92,72 @@
                     </Grid.RowDefinitions>
 
                     <!-- Inline Close-Protection Banner (ahead of Database Operations and Status Bar) -->
-                    <Border x:Name="CloseProtectionBanner"
-                            Grid.Row="0"
-                            Panel.ZIndex="6"
-                            Margin="0,0,0,20"
-                            Padding="16"
-                            CornerRadius="8"
-                            Background="{StaticResource CloseBannerBackgroundBrush}"
-                            BorderBrush="{StaticResource CloseBannerBorderBrush}"
-                            BorderThickness="2"
-                            Visibility="{Binding IsCloseConfirmationVisible, Converter={StaticResource BooleanToVisibilityConverter}}"
-                            AutomationProperties.Name="{Binding CloseBannerMessage}"
-                            AutomationProperties.HelpText="Inline close-protection alert shown when attempting to close the window during an active database operation."
-                            AutomationProperties.LiveSetting="Assertive">
+                    <GroupBox x:Name="CloseProtectionBanner"
+                              Style="{StaticResource AlertBannerGroupBox}"
+                              Grid.Row="0"
+                              Panel.ZIndex="6"
+                              Margin="0,0,0,20"
+                              Padding="16"
+                              Background="{StaticResource CloseBannerBackgroundBrush}"
+                              BorderBrush="{StaticResource CloseBannerBorderBrush}"
+                              BorderThickness="2"
+                              Focusable="{Binding IsPendingSafeExit}"
+                              IsTabStop="{Binding IsPendingSafeExit}"
+                              Visibility="{Binding IsCloseConfirmationVisible, Converter={StaticResource BooleanToVisibilityConverter}}"
+                              AutomationProperties.Name="{Binding CloseBannerTitle}"
+                              AutomationProperties.LabeledBy="{Binding ElementName=CloseBannerTitleTextBlock}"
+                              AutomationProperties.HelpText="Inline close-protection alert shown when attempting to close the window during an active database operation."
+                              AutomationProperties.LiveSetting="Assertive">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
 
-                            <!-- Warning Icon Badge -->
+                            <!-- Warning Icon Badge (decorative vector Path ignored by UI Automation) -->
                             <Border Grid.Column="0"
                                     Width="36"
                                     Height="36"
                                     CornerRadius="18"
                                     Margin="0,2,14,0"
                                     VerticalAlignment="Top"
-                                    Background="{StaticResource CloseBannerBadgeBackgroundBrush}"
-                                    BorderBrush="{StaticResource CloseBannerBadgeBorderBrush}"
                                     BorderThickness="1">
-                                <TextBlock Text="&#x26A0;"
-                                           FontSize="16"
-                                           FontWeight="Bold"
-                                           Foreground="{StaticResource CloseBannerTitleBrush}"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center"
-                                           IsHitTestVisible="False" />
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="{StaticResource CloseBannerBadgeBackgroundBrush}" />
+                                        <Setter Property="BorderBrush" Value="{StaticResource CloseBannerBadgeBorderBrush}" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                                                <Setter Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}" />
+                                                <Setter Property="BorderBrush" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <Path x:Name="CloseBannerWarningIcon"
+                                      Width="18"
+                                      Height="18"
+                                      Stretch="Uniform"
+                                      StrokeThickness="1.8"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center"
+                                      IsHitTestVisible="False"
+                                      Focusable="False"
+                                      Data="M 12,3 L 22,20 L 2,20 Z M 12,9 L 12,14 M 12,17 L 12,17.2">
+                                    <Path.Style>
+                                        <Style TargetType="Path">
+                                            <Setter Property="Stroke" Value="{StaticResource CloseBannerTitleBrush}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                                                    <Setter Property="Stroke" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Path.Style>
+                                </Path>
                             </Border>
 
                             <!-- Banner Content & Actions -->
@@ -136,44 +167,85 @@
                                                Text="{Binding CloseBannerTitle}"
                                                FontSize="14"
                                                FontWeight="Bold"
-                                               Foreground="{StaticResource CloseBannerTitleBrush}"
                                                Margin="0,0,10,0"
                                                VerticalAlignment="Center"
-                                               AutomationProperties.HeadingLevel="Level2" />
+                                               AutomationProperties.HeadingLevel="Level2">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="{StaticResource CloseBannerTitleBrush}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                                                        <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
                                     <Border CornerRadius="4"
                                             Padding="8,2"
                                             Margin="0,2,0,2"
                                             VerticalAlignment="Center"
-                                            Background="{StaticResource CloseBannerBadgeBackgroundBrush}"
-                                            BorderBrush="{StaticResource CloseBannerBadgeBorderBrush}"
                                             BorderThickness="1">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Background" Value="{StaticResource CloseBannerBadgeBackgroundBrush}" />
+                                                <Setter Property="BorderBrush" Value="{StaticResource CloseBannerBadgeBorderBrush}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                                                        <Setter Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}" />
+                                                        <Setter Property="BorderBrush" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
                                         <TextBlock x:Name="CloseBannerBadgeTextBlock"
                                                    Text="{Binding CloseBannerBadgeText}"
                                                    FontSize="11"
-                                                   FontWeight="SemiBold"
-                                                   Foreground="{StaticResource CloseBannerTitleBrush}" />
+                                                   FontWeight="SemiBold">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{StaticResource CloseBannerTitleBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                     </Border>
                                 </WrapPanel>
 
                                 <TextBlock x:Name="CloseBannerMessageTextBlock"
                                            Text="{Binding CloseBannerMessage}"
                                            FontSize="13"
-                                           Foreground="{StaticResource CloseBannerBodyBrush}"
                                            TextWrapping="Wrap"
                                            Margin="0,6,0,12"
-                                           AutomationProperties.LiveSetting="Assertive" />
+                                           AutomationProperties.LiveSetting="Assertive">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{StaticResource CloseBannerBodyBrush}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                                                    <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
 
                                 <WrapPanel Orientation="Horizontal">
                                     <Button x:Name="btnKeepRunning"
-                                            Content="Keep Running"
+                                            Content="_Keep Running"
                                             Command="{Binding KeepRunningCommand}"
+                                            IsCancel="True"
                                             Style="{StaticResource SecondaryButton}"
                                             MinHeight="36"
                                             Margin="0,0,12,4"
                                             AutomationProperties.Name="Keep Running"
                                             AutomationProperties.HelpText="Dismiss close warning and keep the active database operation running" />
                                     <Button x:Name="btnCancelAndExitSafely"
-                                            Content="Cancel &amp; Exit Safely"
+                                            Content="Cancel &amp; E_xit Safely"
                                             Command="{Binding CancelAndExitSafelyCommand}"
                                             Style="{StaticResource DangerOutlineButton}"
                                             MinHeight="36"
@@ -183,7 +255,7 @@
                                 </WrapPanel>
                             </StackPanel>
                         </Grid>
-                    </Border>
+                    </GroupBox>
 
                     <!-- Overlay to disable interaction when not connected -->
                     <Border Grid.Row="1" Background="{StaticResource OverlayBackgroundBrush}" Panel.ZIndex="5">
@@ -207,7 +279,7 @@
                     <ScrollViewer x:Name="OperationsScrollViewer"
                                   Grid.Row="1"
                                   Focusable="False"
-                                  IsEnabled="{Binding IsConnected}"
+                                  IsEnabled="{Binding IsOperationsPaneEnabled}"
                                   Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
@@ -669,10 +741,12 @@
         <Border Background="#E2E8F0" Grid.Row="2" MinHeight="32" Padding="0,4" Grid.ZIndex="10">
             <DockPanel Margin="10,0">
                 <Button x:Name="btnOpenLog" Content="_Open Log File" Command="{Binding OpenLogCommand}"
+                        IsEnabled="{Binding IsBackgroundInteractionEnabled}"
                         Style="{StaticResource SecondaryButtonSmall}"
                         DockPanel.Dock="Right" VerticalAlignment="Center" Padding="8,2"
                         AutomationProperties.Name="Open Log File" ToolTip="Open execution log file or folder" />
                 <Button x:Name="btnErrorDetails" Content="D_etails..." Command="{Binding ShowErrorDetailsCommand}"
+                        IsEnabled="{Binding IsBackgroundInteractionEnabled}"
                         Style="{StaticResource SecondaryButtonSmall}"
                         DockPanel.Dock="Right" VerticalAlignment="Center" Padding="8,2" Margin="0,0,8,0"
                         AutomationProperties.Name="Details..."
