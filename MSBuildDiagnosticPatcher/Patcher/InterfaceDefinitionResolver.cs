@@ -198,7 +198,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
                 PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
-                var contextScanned = GetOrScanFileContent(contextFilePath);
+                var contextScanned = GetOrScanFileContent(confinedContextPath);
                 if (contextScanned != null && ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
                 {
                     var contextMember = ExtractMemberFromScannedSource(contextScanned.Value, interfaceName, memberName, expectedParamTypes);
@@ -300,8 +300,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 PathBoundary.TryResolveConfinedPath(contextFilePath, canonicalRoot, out string confinedContextPath) &&
                 PathBoundary.HasExtension(confinedContextPath, ".cs"))
             {
-                var contextScanned = GetOrScanFileContent(contextFilePath);
-                string? contextContent = GetOrReadFileContent(contextFilePath);
+                var contextScanned = GetOrScanFileContent(confinedContextPath);
+                string? contextContent = GetOrReadFileContent(confinedContextPath);
                 if (contextScanned != null &&
                     contextContent != null &&
                     ContainsInterfaceDeclaration(contextScanned.Value.CommentsAndLiteralsMasked, interfaceName))
@@ -329,7 +329,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return members;
             }
 
-            string sanitized = CSharpSourceSanitizer.SanitizePreserveLength(sourceCode);
+            string sanitized = CSharpLexer.MaskCommentsAndLiterals(sourceCode, preserveQuoteDelimiters: false);
             var ifaceMatch = Regex.Match(sanitized, $@"\binterface\s+@?{Regex.Escape(shortName)}\b");
             if (!ifaceMatch.Success)
             {
