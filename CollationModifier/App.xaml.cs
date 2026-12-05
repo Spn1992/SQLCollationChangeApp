@@ -31,6 +31,25 @@ namespace CollationModifier
                 typeof(App),
                 new PropertyMetadata(null));
 
+        public static readonly DependencyProperty HasValidationErrorProperty =
+            DependencyProperty.RegisterAttached(
+                "HasValidationError",
+                typeof(bool),
+                typeof(App),
+                new PropertyMetadata(false));
+
+        public static bool GetHasValidationError(DependencyObject obj)
+        {
+            if (obj == null) throw new ArgumentNullException(nameof(obj));
+            return (bool)obj.GetValue(HasValidationErrorProperty);
+        }
+
+        public static void SetHasValidationError(DependencyObject obj, bool value)
+        {
+            if (obj == null) throw new ArgumentNullException(nameof(obj));
+            obj.SetValue(HasValidationErrorProperty, value);
+        }
+
         public static bool GetTrackEditableFocus(DependencyObject obj)
         {
             if (obj == null) throw new ArgumentNullException(nameof(obj));
