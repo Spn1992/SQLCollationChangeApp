@@ -2,12 +2,30 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace MSBuildDiagnosticPatcher.Patcher
 {
     internal static class PathBoundary
     {
         private const int MaxSymlinkHops = 40;
+
+        private static readonly char[] DirectorySeparators =
+            Path.DirectorySeparatorChar == Path.AltDirectorySeparatorChar
+                ? new[] { Path.DirectorySeparatorChar }
+                : new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+
+        private static long _segmentAttributeProbeCount;
+        private static long _reparseTargetResolveCount;
+
+        internal static long SegmentAttributeProbeCount => Interlocked.Read(ref _segmentAttributeProbeCount);
+        internal static long ReparseTargetResolveCount => Interlocked.Read(ref _reparseTargetResolveCount);
+
+        internal static void ResetDiagnosticCounters()
+        {
+            Interlocked.Exchange(ref _segmentAttributeProbeCount, 0);
+            Interlocked.Exchange(ref _reparseTargetResolveCount, 0);
+        }
 
         internal static StringComparison PathComparison =>
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -178,7 +196,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     return false;
                 }
 
-                if (!ResolveSymlinksAlongExistingSegments(combined, out string resolved))
+                if (!ResolveSymlinksAlongExistingSegments(combined, out string resolved, normalizedRoot))
                 {
                     return false;
                 }
@@ -277,7 +295,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return path;
         }
 
-        internal static bool ResolveSymlinksAlongExistingSegments(string fullPath, out string canonicalPath)
+        internal static bool ResolveSymlinksAlongExistingSegments(
+            string fullPath,
+            out string canonicalPath,
+            string? canonicalRoot = null)
         {
             canonicalPath = string.Empty;
             if (string.IsNullOrWhiteSpace(fullPath))
@@ -287,7 +308,15 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             try
             {
-                return ResolveSymlinksCore(Path.GetFullPath(fullPath), hopsRemaining: MaxSymlinkHops, out canonicalPath);
+                string normalizedFullPath = Path.GetFullPath(fullPath);
+                string? normalizedRootPrefix = string.IsNullOrWhiteSpace(canonicalRoot)
+                    ? null
+                    : TrimTrailingSeparatorsPreservingRoot(canonicalRoot);
+                return ResolveSymlinksCore(
+                    normalizedFullPath,
+                    hopsRemaining: MaxSymlinkHops,
+                    normalizedRootPrefix,
+                    out canonicalPath);
             }
             catch
             {
@@ -296,7 +325,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
         }
 
-        private static bool ResolveSymlinksCore(string fullPath, int hopsRemaining, out string canonicalPath)
+        private static bool ResolveSymlinksCore(
+            string fullPath,
+            int hopsRemaining,
+            string? normalizedRootPrefix,
+            out string canonicalPath)
         {
             canonicalPath = string.Empty;
             if (hopsRemaining < 0)
@@ -310,12 +343,29 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            string remainder = fullPath.Substring(root.Length);
-            string[] segments = remainder.Split(
-                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
-                StringSplitOptions.RemoveEmptyEntries);
+            string current;
+            string remainder;
 
-            string current = root;
+            if (!string.IsNullOrEmpty(normalizedRootPrefix) &&
+                TryGetRemainderUnderCanonicalRoot(fullPath, normalizedRootPrefix!, out string matchedRemainder))
+            {
+                if (matchedRemainder.Length == 0)
+                {
+                    canonicalPath = normalizedRootPrefix!;
+                    return true;
+                }
+
+                current = normalizedRootPrefix!;
+                remainder = matchedRemainder;
+            }
+            else
+            {
+                current = root;
+                remainder = fullPath.Substring(root.Length);
+            }
+
+            string[] segments = remainder.Split(DirectorySeparators, StringSplitOptions.RemoveEmptyEntries);
+
             for (int i = 0; i < segments.Length; i++)
             {
                 current = Path.Combine(current, segments[i]);
@@ -338,7 +388,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         rebuilt = Path.Combine(rebuilt, segments[rest]);
                     }
 
-                    return ResolveSymlinksCore(Path.GetFullPath(rebuilt), hopsRemaining - 1, out canonicalPath);
+                    return ResolveSymlinksCore(
+                        Path.GetFullPath(rebuilt),
+                        hopsRemaining - 1,
+                        normalizedRootPrefix,
+                        out canonicalPath);
                 }
             }
 
@@ -346,25 +400,111 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return true;
         }
 
+        private static bool TryGetRemainderUnderCanonicalRoot(
+            string fullPath,
+            string normalizedRootPrefix,
+            out string remainder)
+        {
+            remainder = string.Empty;
+            string trimmedFull = TrimTrailingSeparatorsPreservingRoot(fullPath);
+
+            if (string.Equals(trimmedFull, normalizedRootPrefix, PathComparison))
+            {
+                return true;
+            }
+
+            if (EndsWithDirectorySeparator(normalizedRootPrefix))
+            {
+                if (trimmedFull.Length > normalizedRootPrefix.Length &&
+                    trimmedFull.StartsWith(normalizedRootPrefix, PathComparison))
+                {
+                    remainder = trimmedFull.Substring(normalizedRootPrefix.Length);
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (trimmedFull.Length > normalizedRootPrefix.Length &&
+                trimmedFull.AsSpan(0, normalizedRootPrefix.Length).Equals(normalizedRootPrefix.AsSpan(), PathComparison) &&
+                (trimmedFull[normalizedRootPrefix.Length] == Path.DirectorySeparatorChar ||
+                 trimmedFull[normalizedRootPrefix.Length] == Path.AltDirectorySeparatorChar))
+            {
+                remainder = trimmedFull.Substring(normalizedRootPrefix.Length + 1);
+                return true;
+            }
+
+            return false;
+        }
+
         private static bool TryResolveSingleSymlinkTarget(string segmentPath, out string? resolvedTargetFullPath)
         {
             resolvedTargetFullPath = null;
+            Interlocked.Increment(ref _segmentAttributeProbeCount);
 
-            bool dirExists = Directory.Exists(segmentPath);
-            bool fileExists = !dirExists && File.Exists(segmentPath);
+            FileAttributes attrs;
+            try
+            {
+                attrs = File.GetAttributes(segmentPath);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (FileNotFoundException)
+            {
+                var missingInfo = new FileInfo(segmentPath);
+                string? danglingLink = SafeGetLinkTarget(missingInfo);
+                if (danglingLink == null)
+                {
+                    return false;
+                }
 
-            FileSystemInfo fsi = dirExists
-                ? new DirectoryInfo(segmentPath)
-                : new FileInfo(segmentPath);
+                Interlocked.Increment(ref _reparseTargetResolveCount);
+                return TryResolveRawLinkTarget(segmentPath, danglingLink, out resolvedTargetFullPath);
+            }
+            catch
+            {
+                var fileFallback = new FileInfo(segmentPath);
+                string? fallbackLink = SafeGetLinkTarget(fileFallback);
+                if (fallbackLink != null)
+                {
+                    Interlocked.Increment(ref _reparseTargetResolveCount);
+                    return TryResolveFromFileSystemInfo(fileFallback, segmentPath, fallbackLink, out resolvedTargetFullPath);
+                }
 
-            // Fast-path non-existent non-symlink segments without throwing first-chance exceptions
-            if (!dirExists && !fileExists && fsi.LinkTarget == null)
+                var dirFallback = new DirectoryInfo(segmentPath);
+                fallbackLink = SafeGetLinkTarget(dirFallback);
+                if (fallbackLink != null)
+                {
+                    Interlocked.Increment(ref _reparseTargetResolveCount);
+                    return TryResolveFromFileSystemInfo(dirFallback, segmentPath, fallbackLink, out resolvedTargetFullPath);
+                }
+
+                return false;
+            }
+
+            if ((attrs & FileAttributes.ReparsePoint) == 0)
             {
                 return false;
             }
 
-            // Check ResolveLinkTarget(returnFinalTarget: false) via FileSystemInfo.
-            // Works for existing file symlinks, directory symlinks, and dangling symlinks alike.
+            Interlocked.Increment(ref _reparseTargetResolveCount);
+            FileSystemInfo fsi = (attrs & FileAttributes.Directory) != 0
+                ? new DirectoryInfo(segmentPath)
+                : new FileInfo(segmentPath);
+
+            return TryResolveFromFileSystemInfo(fsi, segmentPath, preReadLinkTarget: null, out resolvedTargetFullPath);
+        }
+
+        private static bool TryResolveFromFileSystemInfo(
+            FileSystemInfo fsi,
+            string segmentPath,
+            string? preReadLinkTarget,
+            out string? resolvedTargetFullPath)
+        {
+            resolvedTargetFullPath = null;
+
             FileSystemInfo? targetInfo = null;
             try
             {
@@ -372,7 +512,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
             catch
             {
-                if (fsi.LinkTarget != null)
+                if ((preReadLinkTarget ?? SafeGetLinkTarget(fsi)) != null)
                 {
                     resolvedTargetFullPath = null;
                     return true; // Fail closed when a link exists but cannot be resolved
@@ -382,32 +522,28 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             if (targetInfo == null)
             {
-                if (fsi.LinkTarget == null)
+                string? rawLink = preReadLinkTarget ?? SafeGetLinkTarget(fsi);
+                if (rawLink == null)
                 {
                     return false;
                 }
 
-                string rawLink = fsi.LinkTarget;
-                if (IsUncPath(rawLink))
-                {
-                    resolvedTargetFullPath = rawLink;
-                    return true;
-                }
-
-                string? parentDir = Path.GetDirectoryName(segmentPath);
-                resolvedTargetFullPath = Path.IsPathRooted(rawLink) || string.IsNullOrEmpty(parentDir)
-                    ? Path.GetFullPath(rawLink)
-                    : Path.GetFullPath(Path.Combine(parentDir, NormalizeRelativeSeparators(rawLink)));
-                return true;
+                return TryResolveRawLinkTarget(segmentPath, rawLink, out resolvedTargetFullPath);
             }
 
             // Use LinkTarget when relative to guarantee resolution relative to segmentPath's parent directory
-            string? rawTarget = fsi.LinkTarget;
+            string? rawTarget = preReadLinkTarget ?? SafeGetLinkTarget(fsi);
             if (!string.IsNullOrEmpty(rawTarget))
             {
                 if (IsUncPath(rawTarget))
                 {
                     resolvedTargetFullPath = rawTarget;
+                    return true;
+                }
+
+                if (!OperatingSystem.IsWindows() && HasWindowsDrivePrefix(rawTarget))
+                {
+                    resolvedTargetFullPath = null;
                     return true;
                 }
 
@@ -424,6 +560,56 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             resolvedTargetFullPath = targetInfo.FullName;
             return true;
+        }
+
+        private static bool TryResolveRawLinkTarget(
+            string segmentPath,
+            string rawLink,
+            out string? resolvedTargetFullPath)
+        {
+            if (string.IsNullOrEmpty(rawLink))
+            {
+                resolvedTargetFullPath = null;
+                return true;
+            }
+
+            if (IsUncPath(rawLink))
+            {
+                resolvedTargetFullPath = rawLink;
+                return true;
+            }
+
+            if (!OperatingSystem.IsWindows() && HasWindowsDrivePrefix(rawLink))
+            {
+                resolvedTargetFullPath = null;
+                return true;
+            }
+
+            try
+            {
+                string? parentDir = Path.GetDirectoryName(segmentPath);
+                resolvedTargetFullPath = Path.IsPathRooted(rawLink) || string.IsNullOrEmpty(parentDir)
+                    ? Path.GetFullPath(rawLink)
+                    : Path.GetFullPath(Path.Combine(parentDir, NormalizeRelativeSeparators(rawLink)));
+                return true;
+            }
+            catch
+            {
+                resolvedTargetFullPath = null;
+                return true;
+            }
+        }
+
+        private static string? SafeGetLinkTarget(FileSystemInfo fsi)
+        {
+            try
+            {
+                return fsi.LinkTarget;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static string TrimTrailingSeparatorsPreservingRoot(string fullPath)

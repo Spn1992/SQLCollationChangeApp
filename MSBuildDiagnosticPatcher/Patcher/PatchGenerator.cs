@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Enumeration;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -27,6 +28,63 @@ namespace MSBuildDiagnosticPatcher.Patcher
             "override", "abstract", "sealed", "async", "extern", "unsafe",
             "new", "partial", "readonly", "volatile", "required"
         };
+
+        private static readonly HashSet<string> ExcludedSourceDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".git",
+            "bin",
+            "obj",
+            ".vs",
+            ".idea",
+            "node_modules",
+            "build-diagnostics"
+        };
+
+        private sealed class PathResolutionMemo
+        {
+            public string CanonicalRoot { get; }
+            public Dictionary<string, (bool IsConfined, string ConfinedPath)> ConfinedPaths { get; } =
+                new Dictionary<string, (bool IsConfined, string ConfinedPath)>(PathBoundary.PathComparer);
+            public Dictionary<string, string?> ProjectDirectories { get; } =
+                new Dictionary<string, string?>(PathBoundary.PathComparer);
+            public Dictionary<string, string?> ResolvedTargetFiles { get; } =
+                new Dictionary<string, string?>(PathBoundary.PathComparer);
+            public Dictionary<string, string?> RepoRoots { get; } =
+                new Dictionary<string, string?>(PathBoundary.PathComparer);
+
+            public PathResolutionMemo(string canonicalRoot)
+            {
+                CanonicalRoot = canonicalRoot;
+                ConfinedPaths[canonicalRoot] = (true, canonicalRoot);
+            }
+
+            public void MarkVerifiedConfined(string confinedPath)
+            {
+                if (!string.IsNullOrEmpty(confinedPath))
+                {
+                    ConfinedPaths[confinedPath] = (true, confinedPath);
+                }
+            }
+
+            public bool TryResolveConfined(string rawPath, out string confinedPath)
+            {
+                if (ConfinedPaths.TryGetValue(rawPath, out var cached))
+                {
+                    confinedPath = cached.ConfinedPath;
+                    return cached.IsConfined;
+                }
+
+                bool ok = PathBoundary.TryResolveConfinedPath(rawPath, CanonicalRoot, out string resolved);
+                ConfinedPaths[rawPath] = (ok, resolved);
+                if (ok && !string.Equals(rawPath, resolved, PathBoundary.PathComparison))
+                {
+                    ConfinedPaths[resolved] = (true, resolved);
+                }
+
+                confinedPath = resolved;
+                return ok;
+            }
+        }
 
         internal readonly struct DiffLine : IEquatable<DiffLine>
         {
@@ -69,6 +127,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             bool hasExplicitProjectRoot = !string.IsNullOrWhiteSpace(projectRoot);
+            var pathMemo = new PathResolutionMemo(canonicalRoot);
 
             var patchedClasses = new HashSet<string>(PathBoundary.PathComparer);
             var usedPatchFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -97,7 +156,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                string? targetFilePath = ResolveAbsoluteFilePath(diag.FilePath, canonicalRoot, diag.ProjectPath);
+                string? targetFilePath = ResolveAbsoluteFilePathCore(diag.FilePath, canonicalRoot, diag.ProjectPath, pathMemo);
                 if (string.IsNullOrEmpty(targetFilePath))
                 {
                     continue;
@@ -124,7 +183,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 .GroupBy(g => g.Key.FileKey, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
-            var scannedFileCache = new Dictionary<string, (string ContentWithoutBom, bool HasUtf8Bom, string Newline, ScannedSource Scanned)>(StringComparer.Ordinal);
+            var scannedFileCache = new Dictionary<string, (string ContentWithoutBom, bool HasUtf8Bom, string Newline, ScannedSource Scanned)>(PathBoundary.PathComparer);
 
             foreach (var group in groupedByFileAndType)
             {
@@ -132,9 +191,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 string targetFilePath = first.TargetFilePath;
                 string targetClassName = group.Key.ClassName;
 
-                // Re-verify confinement and .cs extension immediately prior to reading file content
+                // Verify confinement and .cs extension using memoized confined paths prior to reading file content
                 if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
-                    !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string verifiedTargetPath) ||
+                    !pathMemo.TryResolveConfined(targetFilePath, out string verifiedTargetPath) ||
                     !PathBoundary.HasExtension(verifiedTargetPath, ".cs") ||
                     !File.Exists(verifiedTargetPath))
                 {
@@ -143,8 +202,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 patchedClasses.Add($"{verifiedTargetPath}|{targetClassName}");
 
-                var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(verifiedTargetPath);
-                string newline = DetectNewline(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(verifiedTargetPath, out var cachedFile))
+                {
+                    var (readContent, _, readBom) = ReadFileWithEncoding(verifiedTargetPath);
+                    string readNewline = DetectNewline(readContent);
+                    var readScanned = CSharpLexer.Scan(readContent);
+                    cachedFile = (readContent, readBom, readNewline, readScanned);
+                    scannedFileCache[verifiedTargetPath] = cachedFile;
+                }
+
+                string contentWithoutBom = cachedFile.ContentWithoutBom;
+                bool hasUtf8Bom = cachedFile.HasUtf8Bom;
+                string newline = cachedFile.Newline;
+                ScannedSource scannedClass = cachedFile.Scanned;
 
                 var memberInfos = new List<InterfaceMemberInfo>();
                 var seenMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -171,13 +241,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                     string interfaceSearchRoot = hasExplicitProjectRoot
                         ? canonicalRoot
-                        : FindRepoRoot(verifiedTargetPath, canonicalRoot)
-                            ?? ResolveProjectDirectory(entry.ProjectPath, canonicalRoot)
+                        : FindRepoRootCore(verifiedTargetPath, canonicalRoot, pathMemo)
+                            ?? ResolveProjectDirectoryCore(entry.ProjectPath, canonicalRoot, pathMemo)
                             ?? canonicalRoot;
 
                     if (!hasExplicitProjectRoot && !string.IsNullOrWhiteSpace(interfaceSearchRoot))
                     {
                         downstreamScanRoots.Add(interfaceSearchRoot);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(interfaceSearchRoot) &&
+                        PathBoundary.IsPathWithinRoot(verifiedTargetPath, interfaceSearchRoot))
+                    {
+                        _resolver.SeedVerifiedConfinedPath(verifiedTargetPath, interfaceSearchRoot);
                     }
 
                     var member = _resolver.ResolveInterfaceMember(
@@ -210,7 +286,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                var scannedClass = CSharpLexer.Scan(contentWithoutBom);
                 bool omitVirtual = false;
                 string searchScopeSource = scannedClass.CommentStripped;
                 if (CSharpLexer.TryFindTypeScopeFromMasked(scannedClass.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
@@ -250,17 +325,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
                 string patchFileName = BuildUniquePatchFileName(verifiedTargetPath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
+                var patchCandidate = CreatePatchForFileCore(
                     verifiedTargetPath,
+                    canonicalRoot,
                     diffSourceContent,
-                    hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
+                    hasUtf8Bom ? " " + scannedClass.CommentsAndLiteralsMasked : scannedClass.CommentsAndLiteralsMasked,
                     checkDiskBom: false,
                     stubsCode,
                     targetClassName,
                     interfaceSummary,
-                    canonicalRoot,
                     memberEntries,
-                    patchFileName);
+                    patchFileName,
+                    pathMemo);
 
                 if (patchCandidate != null)
                 {
@@ -279,6 +355,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         DiscoverDownstreamCs0535Patches(
                             scanRoot,
                             canonicalRoot,
+                            pathMemo,
                             affectedInterfaces,
                             patchedClasses,
                             usedPatchFileNames,
@@ -293,6 +370,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private void DiscoverDownstreamCs0535Patches(
             string scanRoot,
             string canonicalRoot,
+            PathResolutionMemo pathMemo,
             Dictionary<string, (string SampleContextFile, string SearchRoot, List<InterfaceMemberInfo> DiagnosticMembers)> affectedInterfaces,
             HashSet<string> patchedClasses,
             HashSet<string> usedPatchFileNames,
@@ -339,6 +417,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             foreach (string confinedCsFile in EnumerateSourceFiles(scanRoot, canonicalRoot))
             {
+                pathMemo.MarkVerifiedConfined(confinedCsFile);
                 string contentWithoutBom;
                 bool hasUtf8Bom;
                 try
@@ -443,15 +522,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string diffSourceContent = hasUtf8Bom ? "\uFEFF" + contentWithoutBom : contentWithoutBom;
                     string patchFileName = BuildUniquePatchFileName(confinedCsFile, cls.ClassName, hasMultipleTypesInFile: false, usedPatchFileNames);
 
-                    var patchCandidate = CreatePatchForFile(
+                    var patchCandidate = CreatePatchForFileCore(
                         confinedCsFile,
+                        canonicalRoot,
                         diffSourceContent,
+                        preScannedMasked: null,
+                        checkDiskBom: false,
                         stubsCode,
                         cls.ClassName,
                         primaryInterface,
-                        canonicalRoot,
                         memberEntries,
-                        patchFileName);
+                        patchFileName,
+                        pathMemo);
 
                     if (patchCandidate != null)
                     {
@@ -463,23 +545,30 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
         }
 
-        private static IEnumerable<string> EnumerateSourceFiles(string root, string canonicalRoot)
+        internal static IEnumerable<string> EnumerateSourceFiles(string root, string canonicalRoot)
         {
-            if (!PathBoundary.TryResolveConfinedPath(root, canonicalRoot, out string confinedRoot) ||
-                !Directory.Exists(confinedRoot))
+            string confinedRoot;
+            if (!string.IsNullOrEmpty(canonicalRoot) &&
+                string.Equals(root, canonicalRoot, PathBoundary.PathComparison))
+            {
+                if (!Directory.Exists(canonicalRoot))
+                {
+                    yield break;
+                }
+                confinedRoot = canonicalRoot;
+            }
+            else if (!PathBoundary.TryResolveConfinedPath(root, canonicalRoot, out confinedRoot) ||
+                     !Directory.Exists(confinedRoot))
             {
                 yield break;
             }
 
-            var excludedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            var options = new EnumerationOptions
             {
-                ".git",
-                "bin",
-                "obj",
-                ".vs",
-                ".idea",
-                "node_modules",
-                "build-diagnostics"
+                RecurseSubdirectories = false,
+                IgnoreInaccessible = true,
+                AttributesToSkip = 0,
+                ReturnSpecialDirectories = false
             };
 
             var visitedDirs = new HashSet<string>(PathBoundary.PathComparer);
@@ -487,47 +576,91 @@ namespace MSBuildDiagnosticPatcher.Patcher
             visitedDirs.Add(confinedRoot);
             stack.Push(confinedRoot);
 
+            var files = new List<(string FullPath, bool IsReparse)>();
+            var subDirs = new List<(string FullPath, bool IsReparse)>();
+
             while (stack.Count > 0)
             {
                 string currentDir = stack.Pop();
-                string[] files;
+                files.Clear();
+                subDirs.Clear();
+
                 try
                 {
-                    files = Directory.GetFiles(currentDir, "*.cs", SearchOption.TopDirectoryOnly);
+                    var enumerable = new FileSystemEnumerable<(string FullPath, bool IsDirectory, bool IsReparse)>(
+                        currentDir,
+                        static (ref FileSystemEntry entry) =>
+                        {
+                            bool isReparse = (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+                            return (entry.ToFullPath(), entry.IsDirectory, isReparse);
+                        },
+                        options)
+                    {
+                        ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                        {
+                            ReadOnlySpan<char> name = entry.FileName;
+                            if (name.IsEmpty)
+                            {
+                                return false;
+                            }
+
+                            if (entry.IsDirectory)
+                            {
+                                return !ExcludedSourceDirs.Contains(name.ToString());
+                            }
+
+                            return name.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
+                        }
+                    };
+
+                    foreach (var item in enumerable)
+                    {
+                        if (item.IsDirectory)
+                        {
+                            subDirs.Add((item.FullPath, item.IsReparse));
+                        }
+                        else
+                        {
+                            files.Add((item.FullPath, item.IsReparse));
+                        }
+                    }
                 }
                 catch
                 {
                     continue;
                 }
 
-                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-                foreach (string file in files)
+                files.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
+                for (int i = 0; i < files.Count; i++)
                 {
-                    if (PathBoundary.HasExtension(file, ".cs") &&
-                        PathBoundary.TryResolveConfinedPath(file, canonicalRoot, out string confinedFile) &&
-                        PathBoundary.HasExtension(confinedFile, ".cs"))
+                    var file = files[i];
+                    if (!file.IsReparse)
+                    {
+                        yield return file.FullPath;
+                    }
+                    else if (PathBoundary.HasExtension(file.FullPath, ".cs") &&
+                             PathBoundary.TryResolveConfinedPath(file.FullPath, canonicalRoot, out string confinedFile) &&
+                             PathBoundary.HasExtension(confinedFile, ".cs") &&
+                             File.Exists(confinedFile))
                     {
                         yield return confinedFile;
                     }
                 }
 
-                string[] subDirs;
-                try
+                subDirs.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
+                for (int i = subDirs.Count - 1; i >= 0; i--)
                 {
-                    subDirs = Directory.GetDirectories(currentDir, "*", SearchOption.TopDirectoryOnly);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                Array.Sort(subDirs, StringComparer.OrdinalIgnoreCase);
-                for (int i = subDirs.Length - 1; i >= 0; i--)
-                {
-                    string dirName = Path.GetFileName(subDirs[i]);
-                    if (!excludedDirs.Contains(dirName) &&
-                        PathBoundary.TryResolveConfinedPath(subDirs[i], canonicalRoot, out string confinedSubDir) &&
-                        visitedDirs.Add(confinedSubDir))
+                    var subDir = subDirs[i];
+                    if (!subDir.IsReparse)
+                    {
+                        if (visitedDirs.Add(subDir.FullPath))
+                        {
+                            stack.Push(subDir.FullPath);
+                        }
+                    }
+                    else if (PathBoundary.TryResolveConfinedPath(subDir.FullPath, canonicalRoot, out string confinedSubDir) &&
+                             Directory.Exists(confinedSubDir) &&
+                             visitedDirs.Add(confinedSubDir))
                     {
                         stack.Push(confinedSubDir);
                     }
@@ -1146,20 +1279,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-            for (int i = 0; i < masked.Length; i++)
-            {
-                char c = masked[i];
-                if (c == '<') angle++;
-                else if (c == '>' && angle > 0) angle--;
-                else if (c == '[') bracket++;
-                else if (c == ']' && bracket > 0) bracket--;
-                else if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '=' && angle == 0 && bracket == 0 && paren == 0)
+                int end = clean.Length - 1;
+                int idStart = end;
+                while (idStart >= 0 && (char.IsLetterOrDigit(clean[idStart]) || clean[idStart] == '_' || clean[idStart] == '@'))
                 {
-                    hasDefault = true;
-                    defaultValue = paramText.Substring(i + 1).Trim();
-                    return paramText.Substring(0, i).Trim();
+                    idStart--;
+                }
+
+                if (idStart >= 0 && idStart < end)
+                {
+                    string rawType = clean.Substring(0, idStart + 1);
+                    string name = clean.Substring(idStart + 1).Trim();
+                    string type = CollapseWhitespace(rawType);
+                    if (!string.IsNullOrEmpty(type) && !string.IsNullOrEmpty(name))
+                    {
+                        result.Add((type, name, hasDefault, defVal));
+                    }
                 }
             }
 
@@ -1206,9 +1341,59 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            string effectiveOriginal = !originalContent.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath)
-                ? "\uFEFF" + originalContent
-                : originalContent;
+            if (string.IsNullOrWhiteSpace(className) ||
+                !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()) ||
+                !PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot) ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
+            return CreatePatchForFileCore(
+                confinedTargetPath,
+                canonicalRoot,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className.Trim(),
+                interfaceName,
+                members,
+                patchFileNameOverride,
+                pathMemo: null);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string confinedTargetPath,
+            string canonicalRoot,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride,
+            PathResolutionMemo? pathMemo)
+        {
+            if (string.IsNullOrWhiteSpace(className) ||
+                !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()))
+            {
+                return null;
+            }
+
+            string effectiveOriginal = originalContent;
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
+            }
 
             // Find insertion point before class closing brace
             int insertPos = effectiveMasked != null
@@ -1224,7 +1409,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string newContent = SpliceCodeAtInsertionPoint(effectiveOriginal, insertPos, normalizedStubs, newline);
 
             // Format relative path for diff headers (prefer git root within canonicalRoot if found)
-            string baseDir = FindRepoRoot(confinedTargetPath, canonicalRoot) ?? canonicalRoot;
+            string baseDir = FindRepoRootCore(confinedTargetPath, canonicalRoot, pathMemo) ?? canonicalRoot;
             string relPath = GetRelativePath(baseDir, confinedTargetPath).Replace('\\', '/');
 
             string unifiedDiff = GenerateUnifiedDiff(
@@ -1295,12 +1480,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var scanned = CSharpLexer.Scan(source);
-            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, className);
+            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, trimmedClassName);
         }
 
         internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
+            {
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
                 return -1;
             }
@@ -2474,7 +2665,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return trimmedEnd.Substring(lineStart);
         }
 
-        private static string? ResolveAbsoluteFilePath(string? path, string? root, string? projectPath = null)
+        internal static string? ResolveAbsoluteFilePath(string? path, string? root, string? projectPath = null)
         {
             if (string.IsNullOrWhiteSpace(path) || !PathBoundary.HasExtension(path, ".cs"))
             {
@@ -2486,15 +2677,40 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return null;
             }
 
-            string trimmedPath = path.Trim();
-            string? projectDir = null;
+            return ResolveAbsoluteFilePathCore(path, canonicalRoot, projectPath, memo: null);
+        }
 
-            if (!string.IsNullOrWhiteSpace(projectPath))
+        private static string? ResolveAbsoluteFilePathCore(
+            string? path,
+            string canonicalRoot,
+            string? projectPath,
+            PathResolutionMemo? memo)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !PathBoundary.HasExtension(path, ".cs"))
             {
-                projectDir = ResolveProjectDirectory(projectPath, canonicalRoot);
+                return null;
+            }
+
+            string trimmedPath = path.Trim();
+            string trimmedProject = string.IsNullOrWhiteSpace(projectPath) ? string.Empty : projectPath.Trim();
+            string? memoKey = memo != null ? $"{trimmedPath}\0{trimmedProject}" : null;
+
+            if (memo != null && memoKey != null && memo.ResolvedTargetFiles.TryGetValue(memoKey, out string? cachedTarget))
+            {
+                return cachedTarget;
+            }
+
+            string? projectDir = null;
+            if (!string.IsNullOrEmpty(trimmedProject))
+            {
+                projectDir = ResolveProjectDirectoryCore(trimmedProject, canonicalRoot, memo);
                 if (projectDir == null)
                 {
                     // Reject diagnostics whose ProjectPath escapes canonicalRoot
+                    if (memo != null && memoKey != null)
+                    {
+                        memo.ResolvedTargetFiles[memoKey] = null;
+                    }
                     return null;
                 }
             }
@@ -2509,19 +2725,39 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 if (!Path.IsPathRooted(relNormalized))
                 {
                     string rawProjectCandidate = Path.Combine(projectDir!, relNormalized);
-                    if (PathBoundary.TryResolveConfinedPath(rawProjectCandidate, canonicalRoot, out string confinedProjCandidate) &&
+                    bool projOk = memo != null
+                        ? memo.TryResolveConfined(rawProjectCandidate, out string confinedProjCandidate)
+                        : PathBoundary.TryResolveConfinedPath(rawProjectCandidate, canonicalRoot, out confinedProjCandidate);
+
+                    if (projOk &&
                         PathBoundary.HasExtension(confinedProjCandidate, ".cs") &&
                         File.Exists(confinedProjCandidate))
                     {
+                        if (memo != null && memoKey != null)
+                        {
+                            memo.ResolvedTargetFiles[memoKey] = confinedProjCandidate;
+                        }
                         return confinedProjCandidate;
                     }
                 }
             }
 
-            if (!PathBoundary.TryResolveConfinedPath(trimmedPath, canonicalRoot, out string confinedPath) ||
-                !PathBoundary.HasExtension(confinedPath, ".cs"))
+            bool pathOk = memo != null
+                ? memo.TryResolveConfined(trimmedPath, out string confinedPath)
+                : PathBoundary.TryResolveConfinedPath(trimmedPath, canonicalRoot, out confinedPath);
+
+            if (!pathOk || !PathBoundary.HasExtension(confinedPath, ".cs"))
             {
+                if (memo != null && memoKey != null)
+                {
+                    memo.ResolvedTargetFiles[memoKey] = null;
+                }
                 return null;
+            }
+
+            if (memo != null && memoKey != null)
+            {
+                memo.ResolvedTargetFiles[memoKey] = confinedPath;
             }
 
             return confinedPath;
@@ -2539,24 +2775,73 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return null;
             }
 
-            if (!PathBoundary.TryResolveConfinedPath(projectPath, canonicalRoot, out string confinedProjectPath))
+            return ResolveProjectDirectoryCore(projectPath, canonicalRoot, memo: null);
+        }
+
+        private static string? ResolveProjectDirectoryCore(
+            string? projectPath,
+            string canonicalRoot,
+            PathResolutionMemo? memo)
+        {
+            if (string.IsNullOrWhiteSpace(projectPath))
             {
+                return null;
+            }
+
+            string trimmedProject = projectPath.Trim();
+            if (memo != null && memo.ProjectDirectories.TryGetValue(trimmedProject, out string? cachedDir))
+            {
+                return cachedDir;
+            }
+
+            bool confinedOk = memo != null
+                ? memo.TryResolveConfined(trimmedProject, out string confinedProjectPath)
+                : PathBoundary.TryResolveConfinedPath(trimmedProject, canonicalRoot, out confinedProjectPath);
+
+            if (!confinedOk)
+            {
+                if (memo != null)
+                {
+                    memo.ProjectDirectories[trimmedProject] = null;
+                }
                 return null;
             }
 
             if (Directory.Exists(confinedProjectPath))
             {
+                if (memo != null)
+                {
+                    memo.ProjectDirectories[trimmedProject] = confinedProjectPath;
+                }
                 return confinedProjectPath;
             }
 
-            string? dir = Path.GetDirectoryName(confinedProjectPath);
-            if (string.IsNullOrEmpty(dir) ||
-                !PathBoundary.TryResolveConfinedPath(dir, canonicalRoot, out string confinedDir))
+            if (PathBoundary.PathsEqual(confinedProjectPath, canonicalRoot))
             {
+                if (memo != null)
+                {
+                    memo.ProjectDirectories[trimmedProject] = null;
+                }
                 return null;
             }
 
-            return confinedDir;
+            string? dir = Path.GetDirectoryName(confinedProjectPath);
+            if (string.IsNullOrEmpty(dir) || !PathBoundary.IsPathWithinRoot(dir, canonicalRoot))
+            {
+                if (memo != null)
+                {
+                    memo.ProjectDirectories[trimmedProject] = null;
+                }
+                return null;
+            }
+
+            if (memo != null)
+            {
+                memo.ConfinedPaths[dir] = (true, dir);
+                memo.ProjectDirectories[trimmedProject] = dir;
+            }
+
+            return dir;
         }
 
         private static string GetRelativePath(string relativeTo, string path)
@@ -2573,42 +2858,91 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static string? FindRepoRoot(string filePath, string? root)
         {
+            if (!PathBoundary.TryNormalizeProjectRoot(root, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            return FindRepoRootCore(filePath, canonicalRoot, memo: null);
+        }
+
+        private static string? FindRepoRootCore(
+            string filePath,
+            string canonicalRoot,
+            PathResolutionMemo? memo)
+        {
             try
             {
-                if (!PathBoundary.TryNormalizeProjectRoot(root, out string canonicalRoot))
+                string? rawDir = Path.GetDirectoryName(filePath);
+                if (string.IsNullOrEmpty(rawDir))
                 {
                     return null;
                 }
 
-                string? dir = Path.GetDirectoryName(filePath);
-                while (!string.IsNullOrEmpty(dir))
+                bool startOk = memo != null
+                    ? memo.TryResolveConfined(rawDir, out string currentConfinedDir)
+                    : PathBoundary.TryResolveConfinedPath(rawDir, canonicalRoot, out currentConfinedDir);
+
+                if (!startOk)
                 {
-                    if (!PathBoundary.TryResolveConfinedPath(dir, canonicalRoot, out string confinedDir))
+                    return null;
+                }
+
+                if (memo != null && memo.RepoRoots.TryGetValue(currentConfinedDir, out string? cachedRepoRoot))
+                {
+                    return cachedRepoRoot;
+                }
+
+                var visitedDirs = memo != null ? new List<string>() : null;
+                string? cur = currentConfinedDir;
+                string? foundRoot = null;
+
+                while (!string.IsNullOrEmpty(cur))
+                {
+                    if (!PathBoundary.IsPathWithinRoot(cur, canonicalRoot))
                     {
                         break;
                     }
 
-                    string gitPath = Path.Combine(confinedDir, ".git");
+                    if (memo != null && memo.RepoRoots.TryGetValue(cur, out string? parentCachedRoot))
+                    {
+                        foundRoot = parentCachedRoot;
+                        break;
+                    }
+
+                    visitedDirs?.Add(cur);
+
+                    string gitPath = Path.Combine(cur, ".git");
                     if (Directory.Exists(gitPath) || File.Exists(gitPath))
                     {
-                        return confinedDir;
+                        foundRoot = cur;
+                        break;
                     }
 
                     // Do not walk above projectRoot
-                    if (PathBoundary.PathsEqual(confinedDir, canonicalRoot))
+                    if (PathBoundary.PathsEqual(cur, canonicalRoot))
                     {
                         break;
                     }
 
-                    dir = Directory.GetParent(confinedDir)?.FullName;
+                    cur = Directory.GetParent(cur)?.FullName;
                 }
+
+                if (memo != null && visitedDirs != null)
+                {
+                    for (int i = 0; i < visitedDirs.Count; i++)
+                    {
+                        memo.RepoRoots[visitedDirs[i]] = foundRoot;
+                    }
+                }
+
+                return foundRoot;
             }
             catch
             {
                 // Fallback to null
+                return null;
             }
-
-            return null;
         }
     }
 }
