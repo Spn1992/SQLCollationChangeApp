@@ -14,6 +14,8 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private MainViewModel? _subscribedViewModel;
 
         public MainWindow()
@@ -62,6 +64,7 @@ namespace CollationModifier
             viewModel.CloseBannerFocusRequested += ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow += ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged += ViewModel_PropertyChanged;
+            viewModel.ErrorsChanged += ViewModel_ErrorsChanged;
         }
 
         private void DetachViewModelHandlers(MainViewModel viewModel)
@@ -69,6 +72,7 @@ namespace CollationModifier
             viewModel.CloseBannerFocusRequested -= ViewModel_CloseBannerFocusRequested;
             viewModel.RequestCloseWindow -= ViewModel_RequestCloseWindow;
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
+            viewModel.ErrorsChanged -= ViewModel_ErrorsChanged;
         }
 
         private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
@@ -80,10 +84,10 @@ namespace CollationModifier
 
             TextBlock? errorElement = e.PropertyName switch
             {
-                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
-                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
-                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
-                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
+                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? FindName("ServerNameErrorText") as TextBlock : null,
+                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? FindName("UsernameErrorText") as TextBlock : null,
+                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? FindName("SelectDatabaseErrorText") as TextBlock : null,
+                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? (FindName("TargetCollationErrorText") as TextBlock ?? lblTargetCollationValidation) : null,
                 _ => null
             };
 
@@ -106,6 +110,14 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            {
+                if (viewModel.CurrentPreflightReport != null)
+                {
+                    QueuePreflightLiveRegionAnnouncement(viewModel);
+                }
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +125,40 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -146,11 +192,29 @@ namespace CollationModifier
                 return;
             }
 
+            if (viewModel.ConsumeImmediateCloseAllowance())
+            {
+                return;
+            }
+
+            if (viewModel.IsDeferredCloseInProgress || viewModel.IsPendingSafeExit)
+            {
+                e.Cancel = true;
+                return;
+            }
+
             if (viewModel.ConfirmCloseWhileBusyHandler != null)
             {
                 if (viewModel.IsBusy && !viewModel.CanCloseWindow())
                 {
                     e.Cancel = true;
+                    return;
+                }
+
+                if (viewModel.IsBusy || viewModel.HasActiveOperation || viewModel.IsDeferredCloseInProgress)
+                {
+                    e.Cancel = true;
+                    _ = viewModel.CompleteDeferredCloseAsync();
                 }
                 return;
             }
@@ -225,8 +289,14 @@ namespace CollationModifier
             }
         }
 
-        private async void MainWindow_Closed(object? sender, EventArgs e)
+        private void MainWindow_Closed(object? sender, EventArgs e)
         {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+
             if (_subscribedViewModel != null)
             {
                 DetachViewModelHandlers(_subscribedViewModel);
@@ -236,14 +306,7 @@ namespace CollationModifier
             if (DataContext is MainViewModel viewModel)
             {
                 DetachViewModelHandlers(viewModel);
-                try
-                {
-                    await viewModel.WaitForActiveOperationAsync();
-                }
-                catch
-                {
-                    // Rollback errors are already captured by MainViewModel
-                }
+                viewModel.MarkWindowClosed();
             }
 
             (DataContext as IDisposable)?.Dispose();

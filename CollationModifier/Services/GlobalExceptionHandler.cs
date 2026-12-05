@@ -2,12 +2,18 @@ using System;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using CollationModifier.ViewModels;
 
 namespace CollationModifier.Services
 {
     public static class GlobalExceptionHandler
     {
         internal static readonly TimeSpan RedactionRegexTimeout = TimeSpan.FromMilliseconds(250);
+        private static readonly TimeSpan DefaultActiveShutdownRecoveryTimeout = TimeSpan.FromSeconds(30);
+        private static Task? _pendingShutdownTask;
+        private static int _shutdownGate;
+
+        public static Task PendingShutdownTask => Volatile.Read(ref _pendingShutdownTask) ?? Task.CompletedTask;
 
         internal static readonly Regex CredentialRedactionRegex = new Regex(
             @"\b(?:(?<eqKey>password|pwd|user\s*id|uid)\s*=\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^;'""\r\n]+|[^;'""\r\n]*)|(?<colonKey>password|pwd|user\s*id|uid)\s*:\s*(?:""(?:[^""]|"""")*""|'(?:[^']|'')*'|['""][^,\r\n'""]+|[^,\r\n'""]*))",
@@ -93,13 +99,110 @@ namespace CollationModifier.Services
             else
             {
                 logger.LogInfo("User elected to exit application after unhandled UI exception. Initiating shutdown.");
-                FlushLogger(logger, TimeSpan.FromSeconds(5));
-                if (shutdownAction != null)
+                MainViewModel.CancelAllActiveOperations(prepareForShutdown: true);
+
+                if (shutdownAction == null)
                 {
+                    FlushLogger(logger, TimeSpan.FromSeconds(5));
+                    return false;
+                }
+
+                if (!MainViewModel.HasAnyActiveOperations)
+                {
+                    FlushLogger(logger, TimeSpan.FromSeconds(5));
                     shutdownAction.Invoke();
                     return true;
                 }
-                return false;
+
+                var capturedSyncContext = SynchronizationContext.Current;
+                BeginAsyncRecoveryAndShutdown(logger, shutdownAction, capturedSyncContext);
+                return true;
+            }
+        }
+
+        public static async Task<bool> HandleDispatcherExceptionAsync(
+            Exception ex,
+            LoggerService logger,
+            Func<string, string, bool>? promptHandler = null,
+            Action? shutdownAction = null)
+        {
+            bool handled = HandleDispatcherException(ex, logger, promptHandler, shutdownAction);
+            await PendingShutdownTask.ConfigureAwait(false);
+            return handled;
+        }
+
+        private static void BeginAsyncRecoveryAndShutdown(
+            LoggerService logger,
+            Action shutdownAction,
+            SynchronizationContext? capturedSyncContext)
+        {
+            if (Interlocked.CompareExchange(ref _shutdownGate, 1, 0) != 0)
+            {
+                return;
+            }
+
+            var shutdownTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _pendingShutdownTask, shutdownTcs.Task);
+            _ = ExecuteAsyncRecoveryAndShutdownCoreAsync(logger, shutdownAction, capturedSyncContext, shutdownTcs);
+        }
+
+        private static async Task ExecuteAsyncRecoveryAndShutdownCoreAsync(
+            LoggerService logger,
+            Action shutdownAction,
+            SynchronizationContext? capturedSyncContext,
+            TaskCompletionSource<bool> shutdownTcs)
+        {
+            try
+            {
+                bool completed = await MainViewModel
+                    .CancelAndWaitForAllActiveOperationsAsync(DefaultActiveShutdownRecoveryTimeout)
+                    .ConfigureAwait(false);
+
+                if (!completed)
+                {
+                    logger.LogWarning("Timed out waiting for active database operations to finish during unhandled UI exception shutdown.");
+                }
+                else
+                {
+                    logger.LogInfo("Active database operations completed recovery prior to unhandled UI exception shutdown.");
+                }
+
+                FlushLogger(logger, TimeSpan.FromSeconds(5));
+
+                if (capturedSyncContext != null && !ReferenceEquals(SynchronizationContext.Current, capturedSyncContext))
+                {
+                    var invokeTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    capturedSyncContext.Post(
+                        static state =>
+                        {
+                            var (action, completion) = ((Action, TaskCompletionSource<bool>))state!;
+                            try
+                            {
+                                action.Invoke();
+                                completion.TrySetResult(true);
+                            }
+                            catch (Exception invokeEx)
+                            {
+                                completion.TrySetException(invokeEx);
+                            }
+                        },
+                        (shutdownAction, invokeTcs));
+                    await invokeTcs.Task.ConfigureAwait(false);
+                }
+                else
+                {
+                    shutdownAction.Invoke();
+                }
+            }
+            catch (Exception shutdownEx)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error during unhandled UI exception shutdown recovery: {SanitizeExceptionMessage(shutdownEx.Message)}");
+            }
+            finally
+            {
+                Volatile.Write(ref _pendingShutdownTask, null);
+                Interlocked.Exchange(ref _shutdownGate, 0);
+                shutdownTcs.TrySetResult(true);
             }
         }
 

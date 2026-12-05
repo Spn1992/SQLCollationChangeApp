@@ -156,12 +156,12 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
 
                     using (var command = new SqlCommand(DatabaseCatalogQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        while (await reader.ReadAsync(cancellationToken))
+                        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                         {
                             databases.Add(MapDatabaseInfo(reader));
                         }
@@ -250,12 +250,12 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
 
                     using (var command = new SqlCommand(SupportedCollationsQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        while (await reader.ReadAsync(cancellationToken))
+                        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                         {
                             var collationInfo = MapCollationInfo(reader);
                             if (!string.IsNullOrEmpty(collationInfo.Name))
@@ -295,7 +295,7 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
 
                     var batchedQuery = $@"
                         -- 1. Default Backup Directory
@@ -308,10 +308,10 @@ namespace CollationModifier.Services
                         {SupportedCollationsQuery}";
 
                     using (var command = new SqlCommand(batchedQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
                     {
                         // Result Set 1: Default Backup Directory
-                        if (await reader.ReadAsync(cancellationToken))
+                        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                         {
                             if (!reader.IsDBNull(0))
                             {
@@ -325,9 +325,9 @@ namespace CollationModifier.Services
                         }
 
                         // Result Set 2: Databases Catalog
-                        if (await reader.NextResultAsync(cancellationToken))
+                        if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
                         {
-                            while (await reader.ReadAsync(cancellationToken))
+                            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                             {
                                 initData.Databases.Add(MapDatabaseInfo(reader));
                             }
@@ -335,9 +335,9 @@ namespace CollationModifier.Services
                         }
 
                         // Result Set 3: Supported Collations
-                        if (await reader.NextResultAsync(cancellationToken))
+                        if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
                         {
-                            while (await reader.ReadAsync(cancellationToken))
+                            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                             {
                                 var collationInfo = MapCollationInfo(reader);
                                 if (!string.IsNullOrEmpty(collationInfo.Name))
@@ -561,7 +561,7 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
 
                     var query = $@"
                         USE [{safeDbName}];
@@ -577,9 +577,9 @@ namespace CollationModifier.Services
                     using (var command = new SqlCommand(query, connection))
                     {
                         command.Parameters.AddWithValue("@TargetCollation", normalizedTarget);
-                        using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                        using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
                         {
-                            if (await reader.ReadAsync(cancellationToken))
+                            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                             {
                                 int totalCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
                                 int retainedCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
@@ -730,7 +730,7 @@ namespace CollationModifier.Services
 
             // 1. Database Permissions
             var permissions = new List<string>(4);
-            while (await reader.ReadAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (!reader.IsDBNull(0))
                 {
@@ -740,11 +740,11 @@ namespace CollationModifier.Services
             EvaluatePermissions(permissions, report);
 
             // 2. Active User Sessions
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
                 int totalSessions = 0;
                 int observedSessions = 0;
-                while (await reader.ReadAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     observedSessions++;
                     if (reader.FieldCount > 5 && !reader.IsDBNull(5))
@@ -771,11 +771,11 @@ namespace CollationModifier.Services
             int totalSchemaDependencies = 0;
 
             // 3a. Schema-bound views / modules
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
                 int sectionTotal = 0;
                 int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     sectionObserved++;
                     if (reader.FieldCount > 3 && !reader.IsDBNull(3))
@@ -798,11 +798,11 @@ namespace CollationModifier.Services
             }
 
             // 3b. Computed columns
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
                 int sectionTotal = 0;
                 int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     sectionObserved++;
                     if (reader.FieldCount > 4 && !reader.IsDBNull(4))
@@ -828,11 +828,11 @@ namespace CollationModifier.Services
             }
 
             // 3c. Foreign Keys
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
                 int sectionTotal = 0;
                 int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     sectionObserved++;
                     if (reader.FieldCount > 4 && !reader.IsDBNull(4))
@@ -857,11 +857,11 @@ namespace CollationModifier.Services
             }
 
             // 3d. Check Constraints
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
                 int sectionTotal = 0;
                 int sectionObserved = 0;
-                while (await reader.ReadAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     sectionObserved++;
                     if (reader.FieldCount > 4 && !reader.IsDBNull(4))
@@ -889,9 +889,9 @@ namespace CollationModifier.Services
             report.SchemaDependenciesVerified = !report.HasSchemaDependencies;
 
             // 4. Target database collation
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (await reader.ReadAsync(cancellationToken))
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     string currentCollation = !reader.IsDBNull(0) ? reader.GetString(0) : string.Empty;
                     EvaluateCollation(databaseName, currentCollation, targetCollation, report);
@@ -903,9 +903,9 @@ namespace CollationModifier.Services
             }
 
             // 5. User table character column collation audit
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (await reader.ReadAsync(cancellationToken))
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     int userColumnCount = !reader.IsDBNull(0) ? Convert.ToInt32(reader.GetValue(0)) : 0;
                     int retainedColumnCount = !reader.IsDBNull(1) ? Convert.ToInt32(reader.GetValue(1)) : 0;
@@ -914,9 +914,9 @@ namespace CollationModifier.Services
             }
 
             // 6. Backup directory existence on SQL Server host
-            if (await reader.NextResultAsync(cancellationToken))
+            if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (await reader.ReadAsync(cancellationToken))
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     bool fileExists = !reader.IsDBNull(0) && Convert.ToInt32(reader.GetValue(0)) != 0;
                     bool isDirectory = !reader.IsDBNull(1) && Convert.ToInt32(reader.GetValue(1)) != 0;
@@ -981,7 +981,7 @@ namespace CollationModifier.Services
                     {
                         try
                         {
-                            var collations = await GetSupportedCollationsAsync(cancellationToken);
+                            var collations = await GetSupportedCollationsAsync(cancellationToken).ConfigureAwait(false);
                             lock (_collationCacheLock)
                             {
                                 if (_cachedSupportedCollations == null || _cachedSupportedCollations.Count == 0)
@@ -1030,7 +1030,7 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
 
                     var batchedQuery = BuildPreflightBatchedQuery(safeDbName);
 
@@ -1039,7 +1039,7 @@ namespace CollationModifier.Services
                         command.Parameters.AddWithValue("@DbName", databaseName);
                         command.Parameters.AddWithValue("@TargetCollation", targetCollation?.Trim() ?? string.Empty);
                         command.Parameters.AddWithValue("@BackupDirectory", NormalizeBackupDirectoryForServerCheck(backupDirectory));
-                        using (var reader = await ExecuteReaderAsync(command, cancellationToken))
+                        using (var reader = await ExecuteReaderAsync(command, cancellationToken).ConfigureAwait(false))
                         {
                             await PopulatePreflightReportFromReaderAsync(
                                 reader,
@@ -1048,7 +1048,7 @@ namespace CollationModifier.Services
                                 report,
                                 cancellationToken,
                                 backupDirectory,
-                                _serverName);
+                                _serverName).ConfigureAwait(false);
                         }
                     }
                 }
@@ -1087,9 +1087,9 @@ namespace CollationModifier.Services
                 using (var connection = new SqlConnection(_connectionString))
                 {
                     AttachProgressHandler(connection, progress);
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
                     var query = $"BACKUP DATABASE [{safeDbName}] TO DISK = @BackupFile WITH FORMAT, INIT, STATS = 10;";
-                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
+                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile)).ConfigureAwait(false);
                 }
                 _logger.LogInfo($"Successfully backed up {databaseName} to {backupFile}");
                 return backupFile;
@@ -1121,13 +1121,13 @@ namespace CollationModifier.Services
                 try
                 {
                     AttachProgressHandler(connection, progress);
-                    await OpenConnectionAsync(connection, cancellationToken);
-                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
+                    await ExecuteNonQueryAsync(connection, "USE [master];", 3600, cancellationToken).ConfigureAwait(false);
                     singleUserStarted = true;
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken).ConfigureAwait(false);
                     var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
-                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile));
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await ExecuteNonQueryAsync(connection, restoreQuery, 3600, cancellationToken, new SqlParameter("@BackupFile", backupFile)).ConfigureAwait(false);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -1139,7 +1139,7 @@ namespace CollationModifier.Services
                         $"Restore failed for database: {databaseName} from {backupFile}",
                         "restore",
                         "restore database",
-                        cancellationToken);
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -1157,12 +1157,12 @@ namespace CollationModifier.Services
             {
                 try
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
                     singleUserStarted = true;
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken).ConfigureAwait(false);
                     var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
-                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken).ConfigureAwait(false);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -1175,7 +1175,7 @@ namespace CollationModifier.Services
                         "collation",
                         "alter collation for database",
                         cancellationToken,
-                        $"Collation alteration cancelled for database: {databaseName}");
+                        $"Collation alteration cancelled for database: {databaseName}").ConfigureAwait(false);
                 }
             }
 
@@ -1198,12 +1198,12 @@ namespace CollationModifier.Services
             {
                 try
                 {
-                    await OpenConnectionAsync(connection, cancellationToken);
+                    await OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
                     singleUserStarted = true;
-                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "SINGLE_USER", cancellationToken).ConfigureAwait(false);
                     var query = $"ALTER DATABASE [{safeDbName}] COLLATE {newCollation};";
-                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await ExecuteNonQueryAsync(connection, query, 3600, cancellationToken).ConfigureAwait(false);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -1246,14 +1246,14 @@ namespace CollationModifier.Services
                             backupFile!,
                             restoreProgress,
                             wasCancelled,
-                            primaryEx);
+                            primaryEx).ConfigureAwait(false);
                     }
 
                     return await ResetMultiUserWithoutBackupInSessionAsync(
                         connection,
                         databaseName,
                         wasCancelled,
-                        primaryEx);
+                        primaryEx).ConfigureAwait(false);
                 }
             }
 
@@ -1277,8 +1277,8 @@ namespace CollationModifier.Services
             {
                 using (var connection = new SqlConnection(_connectionString))
                 {
-                    await OpenConnectionAsync(connection, CancellationToken.None);
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await OpenConnectionAsync(connection, CancellationToken.None).ConfigureAwait(false);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
@@ -1312,7 +1312,7 @@ namespace CollationModifier.Services
                     AttachProgressHandler(recoveryConnection, restoreProgress);
                     try
                     {
-                        await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
+                        await OpenConnectionAsync(recoveryConnection, CancellationToken.None).ConfigureAwait(false);
                     }
                     catch (Exception openEx)
                     {
@@ -1339,10 +1339,10 @@ namespace CollationModifier.Services
 
                 try
                 {
-                    await ExecuteNonQueryAsync(activeConnection, "USE [master];", 3600, CancellationToken.None);
-                    await SetDatabaseUserModeAsync(activeConnection, databaseName, "SINGLE_USER", CancellationToken.None);
+                    await ExecuteNonQueryAsync(activeConnection, "USE [master];", 3600, CancellationToken.None).ConfigureAwait(false);
+                    await SetDatabaseUserModeAsync(activeConnection, databaseName, "SINGLE_USER", CancellationToken.None).ConfigureAwait(false);
                     var restoreQuery = $"RESTORE DATABASE [{safeDbName}] FROM DISK = @BackupFile WITH REPLACE, STATS = 10;";
-                    await ExecuteNonQueryAsync(activeConnection, restoreQuery, 3600, CancellationToken.None, new SqlParameter("@BackupFile", backupFile));
+                    await ExecuteNonQueryAsync(activeConnection, restoreQuery, 3600, CancellationToken.None, new SqlParameter("@BackupFile", backupFile)).ConfigureAwait(false);
                 }
                 catch (Exception restoreEx)
                 {
@@ -1352,13 +1352,13 @@ namespace CollationModifier.Services
                     {
                         if (IsConnectionOpen(activeConnection))
                         {
-                            await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                            await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                         }
                         else if (recoveryConnection == null)
                         {
                             recoveryConnection = new SqlConnection(_connectionString);
-                            await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
-                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                            await OpenConnectionAsync(recoveryConnection, CancellationToken.None).ConfigureAwait(false);
+                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                         }
                         else
                         {
@@ -1400,7 +1400,7 @@ namespace CollationModifier.Services
 
                 try
                 {
-                    await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(activeConnection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                     _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
                     return new CollationAlterationResult
                     {
@@ -1421,8 +1421,8 @@ namespace CollationModifier.Services
                         try
                         {
                             recoveryConnection = new SqlConnection(_connectionString);
-                            await OpenConnectionAsync(recoveryConnection, CancellationToken.None);
-                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                            await OpenConnectionAsync(recoveryConnection, CancellationToken.None).ConfigureAwait(false);
+                            await SetDatabaseUserModeAsync(recoveryConnection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                             _logger.LogInfo($"Successfully restored {databaseName} from {backupFile}");
                             return new CollationAlterationResult
                             {
@@ -1477,11 +1477,11 @@ namespace CollationModifier.Services
             {
                 if (IsConnectionOpen(primaryConnection))
                 {
-                    await SetDatabaseUserModeAsync(primaryConnection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(primaryConnection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                 }
                 else
                 {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None).ConfigureAwait(false);
                 }
 
                 return new CollationAlterationResult
@@ -1554,11 +1554,11 @@ namespace CollationModifier.Services
             {
                 if (IsConnectionOpen(connection))
                 {
-                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None);
+                    await SetDatabaseUserModeAsync(connection, databaseName, "MULTI_USER", CancellationToken.None).ConfigureAwait(false);
                 }
                 else
                 {
-                    await TrySetMultiUserAsync(databaseName, CancellationToken.None);
+                    await TrySetMultiUserAsync(databaseName, CancellationToken.None).ConfigureAwait(false);
                 }
             }
             catch (Exception resetEx)
@@ -1597,7 +1597,7 @@ namespace CollationModifier.Services
         {
             try
             {
-                return await command.ExecuteReaderAsync(cancellationToken);
+                return await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -1623,10 +1623,10 @@ namespace CollationModifier.Services
                 {
                     if (NonQueryCommandExecutor != null)
                     {
-                        return await NonQueryCommandExecutor(command, cancellationToken);
+                        return await NonQueryCommandExecutor(command, cancellationToken).ConfigureAwait(false);
                     }
 
-                    return await command.ExecuteNonQueryAsync(cancellationToken);
+                    return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
                 catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
                 {
@@ -1648,7 +1648,7 @@ namespace CollationModifier.Services
                 : $"ALTER DATABASE [{safeDbName}] SET MULTI_USER;";
 
             var effectiveToken = isSingleUser ? cancellationToken : CancellationToken.None;
-            await ExecuteNonQueryAsync(connection, query, 3600, effectiveToken);
+            await ExecuteNonQueryAsync(connection, query, 3600, effectiveToken).ConfigureAwait(false);
         }
 
         private static void AttachProgressHandler(SqlConnection connection, IProgress<int>? progress)
