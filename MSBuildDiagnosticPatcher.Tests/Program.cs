@@ -175,6 +175,20 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
             RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
 
+            // 11. Path Confinement, ReparsePoint Symlink Gating & Cache Memoization Tests
+            RunTest("PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot", Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot);
+            RunTest("PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal", Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal);
+            RunTest("PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops", Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops);
+            RunTest("PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure", Test_PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure);
+            RunTest("PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot", Test_PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot);
+            RunTest("WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint", Test_WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint);
+            RunTest("InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot", Test_InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot);
+            RunTest("PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot", Test_PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot);
+            RunTest("Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly", Test_Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly);
+            RunTest("PathBoundary_CanonicalPrefixSkip_ReparseGating_ChainedRelativeAndDanglingSymlinks", Test_PathBoundary_CanonicalPrefixSkip_ReparseGating_ChainedRelativeAndDanglingSymlinks);
+            RunTest("InterfaceDefinitionResolver_ReparsePointGating_DirectorySymlinks_AndWarmCacheHits", Test_InterfaceDefinitionResolver_ReparsePointGating_DirectorySymlinks_AndWarmCacheHits);
+            RunTest("PatchGenerator_SinglePassEnumeration_ReparseGating_SortOrder_AndPathMemoization", Test_PatchGenerator_SinglePassEnumeration_ReparseGating_SortOrder_AndPathMemoization);
+
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
             Console.WriteLine("=================================================");
@@ -3479,7 +3493,7 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, new[] { typeof(string) })!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -3595,7 +3609,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3745,7 +3759,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3937,7 +3951,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4118,7 +4132,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -6571,7 +6585,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6671,7 +6685,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
@@ -7568,6 +7582,634 @@ public class GoodService : IGoodService
                 // 3. EvilParent.csproj in parent directory above repoDir was NEVER executed by VerifyProjectBuild!
                 Assert(!File.Exists(parentPwnMarker),
                     "EvilParent.csproj above projectRoot was executed by dotnet build!");
+            }
+            finally
+            {
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
+            }
+        }
+
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync, got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string tempFile = Path.Combine(tempDir, "FormatterService.cs");
+
+            TextWriter savedOut = Console.Out;
+            try
+            {
+                using var quietOut = new StringWriter();
+                Console.SetOut(quietOut);
+
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                Console.SetOut(savedOut);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PathBoundary_CanonicalPrefixSkip_ReparseGating_ChainedRelativeAndDanglingSymlinks()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"pb_reparse_gate_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "deep", "prefix", "workspace", "repo");
+            string outsideDir = Path.Combine(baseTemp, "outside");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(outsideDir);
+
+            try
+            {
+                Assert(PathBoundary.TryNormalizeProjectRoot(repoDir, out string canonicalRepo),
+                    "Expected TryNormalizeProjectRoot to normalize deep repoDir.");
+
+                string nestedDir = Path.Combine(canonicalRepo, "A", "B", "C", "D");
+                Directory.CreateDirectory(nestedDir);
+                string deepRegularFile = Path.Combine(nestedDir, "Service.cs");
+                File.WriteAllText(deepRegularFile, "public class Service { }");
+
+                // 1. Canonical prefix segments are skipped and regular segments trigger zero FileSystemInfo reparse resolutions
+                PathBoundary.ResetDiagnosticCounters();
+                Assert(PathBoundary.TryResolveConfinedPath(deepRegularFile, canonicalRepo, out string resolvedDeep),
+                    "Expected deep regular file inside canonicalRepo to resolve.");
+                Assert(resolvedDeep == deepRegularFile, $"Expected '{deepRegularFile}', got '{resolvedDeep}'.");
+                Assert(PathBoundary.SegmentAttributeProbeCount == 5,
+                    $"Expected exactly 5 relative segment attribute probes (A/B/C/D/Service.cs), got {PathBoundary.SegmentAttributeProbeCount}.");
+                Assert(PathBoundary.ReparseTargetResolveCount == 0,
+                    $"Expected 0 reparse target resolutions for regular file, got {PathBoundary.ReparseTargetResolveCount}.");
+
+                // Exact canonicalRoot match probes 0 segments
+                PathBoundary.ResetDiagnosticCounters();
+                Assert(PathBoundary.TryResolveConfinedPath(canonicalRepo, canonicalRepo, out string resolvedRoot) &&
+                       resolvedRoot == canonicalRepo,
+                    "Expected canonicalRepo itself to resolve.");
+                Assert(PathBoundary.SegmentAttributeProbeCount == 0,
+                    $"Expected 0 attribute probes when resolving canonicalRepo itself, got {PathBoundary.SegmentAttributeProbeCount}.");
+
+                // 2. Missing file in existing directory (FileNotFoundException) and missing parent directory (DirectoryNotFoundException)
+                PathBoundary.ResetDiagnosticCounters();
+                string missingLeaf = Path.Combine(canonicalRepo, "A", "B", "MissingLeaf.cs");
+                Assert(PathBoundary.TryResolveConfinedPath(missingLeaf, canonicalRepo, out string resolvedMissingLeaf) &&
+                       resolvedMissingLeaf == missingLeaf,
+                    "Expected non-existent leaf under confined directory to resolve cleanly.");
+                Assert(PathBoundary.ReparseTargetResolveCount == 0,
+                    "Expected missing regular file not to count as reparse target resolution.");
+
+                PathBoundary.ResetDiagnosticCounters();
+                string missingTree = Path.Combine(canonicalRepo, "A", "NoSuchDir1", "NoSuchDir2", "Leaf.cs");
+                Assert(PathBoundary.TryResolveConfinedPath(missingTree, canonicalRepo, out string resolvedMissingTree) &&
+                       resolvedMissingTree == missingTree,
+                    "Expected non-existent intermediate directories under confined root to resolve cleanly.");
+                Assert(PathBoundary.ReparseTargetResolveCount == 0,
+                    "Expected DirectoryNotFoundException on non-existent parent to return false without reparse resolution.");
+
+                // 3. Symlink scenarios: external, directory, chained relative, dangling, and MaxSymlinkHops
+                string outsideSecret = Path.Combine(outsideDir, "OutsideSecret.cs");
+                File.WriteAllText(outsideSecret, "public class OutsideSecret { }");
+
+                string extFileLink = Path.Combine(canonicalRepo, "ExtFileLink.cs");
+                if (!TryCreateSymlink(extFileLink, outsideSecret, isDirectory: false))
+                {
+                    return;
+                }
+
+                PathBoundary.ResetDiagnosticCounters();
+                Assert(!PathBoundary.TryResolveConfinedPath(extFileLink, canonicalRepo, out _),
+                    "External file symlink must be rejected.");
+                Assert(PathBoundary.ReparseTargetResolveCount >= 1,
+                    "Expected ReparsePoint target resolution on external symlink.");
+
+                // Directory symlink escaping projectRoot vs directory symlink staying inside projectRoot
+                string extDirLink = Path.Combine(canonicalRepo, "ExtDirLink");
+                TryCreateSymlink(extDirLink, outsideDir, isDirectory: true);
+                Assert(!PathBoundary.TryResolveConfinedPath(Path.Combine(extDirLink, "OutsideSecret.cs"), canonicalRepo, out _),
+                    "File accessed through external directory symlink must be rejected.");
+
+                string inRepoDirLink = Path.Combine(canonicalRepo, "LinkedAB");
+                TryCreateSymlink(inRepoDirLink, Path.Combine(canonicalRepo, "A", "B"), isDirectory: true);
+                Assert(PathBoundary.TryResolveConfinedPath(Path.Combine(inRepoDirLink, "C", "D", "Service.cs"), canonicalRepo, out string viaDirLink) &&
+                       viaDirLink == deepRegularFile,
+                    $"Expected in-repo directory symlink to resolve to '{deepRegularFile}', got '{viaDirLink}'.");
+
+                // Chained relative symlinks staying inside projectRoot (Links/Hop1.cs -> ../Stage/Hop2.cs -> ../A/B/C/D/Service.cs)
+                string linksDir = Path.Combine(canonicalRepo, "Links");
+                string stageDir = Path.Combine(canonicalRepo, "Stage");
+                Directory.CreateDirectory(linksDir);
+                Directory.CreateDirectory(stageDir);
+
+                string hop2InRepo = Path.Combine(stageDir, "Hop2.cs");
+                string hop1InRepo = Path.Combine(linksDir, "Hop1.cs");
+                TryCreateSymlink(hop2InRepo, Path.Combine("..", "A", "B", "C", "D", "Service.cs"), isDirectory: false);
+                TryCreateSymlink(hop1InRepo, Path.Combine("..", "Stage", "Hop2.cs"), isDirectory: false);
+
+                PathBoundary.ResetDiagnosticCounters();
+                Assert(PathBoundary.TryResolveConfinedPath(hop1InRepo, canonicalRepo, out string resolvedChainedInRepo) &&
+                       resolvedChainedInRepo == deepRegularFile,
+                    $"Expected chained relative symlinks inside repo to resolve to '{deepRegularFile}', got '{resolvedChainedInRepo}'.");
+                Assert(PathBoundary.ReparseTargetResolveCount == 2,
+                    $"Expected 2 reparse resolutions for 2-hop chain, got {PathBoundary.ReparseTargetResolveCount}.");
+
+                // Chained relative symlinks escaping projectRoot on the second hop
+                string escapeHop2 = Path.Combine(stageDir, "EscapeHop2.cs");
+                string escapeHop1 = Path.Combine(linksDir, "EscapeHop1.cs");
+                TryCreateSymlink(escapeHop2, Path.Combine("..", "..", "..", "..", "outside", "OutsideSecret.cs"), isDirectory: false);
+                TryCreateSymlink(escapeHop1, Path.Combine("..", "Stage", "EscapeHop2.cs"), isDirectory: false);
+                Assert(!PathBoundary.TryResolveConfinedPath(escapeHop1, canonicalRepo, out _),
+                    "Chained relative symlinks escaping projectRoot must fail closed.");
+
+                // Dangling symlinks (direct external dangling + chained relative external dangling)
+                string danglingExternal = Path.Combine(linksDir, "DanglingExternal.cs");
+                TryCreateSymlink(danglingExternal, Path.Combine("..", "..", "..", "..", "outside", "MissingSecret.cs"), isDirectory: false);
+                Assert(!PathBoundary.TryResolveConfinedPath(danglingExternal, canonicalRepo, out _),
+                    "Dangling symlink pointing outside projectRoot must fail closed.");
+
+                string chainedDanglingHop1 = Path.Combine(linksDir, "ChainedDangling.cs");
+                TryCreateSymlink(chainedDanglingHop1, "DanglingExternal.cs", isDirectory: false);
+                Assert(!PathBoundary.TryResolveConfinedPath(chainedDanglingHop1, canonicalRepo, out _),
+                    "Chained relative dangling symlink escaping projectRoot must fail closed.");
+
+                // Hop cap enforcement: 41-hop chain exceeds MaxSymlinkHops (40) and fails closed
+                string hopChainDir = Path.Combine(canonicalRepo, "HopChain");
+                Directory.CreateDirectory(hopChainDir);
+                string prevTarget = deepRegularFile;
+                for (int h = 1; h <= 41; h++)
+                {
+                    string hopLink = Path.Combine(hopChainDir, $"Chain_{h:D2}.cs");
+                    TryCreateSymlink(hopLink, prevTarget, isDirectory: false);
+                    prevTarget = hopLink;
+                }
+
+                string hop40 = Path.Combine(hopChainDir, "Chain_40.cs");
+                string hop41 = Path.Combine(hopChainDir, "Chain_41.cs");
+                Assert(PathBoundary.TryResolveConfinedPath(hop40, canonicalRepo, out string resolved40) &&
+                       resolved40 == deepRegularFile,
+                    "Expected 40-hop symlink chain (at MaxSymlinkHops) to resolve.");
+                Assert(!PathBoundary.TryResolveConfinedPath(hop41, canonicalRepo, out _),
+                    "Expected 41-hop symlink chain (exceeding MaxSymlinkHops) to fail closed.");
+            }
+            finally
+            {
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
+            }
+        }
+
+        static void Test_InterfaceDefinitionResolver_ReparsePointGating_DirectorySymlinks_AndWarmCacheHits()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"idr_reparse_cache_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "repo");
+            string outsideDir = Path.Combine(baseTemp, "outside");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(outsideDir);
+
+            try
+            {
+                Assert(PathBoundary.TryNormalizeProjectRoot(repoDir, out string canonicalRepo),
+                    "Expected canonicalRepo normalization.");
+
+                // Create 40 regular .cs files across nested directories inside repoDir
+                string deepContractsDir = Path.Combine(canonicalRepo, "Domain", "ModuleA", "InternalContracts");
+                Directory.CreateDirectory(deepContractsDir);
+                string targetIfacePath = Path.Combine(deepContractsDir, "IDeepOrderPolicy.cs");
+                File.WriteAllText(targetIfacePath, @"
+public interface IDeepOrderPolicy
+{
+    decimal CalculateFee(int quantity, string tier);
+}
+");
+                for (int i = 0; i < 40; i++)
+                {
+                    string sub = Path.Combine(canonicalRepo, $"Pkg_{i % 5}", $"Sub_{i % 3}");
+                    Directory.CreateDirectory(sub);
+                    File.WriteAllText(Path.Combine(sub, $"Filler_{i}.cs"), $"public class Filler_{i} {{ }}");
+                }
+
+                string contextDir = Path.Combine(canonicalRepo, "Services");
+                Directory.CreateDirectory(contextDir);
+                string contextFile = Path.Combine(contextDir, "OrderWorker.cs");
+                File.WriteAllText(contextFile, "public class OrderWorker : IDeepOrderPolicy { }");
+
+                var resolver = new InterfaceDefinitionResolver();
+
+                // 1. Cold BuildRootFileIndex on a symlink-free tree does NOT invoke TryResolveConfinedPath per indexed file
+                PathBoundary.ResetDiagnosticCounters();
+                string? resolvedPath = resolver.FindInterfaceFile("IDeepOrderPolicy", contextFile, canonicalRepo);
+                long coldProbes = PathBoundary.SegmentAttributeProbeCount;
+                Assert(resolvedPath == targetIfacePath,
+                    $"Expected IDeepOrderPolicy to resolve to '{targetIfacePath}', got '{resolvedPath}'.");
+                // Candidate directory checks probe at most ~10 segments total, NOT 40+ files * 3 segments (>120)
+                Assert(coldProbes < 25 && PathBoundary.ReparseTargetResolveCount == 0,
+                    $"Expected BuildRootFileIndex to skip TryResolveConfinedPath on non-reparse entries (<25 probes, 0 reparse), got {coldProbes} probes and {PathBoundary.ReparseTargetResolveCount} reparse resolves.");
+
+                // Prime positive and negative ResolveInterfaceMember lookups (including contextFile fallback check)
+                var foundMember = resolver.ResolveInterfaceMember("IDeepOrderPolicy", "CalculateFee", "int, string", contextFile, canonicalRepo);
+                Assert(foundMember != null && foundMember.ReturnType == "decimal",
+                    $"Expected decimal return type, got '{foundMember?.ReturnType}'.");
+                var missingFallback = resolver.ResolveInterfaceMember("INonExistentExternal", "Execute", "int", contextFile, canonicalRepo);
+                Assert(missingFallback != null && missingFallback.ReturnType == "void",
+                    "Expected fallback void stub for missing interface.");
+
+                // 2. Warm cache hits: 0 PathBoundary segment probes across repeated FindInterfaceFile, ResolveInterfaceMember, and ResolveRequiredInterfaceMembers
+                PathBoundary.ResetDiagnosticCounters();
+                for (int iter = 0; iter < 50; iter++)
+                {
+                    Assert(resolver.FindInterfaceFile("IDeepOrderPolicy", contextFile, canonicalRepo) == targetIfacePath,
+                        "Expected cached FindInterfaceFile hit.");
+                    Assert(resolver.FindInterfaceFile("INonExistentExternal", contextFile, canonicalRepo) == null,
+                        "Expected cached negative FindInterfaceFile hit.");
+
+                    var warmFound = resolver.ResolveInterfaceMember("IDeepOrderPolicy", "CalculateFee", "int, string", contextFile, canonicalRepo);
+                    Assert(warmFound != null && warmFound.ReturnType == "decimal", "Expected warm ResolveInterfaceMember hit.");
+
+                    var warmMissing = resolver.ResolveInterfaceMember("INonExistentExternal", "Execute", "int", contextFile, canonicalRepo);
+                    Assert(warmMissing != null && warmMissing.ReturnType == "void", "Expected warm fallback ResolveInterfaceMember hit.");
+
+                    var warmReq = resolver.ResolveRequiredInterfaceMembers("IDeepOrderPolicy", contextFile, canonicalRepo);
+                    Assert(warmReq.Count == 1 && warmReq[0].MemberName == "CalculateFee", "Expected warm ResolveRequiredInterfaceMembers hit.");
+                }
+
+                Assert(PathBoundary.SegmentAttributeProbeCount == 0 && PathBoundary.ReparseTargetResolveCount == 0,
+                    $"Expected 0 PathBoundary probes on warm cache hits, got {PathBoundary.SegmentAttributeProbeCount} segment probes and {PathBoundary.ReparseTargetResolveCount} reparse resolves.");
+
+                // 3. ClearCache resets all caches so newly added files and symlinks are observed
+                string outsideIface = Path.Combine(outsideDir, "IOutsideSecret.cs");
+                File.WriteAllText(outsideIface, "public interface IOutsideSecret { string Leak(); }");
+
+                string realSharedDir = Path.Combine(canonicalRepo, "SharedReal");
+                Directory.CreateDirectory(realSharedDir);
+                string realLinkedIface = Path.Combine(realSharedDir, "IViaDirSymlink.cs");
+                File.WriteAllText(realLinkedIface, "public interface IViaDirSymlink { long CountItems(); }");
+                string realChainedIface = Path.Combine(realSharedDir, "IChainedContract.cs");
+                File.WriteAllText(realChainedIface, "public interface IChainedContract { bool Validate(); }");
+
+                string extSymlinkIface = Path.Combine(canonicalRepo, "IOutsideSecret.cs");
+                if (TryCreateSymlink(extSymlinkIface, outsideIface, isDirectory: false))
+                {
+                    // External directory symlink, dangling symlink, directory loop, in-repo directory symlink, and chained relative symlink
+                    TryCreateSymlink(Path.Combine(canonicalRepo, "OutsideDirLink"), outsideDir, isDirectory: true);
+                    TryCreateSymlink(Path.Combine(canonicalRepo, "IDanglingContract.cs"), Path.Combine(canonicalRepo, "NoSuchTarget.cs"), isDirectory: false);
+                    TryCreateSymlink(Path.Combine(realSharedDir, "SelfLoopDir"), canonicalRepo, isDirectory: true);
+
+                    string inRepoLinkedDir = Path.Combine(canonicalRepo, "Aliases", "LinkedShared");
+                    Directory.CreateDirectory(Path.GetDirectoryName(inRepoLinkedDir)!);
+                    TryCreateSymlink(inRepoLinkedDir, Path.Combine("..", "SharedReal"), isDirectory: true);
+
+                    string hopMid = Path.Combine(canonicalRepo, "Aliases", "HopMid.cs");
+                    string hopEntry = Path.Combine(canonicalRepo, "Domain", "IChainedContract.cs");
+                    TryCreateSymlink(hopMid, Path.Combine("..", "SharedReal", "IChainedContract.cs"), isDirectory: false);
+                    TryCreateSymlink(hopEntry, Path.Combine("..", "Aliases", "HopMid.cs"), isDirectory: false);
+
+                    resolver.ClearCache();
+
+                    Assert(resolver.FindInterfaceFile("IOutsideSecret", contextFile, canonicalRepo) == null,
+                        "External symlinked interface must be rejected during ReparsePoint-gated indexing.");
+                    Assert(resolver.FindInterfaceFile("IDanglingContract", contextFile, canonicalRepo) == null,
+                        "Dangling symlinked interface must be rejected.");
+
+                    string? foundViaDir = resolver.FindInterfaceFile("IViaDirSymlink", contextFile, canonicalRepo);
+                    Assert(foundViaDir == realLinkedIface,
+                        $"Expected interface inside symlinked in-repo directory to canonicalize to '{realLinkedIface}', got '{foundViaDir}'.");
+
+                    string? foundChained = resolver.FindInterfaceFile("IChainedContract", contextFile, canonicalRepo);
+                    Assert(foundChained == realChainedIface,
+                        $"Expected chained relative interface symlink to canonicalize to '{realChainedIface}', got '{foundChained}'.");
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(baseTemp)) Directory.Delete(baseTemp, true);
+            }
+        }
+
+        static void Test_PatchGenerator_SinglePassEnumeration_ReparseGating_SortOrder_AndPathMemoization()
+        {
+            string baseTemp = Path.Combine(Path.GetTempPath(), $"pg_enum_memo_{Guid.NewGuid():N}");
+            string repoDir = Path.Combine(baseTemp, "repo");
+            string outsideDir = Path.Combine(baseTemp, "outside");
+            Directory.CreateDirectory(repoDir);
+            Directory.CreateDirectory(outsideDir);
+
+            try
+            {
+                Assert(PathBoundary.TryNormalizeProjectRoot(repoDir, out string canonicalRepo),
+                    "Expected canonicalRepo normalization.");
+
+                Directory.CreateDirectory(Path.Combine(canonicalRepo, ".git"));
+                Directory.CreateDirectory(Path.Combine(canonicalRepo, "bin"));
+                Directory.CreateDirectory(Path.Combine(canonicalRepo, "obj"));
+                Directory.CreateDirectory(Path.Combine(canonicalRepo, "build-diagnostics"));
+                File.WriteAllText(Path.Combine(canonicalRepo, "bin", "IgnoredBin.cs"), "public class IgnoredBin { }");
+                File.WriteAllText(Path.Combine(canonicalRepo, "Notes.txt"), "ignore non-cs");
+
+                string zetaRoot = Path.Combine(canonicalRepo, "zeta.cs");
+                string alphaRoot = Path.Combine(canonicalRepo, "Alpha.cs");
+                string betaRoot = Path.Combine(canonicalRepo, "beta.CS");
+                File.WriteAllText(zetaRoot, "public class Zeta { }");
+                File.WriteAllText(alphaRoot, "public class Alpha { }");
+                File.WriteAllText(betaRoot, "public class Beta { }");
+
+                string subADir = Path.Combine(canonicalRepo, "subA");
+                string subBDir = Path.Combine(canonicalRepo, "SubB");
+                Directory.CreateDirectory(subADir);
+                Directory.CreateDirectory(subBDir);
+                string subAFile = Path.Combine(subADir, "FirstSub.cs");
+                string subBFile = Path.Combine(subBDir, "SecondSub.cs");
+                File.WriteAllText(subAFile, "public class FirstSub { }");
+                File.WriteAllText(subBFile, "public class SecondSub { }");
+
+                // 1. Single-pass FileSystemEnumerable on symlink-free tree performs 0 PathBoundary segment probes and preserves OrdinalIgnoreCase order
+                PathBoundary.ResetDiagnosticCounters();
+                List<string> enumerated = PatchGenerator.EnumerateSourceFiles(canonicalRepo, canonicalRepo).ToList();
+                Assert(PathBoundary.SegmentAttributeProbeCount == 0 && PathBoundary.ReparseTargetResolveCount == 0,
+                    $"Expected 0 PathBoundary probes when enumerating canonical symlink-free tree, got {PathBoundary.SegmentAttributeProbeCount} probes and {PathBoundary.ReparseTargetResolveCount} reparse resolves.");
+
+                var expectedOrder = new List<string> { alphaRoot, betaRoot, zetaRoot, subAFile, subBFile };
+                Assert(enumerated.SequenceEqual(expectedOrder),
+                    $"Expected OrdinalIgnoreCase traversal order [{string.Join(", ", expectedOrder.Select(Path.GetFileName))}], got [{string.Join(", ", enumerated.Select(Path.GetFileName))}].");
+
+                // 2. Symlink confinement in EnumerateSourceFiles (external, directory, chained relative, dangling, non-.cs, and cycles)
+                string extCs = Path.Combine(outsideDir, "OutsideImpl.cs");
+                File.WriteAllText(extCs, "public class OutsideImpl { }");
+                string nonCsTarget = Path.Combine(canonicalRepo, "Data.json");
+                File.WriteAllText(nonCsTarget, "{}");
+
+                string extLink = Path.Combine(canonicalRepo, "ExtLink.cs");
+                if (TryCreateSymlink(extLink, extCs, isDirectory: false))
+                {
+                    TryCreateSymlink(Path.Combine(canonicalRepo, "ExtDirLink"), outsideDir, isDirectory: true);
+                    TryCreateSymlink(Path.Combine(canonicalRepo, "DanglingInRepo.cs"), Path.Combine(canonicalRepo, "MissingTarget.cs"), isDirectory: false);
+                    TryCreateSymlink(Path.Combine(canonicalRepo, "DanglingExternal.cs"), Path.Combine(outsideDir, "MissingExt.cs"), isDirectory: false);
+                    TryCreateSymlink(Path.Combine(canonicalRepo, "FakeCsToJson.cs"), nonCsTarget, isDirectory: false);
+                    TryCreateSymlink(Path.Combine(subADir, "CycleRoot"), canonicalRepo, isDirectory: true);
+
+                    // Valid chained relative symlink pointing to an unvisited file outside normal .cs scan or inside a hidden target
+                    string stageDir = Path.Combine(canonicalRepo, "StageLinks");
+                    Directory.CreateDirectory(stageDir);
+                    string hopMid = Path.Combine(stageDir, "MidHop.link");
+                    string hopLeaf = Path.Combine(canonicalRepo, "ChainedAlias.cs");
+                    TryCreateSymlink(hopMid, Path.Combine("..", "subA", "FirstSub.cs"), isDirectory: false);
+                    TryCreateSymlink(hopLeaf, Path.Combine("StageLinks", "MidHop.link"), isDirectory: false);
+
+                    List<string> withLinks = PatchGenerator.EnumerateSourceFiles(canonicalRepo, canonicalRepo).ToList();
+                    Assert(!withLinks.Any(p => p.StartsWith(outsideDir, PathBoundary.PathComparison)),
+                        "EnumerateSourceFiles must never yield external symlink targets.");
+                    Assert(!withLinks.Any(p => p.EndsWith(".json", StringComparison.OrdinalIgnoreCase)),
+                        "EnumerateSourceFiles must reject .cs symlinks resolving to non-.cs targets.");
+                    Assert(!withLinks.Any(p => p.Contains("Dangling", StringComparison.OrdinalIgnoreCase)),
+                        "EnumerateSourceFiles must reject dangling symlinks.");
+                    Assert(withLinks.Contains(subAFile, PathBoundary.PathComparer),
+                        "Expected chained relative symlink to canonicalize to subA/FirstSub.cs.");
+                }
+
+                // 3. GeneratePatches & ResolveAbsoluteFilePath memoization across repeated CS0535 diagnostics
+                string projDir = Path.Combine(canonicalRepo, "Src", "Billing");
+                Directory.CreateDirectory(projDir);
+                string csprojFile = Path.Combine(projDir, "Billing.csproj");
+                File.WriteAllText(csprojFile, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+                string ifaceFile = Path.Combine(projDir, "IBillingEngine.cs");
+                var ifaceBuilder = new StringBuilder();
+                ifaceBuilder.AppendLine("public interface IBillingEngine");
+                ifaceBuilder.AppendLine("{");
+                for (int m = 0; m < 25; m++)
+                {
+                    ifaceBuilder.AppendLine($"    int Op_{m}(int value);");
+                }
+                ifaceBuilder.AppendLine("}");
+                File.WriteAllText(ifaceFile, ifaceBuilder.ToString());
+
+                string implFile = Path.Combine(projDir, "BillingEngine.cs");
+                File.WriteAllText(implFile, "public class BillingEngine : IBillingEngine\n{\n}\n");
+
+                var singleDiag = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = "BillingEngine.cs",
+                        ProjectPath = csprojFile,
+                        LineNumber = 1,
+                        ColumnNumber = 14,
+                        Message = "'BillingEngine' does not implement interface member 'IBillingEngine.Op_0(int)'"
+                    }
+                };
+
+                var singleResolver = new InterfaceDefinitionResolver();
+                // Pre-warm resolver so we isolate PatchGenerator's own PathBoundary probes
+                singleResolver.ResolveInterfaceMember("IBillingEngine", "Op_0", "int", implFile, canonicalRepo);
+                var singleGenerator = new PatchGenerator(singleResolver);
+
+                PathBoundary.ResetDiagnosticCounters();
+                var singlePatches = singleGenerator.GeneratePatches(singleDiag, canonicalRepo);
+                long singleDiagProbes = PathBoundary.SegmentAttributeProbeCount;
+                Assert(singlePatches.Count == 1, $"Expected 1 patch for single diagnostic, got {singlePatches.Count}.");
+
+                // Now build 100 diagnostics referencing the same relative FilePath + ProjectPath across 25 members (4 duplicates each)
+                var hundredDiags = new List<CompilerDiagnostic>(100);
+                for (int i = 0; i < 100; i++)
+                {
+                    int memberIdx = i % 25;
+                    hundredDiags.Add(new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = "BillingEngine.cs",
+                        ProjectPath = csprojFile,
+                        LineNumber = 1,
+                        ColumnNumber = 14,
+                        Message = $"'BillingEngine' does not implement interface member 'IBillingEngine.Op_{memberIdx}(int)'"
+                    });
+                }
+
+                var batchResolver = new InterfaceDefinitionResolver();
+                for (int m = 0; m < 25; m++)
+                {
+                    batchResolver.ResolveInterfaceMember("IBillingEngine", $"Op_{m}", "int", implFile, canonicalRepo);
+                }
+                var batchGenerator = new PatchGenerator(batchResolver);
+
+                PathBoundary.ResetDiagnosticCounters();
+                var batchPatches = batchGenerator.GeneratePatches(hundredDiags, canonicalRepo);
+                long hundredDiagProbes = PathBoundary.SegmentAttributeProbeCount;
+
+                Assert(batchPatches.Count == 1 && batchPatches[0].Members.Count == 25 && batchPatches[0].ResolvedErrorCount == 100,
+                    $"Expected 1 patch with 25 members and ResolvedErrorCount=100, got count={batchPatches.Count}, members={batchPatches.FirstOrDefault()?.Members.Count}, resolved={batchPatches.FirstOrDefault()?.ResolvedErrorCount}.");
+                Assert(hundredDiagProbes == singleDiagProbes,
+                    $"Expected memoized GeneratePatches on 100 diagnostics to perform exact same PathBoundary segment probes as 1 diagnostic ({singleDiagProbes}), got {hundredDiagProbes}.");
             }
             finally
             {
