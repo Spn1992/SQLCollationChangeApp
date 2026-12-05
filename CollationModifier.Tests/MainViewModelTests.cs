@@ -759,7 +759,7 @@ namespace CollationModifier.Tests
 
             if (OnOpenConnection != null)
             {
-                await OnOpenConnection(connection, cancellationToken);
+                await OnOpenConnection(connection, cancellationToken).ConfigureAwait(false);
                 MarkConnectionOpen(connection);
                 return;
             }
@@ -771,7 +771,7 @@ namespace CollationModifier.Tests
                 return;
             }
 
-            await base.OpenConnectionAsync(connection, cancellationToken);
+            await base.OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
         }
 
         protected internal override async Task<System.Data.Common.DbDataReader> ExecuteReaderAsync(
@@ -794,10 +794,10 @@ namespace CollationModifier.Tests
             if (OnExecuteReader != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return await OnExecuteReader(command, cancellationToken);
+                return await OnExecuteReader(command, cancellationToken).ConfigureAwait(false);
             }
 
-            return await base.ExecuteReaderAsync(command, cancellationToken);
+            return await base.ExecuteReaderAsync(command, cancellationToken).ConfigureAwait(false);
         }
 
         public static System.Data.Common.DbDataReader CreatePreflightDataReader(
@@ -911,7 +911,7 @@ namespace CollationModifier.Tests
                 commandText,
                 timeoutSeconds,
                 cancellationToken,
-                parameters ?? Array.Empty<SqlParameter>());
+                parameters ?? Array.Empty<SqlParameter>()).ConfigureAwait(false);
         }
 
         public static SqlException CreateSimulatedSqlException(
@@ -1085,6 +1085,198 @@ namespace CollationModifier.Tests
         public override SynchronizationContext CreateCopy()
         {
             return this;
+        }
+    }
+
+    public sealed class SingleThreadedQueuingSynchronizationContext : SynchronizationContext, IDisposable
+    {
+        private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State, ManualResetEventSlim? Completed, Action<Exception>? OnError)> _queue =
+            new System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback, object?, ManualResetEventSlim?, Action<Exception>?)>();
+        private readonly List<Exception> _unhandledExceptions = new List<Exception>();
+        private readonly object _lock = new object();
+        private readonly Thread _pumpThread;
+        private readonly ManualResetEventSlim _readyEvent = new ManualResetEventSlim(false);
+        private int _postedCallbackCount;
+        private volatile bool _disposed;
+
+        public int UiThreadId { get; private set; }
+
+        public int PostedCallbackCount => Volatile.Read(ref _postedCallbackCount);
+
+        public SingleThreadedQueuingSynchronizationContext()
+        {
+            _pumpThread = new Thread(PumpLoop)
+            {
+                IsBackground = true,
+                Name = "SingleThreadedQueuingUiPump"
+            };
+            _pumpThread.Start();
+            _readyEvent.Wait();
+        }
+
+        private void PumpLoop()
+        {
+            UiThreadId = Environment.CurrentManagedThreadId;
+            SetSynchronizationContext(this);
+            _readyEvent.Set();
+
+            try
+            {
+                foreach (var item in _queue.GetConsumingEnumerable())
+                {
+                    try
+                    {
+                        SetSynchronizationContext(this);
+                        item.Callback(item.State);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (item.OnError != null)
+                        {
+                            item.OnError(ex);
+                        }
+                        else
+                        {
+                            lock (_lock)
+                            {
+                                _unhandledExceptions.Add(ex);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        item.Completed?.Set();
+                    }
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                Interlocked.Increment(ref _postedCallbackCount);
+                _queue.Add((d, state, null, null));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        public override void Send(SendOrPostCallback d, object? state)
+        {
+            if (Environment.CurrentManagedThreadId == UiThreadId)
+            {
+                var prev = Current;
+                try
+                {
+                    SetSynchronizationContext(this);
+                    d(state);
+                }
+                finally
+                {
+                    SetSynchronizationContext(prev);
+                }
+                return;
+            }
+
+            Exception? captured = null;
+            using var done = new ManualResetEventSlim(false);
+            _queue.Add((d, state, done, ex => captured = ex));
+            done.Wait();
+            if (captured != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(captured).Throw();
+            }
+        }
+
+        public override SynchronizationContext CreateCopy()
+        {
+            return this;
+        }
+
+        public void RunOnUiThread(Action action)
+        {
+            Send(_ => action(), null);
+        }
+
+        public T RunOnUiThread<T>(Func<T> func)
+        {
+            T result = default!;
+            Send(_ => result = func(), null);
+            return result;
+        }
+
+        public Task RunOnUiThreadAsync(Func<Task> asyncAction)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(async _ =>
+            {
+                try
+                {
+                    await asyncAction();
+                    tcs.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }, null);
+            return tcs.Task;
+        }
+
+        public Task DrainQueueAsync()
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(_ => tcs.TrySetResult(true), null);
+            return tcs.Task;
+        }
+
+        public void ThrowIfUnhandledExceptions()
+        {
+            List<Exception> snapshot;
+            lock (_lock)
+            {
+                if (_unhandledExceptions.Count == 0)
+                {
+                    return;
+                }
+
+                snapshot = new List<Exception>(_unhandledExceptions);
+                _unhandledExceptions.Clear();
+            }
+
+            if (snapshot.Count == 1)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(snapshot[0]).Throw();
+            }
+
+            throw new AggregateException("Unhandled exception(s) occurred on SingleThreadedQueuingSynchronizationContext.", snapshot);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _queue.CompleteAdding();
+            if (Environment.CurrentManagedThreadId != UiThreadId)
+            {
+                _pumpThread.Join(TimeSpan.FromSeconds(5));
+            }
+            _queue.Dispose();
+            _readyEvent.Dispose();
         }
     }
 
@@ -10162,6 +10354,604 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("DatabaseService_AllAwaitExpressions_UseConfigureAwaitFalse", () =>
+            {
+                string dbServicePath = ResolveCollationModifierFilePath(Path.Combine("Services", "DatabaseService.cs"));
+                string source = File.ReadAllText(dbServicePath);
+                var awaitMatches = System.Text.RegularExpressions.Regex.Matches(source, @"\bawait\b");
+                Assert(awaitMatches.Count >= 76,
+                    $"Expected at least 76 await expressions in DatabaseService.cs, found {awaitMatches.Count}.");
+
+                foreach (System.Text.RegularExpressions.Match match in awaitMatches)
+                {
+                    int idx = match.Index;
+                    bool inString = false;
+                    bool verbatimString = false;
+                    int semicolonIndex = -1;
+                    while (idx < source.Length)
+                    {
+                        char ch = source[idx];
+                        if (!inString)
+                        {
+                            if (ch == '@' && idx + 1 < source.Length && source[idx + 1] == '"')
+                            {
+                                inString = true;
+                                verbatimString = true;
+                                idx += 2;
+                                continue;
+                            }
+                            if (ch == '"')
+                            {
+                                inString = true;
+                                verbatimString = false;
+                                idx++;
+                                continue;
+                            }
+                            if (ch == ';')
+                            {
+                                semicolonIndex = idx;
+                                break;
+                            }
+                        }
+                        else if (verbatimString)
+                        {
+                            if (ch == '"')
+                            {
+                                if (idx + 1 < source.Length && source[idx + 1] == '"')
+                                {
+                                    idx += 2;
+                                    continue;
+                                }
+                                inString = false;
+                            }
+                        }
+                        else
+                        {
+                            if (ch == '\\')
+                            {
+                                idx += 2;
+                                continue;
+                            }
+                            if (ch == '"')
+                            {
+                                inString = false;
+                            }
+                        }
+                        idx++;
+                    }
+
+                    Assert(semicolonIndex > match.Index, $"Unterminated await statement at offset {match.Index}.");
+                    string statementSlice = source.Substring(match.Index, semicolonIndex - match.Index);
+                    Assert(statementSlice.Contains(".ConfigureAwait(false)", StringComparison.Ordinal),
+                        $"DatabaseService.cs await expression missing .ConfigureAwait(false): {statementSlice.Trim()}");
+                }
+            });
+
+            await RunAsyncTest("Shutdown_WaitForAllActiveOperations_OnBlockedSingleThreadedSyncContext_CompletesRollbackAndMultiUserWithoutDeadlock", async () =>
+            {
+                // Verify both SynchronousSynchronizationContext and SingleThreadedQueuingSynchronizationContext
+                using var queuingContext = new SingleThreadedQueuingSynchronizationContext();
+                using var logger = new LoggerService();
+
+                var enteredAlterCollation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int restoreCompleted = 0;
+                int multiUserCompleted = 0;
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport
+                    {
+                        DatabaseName = "ShutdownDeadlockDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        UserCharacterColumnCount = 6,
+                        RetainedColumnCount = 6
+                    },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        string sql = cmd.CommandText;
+                        if (sql.Contains("BACKUP DATABASE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await Task.Run(async () => await Task.Delay(10, ct).ConfigureAwait(false)).ConfigureAwait(false);
+                            return 0;
+                        }
+
+                        if (sql.Contains("SET SINGLE_USER", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await Task.Run(() => ct.ThrowIfCancellationRequested()).ConfigureAwait(false);
+                            return 0;
+                        }
+
+                        if (sql.Contains("ALTER DATABASE", StringComparison.OrdinalIgnoreCase) &&
+                            sql.Contains("COLLATE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            enteredAlterCollation.TrySetResult(true);
+                            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                            return 0;
+                        }
+
+                        if (sql.Contains("RESTORE DATABASE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await Task.Run(async () => await Task.Delay(25).ConfigureAwait(false)).ConfigureAwait(false);
+                            Interlocked.Increment(ref restoreCompleted);
+                            return 0;
+                        }
+
+                        if (sql.Contains("SET MULTI_USER", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await Task.Run(async () => await Task.Delay(15).ConfigureAwait(false)).ConfigureAwait(false);
+                            Interlocked.Increment(ref multiUserCompleted);
+                            return 0;
+                        }
+
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("sql-shutdown-host", "Windows Authentication", "", "");
+
+                MainViewModel vm = queuingContext.RunOnUiThread(() =>
+                {
+                    var created = new MainViewModel(dbService, logger)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                    };
+                    var db = new DatabaseInfo { Name = "ShutdownDeadlockDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "128 MB" };
+                    created.Databases.Add(db);
+                    created.SelectedDatabase = db;
+                    created.BackupDirectory = @"D:\SQLBackups";
+                    created.TargetCollation = "Latin1_General_100_CI_AS";
+                    return created;
+                });
+
+                Task activeProcessTask = queuingContext.RunOnUiThread(() => vm.ProcessCollationChangeAsync());
+                await enteredAlterCollation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Block the single UI pump thread synchronously inside WaitForAllActiveOperations (exactly like App.OnExit)
+                var (waitSucceeded, elapsedMs) = queuingContext.RunOnUiThread(() =>
+                {
+                    vm.Cancel();
+                    vm.MarkWindowClosed();
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    bool completed = MainViewModel.WaitForAllActiveOperations(TimeSpan.FromSeconds(5));
+                    sw.Stop();
+                    return (completed, sw.ElapsedMilliseconds);
+                });
+
+                Console.WriteLine($"  [Benchmark] Blocked single-threaded UI WaitForAllActiveOperations completed={waitSucceeded} in {elapsedMs} ms.");
+                Assert(waitSucceeded,
+                    "WaitForAllActiveOperations must return true without deadlocking when the single-threaded UI SynchronizationContext is blocked.");
+                Assert(elapsedMs < 2500,
+                    $"WaitForAllActiveOperations should complete near actual SQL recovery time (~40ms), not hit timeout; took {elapsedMs} ms.");
+                Assert(Volatile.Read(ref restoreCompleted) == 1,
+                    $"Expected RESTORE DATABASE rollback to complete once before WaitForAllActiveOperations returned, got {restoreCompleted}.");
+                Assert(Volatile.Read(ref multiUserCompleted) == 1,
+                    $"Expected ALTER DATABASE ... SET MULTI_USER recovery to complete once before WaitForAllActiveOperations returned, got {multiUserCompleted}.");
+                Assert(!MainViewModel.HasAnyActiveOperations,
+                    "RunTrackedOperationAsync must clear ActiveOperationsRegistry even when the UI thread blocks.");
+
+                await activeProcessTask;
+                vm.Dispose();
+                queuingContext.ThrowIfUnhandledExceptions();
+            });
+
+            await RunAsyncTest("MainViewModel_ObservablePropertiesCollectionsAndProgress_MarshalToCapturedUiSyncContextWhileWindowOpen", async () =>
+            {
+                using var queuingContext = new SingleThreadedQueuingSynchronizationContext();
+                var offThreadNotifications = new System.Collections.Concurrent.ConcurrentBag<string>();
+                var observedProgressValues = new List<int>();
+
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "UiMarshalDB", Collation = "SQL_Latin1_General_CP1_CI_AS", UserCharacterColumnCount = 4, RetainedColumnCount = 4 }
+                    },
+                    CollationsToReturn = new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" },
+                    DefaultBackupDirectoryToReturn = @"E:\Backups",
+                    OnGetServerInitializationData = _ => Task.Run(async () => await Task.Delay(10).ConfigureAwait(false)),
+                    OnGetDatabases = _ => Task.Run(async () => await Task.Delay(10).ConfigureAwait(false)),
+                    OnGetColumnCollationScope = (_, _, _) => Task.Run(async () =>
+                    {
+                        await Task.Delay(10).ConfigureAwait(false);
+                        return (4, 4);
+                    }),
+                    OnPreflightCheck = _ => Task.Run(async () => await Task.Delay(10).ConfigureAwait(false)),
+                    OnBackupDatabase = _ => Task.Run(async () => await Task.Delay(10).ConfigureAwait(false)),
+                    BackupProgressSimulator = progress =>
+                    {
+                        Task.Run(() =>
+                        {
+                            progress?.Report(25);
+                            progress?.Report(75);
+                            progress?.Report(100);
+                        }).GetAwaiter().GetResult();
+                    },
+                    ShouldAlterCollationThrow = true,
+                    AlterCollationExceptionToThrow = new InvalidOperationException("Simulated collation failure to trigger restore progress"),
+                    OnRestoreDatabase = _ => Task.Run(async () => await Task.Delay(10).ConfigureAwait(false)),
+                    RestoreProgressSimulator = progress =>
+                    {
+                        Task.Run(() =>
+                        {
+                            progress?.Report(40);
+                            progress?.Report(100);
+                        }).GetAwaiter().GetResult();
+                    }
+                };
+
+                MainViewModel vm = queuingContext.RunOnUiThread(() =>
+                {
+                    var created = new MainViewModel(mockService)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) =>
+                        {
+                            if (Environment.CurrentManagedThreadId != queuingContext.UiThreadId)
+                            {
+                                offThreadNotifications.Add("ConfirmCollationChangeHandler");
+                            }
+                            return true;
+                        },
+                        ConfirmCollationChangeWithScopeHandler = (_, _, _, _) =>
+                        {
+                            if (Environment.CurrentManagedThreadId != queuingContext.UiThreadId)
+                            {
+                                offThreadNotifications.Add("ConfirmCollationChangeWithScopeHandler");
+                            }
+                            return true;
+                        }
+                    };
+
+                    created.PropertyChanged += (_, e) =>
+                    {
+                        if (Environment.CurrentManagedThreadId != queuingContext.UiThreadId)
+                        {
+                            offThreadNotifications.Add($"PropertyChanged:{e.PropertyName}");
+                        }
+                        if (e.PropertyName == nameof(MainViewModel.ProgressPercent))
+                        {
+                            observedProgressValues.Add(created.ProgressPercent);
+                        }
+                    };
+                    created.ErrorsChanged += (_, e) =>
+                    {
+                        if (Environment.CurrentManagedThreadId != queuingContext.UiThreadId)
+                        {
+                            offThreadNotifications.Add($"ErrorsChanged:{e.PropertyName}");
+                        }
+                    };
+                    created.Databases.CollectionChanged += (_, _) =>
+                    {
+                        if (Environment.CurrentManagedThreadId != queuingContext.UiThreadId)
+                        {
+                            offThreadNotifications.Add("Databases.CollectionChanged");
+                        }
+                    };
+                    created.SupportedCollations.CollectionChanged += (_, _) =>
+                    {
+                        if (Environment.CurrentManagedThreadId != queuingContext.UiThreadId)
+                        {
+                            offThreadNotifications.Add("SupportedCollations.CollectionChanged");
+                        }
+                    };
+                    created.FilteredCollations.CollectionChanged += (_, _) =>
+                    {
+                        if (Environment.CurrentManagedThreadId != queuingContext.UiThreadId)
+                        {
+                            offThreadNotifications.Add("FilteredCollations.CollectionChanged");
+                        }
+                    };
+
+                    created.ServerName = "sql-ui-marshal";
+                    return created;
+                });
+
+                await queuingContext.RunOnUiThreadAsync(() => vm.ConnectAsync());
+                await queuingContext.DrainQueueAsync();
+
+                await queuingContext.RunOnUiThreadAsync(() => vm.RefreshDatabasesAsync());
+                await queuingContext.DrainQueueAsync();
+
+                queuingContext.RunOnUiThread(() =>
+                {
+                    vm.SelectedDatabase = vm.Databases[0];
+                    vm.TargetCollation = "Latin1_General_100_CI_AS";
+                });
+                await Task.Delay(30);
+                await queuingContext.DrainQueueAsync();
+
+                await queuingContext.RunOnUiThreadAsync(() => vm.RunPreflightCheckAsync());
+                await queuingContext.DrainQueueAsync();
+
+                await queuingContext.RunOnUiThreadAsync(() => vm.ProcessCollationChangeAsync());
+                await queuingContext.DrainQueueAsync();
+
+                Assert(queuingContext.PostedCallbackCount > 0,
+                    "Expected background completions to marshal callbacks onto SingleThreadedQueuingSynchronizationContext.");
+                Assert(offThreadNotifications.IsEmpty,
+                    $"Observable notifications escaped UI SynchronizationContext while window was open: {string.Join(", ", offThreadNotifications)}");
+                Assert(observedProgressValues.Contains(25) && observedProgressValues.Contains(75) && observedProgressValues.Contains(40),
+                    $"Expected backup (25, 75) and restore (40) progress updates on UI thread, observed [{string.Join(", ", observedProgressValues)}].");
+
+                // Once window is marked closed, background updates must not post onto closed UI context
+                queuingContext.RunOnUiThread(() => vm.MarkWindowClosed());
+                await queuingContext.DrainQueueAsync();
+                int postCountAfterClose = queuingContext.PostedCallbackCount;
+                await vm.RefreshDatabasesAsync();
+                Assert(queuingContext.PostedCallbackCount == postCountAfterClose,
+                    "MarkWindowClosed must stop posting observable updates to the closed SynchronizationContext.");
+
+                vm.Dispose();
+                queuingContext.ThrowIfUnhandledExceptions();
+            });
+
+            await RunAsyncTest("MainWindow_ClosingAndCanCloseWindow_DefersClosureUntilRecoveryCompletes_AndKeepsClosedSynchronous", async () =>
+            {
+                // 1. Source verification of MainWindow_Closing deferred close and synchronous MainWindow_Closed
+                string mainWindowCs = File.ReadAllText(ResolveCollationModifierFilePath("MainWindow.xaml.cs"));
+                Assert(!mainWindowCs.Contains("async void MainWindow_Closed", StringComparison.Ordinal),
+                    "MainWindow_Closed must be synchronous, not async void.");
+                Assert(mainWindowCs.Contains("private void MainWindow_Closed(object? sender, EventArgs e)", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must declare synchronous MainWindow_Closed(object? sender, EventArgs e).");
+                Assert(mainWindowCs.Contains("CompleteDeferredCloseAsync", StringComparison.Ordinal),
+                    "MainWindow_Closing must defer window closure via CompleteDeferredCloseAsync while cleanup is active.");
+                Assert(mainWindowCs.Contains("MarkWindowClosed()", StringComparison.Ordinal),
+                    "MainWindow_Closed must mark the ViewModel window closed before disposal.");
+
+                // 2. Behavioral verification on SingleThreadedQueuingSynchronizationContext
+                using var queuingContext = new SingleThreadedQueuingSynchronizationContext();
+                using var logger = new LoggerService();
+
+                var enteredAlter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var enteredMultiUser = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseMultiUser = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int restoreFinished = 0;
+                int multiUserFinished = 0;
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    SimulatedPreflightReport = new PreflightReport
+                    {
+                        DatabaseName = "DeferredCloseDB",
+                        TargetCollation = "Latin1_General_100_CI_AS",
+                        UserCharacterColumnCount = 3,
+                        RetainedColumnCount = 3
+                    },
+                    OnExecuteCommand = async (cmd, ct) =>
+                    {
+                        string sql = cmd.CommandText;
+                        if (sql.Contains("ALTER DATABASE", StringComparison.OrdinalIgnoreCase) &&
+                            sql.Contains("COLLATE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            enteredAlter.TrySetResult(true);
+                            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                            return 0;
+                        }
+                        if (sql.Contains("RESTORE DATABASE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await Task.Run(async () => await Task.Delay(15).ConfigureAwait(false)).ConfigureAwait(false);
+                            Interlocked.Increment(ref restoreFinished);
+                            return 0;
+                        }
+                        if (sql.Contains("SET MULTI_USER", StringComparison.OrdinalIgnoreCase))
+                        {
+                            enteredMultiUser.TrySetResult(true);
+                            await releaseMultiUser.Task.ConfigureAwait(false);
+                            Interlocked.Increment(ref multiUserFinished);
+                            return 0;
+                        }
+                        return 0;
+                    }
+                };
+                dbService.SetConnectionString("sql-deferred-close", "Windows Authentication", "", "");
+
+                int closeWindowRequestCount = 0;
+                int closeWindowThreadId = -1;
+                bool recoveryDoneWhenCloseFired = false;
+
+                MainViewModel vm = queuingContext.RunOnUiThread(() =>
+                {
+                    var created = new MainViewModel(dbService, logger)
+                    {
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true,
+                        ConfirmCloseWhileBusyHandler = () => true
+                    };
+                    created.RequestCloseWindow += (_, _) =>
+                    {
+                        closeWindowRequestCount++;
+                        closeWindowThreadId = Environment.CurrentManagedThreadId;
+                        recoveryDoneWhenCloseFired = Volatile.Read(ref restoreFinished) == 1 && Volatile.Read(ref multiUserFinished) == 1;
+                    };
+                    var db = new DatabaseInfo { Name = "DeferredCloseDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "64 MB" };
+                    created.Databases.Add(db);
+                    created.SelectedDatabase = db;
+                    created.BackupDirectory = @"D:\SQLBackups";
+                    created.TargetCollation = "Latin1_General_100_CI_AS";
+                    return created;
+                });
+
+                Task processTask = queuingContext.RunOnUiThread(() => vm.ProcessCollationChangeAsync());
+                await enteredAlter.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Simulate MainWindow_Closing when user confirms closing while busy:
+                // CanCloseWindow() returns true & triggers CompleteDeferredCloseAsync, while MainWindow_Closing sets e.Cancel = true
+                Task deferredCloseTask = queuingContext.RunOnUiThread(() =>
+                {
+                    bool confirmed = vm.CanCloseWindow();
+                    Assert(confirmed, "CanCloseWindow() must return true when ConfirmCloseWhileBusyHandler confirms.");
+                    Assert(vm.IsBusy || vm.HasActiveOperation || vm.IsDeferredCloseInProgress,
+                        "ViewModel must still report active/deferred cleanup so MainWindow_Closing sets e.Cancel = true.");
+                    return vm.CompleteDeferredCloseAsync();
+                });
+
+                await enteredMultiUser.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await queuingContext.DrainQueueAsync();
+                Assert(closeWindowRequestCount == 0,
+                    "RequestCloseWindow must NOT fire before RESTORE DATABASE and SET MULTI_USER finish.");
+
+                releaseMultiUser.TrySetResult(true);
+                await deferredCloseTask.WaitAsync(TimeSpan.FromSeconds(5));
+                await processTask.WaitAsync(TimeSpan.FromSeconds(5));
+                await queuingContext.DrainQueueAsync();
+
+                Assert(closeWindowRequestCount == 1,
+                    $"Expected RequestCloseWindow to fire once after recovery completed, got {closeWindowRequestCount}.");
+                Assert(closeWindowThreadId == queuingContext.UiThreadId,
+                    "RequestCloseWindow must be marshaled onto the captured UI SynchronizationContext.");
+                Assert(recoveryDoneWhenCloseFired,
+                    "RequestCloseWindow must fire only after both RESTORE DATABASE and SET MULTI_USER complete.");
+
+                // Re-entrant Closing check consumes immediate close allowance synchronously, followed by synchronous Closed disposal
+                bool allowedImmediateClose = queuingContext.RunOnUiThread(() => vm.ConsumeImmediateCloseAllowance());
+                Assert(allowedImmediateClose, "ConsumeImmediateCloseAllowance() must allow the deferred re-close to succeed without re-prompting.");
+                queuingContext.RunOnUiThread(() =>
+                {
+                    vm.MarkWindowClosed();
+                    vm.Dispose();
+                });
+                queuingContext.ThrowIfUnhandledExceptions();
+            });
+
+            await RunAsyncTest("UnhandledDispatcherException_DuringActiveSingleUserTask_CancelsAwaitsRecoveryAndFlushesLogsBeforeOnExit", async () =>
+            {
+                string tempLogPath = Path.Combine(Path.GetTempPath(), $"unhandled_recovery_{Guid.NewGuid():N}.log");
+                try
+                {
+                    using var queuingContext = new SingleThreadedQueuingSynchronizationContext();
+                    using var logger = new LoggerService(tempLogPath);
+
+                    var enteredAlter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    int restoreCompleted = 0;
+                    int multiUserCompleted = 0;
+
+                    var dbService = new TestableDatabaseService(logger)
+                    {
+                        SimulateConnectionOpen = true,
+                        SimulatedPreflightReport = new PreflightReport
+                        {
+                            DatabaseName = "CrashRecoveryDB",
+                            TargetCollation = "Latin1_General_100_CI_AS",
+                            UserCharacterColumnCount = 2,
+                            RetainedColumnCount = 2
+                        },
+                        OnExecuteCommand = async (cmd, ct) =>
+                        {
+                            string sql = cmd.CommandText;
+                            if (sql.Contains("ALTER DATABASE", StringComparison.OrdinalIgnoreCase) &&
+                                sql.Contains("COLLATE", StringComparison.OrdinalIgnoreCase))
+                            {
+                                enteredAlter.TrySetResult(true);
+                                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                                return 0;
+                            }
+                            if (sql.Contains("RESTORE DATABASE", StringComparison.OrdinalIgnoreCase))
+                            {
+                                await Task.Run(async () => await Task.Delay(20).ConfigureAwait(false)).ConfigureAwait(false);
+                                logger.LogInfo("Test marker: RESTORE DATABASE completed during crash recovery.");
+                                Interlocked.Increment(ref restoreCompleted);
+                                return 0;
+                            }
+                            if (sql.Contains("SET MULTI_USER", StringComparison.OrdinalIgnoreCase))
+                            {
+                                await Task.Run(async () => await Task.Delay(15).ConfigureAwait(false)).ConfigureAwait(false);
+                                logger.LogInfo("Test marker: SET MULTI_USER completed during crash recovery.");
+                                Interlocked.Increment(ref multiUserCompleted);
+                                return 0;
+                            }
+                            return 0;
+                        }
+                    };
+                    dbService.SetConnectionString("sql-crash-recovery", "Windows Authentication", "", "");
+
+                    MainViewModel vm = queuingContext.RunOnUiThread(() =>
+                    {
+                        var created = new MainViewModel(dbService, logger)
+                        {
+                            ConfirmCollationChangeHandler = (_, _) => true,
+                            ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                        };
+                        var db = new DatabaseInfo { Name = "CrashRecoveryDB", Collation = "SQL_Latin1_General_CP1_CI_AS", Size = "50 MB" };
+                        created.Databases.Add(db);
+                        created.SelectedDatabase = db;
+                        created.BackupDirectory = @"D:\SQLBackups";
+                        created.TargetCollation = "Latin1_General_100_CI_AS";
+                        return created;
+                    });
+
+                    Task processTask = queuingContext.RunOnUiThread(() => vm.ProcessCollationChangeAsync());
+                    await enteredAlter.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    bool shutdownInvoked = false;
+                    int shutdownThreadId = -1;
+                    bool recoveryCompletedBeforeShutdown = false;
+                    bool onExitWaitReturnedTrueImmediately = false;
+                    long onExitWaitElapsedMs = -1;
+                    bool logsFlushedBeforeShutdown = false;
+
+                    bool handled = queuingContext.RunOnUiThread(() =>
+                    {
+                        return GlobalExceptionHandler.HandleDispatcherException(
+                            new InvalidOperationException("Simulated unhandled UI error; Password=TopSecretPassword123;"),
+                            logger,
+                            promptHandler: (_, _) => false, // Administrator chooses No (exit application)
+                            shutdownAction: () =>
+                            {
+                                shutdownInvoked = true;
+                                shutdownThreadId = Environment.CurrentManagedThreadId;
+                                recoveryCompletedBeforeShutdown =
+                                    Volatile.Read(ref restoreCompleted) == 1 &&
+                                    Volatile.Read(ref multiUserCompleted) == 1 &&
+                                    !MainViewModel.HasAnyActiveOperations;
+
+                                if (File.Exists(tempLogPath))
+                                {
+                                    string logContent = File.ReadAllText(tempLogPath);
+                                    logsFlushedBeforeShutdown =
+                                        logContent.Contains("[ERROR]", StringComparison.Ordinal) &&
+                                        logContent.Contains("Unhandled UI thread exception", StringComparison.Ordinal) &&
+                                        logContent.Contains("SET MULTI_USER completed during crash recovery", StringComparison.Ordinal) &&
+                                        !logContent.Contains("TopSecretPassword123", StringComparison.Ordinal);
+                                }
+
+                                // Simulate App.OnExit running synchronously on the UI thread during Shutdown()
+                                var sw = System.Diagnostics.Stopwatch.StartNew();
+                                onExitWaitReturnedTrueImmediately = MainViewModel.WaitForAllActiveOperations(TimeSpan.FromSeconds(5));
+                                sw.Stop();
+                                onExitWaitElapsedMs = sw.ElapsedMilliseconds;
+                            });
+                    });
+
+                    Assert(handled, "GlobalExceptionHandler.HandleDispatcherException must mark the dispatcher exception handled.");
+                    Task? pendingShutdown = GlobalExceptionHandler.PendingShutdownTask;
+                    Assert(pendingShutdown != null, "Expected PendingShutdownTask to track asynchronous recovery before shutdown.");
+                    await pendingShutdown!.WaitAsync(TimeSpan.FromSeconds(5));
+                    await processTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    await queuingContext.DrainQueueAsync();
+
+                    Assert(shutdownInvoked, "shutdownAction must be invoked once active task recovery completes.");
+                    Assert(shutdownThreadId == queuingContext.UiThreadId,
+                        "shutdownAction must be invoked on the captured UI SynchronizationContext.");
+                    Assert(recoveryCompletedBeforeShutdown,
+                        "Active SQL task cancellation, RESTORE DATABASE, and SET MULTI_USER must complete BEFORE shutdownAction / OnExit runs.");
+                    Assert(logsFlushedBeforeShutdown,
+                        "Fatal exception and recovery logs must be flushed (with credentials redacted) before shutdownAction runs.");
+                    Assert(onExitWaitReturnedTrueImmediately && onExitWaitElapsedMs < 250,
+                        $"App.OnExit WaitForAllActiveOperations must return true immediately (<250ms), got {onExitWaitReturnedTrueImmediately} in {onExitWaitElapsedMs} ms.");
+
+                    vm.Dispose();
+                    queuingContext.ThrowIfUnhandledExceptions();
+                }
+                finally
+                {
+                    if (File.Exists(tempLogPath))
+                    {
+                        File.Delete(tempLogPath);
+                    }
+                }
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

@@ -356,7 +356,17 @@ namespace CollationModifier
                 e.Exception,
                 _logger,
                 InteractiveRecoveryPromptHandler ?? DefaultPromptHandler,
-                ShutdownHandler ?? (() => Shutdown()));
+                ShutdownHandler ?? (() =>
+                {
+                    if (Dispatcher.CheckAccess())
+                    {
+                        Shutdown();
+                    }
+                    else
+                    {
+                        Dispatcher.Invoke(Shutdown);
+                    }
+                }));
         }
 
         public void OnAppDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
