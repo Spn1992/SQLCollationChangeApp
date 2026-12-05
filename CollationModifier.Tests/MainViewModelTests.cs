@@ -10164,6 +10164,293 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
             });
 
+            RunSyncTest("XamlResources_AllStaticResourceReferencesInMainWindowAndErrorDetailsWindow_ResolveAgainstAppOrLocalResources", () =>
+            {
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var staticResourceRegex = new System.Text.RegularExpressions.Regex(
+                    @"\{\s*StaticResource\s+(?:ResourceKey\s*=\s*)?([^\s,\}]+)",
+                    System.Text.RegularExpressions.RegexOptions.Compiled);
+
+                static HashSet<string> CollectDefinedKeys(System.Xml.Linq.XDocument doc, System.Xml.Linq.XNamespace xNamespace)
+                {
+                    var keys = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var el in doc.Descendants())
+                    {
+                        var keyAttr = el.Attribute(xNamespace + "Key");
+                        if (!string.IsNullOrWhiteSpace(keyAttr?.Value))
+                        {
+                            keys.Add(keyAttr!.Value);
+                        }
+                    }
+                    return keys;
+                }
+
+                static HashSet<string> CollectReferencedStaticResourceKeys(
+                    System.Xml.Linq.XDocument doc,
+                    System.Text.RegularExpressions.Regex regex)
+                {
+                    var refs = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var el in doc.Descendants())
+                    {
+                        foreach (var attr in el.Attributes())
+                        {
+                            foreach (System.Text.RegularExpressions.Match m in regex.Matches(attr.Value))
+                            {
+                                refs.Add(m.Groups[1].Value);
+                            }
+                        }
+                    }
+                    return refs;
+                }
+
+                var appDoc = System.Xml.Linq.XDocument.Load(ResolveCollationModifierFilePath("App.xaml"));
+                var appKeys = CollectDefinedKeys(appDoc, xNs);
+
+                foreach (string requiredStyle in new[] { "CardSubheader", "CardContainerGroupBox", "ReadOnlyChecklistListBox" })
+                {
+                    Assert(appKeys.Contains(requiredStyle), $"App.xaml must define StaticResource key '{requiredStyle}'.");
+                }
+
+                foreach (string appRef in CollectReferencedStaticResourceKeys(appDoc, staticResourceRegex))
+                {
+                    Assert(appKeys.Contains(appRef), $"App.xaml references unresolved StaticResource key '{appRef}'.");
+                }
+
+                foreach (string xamlFile in new[] { "MainWindow.xaml", "ErrorDetailsWindow.xaml" })
+                {
+                    var windowDoc = System.Xml.Linq.XDocument.Load(ResolveCollationModifierFilePath(xamlFile));
+                    var availableKeys = new HashSet<string>(appKeys, StringComparer.Ordinal);
+                    foreach (string localKey in CollectDefinedKeys(windowDoc, xNs))
+                    {
+                        availableKeys.Add(localKey);
+                    }
+
+                    var unresolved = CollectReferencedStaticResourceKeys(windowDoc, staticResourceRegex)
+                        .Where(key => !availableKeys.Contains(key))
+                        .OrderBy(key => key, StringComparer.Ordinal)
+                        .ToList();
+
+                    Assert(unresolved.Count == 0,
+                        $"{xamlFile} contains unresolved StaticResource reference(s): {string.Join(", ", unresolved)}");
+                }
+            });
+
+            RunSyncTest("MainWindowXaml_AndCodeBehind_InlineValidationLegendsAsterisksAndSingleCollationBanner_Configured", () =>
+            {
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var doc = System.Xml.Linq.XDocument.Load(ResolveCollationModifierFilePath("MainWindow.xaml"));
+
+                foreach (string legendName in new[] { "AuthRequiredLegend", "DatabaseOperationsRequiredLegend" })
+                {
+                    var legend = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute(xNs + "Name") == legendName);
+                    Assert(legend != null, $"MainWindow.xaml must declare '{legendName}'.");
+                    Assert(legend!.Value.Contains("* Required field", StringComparison.Ordinal),
+                        $"'{legendName}' must render '* Required field', got '{legend.Value}'.");
+                }
+
+                foreach (string requiredLabelName in new[] { "ServerNameLabel", "UsernameLabel", "SelectDatabaseLabel", "TargetCollationLabel", "BackupDirectoryLabel" })
+                {
+                    var labelTb = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute(xNs + "Name") == requiredLabelName);
+                    Assert(labelTb != null, $"MainWindow.xaml must declare '{requiredLabelName}'.");
+                    var starRun = labelTb!.Elements().FirstOrDefault(e => e.Name.LocalName == "Run" && e.Value.Trim() == "*");
+                    Assert(starRun != null && (string?)starRun.Attribute("Foreground") == "{StaticResource StatusErrorBrush}",
+                        $"'{requiredLabelName}' must include a StatusErrorBrush '*' Run.");
+                }
+
+                foreach (string optionalLabelName in new[] { "AuthTypeLabel", "PasswordLabel" })
+                {
+                    var optLabel = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute(xNs + "Name") == optionalLabelName);
+                    Assert(optLabel != null && !optLabel.Value.Contains('*', StringComparison.Ordinal),
+                        $"Optional label '{optionalLabelName}' must not display a required '*' marker.");
+                }
+
+                var requiredControlExpectations = new (string Name, string ExpectedIsRequired)[]
+                {
+                    ("ServerNameInput", "True"),
+                    ("UsernameInput", "{Binding IsSqlServerAuth}"),
+                    ("SelectDatabaseInput", "True"),
+                    ("TargetCollationInput", "True"),
+                    ("BackupDirectoryInput", "True")
+                };
+                foreach (var (controlName, expectedIsRequired) in requiredControlExpectations)
+                {
+                    var control = doc.Descendants().FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == controlName);
+                    Assert(control != null, $"MainWindow.xaml must declare control '{controlName}'.");
+                    Assert((string?)control!.Attribute("AutomationProperties.IsRequiredForForm") == expectedIsRequired,
+                        $"Control '{controlName}' must set AutomationProperties.IsRequiredForForm='{expectedIsRequired}'.");
+                }
+
+                foreach (string errorTextBlockName in new[] { "ServerNameErrorText", "UsernameErrorText", "SelectDatabaseErrorText", "BackupDirectoryErrorText" })
+                {
+                    var errorTb = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute(xNs + "Name") == errorTextBlockName);
+                    Assert(errorTb != null, $"MainWindow.xaml must declare inline error TextBlock '{errorTextBlockName}'.");
+                    Assert((string?)errorTb!.Attribute("Foreground") == "{StaticResource StatusErrorBrush}",
+                        $"'{errorTextBlockName}' must use StatusErrorBrush foreground.");
+                    Assert((string?)errorTb.Attribute("AutomationProperties.LiveSetting") == "Polite",
+                        $"'{errorTextBlockName}' must set AutomationProperties.LiveSetting='Polite'.");
+                    Assert(((string?)errorTb.Attribute("Visibility"))?.Contains("BooleanToVisibilityConverter", StringComparison.Ordinal) == true,
+                        $"'{errorTextBlockName}' must collapse via BooleanToVisibilityConverter when valid.");
+                }
+
+                Assert(!doc.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "TargetCollationErrorText"),
+                    "MainWindow.xaml must not declare a duplicate TargetCollationErrorText alongside lblTargetCollationValidation.");
+                Assert(doc.Descendants().Any(e => (string?)e.Attribute(xNs + "Name") == "lblTargetCollationValidation"),
+                    "MainWindow.xaml must preserve lblTargetCollationValidation inside TargetCollationValidationBanner.");
+
+                string csCode = System.IO.File.ReadAllText(ResolveCollationModifierFilePath("MainWindow.xaml.cs"));
+                Assert(csCode.Contains("viewModel.ErrorsChanged += ViewModel_ErrorsChanged;", StringComparison.Ordinal) &&
+                       csCode.Contains("viewModel.ErrorsChanged -= ViewModel_ErrorsChanged;", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must attach and detach ViewModel_ErrorsChanged.");
+                Assert(csCode.Contains("lblTargetCollationValidation", StringComparison.Ordinal) &&
+                       !csCode.Contains("TargetCollationErrorText", StringComparison.Ordinal),
+                    "ViewModel_ErrorsChanged must route TargetCollation announcements to lblTargetCollationValidation.");
+                Assert(csCode.Contains("BackupDirectoryErrorText", StringComparison.Ordinal),
+                    "ViewModel_ErrorsChanged must route BackupDirectory announcements to BackupDirectoryErrorText.");
+                Assert(csCode.Contains("AutomationProperties.SetIsRequiredForForm(textBox, AutomationProperties.GetIsRequiredForForm(TargetCollationInput));", StringComparison.Ordinal),
+                    "TargetCollationInput_Loaded must forward AutomationProperties.IsRequiredForForm to PART_EditableTextBox.");
+            });
+
+            await RunAsyncTest("MainViewModel_BackupDirectoryValidationAndGating_BlocksProcessAndSurfacesInlineError", async () =>
+            {
+                var db = new DatabaseInfo { Name = "SalesDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    CollationsToReturn = new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" },
+                    DefaultBackupDirectoryToReturn = string.Empty
+                };
+
+                using var vm = new MainViewModel(mockService);
+                var errorsChangedProperties = new List<string?>();
+                vm.ErrorsChanged += (_, args) => errorsChangedProperties.Add(args.PropertyName);
+
+                Assert(!vm.HasBackupDirectoryError && string.IsNullOrEmpty(vm.BackupDirectoryError),
+                    "BackupDirectory must not report an error before connection or user interaction.");
+                Assert(!vm.HasErrors, "Fresh MainViewModel must start without validation errors.");
+
+                await vm.ConnectAsync();
+                Assert(vm.IsConnected, "Precondition: expected successful connection.");
+                Assert(vm.HasBackupDirectoryError && vm.BackupDirectoryError == "Backup Directory is required.",
+                    $"Connecting without a server default backup directory must flag BackupDirectoryError, got '{vm.BackupDirectoryError}'.");
+                Assert(errorsChangedProperties.Contains(nameof(MainViewModel.BackupDirectory)),
+                    "ErrorsChanged must fire for BackupDirectory when blank after connect.");
+
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must be disabled when BackupDirectory is blank.");
+                Assert(vm.RunPreflightCheckCommand.CanExecute(null),
+                    "RunPreflightCheckCommand must remain enabled when BackupDirectory is blank.");
+
+                errorsChangedProperties.Clear();
+                vm.BackupDirectory = @"D:\SQLBackups";
+                Assert(!vm.HasBackupDirectoryError && string.IsNullOrEmpty(vm.BackupDirectoryError),
+                    "Entering a non-empty BackupDirectory must clear BackupDirectoryError.");
+                Assert(errorsChangedProperties.Contains(nameof(MainViewModel.BackupDirectory)),
+                    "ErrorsChanged must fire when BackupDirectory error clears.");
+                Assert(vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must enable once BackupDirectory, SelectedDatabase, and TargetCollation are valid.");
+
+                errorsChangedProperties.Clear();
+                vm.BackupDirectory = "   ";
+                Assert(vm.HasBackupDirectoryError && vm.BackupDirectoryError == "Backup Directory is required.",
+                    "Whitespace-only BackupDirectory must re-trigger BackupDirectoryError.");
+                Assert(errorsChangedProperties.Contains(nameof(MainViewModel.BackupDirectory)),
+                    "ErrorsChanged must fire when BackupDirectory becomes whitespace.");
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "ProcessCommand must disable immediately when BackupDirectory becomes whitespace.");
+
+                vm.Disconnect();
+                Assert(!vm.HasBackupDirectoryError && string.IsNullOrEmpty(vm.BackupDirectoryError),
+                    "Disconnecting must clear BackupDirectoryError.");
+            });
+
+            await RunAsyncTest("MainViewModel_NotifyDataErrorInfo_StateTransitionsAcrossAuthOperationsSelectionAndDisconnect", async () =>
+            {
+                var db = new DatabaseInfo { Name = "InventoryDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    CollationsToReturn = new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" },
+                    DefaultBackupDirectoryToReturn = @"C:\SQLBackups"
+                };
+
+                using var vm = new MainViewModel(mockService);
+                var errorsChangedLog = new List<string?>();
+                var propChangedLog = new List<string?>();
+                vm.ErrorsChanged += (_, e) => errorsChangedLog.Add(e.PropertyName);
+                vm.PropertyChanged += (_, e) => propChangedLog.Add(e.PropertyName);
+
+                // 1. ServerName validation transitions
+                vm.ServerName = "   ";
+                Assert(vm.HasServerNameError && vm.ServerNameError == "Server Name is required.",
+                    $"Expected ServerName required error, got '{vm.ServerNameError}'.");
+                Assert(vm.HasErrors && vm.GetErrors(nameof(MainViewModel.ServerName)).Cast<string>().Contains("Server Name is required."),
+                    "INotifyDataErrorInfo.GetErrors(ServerName) must expose the active error.");
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must disable when ServerName is blank.");
+
+                vm.ServerName = "sql-prod-01";
+                Assert(!vm.HasServerNameError && !vm.HasErrors && vm.ConnectCommand.CanExecute(null),
+                    "Restoring ServerName must clear ServerNameError and re-enable ConnectCommand.");
+
+                // 2. SQL Server Authentication Username transitions
+                vm.SelectedAuthenticationType = "SQL Server Authentication";
+                Assert(vm.HasUsernameError && vm.UsernameError == "Username is required for SQL Server Authentication.",
+                    $"Expected SQL Auth Username error, got '{vm.UsernameError}'.");
+                Assert(!vm.ConnectCommand.CanExecute(null), "ConnectCommand must disable when SQL Username is blank.");
+
+                vm.Username = "sa_admin";
+                Assert(!vm.HasUsernameError && vm.ConnectCommand.CanExecute(null),
+                    "Entering SQL Username must clear UsernameError and enable ConnectCommand.");
+
+                vm.Username = "";
+                Assert(vm.HasUsernameError, "Clearing SQL Username must re-flag UsernameError.");
+                vm.SelectedAuthenticationType = "Windows Authentication";
+                Assert(!vm.HasUsernameError && vm.ConnectCommand.CanExecute(null),
+                    "Switching back to Windows Authentication must clear UsernameError.");
+
+                // 3. Connected operation required-field validation transitions
+                await vm.ConnectAsync();
+                Assert(vm.HasSelectedDatabaseError && vm.SelectedDatabaseError == "Select Database is required. Choose a database to continue.",
+                    $"Expected SelectedDatabase error upon connect, got '{vm.SelectedDatabaseError}'.");
+                Assert(vm.HasTargetCollationError && vm.TargetCollationError == "New Collation Name is required.",
+                    $"Expected TargetCollation error upon connect, got '{vm.TargetCollationError}'.");
+                Assert(vm.HasTargetCollationValidationError && vm.TargetCollationValidationMessage == "New Collation Name is required.",
+                    "TargetCollationValidationMessage must surface required message when TargetCollation is empty while connected.");
+
+                vm.SelectedDatabase = vm.Databases[0];
+                Assert(!vm.HasSelectedDatabaseError, "Selecting a database must clear SelectedDatabaseError.");
+
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CI_AS";
+                Assert(vm.HasTargetCollationError && vm.HasTargetCollationValidationError,
+                    "Matching current database collation must flag both TargetCollationError and HasTargetCollationValidationError.");
+                Assert(!vm.ProcessCommand.CanExecute(null), "ProcessCommand must remain disabled when TargetCollation matches current collation.");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                Assert(!vm.HasTargetCollationError && !vm.HasTargetCollationValidationError && !vm.HasErrors,
+                    "Selecting a distinct supported collation must clear all validation errors.");
+                Assert(vm.ProcessCommand.CanExecute(null), "ProcessCommand must enable when all required inputs are valid.");
+
+                // 4. Merged SelectedDatabase_PropertyChanged handler refreshes collation state, validation, CloseBannerMessage, and commands
+                propChangedLog.Clear();
+                vm.SelectedDatabase.Name = "InventoryDB_Renamed";
+                Assert(propChangedLog.Contains(nameof(MainViewModel.CloseBannerMessage)) &&
+                       vm.CloseBannerMessage.Contains("InventoryDB_Renamed", StringComparison.Ordinal),
+                    "Mutating SelectedDatabase.Name must refresh CloseBannerMessage.");
+
+                vm.SelectedDatabase.Collation = "Latin1_General_100_CI_AS";
+                Assert(vm.HasTargetCollationError && vm.HasTargetCollationValidationError,
+                    "Mutating SelectedDatabase.Collation to match TargetCollation must immediately flag validation error.");
+                Assert(!vm.ProcessCommand.CanExecute(null),
+                    "Mutating SelectedDatabase.Collation to match TargetCollation must immediately disable ProcessCommand.");
+
+                // 5. Disconnect clears operation field errors cleanly without leaving stale evaluation flags
+                vm.Disconnect();
+                Assert(!vm.HasSelectedDatabaseError && !vm.HasTargetCollationError && !vm.HasTargetCollationValidationError && !vm.HasBackupDirectoryError && !vm.HasErrors,
+                    "Disconnect must clear all operation validation errors and reset evaluation flags.");
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
 
