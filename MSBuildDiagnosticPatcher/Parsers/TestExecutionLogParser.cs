@@ -8,14 +8,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
 {
     public class TestExecutionLogParser
     {
-        // Matches custom runner: "[FAIL] Class.Method - Details", "[FAIL] Class.Method: Details", "FAIL: Class.Method - Details"
-        private static readonly Regex CustomRunnerFailRegex = new Regex(
-            @"^(?:\[FAIL\]|FAIL:)\s+(?<test>[A-Za-z0-9_.+`]+(?:<[^>]+>)?(?:\([^)]*\))?)(?:\s*(?:-|:)\s*(?<details>.*))?$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly MSBuildLogParser SharedDiagnosticParser = new MSBuildLogParser();
 
-        // Matches .NET runtime crashes: "Unhandled exception. ..." and "Unhandled Exception: ..."
+        // Matches .NET runtime crashes: "Unhandled exception.", "Unhandled Exception:", "Stack overflow.", "Process terminated."
         private static readonly Regex UnhandledExceptionRegex = new Regex(
-            @"^(?:Testhost process exited with error:\s*|Test host process crashed\s*:\s*)?(?<prefix>Unhandled\s+exception(?:\.|:))\s*(?<details>.*)$",
+            @"^(?:(?:The\s+active\s+test\s+run\s+was\s+aborted\.\s*Reason:\s*)?(?:Testhost\s+process(?:\s+for\s+[^\r\n:]+)?\s+exited\s+with\s+error\s*:\s*|Test\s+host\s+process\s+crashed\s*:\s*))?(?<prefix>Unhandled\s+exception(?:\.|:)|Stack\s+overflow(?:\.|:)|Process\s+terminated(?:\.|:)|Process\s+is\s+terminated\s+due\s+to\s+StackOverflowException\.?)\s*(?<details>.*)$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         // Matches trailing VSTest duration brackets such as [45 ms], [< 1 ms], [1 s], [1 m 23 s]
@@ -28,9 +25,23 @@ namespace MSBuildDiagnosticPatcher.Parsers
             @"^(?:(?:\[PASS\]|PASS:|\[SKIP\]|SKIP:)\s+|===\s+.*===$|={5,}$|-{5,}$|Test Run Finished:|Test Suite Summary:|ALL TESTS PASSED|TEST SUITE FAILED|Build (?:FAILED|succeeded)\.|Time Elapsed\s+|\d+\s+(?:Warning|Error)\(s\)$|\[(?:INFO|WARN|WARNING|ERROR|SUCCESS|PATCH|Perf|Verify|Test Failures|Compiler Errors|Generated Candidate Patches)\])",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        // Matches compiler/MSBuild error/warning lines so they terminate preceding crash/failure blocks cleanly
+        // Matches CLR recursive stack repeat headers and dash dividers inside fatal crash stacks
+        private static readonly Regex RepeatStackHeaderRegex = new Regex(
+            @"^Repeat\s+\d+\s+times\s*:$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex DashDividerRegex = new Regex(
+            @"^-{5,}$",
+            RegexOptions.Compiled);
+
+        // Matches MSBuild parallel node prefixes (e.g. "  1>" or "  1:7>") on otherwise unindented lines
+        private static readonly Regex ParallelNodePrefixRegex = new Regex(
+            @"^\s*\d+(?::\d+)?>",
+            RegexOptions.Compiled);
+
+        // Matches compiler/MSBuild error/warning lines so top-level diagnostics terminate preceding crash/failure blocks cleanly
         private static readonly Regex CompilerDiagnosticBoundaryRegex = new Regex(
-            @":\s*(?:fatal error|error|warning)\s+[A-Za-z]{2,8}\d{4,5}[A-Za-z]?\s*:",
+            @"(?:^|:\s*)(?:(?!fatal\s+error\b)[A-Za-z][A-Za-z0-9_\-]*\s+){0,3}(?:fatal error|error|warning)\s+[A-Za-z]{2,8}\d{3,5}[A-Za-z]?\s*:",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         // Extracts target method from a stack frame line: "at Namespace.Class.Method(..."
@@ -187,33 +198,25 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 char firstChar = cleanLine[0];
 
                 // 1. Custom runner pattern: "[FAIL] ..." or "FAIL: ..."
-                if (firstChar == '[' || firstChar == 'F' || firstChar == 'f')
+                if ((firstChar == '[' || firstChar == 'F' || firstChar == 'f') &&
+                    TryParseCustomRunnerFailHeader(cleanLine, out string fullName, out string details))
                 {
-                    var customMatch = CustomRunnerFailRegex.Match(cleanLine);
-                    if (customMatch.Success)
+                    var (className, methodName) = SplitTestName(fullName);
+                    var (message, stackTrace) = CollectExceptionMessageAndStackTrace(
+                        ref cursor,
+                        ref lineReader,
+                        details,
+                        isUnhandledCrash: false);
+
+                    results.Add(new TestFailure
                     {
-                        string fullName = customMatch.Groups["test"].Value.Trim();
-                        string details = customMatch.Groups["details"].Success
-                            ? customMatch.Groups["details"].Value.Trim()
-                            : string.Empty;
-
-                        var (className, methodName) = SplitTestName(fullName);
-                        var (message, stackTrace) = CollectExceptionMessageAndStackTrace(
-                            ref cursor,
-                            ref lineReader,
-                            details,
-                            isUnhandledCrash: false);
-
-                        results.Add(new TestFailure
-                        {
-                            TestClass = className,
-                            TestMethod = methodName,
-                            AssertionFailureMessage = message,
-                            StackTrace = stackTrace,
-                            RawLine = rawLine
-                        });
-                        continue;
-                    }
+                        TestClass = className,
+                        TestMethod = methodName,
+                        AssertionFailureMessage = message,
+                        StackTrace = stackTrace,
+                        RawLine = rawLine
+                    });
+                    continue;
                 }
 
                 // 2. VSTest / dotnet test pattern: "Failed TestClass.TestMethod [12 ms]" or parameterized / [< 1 ms]
@@ -224,22 +227,25 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     continue;
                 }
 
-                // 3. Unhandled .NET runtime crash pattern: "Unhandled exception." or "Unhandled Exception:"
-                if (firstChar == 'U' || firstChar == 'u' || firstChar == 'T' || firstChar == 't')
+                // 3. Unhandled .NET runtime crash pattern: "Unhandled exception.", "Stack overflow.", "Process terminated."
+                if (firstChar == 'U' || firstChar == 'u' ||
+                    firstChar == 'T' || firstChar == 't' ||
+                    firstChar == 'S' || firstChar == 's' ||
+                    firstChar == 'P' || firstChar == 'p')
                 {
                     var crashMatch = UnhandledExceptionRegex.Match(cleanLine);
                     if (crashMatch.Success)
                     {
                         string prefix = crashMatch.Groups["prefix"].Value.Trim();
-                        string details = crashMatch.Groups["details"].Value.Trim();
-                        string initialHeader = string.IsNullOrEmpty(details) ? prefix : $"{prefix} {details}";
+                        string crashDetails = crashMatch.Groups["details"].Value.Trim();
+                        string initialHeader = string.IsNullOrEmpty(crashDetails) ? prefix : $"{prefix} {crashDetails}";
 
                         var (message, stackTrace) = CollectExceptionMessageAndStackTrace(
                             ref cursor,
                             ref lineReader,
                             initialHeader,
                             isUnhandledCrash: true);
-                        var (crashClass, crashMethod) = ResolveCrashOrigin(stackTrace, details);
+                        var (crashClass, crashMethod) = ResolveCrashOrigin(stackTrace, prefix, crashDetails, message);
 
                         results.Add(new TestFailure
                         {
@@ -252,6 +258,8 @@ namespace MSBuildDiagnosticPatcher.Parsers
                         continue;
                     }
                 }
+
+                lineReader.RecordDiagnostic(rawLine, cleanLine);
             }
         }
 
@@ -267,9 +275,9 @@ namespace MSBuildDiagnosticPatcher.Parsers
             VstestSection section = VstestSection.None;
             int scannedLines = 0;
 
-            while (scannedLines < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, 0, out _, out string lookAhead))
+            while (scannedLines < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, 0, out string lookAheadRaw, out string lookAhead))
             {
-                if (IsVstestBlockBoundary(lookAhead))
+                if (IsVstestBlockBoundary(ref cursor, ref lineReader, lookAheadRaw, lookAhead, MaxFailureLookaheadLines - scannedLines))
                 {
                     break;
                 }
@@ -364,35 +372,100 @@ namespace MSBuildDiagnosticPatcher.Parsers
             var messageLines = new List<string>();
             var stackLines = new List<string>();
 
-            // Look ahead to determine the extent of the candidate block and whether stack/inner markers exist
-            int scanLen = 0;
-            bool blockHasStackOrInnerMarkers = false;
-            while (scanLen < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, scanLen, out _, out string peek))
+            // Single-pass scan up to MaxFailureLookaheadLines before any true boundary,
+            // tracking the last confirmed stack frame, inner exception header, or continuation line.
+            int offset = 0;
+            int lastConfirmedOffset = -1;
+            int firstPendingTopLevelDiagOffset = -1;
+            bool inMessagePhase = true;
+            bool inCrashRepeatBlock = false;
+            bool sawBlankGap = false;
+            bool hasInitialDetails = !string.IsNullOrWhiteSpace(initialDetails);
+
+            while (offset < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, offset, out string peekRaw, out string peekClean))
             {
-                if (string.IsNullOrEmpty(peek))
+                if (string.IsNullOrEmpty(peekClean))
                 {
-                    if (NextNonEmptyContinuesException(ref cursor, ref lineReader, scanLen + 1, out int nextNonEmptyOffset))
+                    sawBlankGap = true;
+                    offset++;
+                    continue;
+                }
+
+                if (IsInnerExceptionHeader(peekClean))
+                {
+                    firstPendingTopLevelDiagOffset = -1;
+                    inMessagePhase = true;
+                    lastConfirmedOffset = offset;
+                    offset++;
+                    continue;
+                }
+
+                if (IsStackFrameOrBoundaryLine(peekClean))
+                {
+                    firstPendingTopLevelDiagOffset = -1;
+                    inMessagePhase = false;
+                    lastConfirmedOffset = offset;
+                    offset++;
+                    continue;
+                }
+
+                if (isUnhandledCrash)
+                {
+                    if (RepeatStackHeaderRegex.IsMatch(peekClean))
                     {
-                        scanLen = nextNonEmptyOffset;
+                        firstPendingTopLevelDiagOffset = -1;
+                        inMessagePhase = false;
+                        inCrashRepeatBlock = true;
+                        lastConfirmedOffset = offset;
+                        offset++;
                         continue;
                     }
-                    break;
+
+                    if (DashDividerRegex.IsMatch(peekClean))
+                    {
+                        if (inCrashRepeatBlock && firstPendingTopLevelDiagOffset < 0)
+                        {
+                            inMessagePhase = false;
+                            lastConfirmedOffset = offset;
+                        }
+                        offset++;
+                        continue;
+                    }
                 }
 
-                if (IsNewLogEntryOrBoundary(peek))
+                if (IsNonDiagnosticBoundary(peekClean, isUnhandledCrash))
                 {
                     break;
                 }
 
-                if (IsStackFrameOrBoundaryLine(peek) || IsInnerExceptionHeader(peek))
+                if (IsTopLevelCompilerDiagnosticCandidate(peekRaw, peekClean))
                 {
-                    blockHasStackOrInnerMarkers = true;
+                    if (firstPendingTopLevelDiagOffset < 0)
+                    {
+                        firstPendingTopLevelDiagOffset = offset;
+                    }
+                    offset++;
+                    continue;
                 }
 
-                scanLen++;
+                if (firstPendingTopLevelDiagOffset < 0)
+                {
+                    if (LooksLikeAssertionContinuation(peekClean) ||
+                        (inMessagePhase && (isUnhandledCrash || (!hasInitialDetails && !sawBlankGap))))
+                    {
+                        lastConfirmedOffset = offset;
+                    }
+                }
+
+                offset++;
             }
 
-            if (!string.IsNullOrWhiteSpace(initialDetails))
+            if (firstPendingTopLevelDiagOffset >= 0 && lastConfirmedOffset >= firstPendingTopLevelDiagOffset)
+            {
+                lastConfirmedOffset = firstPendingTopLevelDiagOffset - 1;
+            }
+
+            if (hasInitialDetails)
             {
                 string normalizedFirst = isUnhandledCrash
                     ? initialDetails.Trim()
@@ -401,13 +474,17 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             bool inMessageSection = true;
-            int consumed = 0;
-            while (consumed < scanLen && cursor.TryPeek(ref lineReader, 0, out _, out string clean))
+            int consumeCount = lastConfirmedOffset + 1;
+            for (int consumed = 0; consumed < consumeCount && cursor.TryPeek(ref lineReader, 0, out _, out string clean); consumed++)
             {
+                cursor.ConsumeOne();
+
                 if (string.IsNullOrEmpty(clean))
                 {
-                    cursor.ConsumeOne();
-                    consumed++;
+                    if (inMessageSection && messageLines.Count > 0)
+                    {
+                        messageLines.Add(string.Empty);
+                    }
                     continue;
                 }
 
@@ -419,70 +496,31 @@ namespace MSBuildDiagnosticPatcher.Parsers
                         stackLines.Add(clean);
                     }
                     inMessageSection = true;
-                    cursor.ConsumeOne();
-                    consumed++;
                     continue;
                 }
 
-                if (IsStackFrameOrBoundaryLine(clean))
+                if (IsStackFrameOrBoundaryLine(clean) ||
+                    (isUnhandledCrash && (RepeatStackHeaderRegex.IsMatch(clean) || DashDividerRegex.IsMatch(clean))))
                 {
                     inMessageSection = false;
                     stackLines.Add(clean);
-                    cursor.ConsumeOne();
-                    consumed++;
                     continue;
                 }
 
-                if (inMessageSection)
+                messageLines.Add(clean);
+                if (!inMessageSection && stackLines.Count > 0)
                 {
-                    if (blockHasStackOrInnerMarkers ||
-                        isUnhandledCrash ||
-                        string.IsNullOrWhiteSpace(initialDetails) ||
-                        LooksLikeAssertionContinuation(clean))
-                    {
-                        messageLines.Add(clean);
-                        cursor.ConsumeOne();
-                        consumed++;
-                        continue;
-                    }
+                    stackLines.Add(clean);
                 }
-
-                break;
             }
+
+            TrimBlankEdges(messageLines);
 
             string finalMessage = messageLines.Count > 0
                 ? string.Join("\n", messageLines)
                 : (isUnhandledCrash ? "Unhandled runtime exception." : "Assertion failed or unhandled exception.");
 
             return (finalMessage, string.Join("\n", stackLines));
-        }
-
-        private static bool NextNonEmptyContinuesException(
-            ref LineLookahead cursor,
-            ref PeekableLineReader lineReader,
-            int startOffset,
-            out int nextNonEmptyOffset)
-        {
-            int k = startOffset;
-            while (k < MaxFailureLookaheadLines && cursor.TryPeek(ref lineReader, k, out _, out string peek))
-            {
-                if (string.IsNullOrEmpty(peek))
-                {
-                    k++;
-                    continue;
-                }
-
-                if (IsStackFrameOrBoundaryLine(peek) || IsInnerExceptionHeader(peek))
-                {
-                    nextNonEmptyOffset = k;
-                    return true;
-                }
-
-                break;
-            }
-
-            nextNonEmptyOffset = startOffset;
-            return false;
         }
 
         private static bool LooksLikeAssertionContinuation(string cleanLine)
@@ -510,7 +548,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                    cleanLine.StartsWith("---- ", StringComparison.Ordinal);
         }
 
-        private static bool IsNewLogEntryOrBoundary(string cleanLine)
+        private static bool IsNewLogEntryOrBoundary(string rawLine, string cleanLine, bool isUnhandledCrash = false)
         {
             if (string.IsNullOrEmpty(cleanLine))
             {
@@ -522,32 +560,325 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
-            if (RunnerBoundaryRegex.IsMatch(cleanLine) ||
-                   CustomRunnerFailRegex.IsMatch(cleanLine) ||
+            if (isUnhandledCrash && (RepeatStackHeaderRegex.IsMatch(cleanLine) || DashDividerRegex.IsMatch(cleanLine)))
+            {
+                return false;
+            }
+
+            return IsNonDiagnosticBoundary(cleanLine, isUnhandledCrash) ||
+                   IsTopLevelCompilerDiagnosticCandidate(rawLine, cleanLine);
+        }
+
+        private static bool IsNonDiagnosticBoundary(string cleanLine, bool isUnhandledCrash)
+        {
+            if (isUnhandledCrash && DashDividerRegex.IsMatch(cleanLine))
+            {
+                return false;
+            }
+
+            return RunnerBoundaryRegex.IsMatch(cleanLine) ||
+                   TryParseCustomRunnerFailHeader(cleanLine, out _, out _) ||
                    UnhandledExceptionRegex.IsMatch(cleanLine) ||
                    TryParseDotnetTestFailedHeader(cleanLine, out _) ||
                    IsVstestSummaryOrOutcomeLine(cleanLine) ||
-                   CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine))
-            {
-                return true;
-            }
-
-            return false;
+                   cleanLine.Equals("MSBuild Log Diagnostic & Patch Generator Report", StringComparison.Ordinal);
         }
 
-        private static bool IsVstestBlockBoundary(string cleanLine)
+        private static bool IsVstestBlockBoundary(
+            ref LineLookahead cursor,
+            ref PeekableLineReader lineReader,
+            string rawLine,
+            string cleanLine,
+            int remainingLookahead)
         {
             if (string.IsNullOrEmpty(cleanLine))
             {
                 return false;
             }
 
-            return TryParseDotnetTestFailedHeader(cleanLine, out _) ||
-                   IsVstestSummaryOrOutcomeLine(cleanLine) ||
-                   CustomRunnerFailRegex.IsMatch(cleanLine) ||
-                   UnhandledExceptionRegex.IsMatch(cleanLine) ||
-                   RunnerBoundaryRegex.IsMatch(cleanLine) ||
-                   CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine);
+            if (IsNonDiagnosticBoundary(cleanLine, isUnhandledCrash: false))
+            {
+                return true;
+            }
+
+            if (!IsTopLevelCompilerDiagnosticCandidate(rawLine, cleanLine))
+            {
+                return false;
+            }
+
+            // Ignore unindented diagnostic lines inside a VSTest failure block when followed by stack frames or VSTest subsections
+            for (int k = 1; k < remainingLookahead && cursor.TryPeek(ref lineReader, k, out _, out string futureClean); k++)
+            {
+                if (string.IsNullOrEmpty(futureClean))
+                {
+                    continue;
+                }
+
+                if (futureClean.StartsWith("Stack Trace:", StringComparison.OrdinalIgnoreCase) ||
+                    futureClean.StartsWith("Standard Output Messages:", StringComparison.OrdinalIgnoreCase) ||
+                    futureClean.StartsWith("Standard Error Messages:", StringComparison.OrdinalIgnoreCase) ||
+                    IsStackFrameOrBoundaryLine(futureClean) ||
+                    IsInnerExceptionHeader(futureClean))
+                {
+                    return false;
+                }
+
+                if (IsNonDiagnosticBoundary(futureClean, isUnhandledCrash: false))
+                {
+                    break;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsTopLevelCompilerDiagnosticCandidate(string rawLine, string cleanLine)
+        {
+            if (string.IsNullOrEmpty(cleanLine))
+            {
+                return false;
+            }
+
+            char first = cleanLine[0];
+            if (first == '"' || first == '\'' || first == '`' || first == '>')
+            {
+                return false;
+            }
+
+            if (LooksLikeAssertionContinuation(cleanLine))
+            {
+                return false;
+            }
+
+            string untrimmedClean = AnsiCleaner.StripEscapeSequences(rawLine);
+            if (untrimmedClean.Length > 0 &&
+                char.IsWhiteSpace(untrimmedClean[0]) &&
+                !ParallelNodePrefixRegex.IsMatch(untrimmedClean))
+            {
+                return false;
+            }
+
+            if (!CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine))
+            {
+                return false;
+            }
+
+            return SharedDiagnosticParser.ParseCleanedLine(rawLine, cleanLine) != null;
+        }
+
+        private static bool TryParseCustomRunnerFailHeader(string cleanLine, out string fullTestName, out string details)
+        {
+            fullTestName = string.Empty;
+            details = string.Empty;
+
+            int idx;
+            if (cleanLine.StartsWith("[FAIL]", StringComparison.OrdinalIgnoreCase))
+            {
+                idx = 6;
+            }
+            else if (cleanLine.StartsWith("FAIL:", StringComparison.OrdinalIgnoreCase))
+            {
+                idx = 5;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (idx >= cleanLine.Length || !char.IsWhiteSpace(cleanLine[idx]))
+            {
+                return false;
+            }
+
+            while (idx < cleanLine.Length && char.IsWhiteSpace(cleanLine[idx]))
+            {
+                idx++;
+            }
+
+            if (idx >= cleanLine.Length)
+            {
+                return false;
+            }
+
+            char startChar = cleanLine[idx];
+            if (!char.IsLetter(startChar) && startChar != '_')
+            {
+                return false;
+            }
+
+            int nameStart = idx;
+            int nameEnd = -1;
+            int angleDepth = 0;
+            int parenDepth = 0;
+            int bracketDepth = 0;
+            char quoteChar = '\0';
+            bool seenParenGroup = false;
+
+            int p = nameStart;
+            while (p < cleanLine.Length)
+            {
+                char c = cleanLine[p];
+
+                if (quoteChar != '\0')
+                {
+                    if (c == '\\' && p + 1 < cleanLine.Length)
+                    {
+                        p += 2;
+                        continue;
+                    }
+
+                    if (c == quoteChar)
+                    {
+                        quoteChar = '\0';
+                    }
+
+                    p++;
+                    continue;
+                }
+
+                if (parenDepth > 0)
+                {
+                    if (c == '"' || c == '\'')
+                    {
+                        quoteChar = c;
+                    }
+                    else if (c == '(')
+                    {
+                        parenDepth++;
+                    }
+                    else if (c == ')')
+                    {
+                        parenDepth--;
+                    }
+                    else if (c == '[')
+                    {
+                        bracketDepth++;
+                    }
+                    else if (c == ']' && bracketDepth > 0)
+                    {
+                        bracketDepth--;
+                    }
+
+                    p++;
+                    continue;
+                }
+
+                if (angleDepth > 0)
+                {
+                    if (c == '"' || c == '\'')
+                    {
+                        quoteChar = c;
+                    }
+                    else if (c == '<')
+                    {
+                        angleDepth++;
+                    }
+                    else if (c == '>')
+                    {
+                        angleDepth--;
+                    }
+                    else if (c == '(')
+                    {
+                        parenDepth++;
+                    }
+                    else if (c == '[')
+                    {
+                        bracketDepth++;
+                    }
+                    else if (c == ']')
+                    {
+                        if (bracketDepth == 0)
+                        {
+                            return false;
+                        }
+                        bracketDepth--;
+                    }
+
+                    p++;
+                    continue;
+                }
+
+                if (char.IsLetterOrDigit(c) || c == '_' || c == '.' || c == '+' || c == '`')
+                {
+                    p++;
+                    continue;
+                }
+
+                if (c == '<')
+                {
+                    angleDepth = 1;
+                    p++;
+                    continue;
+                }
+
+                if (c == '(')
+                {
+                    parenDepth = 1;
+                    seenParenGroup = true;
+                    p++;
+                    continue;
+                }
+
+                if (char.IsWhiteSpace(c))
+                {
+                    int wsEnd = p;
+                    while (wsEnd < cleanLine.Length && char.IsWhiteSpace(cleanLine[wsEnd]))
+                    {
+                        wsEnd++;
+                    }
+
+                    if (wsEnd < cleanLine.Length && cleanLine[wsEnd] == '(' && !seenParenGroup)
+                    {
+                        parenDepth = 1;
+                        seenParenGroup = true;
+                        p = wsEnd + 1;
+                        continue;
+                    }
+
+                    nameEnd = p;
+                    p = wsEnd;
+                    break;
+                }
+
+                if (c == '-' || c == ':')
+                {
+                    nameEnd = p;
+                    break;
+                }
+
+                return false;
+            }
+
+            if (quoteChar != '\0' || parenDepth != 0 || angleDepth != 0 || bracketDepth != 0)
+            {
+                return false;
+            }
+
+            if (nameEnd < 0)
+            {
+                nameEnd = cleanLine.Length;
+            }
+
+            string candidateName = cleanLine.Substring(nameStart, nameEnd - nameStart).Trim();
+            if (candidateName.Length == 0 || candidateName[candidateName.Length - 1] == '.')
+            {
+                return false;
+            }
+
+            if (p >= cleanLine.Length)
+            {
+                fullTestName = candidateName;
+                return true;
+            }
+
+            if (cleanLine[p] == '-' || cleanLine[p] == ':')
+            {
+                fullTestName = candidateName;
+                details = cleanLine.Substring(p + 1).Trim();
+                return true;
+            }
+
+            return false;
         }
 
         private static bool IsVstestSummaryOrOutcomeLine(string cleanLine)
@@ -591,7 +922,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
-            int openParen = rest.IndexOf('(');
+            int openParen = FindFirstTopLevelParen(rest);
             if (openParen > 0)
             {
                 if (!rest.EndsWith(")", StringComparison.Ordinal))
@@ -616,6 +947,29 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             return false;
+        }
+
+        private static int FindFirstTopLevelParen(string text)
+        {
+            int genericDepth = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '<')
+                {
+                    genericDepth++;
+                }
+                else if (c == '>' && genericDepth > 0)
+                {
+                    genericDepth--;
+                }
+                else if (c == '(' && genericDepth == 0)
+                {
+                    return i;
+                }
+            }
+
+            return -1;
         }
 
         private static bool IsValidTestIdentifier(string identifier)
@@ -671,23 +1025,60 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return (string.Empty, string.Empty);
             }
 
-            int parenIdx = fullName.IndexOf('(');
-            int searchLimit = parenIdx >= 0 ? parenIdx : fullName.Length;
-
             int genericDepth = 0;
+            int parenDepth = 0;
+            int bracketDepth = 0;
+            char quoteChar = '\0';
             int splitDot = -1;
-            for (int i = 0; i < searchLimit; i++)
+
+            for (int i = 0; i < fullName.Length; i++)
             {
                 char c = fullName[i];
-                if (c == '<')
+
+                if (quoteChar != '\0')
                 {
-                    genericDepth++;
+                    if (c == '\\' && i + 1 < fullName.Length)
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    if (c == quoteChar)
+                    {
+                        quoteChar = '\0';
+                    }
+
+                    continue;
                 }
-                else if (c == '>' && genericDepth > 0)
+
+                if (parenDepth > 0)
                 {
-                    genericDepth--;
+                    if (c == '"' || c == '\'')
+                    {
+                        quoteChar = c;
+                    }
+                    else if (c == '(')
+                    {
+                        parenDepth++;
+                    }
+                    else if (c == ')')
+                    {
+                        parenDepth--;
+                    }
+
+                    continue;
                 }
-                else if (c == '.' && genericDepth == 0)
+
+                if (angleDepthOrBracket(c, ref genericDepth, ref parenDepth, ref bracketDepth, ref quoteChar))
+                {
+                    continue;
+                }
+
+                if (c == '(')
+                {
+                    parenDepth = 1;
+                }
+                else if (c == '.' && genericDepth == 0 && bracketDepth == 0)
                 {
                     splitDot = i;
                 }
@@ -699,6 +1090,63 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             return (fullName.Trim(), string.Empty);
+
+            static bool angleDepthOrBracket(
+                char ch,
+                ref int genDepth,
+                ref int parDepth,
+                ref int brkDepth,
+                ref char qChar)
+            {
+                if (genDepth > 0)
+                {
+                    if (ch == '"' || ch == '\'')
+                    {
+                        qChar = ch;
+                    }
+                    else if (ch == '<')
+                    {
+                        genDepth++;
+                    }
+                    else if (ch == '>')
+                    {
+                        genDepth--;
+                    }
+                    else if (ch == '(')
+                    {
+                        parDepth++;
+                    }
+                    else if (ch == '[')
+                    {
+                        brkDepth++;
+                    }
+                    else if (ch == ']' && brkDepth > 0)
+                    {
+                        brkDepth--;
+                    }
+                    return true;
+                }
+
+                if (ch == '<')
+                {
+                    genDepth = 1;
+                    return true;
+                }
+
+                if (ch == '[')
+                {
+                    brkDepth++;
+                    return true;
+                }
+
+                if (ch == ']' && brkDepth > 0)
+                {
+                    brkDepth--;
+                    return true;
+                }
+
+                return false;
+            }
         }
 
         private static string NormalizeFirstFailureLine(string rawDetails)
@@ -713,7 +1161,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
             return stripped.Trim();
         }
 
-        private static (string ClassName, string MethodName) ResolveCrashOrigin(string stackTrace, string headerDetails)
+        private static (string ClassName, string MethodName) ResolveCrashOrigin(
+            string stackTrace,
+            string crashPrefix,
+            string headerDetails,
+            string fullMessage)
         {
             if (!string.IsNullOrWhiteSpace(stackTrace))
             {
@@ -756,6 +1208,32 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             string exceptionType = ExtractLeadingExceptionType(headerDetails);
+            if (string.IsNullOrEmpty(exceptionType) && !string.IsNullOrWhiteSpace(fullMessage))
+            {
+                int newlineIdx = fullMessage.IndexOf('\n');
+                if (newlineIdx >= 0 && newlineIdx + 1 < fullMessage.Length)
+                {
+                    string secondLine = fullMessage.Substring(newlineIdx + 1).Split('\n')[0].Trim();
+                    exceptionType = ExtractLeadingExceptionType(secondLine);
+                }
+            }
+
+            if (crashPrefix.StartsWith("Stack overflow", StringComparison.OrdinalIgnoreCase) ||
+                crashPrefix.Contains("StackOverflowException", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("StackOverflow", string.IsNullOrEmpty(exceptionType) ? "StackOverflowException" : exceptionType);
+            }
+
+            if (crashPrefix.StartsWith("Process terminated", StringComparison.OrdinalIgnoreCase))
+            {
+                string fallbackMethod = !string.IsNullOrEmpty(exceptionType)
+                    ? exceptionType
+                    : (headerDetails.StartsWith("Assertion failed", StringComparison.OrdinalIgnoreCase)
+                        ? "AssertionFailed"
+                        : "FailFast");
+                return ("ProcessTerminated", fallbackMethod);
+            }
+
             return ("UnhandledException", string.IsNullOrEmpty(exceptionType) ? "ProcessCrash" : exceptionType);
         }
 
