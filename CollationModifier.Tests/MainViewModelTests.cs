@@ -6309,8 +6309,8 @@ namespace CollationModifier.Tests
                     .ToList();
 
                 Assert(ifLines.Count == 3, $"Expected 3 #if guards in MainViewModel.cs, found {ifLines.Count}");
-                Assert(ifLines.All(l => l == "#if NETFRAMEWORK || WINDOWS"),
-                    $"All #if guards in MainViewModel.cs must be '#if NETFRAMEWORK || WINDOWS', got: {string.Join(", ", ifLines)}");
+                Assert(ifLines.All(l => l == "#if WINDOWS"),
+                    $"All #if guards in MainViewModel.cs must be '#if WINDOWS', got: {string.Join(", ", ifLines)}");
                 Assert(code.Contains("StringComparison.OrdinalIgnoreCase"),
                     "MainViewModel.cs must preserve String.Contains(..., StringComparison.OrdinalIgnoreCase).");
             });
@@ -6327,8 +6327,24 @@ namespace CollationModifier.Tests
                     .ToList();
 
                 Assert(ifLines.Count == 2, $"Expected 2 #if guards in RelayCommand.cs, found {ifLines.Count}");
-                Assert(ifLines.All(l => l == "#if NETFRAMEWORK || WINDOWS"),
-                    $"All #if guards in RelayCommand.cs must be '#if NETFRAMEWORK || WINDOWS', got: {string.Join(", ", ifLines)}");
+                Assert(ifLines.All(l => l == "#if WINDOWS"),
+                    $"All #if guards in RelayCommand.cs must be '#if WINDOWS', got: {string.Join(", ", ifLines)}");
+            });
+
+            RunSyncTest("AsyncRelayCommand_CanExecuteChanged_IncludesWindowsInPreprocessorGuards", () =>
+            {
+                string arcPath = ResolveCollationModifierFilePath(Path.Combine("ViewModels", "AsyncRelayCommand.cs"));
+                Assert(System.IO.File.Exists(arcPath), $"AsyncRelayCommand.cs should exist at {arcPath}");
+
+                string code = System.IO.File.ReadAllText(arcPath);
+                var ifLines = code.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)
+                    .Select(l => l.Trim())
+                    .Where(l => l.StartsWith("#if ", StringComparison.Ordinal))
+                    .ToList();
+
+                Assert(ifLines.Count == 2, $"Expected 2 #if guards in AsyncRelayCommand.cs, found {ifLines.Count}");
+                Assert(ifLines.All(l => l == "#if WINDOWS"),
+                    $"All #if guards in AsyncRelayCommand.cs must be '#if WINDOWS', got: {string.Join(", ", ifLines)}");
             });
 
             RunSyncTest("CompiledTargets_VerifyNet80HeadlessIsolation_AndNet80WindowsWpfArtifacts", () =>

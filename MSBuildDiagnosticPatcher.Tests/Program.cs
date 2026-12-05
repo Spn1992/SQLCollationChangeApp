@@ -7652,7 +7652,7 @@ public class GoodService : IGoodService
             Assert(cmSharedPlan.PrunedProjects.Contains(cmCsproj),
                 "Expected CollationModifier.csproj to be pruned when only shared platform-agnostic files change.");
 
-            // 2b. File with #if NETFRAMEWORK || WINDOWS guards (ViewModels/MainViewModel.cs) -> retained in verification
+            // 2b. File with #if WINDOWS guards (ViewModels/MainViewModel.cs) -> retained in verification
             var cmIfGuardPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
             {
                 [cmCsproj] = new List<PatchCandidate>

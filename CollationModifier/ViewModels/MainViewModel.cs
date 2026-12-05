@@ -1024,7 +1024,7 @@ namespace CollationModifier.ViewModels
             _showErrorDetailsCommand?.RaiseCanExecuteChanged();
             _keepRunningCommand?.RaiseCanExecuteChanged();
             _cancelAndExitSafelyCommand?.RaiseCanExecuteChanged();
-#if NETFRAMEWORK || WINDOWS
+#if WINDOWS
             try
             {
                 CommandManager.InvalidateRequerySuggested();
@@ -1302,7 +1302,7 @@ namespace CollationModifier.ViewModels
 
         private void DefaultShowErrorDetails(string errorDetails)
         {
-#if NETFRAMEWORK || WINDOWS
+#if WINDOWS
             errorDetails = GlobalExceptionHandler.SanitizeExceptionMessage(errorDetails);
             try
             {
@@ -1737,7 +1737,7 @@ namespace CollationModifier.ViewModels
                     return ConfirmationDialogPresenter(message, title);
                 }
 
-#if NETFRAMEWORK || WINDOWS
+#if WINDOWS
                 var owner = App.ResolveLoadedOwnerWindow();
                 var result = owner != null
                     ? System.Windows.MessageBox.Show(
