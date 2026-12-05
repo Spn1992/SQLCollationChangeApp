@@ -62,6 +62,7 @@ namespace CollationModifier.Tests
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
         public Func<CancellationToken, Task>? OnRestoreDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
+        public Func<string, string, string?, IProgress<int>?, CancellationToken, Task<CollationAlterationResult>>? OnAlterCollationWithRollback { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
         public Action<IProgress<int>?>? BackupProgressSimulator { get; set; }
         public Action<IProgress<int>?>? RestoreProgressSimulator { get; set; }
@@ -390,6 +391,11 @@ namespace CollationModifier.Tests
         {
             AlterCollationWithRollbackCount++;
             DatabaseService.ValidateCollationFormat(newCollation);
+
+            if (OnAlterCollationWithRollback != null)
+            {
+                return await OnAlterCollationWithRollback(databaseName, newCollation, backupFile, restoreProgress, cancellationToken);
+            }
 
             bool singleUserStarted = false;
             try
@@ -759,7 +765,7 @@ namespace CollationModifier.Tests
 
             if (OnOpenConnection != null)
             {
-                await OnOpenConnection(connection, cancellationToken);
+                await OnOpenConnection(connection, cancellationToken).ConfigureAwait(false);
                 MarkConnectionOpen(connection);
                 return;
             }
@@ -771,7 +777,7 @@ namespace CollationModifier.Tests
                 return;
             }
 
-            await base.OpenConnectionAsync(connection, cancellationToken);
+            await base.OpenConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
         }
 
         protected internal override async Task<System.Data.Common.DbDataReader> ExecuteReaderAsync(
@@ -794,10 +800,10 @@ namespace CollationModifier.Tests
             if (OnExecuteReader != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return await OnExecuteReader(command, cancellationToken);
+                return await OnExecuteReader(command, cancellationToken).ConfigureAwait(false);
             }
 
-            return await base.ExecuteReaderAsync(command, cancellationToken);
+            return await base.ExecuteReaderAsync(command, cancellationToken).ConfigureAwait(false);
         }
 
         public static System.Data.Common.DbDataReader CreatePreflightDataReader(
@@ -911,7 +917,7 @@ namespace CollationModifier.Tests
                 commandText,
                 timeoutSeconds,
                 cancellationToken,
-                parameters ?? Array.Empty<SqlParameter>());
+                parameters ?? Array.Empty<SqlParameter>()).ConfigureAwait(false);
         }
 
         public static SqlException CreateSimulatedSqlException(
@@ -10164,6 +10170,690 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
             });
 
+            await RunAsyncTest("TryRequestClose_DuringNonDestructiveBusyOperations_CancelsToken_ClosesImmediately_WithoutBannerOrDeletingBak", async () =>
+            {
+                // 1. ConnectAsync (IsConnecting / IsBusy == true, IsInDestructivePhase == false)
+                var connectEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var connectAllowExit = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var connectMock = new MockDatabaseService
+                {
+                    OnGetServerInitializationData = async token =>
+                    {
+                        connectEntered.TrySetResult(token);
+                        await connectAllowExit.Task;
+                        token.ThrowIfCancellationRequested();
+                    }
+                };
+
+                using (var connectVm = new MainViewModel(connectMock) { ServerName = "sql-dev-01" })
+                {
+                    int bannerFocusEvents = 0;
+                    bool sawCancellingFlag = false;
+                    connectVm.CloseBannerFocusRequested += (_, _) => bannerFocusEvents++;
+                    connectVm.PropertyChanged += (_, args) =>
+                    {
+                        if (args.PropertyName == nameof(MainViewModel.IsCancelling) && connectVm.IsCancelling)
+                        {
+                            sawCancellingFlag = true;
+                        }
+                    };
+
+                    Task connectTask = connectVm.ConnectAsync();
+                    CancellationToken connectToken = await connectEntered.Task;
+
+                    Assert(connectVm.IsBusy && !connectVm.IsInDestructivePhase,
+                        "ConnectAsync must set IsBusy=true while keeping IsInDestructivePhase=false.");
+
+                    bool allowClose = connectVm.TryRequestClose();
+                    Assert(allowClose, "TryRequestClose must allow immediate window closure during ConnectAsync.");
+                    Assert(connectToken.IsCancellationRequested && sawCancellingFlag && connectVm.IsCancelling,
+                        "TryRequestClose during ConnectAsync must cancel the active CancellationTokenSource.");
+                    Assert(!connectVm.IsCloseConfirmationVisible,
+                        "TryRequestClose during ConnectAsync must NOT show CloseProtectionBanner.");
+                    Assert(bannerFocusEvents == 0,
+                        "TryRequestClose during ConnectAsync must NOT fire CloseBannerFocusRequested.");
+
+                    connectAllowExit.TrySetResult(true);
+                    await connectTask;
+                }
+
+                // 2. RefreshDatabasesAsync (read-only catalog refresh)
+                var refreshEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var refreshRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var refreshMock = new MockDatabaseService();
+                refreshMock.DatabasesToReturn.Add(new DatabaseInfo { Name = "CatalogDB", Collation = "SQL_Latin1_General_CP1_CI_AS" });
+
+                using (var refreshVm = new MainViewModel(refreshMock) { ServerName = "sql-dev-01" })
+                {
+                    await refreshVm.ConnectAsync();
+                    refreshMock.OnGetDatabases = async token =>
+                    {
+                        refreshEntered.TrySetResult(token);
+                        using var reg = token.Register(() => refreshRelease.TrySetResult(true));
+                        await refreshRelease.Task;
+                        token.ThrowIfCancellationRequested();
+                    };
+
+                    int bannerFocusEvents = 0;
+                    refreshVm.CloseBannerFocusRequested += (_, _) => bannerFocusEvents++;
+
+                    Task refreshTask = refreshVm.RefreshDatabasesAsync();
+                    CancellationToken refreshToken = await refreshEntered.Task;
+
+                    Assert(refreshVm.IsBusy && !refreshVm.IsInDestructivePhase,
+                        "RefreshDatabasesAsync must set IsBusy=true while keeping IsInDestructivePhase=false.");
+                    Assert(refreshVm.TryRequestClose(),
+                        "TryRequestClose must allow immediate window closure during RefreshDatabasesAsync.");
+                    Assert(refreshToken.IsCancellationRequested,
+                        "TryRequestClose during RefreshDatabasesAsync must cancel _cts.");
+                    Assert(!refreshVm.IsCloseConfirmationVisible && bannerFocusEvents == 0,
+                        "TryRequestClose during RefreshDatabasesAsync must keep CloseProtectionBanner hidden.");
+
+                    await refreshTask;
+                }
+
+                // 3. RunPreflightCheckAsync (read-only pre-flight check)
+                var preflightEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var preflightRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var preflightMock = new MockDatabaseService();
+                var preflightDb = new DatabaseInfo { Name = "PreflightDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                preflightMock.DatabasesToReturn.Add(preflightDb);
+
+                using (var preflightVm = new MainViewModel(preflightMock) { ServerName = "sql-dev-01" })
+                {
+                    await preflightVm.ConnectAsync();
+                    preflightVm.SelectedDatabase = preflightVm.Databases[0];
+                    preflightVm.TargetCollation = "Latin1_General_100_CI_AS";
+                    preflightMock.OnPreflightCheck = async token =>
+                    {
+                        preflightEntered.TrySetResult(token);
+                        using var reg = token.Register(() => preflightRelease.TrySetResult(true));
+                        await preflightRelease.Task;
+                        token.ThrowIfCancellationRequested();
+                    };
+
+                    Task preflightTask = preflightVm.RunPreflightCheckAsync();
+                    CancellationToken preflightToken = await preflightEntered.Task;
+
+                    Assert(preflightVm.IsBusy && !preflightVm.IsInDestructivePhase,
+                        "RunPreflightCheckAsync must set IsBusy=true while keeping IsInDestructivePhase=false.");
+                    Assert(preflightVm.TryRequestClose(),
+                        "TryRequestClose must allow immediate window closure during RunPreflightCheckAsync.");
+                    Assert(preflightToken.IsCancellationRequested && !preflightVm.IsCloseConfirmationVisible,
+                        "TryRequestClose during RunPreflightCheckAsync must cancel _cts without showing CloseProtectionBanner.");
+
+                    await preflightTask;
+                }
+
+                // 4. BackupDatabaseAsync (pre-alteration backup before SINGLE_USER) + verify .bak file is NOT deleted
+                string tempBackupDir = Path.Combine(Path.GetTempPath(), $"close_guard_bak_{Guid.NewGuid():N}");
+                Directory.CreateDirectory(tempBackupDir);
+                string createdBakPath = Path.Combine(tempBackupDir, "PreAlterBackup.bak");
+                try
+                {
+                    var backupEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var backupRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var backupMock = new MockDatabaseService
+                    {
+                        AllowBackupCompletionWhenCancelled = true
+                    };
+                    backupMock.DatabasesToReturn.Add(new DatabaseInfo { Name = "OrdersDB", Collation = "SQL_Latin1_General_CP1_CI_AS" });
+
+                    using var backupVm = new MainViewModel(backupMock)
+                    {
+                        ServerName = "sql-dev-01",
+                        ConfirmCollationChangeHandler = (_, _) => true,
+                        ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                    };
+                    await backupVm.ConnectAsync();
+                    backupVm.SelectedDatabase = backupVm.Databases[0];
+                    backupVm.BackupDirectory = tempBackupDir;
+                    backupVm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                    backupMock.OnBackupDatabase = async token =>
+                    {
+                        await File.WriteAllTextAsync(createdBakPath, "PRE_ALTERATION_BACKUP_PAYLOAD", CancellationToken.None);
+                        backupEntered.TrySetResult(token);
+                        using var reg = token.Register(() => backupRelease.TrySetResult(true));
+                        await backupRelease.Task;
+                    };
+
+                    Task processTask = backupVm.ProcessCollationChangeAsync();
+                    CancellationToken backupToken = await backupEntered.Task;
+
+                    Assert(backupVm.IsBusy && !backupVm.IsInDestructivePhase,
+                        "BackupDatabaseAsync phase must keep IsInDestructivePhase=false.");
+                    Assert(backupVm.TryRequestClose(),
+                        "TryRequestClose must cancel and allow immediate window closure during BackupDatabaseAsync.");
+                    Assert(backupToken.IsCancellationRequested && !backupVm.IsCloseConfirmationVisible,
+                        "TryRequestClose during BackupDatabaseAsync must cancel _cts and keep CloseProtectionBanner hidden.");
+
+                    await processTask;
+
+                    Assert(File.Exists(createdBakPath),
+                        "Pre-alteration .bak file must NOT be deleted when user cancels/closes during backup before SingleUserStarted becomes true.");
+                    Assert(backupMock.AlterCollationWithRollbackCount == 0,
+                        "AlterCollationWithRollbackAsync must not run when cancelled during BackupDatabaseAsync.");
+                }
+                finally
+                {
+                    if (Directory.Exists(tempBackupDir))
+                    {
+                        Directory.Delete(tempBackupDir, recursive: true);
+                    }
+                }
+            });
+
+            await RunAsyncTest("TryRequestClose_DuringDestructiveSingleUserPhase_BlocksClose_ShowsApprovedCopy_AndSupportsSafeExit", async () =>
+            {
+                var destructiveEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var rollbackRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var mockService = new MockDatabaseService
+                {
+                    OnAlterCollationWithRollback = async (dbName, collation, bak, progress, token) =>
+                    {
+                        destructiveEntered.TrySetResult(token);
+                        var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        using var reg = token.Register(() => cancelTcs.TrySetResult(true));
+                        await cancelTcs.Task;
+                        await rollbackRelease.Task;
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = true,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = true,
+                            MultiUserRestored = true,
+                            PrimaryException = new OperationCanceledException("Cancelled during SINGLE_USER alter.", token),
+                            RollbackException = null
+                        };
+                    }
+                };
+                mockService.DatabasesToReturn.Add(new DatabaseInfo { Name = "InventoryDB", Collation = "SQL_Latin1_General_CP1_CI_AS" });
+
+                using var vm = new MainViewModel(mockService)
+                {
+                    ServerName = "sql-dev-01",
+                    ConfirmCollationChangeHandler = (_, _) => true,
+                    ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                int focusCount = 0;
+                int closeWindowCount = 0;
+                vm.CloseBannerFocusRequested += (_, _) => focusCount++;
+                vm.RequestCloseWindow += (_, _) => closeWindowCount++;
+
+                Task processTask = vm.ProcessCollationChangeAsync();
+                CancellationToken activeToken = await destructiveEntered.Task;
+
+                Assert(vm.IsBusy && vm.IsInDestructivePhase,
+                    "AlterCollationWithRollbackAsync execution must set IsInDestructivePhase=true.");
+
+                // 1. First close attempt during SINGLE_USER destructive phase blocks exit and opens banner
+                bool allowClose = vm.TryRequestClose();
+                Assert(!allowClose, "TryRequestClose must return false when IsInDestructivePhase is true.");
+                Assert(vm.IsCloseConfirmationVisible, "TryRequestClose during SINGLE_USER phase must set IsCloseConfirmationVisible=true.");
+                Assert(focusCount == 1, $"Expected CloseBannerFocusRequested once, got {focusCount}.");
+                Assert(vm.CloseBannerTitle == "Active SINGLE_USER collation change in progress",
+                    $"Unexpected CloseBannerTitle: '{vm.CloseBannerTitle}'.");
+                Assert(vm.CloseBannerBadgeText == "CRITICAL STATE",
+                    $"Unexpected CloseBannerBadgeText: '{vm.CloseBannerBadgeText}'.");
+                Assert(vm.CloseBannerMessage ==
+                       "Closing now would interrupt the active collation change on 'InventoryDB' while the database is in SINGLE_USER mode. Keep running, or cancel safely and wait for database rollback and MULTI_USER recovery before exit.",
+                    $"Unexpected CloseBannerMessage: '{vm.CloseBannerMessage}'.");
+                Assert(vm.KeepRunningCommand.CanExecute(null) && vm.CancelAndExitSafelyCommand.CanExecute(null),
+                    "Both KeepRunningCommand and CancelAndExitSafelyCommand must be enabled while banner is open in destructive phase.");
+
+                // 2. KeepRunning dismisses banner without cancelling active token
+                vm.KeepRunning();
+                Assert(!vm.IsCloseConfirmationVisible && !activeToken.IsCancellationRequested,
+                    "KeepRunning must dismiss banner without cancelling the active SINGLE_USER alteration.");
+
+                // 3. Second close attempt + CancelAndExitSafelyAsync waits for rollback and closes cleanly when MultiUserRestored=true
+                Assert(!vm.TryRequestClose(), "Second close attempt during SINGLE_USER phase must also block.");
+                Task safeExitTask = vm.CancelAndExitSafelyAsync();
+
+                Assert(vm.IsPendingSafeExit && vm.IsCloseConfirmationVisible,
+                    "CancelAndExitSafelyAsync must set IsPendingSafeExit=true and keep banner visible during rollback.");
+                Assert(vm.CloseBannerTitle == "Waiting for safe database rollback before exit" &&
+                       vm.CloseBannerBadgeText == "ROLLING BACK",
+                    "Banner must display rollback status while waiting for safe exit.");
+                Assert(activeToken.IsCancellationRequested,
+                    "CancelAndExitSafelyAsync must cancel the active alteration token.");
+                Assert(!vm.TryRequestClose(),
+                    "TryRequestClose while IsPendingSafeExit is active must continue blocking window exit.");
+
+                rollbackRelease.TrySetResult(true);
+                await safeExitTask;
+                await processTask;
+
+                Assert(closeWindowCount == 1,
+                    $"Expected RequestCloseWindow once after MultiUserRestored=true rollback, got {closeWindowCount}.");
+            });
+
+            await RunAsyncTest("CancelAndExitSafelyAsync_WhenMultiUserRestoredIsFalseAndRollbackExceptionIsNull_BlocksExit_SanitizesCredentials_AndShowsRecoveryDetails", async () =>
+            {
+                const string leakedPass = "UltraSecretSqlPass!2026";
+                const string leakedUser = "prod_sa_admin";
+                var destructiveEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var mockService = new MockDatabaseService
+                {
+                    OnAlterCollationWithRollback = async (dbName, collation, bak, progress, token) =>
+                    {
+                        destructiveEntered.TrySetResult(true);
+                        var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        using var reg = token.Register(() => cancelTcs.TrySetResult(true));
+                        await cancelTcs.Task;
+
+                        // Silent MULTI_USER failure: WasCancelled = true, RollbackException = null, MultiUserRestored = false
+                        return new CollationAlterationResult
+                        {
+                            Succeeded = false,
+                            WasCancelled = true,
+                            SingleUserStarted = true,
+                            RollbackAttempted = true,
+                            RollbackSucceeded = true,
+                            MultiUserRestored = false,
+                            PrimaryException = new OperationCanceledException(
+                                $"Cancelled session Data Source=sql-prod;User ID={leakedUser};Password={leakedPass};",
+                                token),
+                            RollbackException = null
+                        };
+                    }
+                };
+                mockService.DatabasesToReturn.Add(new DatabaseInfo { Name = "PayrollDB", Collation = "SQL_Latin1_General_CP1_CI_AS" });
+
+                using var vm = new MainViewModel(mockService)
+                {
+                    ServerName = "sql-prod",
+                    ConfirmCollationChangeHandler = (_, _) => true,
+                    ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                };
+                await vm.ConnectAsync();
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                int closeWindowCount = 0;
+                string? surfacedDiagnostics = null;
+                vm.RequestCloseWindow += (_, _) => closeWindowCount++;
+                vm.ShowErrorDetailsHandler = details => surfacedDiagnostics = details;
+
+                Task processTask = vm.ProcessCollationChangeAsync();
+                await destructiveEntered.Task;
+
+                Assert(!vm.TryRequestClose(), "Close attempt during SINGLE_USER phase must be blocked.");
+                await vm.CancelAndExitSafelyAsync();
+                await processTask;
+
+                Assert(closeWindowCount == 0,
+                    "CancelAndExitSafelyAsync MUST abort window closure when MultiUserRestored is false even if RollbackException is null.");
+                Assert(!vm.IsPendingSafeExit && !vm.IsCloseConfirmationVisible,
+                    "CancelAndExitSafelyAsync must clear IsPendingSafeExit and hide CloseProtectionBanner when surfacing recovery details.");
+                Assert(vm.HasDetailedError && !string.IsNullOrWhiteSpace(vm.DetailedError),
+                    "ProcessCollationChangeCoreAsync must populate DetailedError whenever MultiUserRestored is false.");
+                Assert(!string.IsNullOrWhiteSpace(surfacedDiagnostics),
+                    "CancelAndExitSafelyAsync must invoke ShowErrorDetails when MultiUserRestored is false.");
+                Assert(surfacedDiagnostics!.Contains("SINGLE_USER", StringComparison.Ordinal) &&
+                       surfacedDiagnostics.Contains("ALTER DATABASE [PayrollDB] SET MULTI_USER WITH ROLLBACK IMMEDIATE;", StringComparison.Ordinal),
+                    $"Expected SINGLE_USER lock warning and MULTI_USER recovery SQL in surfaced diagnostics, got:\n{surfacedDiagnostics}");
+                Assert(!surfacedDiagnostics.Contains(leakedPass, StringComparison.Ordinal) &&
+                       !surfacedDiagnostics.Contains(leakedUser, StringComparison.Ordinal) &&
+                       !vm.StatusMessage.Contains(leakedPass, StringComparison.Ordinal) &&
+                       !vm.EffectiveStatusToolTip.Contains(leakedPass, StringComparison.Ordinal),
+                    $"Credentials leaked in recovery surfaces:\nStatus: {vm.StatusMessage}\nDetails: {surfacedDiagnostics}");
+
+                // Also verify fallback synthesis if DetailedError was cleared while _lastOperationRecoveryFailed remained true
+                var secondEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                mockService.OnAlterCollationWithRollback = async (dbName, collation, bak, progress, token) =>
+                {
+                    secondEntered.TrySetResult(true);
+                    var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var reg = token.Register(() => cancelTcs.TrySetResult(true));
+                    await cancelTcs.Task;
+                    return new CollationAlterationResult
+                    {
+                        Succeeded = false,
+                        WasCancelled = true,
+                        SingleUserStarted = true,
+                        RollbackAttempted = false,
+                        RollbackSucceeded = false,
+                        MultiUserRestored = false,
+                        PrimaryException = null,
+                        RollbackException = null
+                    };
+                };
+
+                surfacedDiagnostics = null;
+                Task secondProcessTask = vm.ProcessCollationChangeAsync();
+                await secondEntered.Task;
+                vm.PropertyChanged += (_, args) =>
+                {
+                    // Simulate an external listener clearing DetailedError via SetStatus before CancelAndExitSafelyAsync inspects HasDetailedError
+                    if (args.PropertyName == nameof(MainViewModel.IsBusy) && !vm.IsBusy)
+                    {
+                        vm.SetStatus($"Custom status with Pwd={leakedPass};");
+                    }
+                };
+
+                Assert(!vm.TryRequestClose(), "Second destructive close attempt must block.");
+                await vm.CancelAndExitSafelyAsync();
+                await secondProcessTask;
+
+                Assert(closeWindowCount == 0,
+                    "CancelAndExitSafelyAsync must still abort closure when _lastOperationRecoveryFailed is true even if DetailedError was cleared.");
+                Assert(!string.IsNullOrWhiteSpace(surfacedDiagnostics) &&
+                       !surfacedDiagnostics!.Contains(leakedPass, StringComparison.Ordinal) &&
+                       surfacedDiagnostics.Contains("ALTER DATABASE [PayrollDB] SET MULTI_USER WITH ROLLBACK IMMEDIATE;", StringComparison.Ordinal),
+                    $"Fallback synthesized recovery details must be sanitized and include MULTI_USER SQL, got:\n{surfacedDiagnostics}");
+            });
+
+            RunSyncTest("CloseBannerLiveRegionCoalescer_AndMainWindowXaml_SingleAssertiveBanner_GatedTriggers_AndDeduplicatedAnnouncements", () =>
+            {
+                string xamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(xamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                var closeBanner = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Border" && (string?)e.Attribute(xNs + "Name") == "CloseProtectionBanner");
+                Assert(closeBanner != null, "MainWindow.xaml must declare CloseProtectionBanner Border.");
+
+                // 1. Exactly ONE element inside CloseProtectionBanner subtree has AutomationProperties.LiveSetting="Assertive"
+                var assertiveInBanner = closeBanner!.DescendantsAndSelf()
+                    .Where(e => e.Attributes().Any(a => a.Name.LocalName.EndsWith("LiveSetting", StringComparison.Ordinal) && a.Value == "Assertive"))
+                    .ToList();
+                Assert(assertiveInBanner.Count == 1 && assertiveInBanner[0] == closeBanner,
+                    $"Expected AutomationProperties.LiveSetting='Assertive' ONLY on CloseProtectionBanner (1 element), found {assertiveInBanner.Count}.");
+
+                var messageTb = closeBanner.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute(xNs + "Name") == "CloseBannerMessageTextBlock");
+                Assert(messageTb != null &&
+                       !messageTb.Attributes().Any(a => a.Name.LocalName.EndsWith("LiveSetting", StringComparison.Ordinal)),
+                    "CloseBannerMessageTextBlock must not declare duplicate AutomationProperties.LiveSetting.");
+
+                // 2. CloseProtectionBanner visibility is gated via MultiDataTriggers on IsCloseConfirmationVisible + (IsInDestructivePhase OR IsPendingSafeExit)
+                Assert(closeBanner.Attribute("Visibility") == null,
+                    "CloseProtectionBanner must not bind Visibility unconditionally to IsCloseConfirmationVisible alone.");
+                var multiTriggers = closeBanner.Descendants().Where(e => e.Name.LocalName == "MultiDataTrigger").ToList();
+                Assert(multiTriggers.Count == 2,
+                    $"Expected 2 MultiDataTriggers gating CloseProtectionBanner visibility, found {multiTriggers.Count}.");
+                string triggersXml = string.Concat(multiTriggers.Select(t => t.ToString()));
+                Assert(triggersXml.Contains("IsCloseConfirmationVisible", StringComparison.Ordinal) &&
+                       triggersXml.Contains("IsInDestructivePhase", StringComparison.Ordinal) &&
+                       triggersXml.Contains("IsPendingSafeExit", StringComparison.Ordinal),
+                    "CloseProtectionBanner MultiDataTriggers must gate on IsCloseConfirmationVisible with IsInDestructivePhase or IsPendingSafeExit.");
+
+                // 3. WCAG 2.2 AA focus order and AutomationProperties.Name parity on Keep Running and Cancel & Exit Safely
+                var bannerButtons = closeBanner.Descendants().Where(e => e.Name.LocalName == "Button").ToList();
+                Assert(bannerButtons.Count == 2, $"Expected 2 action buttons in CloseProtectionBanner, found {bannerButtons.Count}.");
+                Assert((string?)bannerButtons[0].Attribute(xNs + "Name") == "btnKeepRunning" &&
+                       (string?)bannerButtons[1].Attribute(xNs + "Name") == "btnCancelAndExitSafely",
+                    "Focus order must place btnKeepRunning ahead of btnCancelAndExitSafely.");
+                Assert((string?)bannerButtons[0].Attribute("Content") == "Keep Running" &&
+                       bannerButtons[0].Attributes().Any(a => a.Name.LocalName.EndsWith("Name", StringComparison.Ordinal) && a.Name != xNs + "Name" && a.Value == "Keep Running"),
+                    "btnKeepRunning must preserve Content and AutomationProperties.Name parity ('Keep Running').");
+                Assert((string?)bannerButtons[1].Attribute("Content") == "Cancel & Exit Safely" &&
+                       bannerButtons[1].Attributes().Any(a => a.Name.LocalName.EndsWith("Name", StringComparison.Ordinal) && a.Name != xNs + "Name" && a.Value == "Cancel & Exit Safely"),
+                    "btnCancelAndExitSafely must preserve Content and AutomationProperties.Name parity ('Cancel & Exit Safely').");
+
+                // 4. Coalescer deduplicates the 4-call synchronous blocked-close burst into 1 LiveRegionChanged event instead of 8
+                var pendingDispatcherQueue = new Queue<Action>();
+                bool bannerActive = true;
+                string currentTitle = "Active SINGLE_USER collation change in progress";
+                string currentMessage = "Closing now would interrupt the active collation change on 'SalesDB' while the database is in SINGLE_USER mode.";
+                int liveRegionEvents = 0;
+
+                var coalescer = new CloseBannerLiveRegionCoalescer(
+                    action => pendingDispatcherQueue.Enqueue(action),
+                    () => (bannerActive, currentTitle, currentMessage),
+                    () => liveRegionEvents++);
+
+                // Simulate synchronous burst during blocked close:
+                // PropertyChanged(IsCloseConfirmationVisible) + CloseBannerFocusRequested + MainWindow_Closing(force) + PropertyChanged(CloseBannerMessage)
+                coalescer.RequestAnnouncement(forceReannounce: false);
+                coalescer.RequestAnnouncement(forceReannounce: false);
+                coalescer.RequestAnnouncement(forceReannounce: true);
+                coalescer.RequestAnnouncement(forceReannounce: false);
+
+                Assert(pendingDispatcherQueue.Count == 1,
+                    $"Expected 4 synchronous requests to schedule 1 coalesced Dispatcher callback, got {pendingDispatcherQueue.Count}.");
+                while (pendingDispatcherQueue.Count > 0)
+                {
+                    pendingDispatcherQueue.Dequeue()();
+                }
+                Assert(liveRegionEvents == 1,
+                    $"Expected exactly 1 LiveRegionChanged event after blocked close burst, got {liveRegionEvents}.");
+
+                // Unchanged banner state on unrelated PropertyChanged does not re-emit duplicate announcements
+                coalescer.RequestAnnouncement(forceReannounce: false);
+                while (pendingDispatcherQueue.Count > 0)
+                {
+                    pendingDispatcherQueue.Dequeue()();
+                }
+                Assert(liveRegionEvents == 1,
+                    "Unchanged banner state must not emit duplicate LiveRegionChanged announcements.");
+
+                // Explicit second blocked MainWindow_Closing attempt (forceReannounce: true) announces once more
+                coalescer.RequestAnnouncement(forceReannounce: true);
+                while (pendingDispatcherQueue.Count > 0)
+                {
+                    pendingDispatcherQueue.Dequeue()();
+                }
+                Assert(liveRegionEvents == 2,
+                    "Explicit repeated blocked close attempt must emit 1 LiveRegionChanged announcement.");
+
+                // State transition to ROLLING BACK announces once
+                currentTitle = "Waiting for safe database rollback before exit";
+                currentMessage = "Cancelling the active operation and restoring database safety...";
+                coalescer.RequestAnnouncement(forceReannounce: false);
+                coalescer.RequestAnnouncement(forceReannounce: false);
+                while (pendingDispatcherQueue.Count > 0)
+                {
+                    pendingDispatcherQueue.Dequeue()();
+                }
+                Assert(liveRegionEvents == 3,
+                    "Transitioning to rollback state must coalesce into 1 LiveRegionChanged announcement.");
+
+                // Inactive banner (e.g. non-destructive phase) never emits announcements
+                bannerActive = false;
+                coalescer.RequestAnnouncement(forceReannounce: true);
+                while (pendingDispatcherQueue.Count > 0)
+                {
+                    pendingDispatcherQueue.Dequeue()();
+                }
+                Assert(liveRegionEvents == 3,
+                    "Inactive close banner must emit zero LiveRegionChanged announcements.");
+            });
+
+            await RunAsyncTest("SingleThreadedSynchronizationContext_RollbackAndExitDrain_CompleteWithoutDeadlock_AndAppOnExitUsesBoundedDispatcherFrame", async () =>
+            {
+                // 1. Verify App.xaml.cs uses bounded DispatcherFrame (30s) in OnExit instead of synchronous Task.WaitAll / WaitForAllActiveOperations
+                string appCsPath = ResolveCollationModifierFilePath("App.xaml.cs");
+                string appCsSource = File.ReadAllText(appCsPath);
+                Assert((appCsSource.Contains("DispatcherFrame", StringComparison.Ordinal) &&
+                        appCsSource.Contains("Dispatcher.PushFrame", StringComparison.Ordinal) &&
+                        appCsSource.Contains("WaitForAllActiveOperationsAsync(TimeSpan.FromSeconds(30))", StringComparison.Ordinal)) ||
+                       (appCsSource.Contains("DrainActiveOperationsWithDispatcherFrame(Dispatcher, TimeSpan.FromSeconds(30))", StringComparison.Ordinal) &&
+                        appCsSource.Contains("WaitForAllActiveOperationsAsync(timeout)", StringComparison.Ordinal)),
+                    "App.OnExit must pump a bounded 30-second DispatcherFrame while awaiting WaitForAllActiveOperationsAsync.");
+                Assert(!appCsSource.Contains("Task.WaitAll", StringComparison.Ordinal),
+                    "App.xaml.cs must not block the WPF Dispatcher thread with synchronous Task.WaitAll.");
+
+                // 2. Verify DatabaseService.AlterCollationWithRollbackAsync uses ConfigureAwait(false) across SQL & rollback awaits:
+                // Run on a dedicated thread with a single-threaded SynchronizationContext that is NEVER pumped while blocked on GetResult().
+                // If any SQL or rollback await captured SynchronizationContext.Current, this thread would deadlock immediately!
+                int postedCallbacksToBlockedUiContext = 0;
+                var executedSqlOnBlockedContext = new List<string>();
+
+                Task deadlockProbeTask = Task.Run(() =>
+                {
+                    var prevCtx = SynchronizationContext.Current;
+                    var nonPumpingUiContext = new TrackingNonPumpingSynchronizationContext(() =>
+                        Interlocked.Increment(ref postedCallbacksToBlockedUiContext));
+                    SynchronizationContext.SetSynchronizationContext(nonPumpingUiContext);
+                    try
+                    {
+                        using var logger = new LoggerService();
+                        using var cts = new CancellationTokenSource();
+                        var dbService = new TestableDatabaseService(logger)
+                        {
+                            SimulateConnectionOpen = true,
+                            OnExecuteCommand = async (cmd, token) =>
+                            {
+                                await Task.Delay(15, CancellationToken.None).ConfigureAwait(false);
+                                lock (executedSqlOnBlockedContext)
+                                {
+                                    executedSqlOnBlockedContext.Add(cmd.CommandText);
+                                }
+                                if (cmd.CommandText.Contains("COLLATE ", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    cts.Cancel();
+                                    token.ThrowIfCancellationRequested();
+                                }
+                                return 0;
+                            }
+                        };
+                        dbService.SetConnectionString("sql-exit-01", "Windows Authentication", "", "");
+
+                        var result = dbService.AlterCollationWithRollbackAsync(
+                            "RecoveryDB",
+                            "Latin1_General_100_CI_AS",
+                            @"D:\Backups\RecoveryDB.bak",
+                            restoreProgress: null,
+                            cts.Token).GetAwaiter().GetResult();
+
+                        Assert(result.WasCancelled && result.RollbackAttempted && result.RollbackSucceeded && result.MultiUserRestored,
+                            "Rollback on blocked single-threaded SynchronizationContext must complete RESTORE DATABASE and SET MULTI_USER.");
+                    }
+                    finally
+                    {
+                        SynchronizationContext.SetSynchronizationContext(prevCtx);
+                    }
+                });
+
+                Task completedProbe = await Task.WhenAny(deadlockProbeTask, Task.Delay(TimeSpan.FromSeconds(10)));
+                Assert(completedProbe == deadlockProbeTask,
+                    "DatabaseService.AlterCollationWithRollbackAsync deadlocked on a blocked single-threaded SynchronizationContext (missing ConfigureAwait(false))!");
+                await deadlockProbeTask;
+
+                Assert(postedCallbacksToBlockedUiContext == 0,
+                    $"Expected 0 SQL/rollback continuations posted to UI SynchronizationContext, got {postedCallbacksToBlockedUiContext}.");
+                Assert(executedSqlOnBlockedContext.Any(sql => sql.Contains("RESTORE DATABASE [RecoveryDB]", StringComparison.OrdinalIgnoreCase)) &&
+                       executedSqlOnBlockedContext.Any(sql => sql.Contains("SET MULTI_USER", StringComparison.OrdinalIgnoreCase)),
+                    $"Expected both RESTORE DATABASE and SET MULTI_USER to execute during rollback, got: [{string.Join(" | ", executedSqlOnBlockedContext)}]");
+
+                // 3. End-to-end MainWindow_Closed (Dispose) + App.OnExit single-threaded SynchronizationContext frame pump during active rollback
+                Task uiShutdownSimulation = Task.Run(() =>
+                {
+                    using var singleThreadCtx = new PumpingSingleThreadSynchronizationContext();
+                    var prevCtx = SynchronizationContext.Current;
+                    SynchronizationContext.SetSynchronizationContext(singleThreadCtx);
+                    try
+                    {
+                        var executedRollbackSql = new List<string>();
+                        var enteredAlterTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        var allowRollbackFinish = new ManualResetEventSlim(false);
+
+                        using var logger = new LoggerService();
+                        var dbService = new TestableDatabaseService(logger)
+                        {
+                            SimulateConnectionOpen = true,
+                            SimulatedPreflightReport = new PreflightReport
+                            {
+                                DatabaseName = "ShutdownDB",
+                                TargetCollation = "Latin1_General_100_CI_AS",
+                                BackupDirectory = @"D:\Backups",
+                                PermissionsVerified = true,
+                                ActiveSessionsVerified = true,
+                                SchemaDependenciesVerified = true,
+                                CollationVerified = true,
+                                BackupDirectoryVerified = true
+                            },
+                            OnExecuteCommand = async (cmd, token) =>
+                            {
+                                await Task.Delay(10, CancellationToken.None).ConfigureAwait(false);
+                                lock (executedRollbackSql)
+                                {
+                                    executedRollbackSql.Add(cmd.CommandText);
+                                }
+
+                                if (cmd.CommandText.Contains("COLLATE ", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    enteredAlterTcs.TrySetResult(true);
+                                    var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                                    using var reg = token.Register(() => cancelTcs.TrySetResult(true));
+                                    await cancelTcs.Task.ConfigureAwait(false);
+                                    token.ThrowIfCancellationRequested();
+                                }
+
+                                if (cmd.CommandText.Contains("RESTORE DATABASE", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    allowRollbackFinish.Wait(TimeSpan.FromSeconds(5));
+                                }
+
+                                return 0;
+                            }
+                        };
+                        dbService.SetConnectionString("sql-exit-02", "Windows Authentication", "", "");
+
+                        var vm = new MainViewModel(dbService)
+                        {
+                            ConfirmCollationChangeHandler = (_, _) => true,
+                            ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true
+                        };
+                        var targetDb = new DatabaseInfo { Name = "ShutdownDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                        vm.Databases.Add(targetDb);
+                        vm.SelectedDatabase = targetDb;
+                        vm.BackupDirectory = @"D:\Backups";
+                        vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                        _ = vm.ProcessCollationChangeAsync();
+                        singleThreadCtx.PumpUntilCompleted(enteredAlterTcs.Task, TimeSpan.FromSeconds(5));
+                        Assert(enteredAlterTcs.Task.IsCompletedSuccessfully, "Timed out waiting for ALTER DATABASE COLLATE to start.");
+
+                        // Simulate MainWindow_Closed -> vm.Dispose() (cancels active _cts while uncancelable rollback continues)
+                        vm.Dispose();
+                        Assert(MainViewModel.HasIncompleteActiveOperations(),
+                            "Active rollback operation must remain tracked while RESTORE DATABASE is still running.");
+
+                        // Release RESTORE DATABASE shortly after App.OnExit starts pumping its bounded frame
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(40).ConfigureAwait(false);
+                            allowRollbackFinish.Set();
+                        });
+
+                        // Pump single-threaded UI queue until WaitForAllActiveOperationsAsync completes (matching App.OnExit DispatcherFrame)
+                        Task<bool> drainTask = MainViewModel.WaitForAllActiveOperationsAsync(TimeSpan.FromSeconds(10));
+                        singleThreadCtx.PumpUntilCompleted(drainTask, TimeSpan.FromSeconds(10));
+
+                        Assert(drainTask.IsCompletedSuccessfully && drainTask.Result,
+                            "WaitForAllActiveOperationsAsync must drain active rollback to completion within timeout.");
+                        Assert(!MainViewModel.HasIncompleteActiveOperations(),
+                            "HasIncompleteActiveOperations must return false once rollback finishes.");
+                        lock (executedRollbackSql)
+                        {
+                            Assert(executedRollbackSql.Any(s => s.Contains("RESTORE DATABASE [ShutdownDB]", StringComparison.OrdinalIgnoreCase)) &&
+                                   executedRollbackSql.Any(s => s.Contains("SET MULTI_USER", StringComparison.OrdinalIgnoreCase)),
+                                $"Expected RESTORE DATABASE and SET MULTI_USER to complete during shutdown drain, got: [{string.Join(" | ", executedRollbackSql)}]");
+                        }
+                    }
+                    finally
+                    {
+                        SynchronizationContext.SetSynchronizationContext(prevCtx);
+                    }
+                });
+
+                Task completedShutdown = await Task.WhenAny(uiShutdownSimulation, Task.Delay(TimeSpan.FromSeconds(10)));
+                Assert(completedShutdown == uiShutdownSimulation,
+                    "MainWindow_Closed + App.OnExit simulation deadlocked on single-threaded SynchronizationContext!");
+                await uiShutdownSimulation;
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
 
@@ -10198,6 +10888,109 @@ namespace CollationModifier.Tests
             {
                 if (!condition)
                     throw new InvalidOperationException($"Assertion failed: {message}");
+            }
+        }
+
+        private sealed class TrackingNonPumpingSynchronizationContext : SynchronizationContext
+        {
+            private readonly Action _onPost;
+
+            public TrackingNonPumpingSynchronizationContext(Action onPost)
+            {
+                _onPost = onPost;
+            }
+
+            public override void Post(SendOrPostCallback d, object? state)
+            {
+                _onPost();
+                // Intentionally do NOT execute on any thread: mimics a genuinely blocked UI Dispatcher without a frame pump
+                // so any missing ConfigureAwait(false) in DatabaseService deadlocks immediately.
+            }
+        }
+
+        private sealed class PumpingSingleThreadSynchronizationContext : SynchronizationContext, IDisposable
+        {
+            private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = new();
+            private readonly int _ownerThreadId = Environment.CurrentManagedThreadId;
+
+            public override void Post(SendOrPostCallback d, object? state)
+            {
+                if (!_queue.IsAddingCompleted)
+                {
+                    try
+                    {
+                        _queue.Add((d, state));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+            }
+
+            public override void Send(SendOrPostCallback d, object? state)
+            {
+                if (Environment.CurrentManagedThreadId == _ownerThreadId)
+                {
+                    d(state);
+                    return;
+                }
+
+                using var done = new ManualResetEventSlim(false);
+                Exception? captured = null;
+                Post(_ =>
+                {
+                    try
+                    {
+                        d(state);
+                    }
+                    catch (Exception ex)
+                    {
+                        captured = ex;
+                    }
+                    finally
+                    {
+                        done.Set();
+                    }
+                }, null);
+                done.Wait();
+                if (captured != null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(captured).Throw();
+                }
+            }
+
+            public void PumpUntilCompleted(Task completionTask, TimeSpan timeout)
+            {
+                var deadline = DateTime.UtcNow + timeout;
+                _ = completionTask.ContinueWith(_ =>
+                {
+                    Post(_ => { }, null);
+                }, TaskScheduler.Default);
+
+                while (!completionTask.IsCompleted)
+                {
+                    var remaining = deadline - DateTime.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        break;
+                    }
+
+                    if (_queue.TryTake(out var workItem, remaining))
+                    {
+                        workItem.Callback(workItem.State);
+                    }
+                }
+
+                while (_queue.TryTake(out var trailing))
+                {
+                    trailing.Callback(trailing.State);
+                }
+            }
+
+            public void Dispose()
+            {
+                _queue.CompleteAdding();
+                _queue.Dispose();
             }
         }
     }
