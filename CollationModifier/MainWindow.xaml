@@ -100,10 +100,30 @@
                             Background="{StaticResource CloseBannerBackgroundBrush}"
                             BorderBrush="{StaticResource CloseBannerBorderBrush}"
                             BorderThickness="2"
-                            Visibility="{Binding IsCloseConfirmationVisible, Converter={StaticResource BooleanToVisibilityConverter}}"
                             AutomationProperties.Name="{Binding CloseBannerMessage}"
-                            AutomationProperties.HelpText="Inline close-protection alert shown when attempting to close the window during an active database operation."
+                            AutomationProperties.HelpText="Inline close-protection alert shown when attempting to close the window during an active SINGLE_USER database operation or rollback."
                             AutomationProperties.LiveSetting="Assertive">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding IsCloseConfirmationVisible}" Value="True" />
+                                            <Condition Binding="{Binding IsInDestructivePhase}" Value="True" />
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </MultiDataTrigger>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding IsCloseConfirmationVisible}" Value="True" />
+                                            <Condition Binding="{Binding IsPendingSafeExit}" Value="True" />
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </MultiDataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
@@ -160,8 +180,7 @@
                                            FontSize="13"
                                            Foreground="{StaticResource CloseBannerBodyBrush}"
                                            TextWrapping="Wrap"
-                                           Margin="0,6,0,12"
-                                           AutomationProperties.LiveSetting="Assertive" />
+                                           Margin="0,6,0,12" />
 
                                 <WrapPanel Orientation="Horizontal">
                                     <Button x:Name="btnKeepRunning"
@@ -429,7 +448,7 @@
                                         AutomationProperties.HelpText="Run read-only pre-flight checks for active sessions, permissions, and schema dependencies without modifying the database"
                                         ToolTip="Run read-only pre-flight checks without modifying the database" />
                                 <Button x:Name="btnProcessCollationChange"
-                                        Content="_Process Collation Change"
+                                        Content="Process Collation Change"
                                         Command="{Binding ProcessCommand}"
                                         Style="{StaticResource PrimaryButton}"
                                         MinHeight="36"

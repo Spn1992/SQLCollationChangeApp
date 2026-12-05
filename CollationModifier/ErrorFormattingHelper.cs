@@ -213,7 +213,71 @@ namespace CollationModifier
                    msg.IndexOf("emergency MULTI_USER reset", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(Exception ex, string? backupFile, Exception? restoreEx = null)
+        public static (string StatusText, string ToolTipText, string DetailedError) FormatUnrestoredMultiUserRecoveryError(
+            string? databaseName,
+            Exception? primaryException = null,
+            string? backupFile = null,
+            string? fallbackContextMessage = null)
+        {
+            string safeDbDisplay = string.IsNullOrWhiteSpace(databaseName)
+                ? "the target database"
+                : $"'{GlobalExceptionHandler.SanitizeExceptionMessage(databaseName.Trim())}'";
+            string safeEscapedDb = string.IsNullOrWhiteSpace(databaseName)
+                ? "<DatabaseName>"
+                : GlobalExceptionHandler.SanitizeExceptionMessage(databaseName.Trim()).Replace("]", "]]");
+
+            string status = $"Operation cancelled, but {safeDbDisplay} was not confirmed in MULTI_USER mode. WARNING: Database remains locked in SINGLE_USER mode.";
+
+            var sb = new StringBuilder();
+            sb.AppendLine(status);
+
+            if (!string.IsNullOrWhiteSpace(fallbackContextMessage))
+            {
+                string safeContext = GlobalExceptionHandler.SanitizeExceptionMessage(fallbackContextMessage.Trim());
+                if (!string.IsNullOrWhiteSpace(safeContext) &&
+                    !string.Equals(safeContext, status, StringComparison.Ordinal))
+                {
+                    sb.AppendLine();
+                    sb.AppendLine($"Context: {safeContext}");
+                }
+            }
+
+            if (primaryException != null)
+            {
+                sb.AppendLine();
+                sb.AppendLine("=== Primary Operation Details ===");
+                sb.AppendLine(GetDetailedErrorText(primaryException));
+            }
+
+            if (!string.IsNullOrWhiteSpace(backupFile))
+            {
+                sb.AppendLine();
+                sb.AppendLine($"Pre-alteration backup path: {GlobalExceptionHandler.SanitizeExceptionMessage(backupFile.Trim())}");
+            }
+
+            sb.AppendLine();
+            sb.AppendLine("=== Recovery Action Required ===");
+            sb.AppendLine("WARNING: Database remains locked in SINGLE_USER mode (MultiUserRestored = false).");
+            sb.AppendLine("Verify database state on the SQL Server instance and restore multi-user access if needed:");
+            sb.AppendLine($"ALTER DATABASE [{safeEscapedDb}] SET MULTI_USER WITH ROLLBACK IMMEDIATE;");
+
+            string detailed = sb.ToString().Trim();
+            return (status, status, detailed);
+        }
+
+        public static (string StatusText, string ToolTipText, string DetailedError) FormatProcessError(
+            Exception ex,
+            string? backupFile,
+            Exception? restoreEx = null)
+        {
+            return FormatProcessErrorWithRecoveryState(ex, backupFile, restoreEx, multiUserRestored: null);
+        }
+
+        internal static (string StatusText, string ToolTipText, string DetailedError) FormatProcessErrorWithRecoveryState(
+            Exception ex,
+            string? backupFile,
+            Exception? restoreEx,
+            bool? multiUserRestored)
         {
             if (ex is PreflightValidationException preflightEx && backupFile == null)
             {
@@ -233,9 +297,12 @@ namespace CollationModifier
 
             string primarySummary = GetSafeErrorMessage(ex);
             string detailedPrimary = GetDetailedErrorText(ex);
-            bool isSingleUserLocked = IsSingleUserLockState(ex) || IsSingleUserLockState(restoreEx);
+            bool isSingleUserLocked = multiUserRestored == false || IsSingleUserLockState(ex) || IsSingleUserLockState(restoreEx);
+            string? safeBackupFile = backupFile != null
+                ? GlobalExceptionHandler.SanitizeExceptionMessage(backupFile)
+                : null;
 
-            if (backupFile != null)
+            if (safeBackupFile != null)
             {
                 if (restoreEx != null)
                 {
@@ -243,21 +310,21 @@ namespace CollationModifier
                     string detailedRestore = GetDetailedErrorText(restoreEx);
                     string lockWarning = isSingleUserLocked ? " WARNING: Database remains locked in SINGLE_USER mode." : "";
                     string status = $"Process failed: {primarySummary}. CRITICAL: Auto-restore also failed: {restoreSummary}.{lockWarning}";
-                    string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({backupFile}) ===\n{detailedRestore}\n\n{lockWarning.Trim()}";
-                    return (status, status, detailed.Trim());
+                    string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\n=== CRITICAL: Auto-restore failed ({safeBackupFile}) ===\n{detailedRestore}\n\n{lockWarning.Trim()}".Trim();
+                    return (status, status, detailed);
                 }
                 else
                 {
                     if (isSingleUserLocked)
                     {
                         string status = $"Process failed: {primarySummary}. WARNING: Database remains locked in SINGLE_USER mode.";
-                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nWARNING: Database remains locked in SINGLE_USER mode.";
+                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nPre-alteration backup path: {safeBackupFile}\n\nWARNING: Database remains locked in SINGLE_USER mode.";
                         return (status, status, detailed);
                     }
                     else
                     {
                         string status = $"Process failed: {primarySummary}. Database restored to MULTI_USER mode successfully.";
-                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {backupFile}";
+                        string detailed = $"Process failed: {primarySummary}\n\n=== Primary Error Details ===\n{detailedPrimary}\n\nDatabase was restored to MULTI_USER mode successfully from backup: {safeBackupFile}";
                         return (status, status, detailed);
                     }
                 }
@@ -274,8 +341,8 @@ namespace CollationModifier
                     return (status, status, preflightDetailed.Trim());
                 }
 
-                string detailed = $"Process failed before backup: {primarySummary}\n\n=== Error Details ===\n{detailedPrimary}\n\n{lockWarning.Trim()}";
-                return (status, status, detailed.Trim());
+                string detailed = $"Process failed before backup: {primarySummary}\n\n=== Error Details ===\n{detailedPrimary}\n\n{lockWarning.Trim()}".Trim();
+                return (status, status, detailed);
             }
         }
     }

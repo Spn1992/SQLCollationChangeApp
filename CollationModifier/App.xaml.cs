@@ -326,7 +326,7 @@ namespace CollationModifier
         {
             try
             {
-                CollationModifier.ViewModels.MainViewModel.WaitForAllActiveOperations(TimeSpan.FromSeconds(30));
+                DrainActiveOperationsWithDispatcherFrame(Dispatcher, TimeSpan.FromSeconds(30));
                 _logger?.Dispose();
             }
             catch (Exception ex)
@@ -334,6 +334,57 @@ namespace CollationModifier
                 System.Diagnostics.Debug.WriteLine($"Error during application exit cleanup: {ex.Message}");
             }
             base.OnExit(e);
+        }
+
+        internal static bool DrainActiveOperationsWithDispatcherFrame(Dispatcher? dispatcher, TimeSpan timeout)
+        {
+            if (!CollationModifier.ViewModels.MainViewModel.HasIncompleteActiveOperations())
+            {
+                return true;
+            }
+
+            if (dispatcher == null || !dispatcher.CheckAccess() || dispatcher.HasShutdownFinished)
+            {
+                return CollationModifier.ViewModels.MainViewModel.WaitForAllActiveOperations(timeout);
+            }
+
+            var frame = new DispatcherFrame(exitWhenRequested: false);
+            bool completedWithinTimeout = false;
+
+            async System.Threading.Tasks.Task WaitAndReleaseFrameAsync()
+            {
+                try
+                {
+                    completedWithinTimeout = await CollationModifier.ViewModels.MainViewModel
+                        .WaitForAllActiveOperationsAsync(timeout)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    frame.Continue = false;
+                    try
+                    {
+                        _ = dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(static () => { }));
+                    }
+                    catch
+                    {
+                        // Dispatcher may already be shutting down
+                    }
+                }
+            }
+
+            _ = WaitAndReleaseFrameAsync();
+
+            try
+            {
+                Dispatcher.PushFrame(frame);
+            }
+            catch (InvalidOperationException)
+            {
+                return CollationModifier.ViewModels.MainViewModel.WaitForAllActiveOperations(timeout);
+            }
+
+            return completedWithinTimeout || !CollationModifier.ViewModels.MainViewModel.HasIncompleteActiveOperations();
         }
 
         public void RegisterExceptionHandlers()

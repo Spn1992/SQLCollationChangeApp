@@ -303,7 +303,7 @@ namespace MSBuildDiagnosticPatcher
             string csprojPath,
             string canonicalProjectRoot,
             IReadOnlyDictionary<string, List<PatchCandidate>> appliedByProject,
-            IReadOnlyDictionary<string, (string Content, Encoding Encoding)> originalFileContents)
+            IReadOnlyDictionary<string, byte[]> originalFileBytes)
         {
             if (!appliedByProject.TryGetValue(csprojPath, out var projectPatches))
             {
@@ -320,9 +320,9 @@ namespace MSBuildDiagnosticPatcher
                     PathBoundary.HasExtension(fullTargetPath, ".cs"))
                 {
                     if (restoredFiles.Add(fullTargetPath) &&
-                        originalFileContents.TryGetValue(fullTargetPath, out var originalSnapshot))
+                        originalFileBytes.TryGetValue(fullTargetPath, out byte[]? originalBytes))
                     {
-                        File.WriteAllText(fullTargetPath, originalSnapshot.Content, originalSnapshot.Encoding);
+                        File.WriteAllBytes(fullTargetPath, originalBytes);
                         Console.WriteLine($"[INFO] Rolled back '{fullTargetPath}' to original contents.");
                     }
                 }
