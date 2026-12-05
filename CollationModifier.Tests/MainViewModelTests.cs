@@ -31,15 +31,11 @@ namespace CollationModifier.Tests
     {
         public List<DatabaseInfo> DatabasesToReturn { get; set; } = new();
         public List<string>? CollationsToReturn { get; set; } = null;
-        public Dictionary<string, string>? CollationDescriptionsToReturn { get; set; } = null;
-        public List<CollationInfo>? CollationCatalogToReturn { get; set; } = null;
-        public string? CurrentCollationToReturn { get; set; } = null;
         public PreflightReport PreflightReportToReturn { get; set; } = new PreflightReport();
         public bool ThrowOnGetDatabases { get; set; } = false;
         public int GetDatabasesCount { get; private set; }
         public int GetCollationsCount { get; private set; }
         public int AlterCollationCount { get; private set; }
-        public int AlterCollationWithRollbackCount { get; private set; }
         public int BackupCount { get; private set; }
         public int RestoreCount { get; private set; }
         public int TrySetMultiUserCount { get; private set; }
@@ -49,45 +45,29 @@ namespace CollationModifier.Tests
         public string? LastPreflightTargetCollation { get; private set; }
         public CancellationToken LastRestoreCancellationToken { get; private set; }
         public bool IsMultiUser { get; set; } = true;
-        public string? LastAlteredDatabase { get; private set; }
-        public string? LastTargetCollation { get; private set; }
-        public bool ShouldFailOpenBeforeSingleUser { get; set; } = false;
-        public Exception? OpenBeforeSingleUserExceptionToThrow { get; set; }
         public bool ShouldAlterCollationThrow { get; set; } = false;
         public bool ShouldTrySetMultiUserFail { get; set; } = false;
-        public Exception? TrySetMultiUserExceptionToThrow { get; set; }
-        public Exception? AlterCollationExceptionToThrow { get; set; }
         public Exception? RestoreExceptionToThrow { get; set; }
         public Func<CancellationToken, Task>? OnPreflightCheck { get; set; }
         public Func<CancellationToken, Task>? OnBackupDatabase { get; set; }
-        public Func<CancellationToken, Task>? OnRestoreDatabase { get; set; }
         public Func<CancellationToken, Task>? OnAlterCollation { get; set; }
         public Func<CancellationToken, Task>? OnGetDatabases { get; set; }
         public Action<IProgress<int>?>? BackupProgressSimulator { get; set; }
         public Action<IProgress<int>?>? RestoreProgressSimulator { get; set; }
-        public bool AllowBackupCompletionWhenCancelled { get; set; } = false;
         public Func<CancellationToken, Task<bool>>? OnTestConnection { get; set; }
 
         public string? LastServer { get; private set; }
-        public string? LastAuthType { get; private set; }
-        public string? LastUsername { get; private set; }
-        public string? LastPassword { get; private set; }
         public bool? LastTrustServerCertificate { get; private set; }
 
         public void SetConnectionString(string server, string authType, string username, string password, bool trustServerCertificate = false)
         {
             LastServer = server;
-            LastAuthType = authType;
-            LastUsername = username;
-            LastPassword = password;
             LastTrustServerCertificate = trustServerCertificate;
         }
 
         public int GetServerInitializationDataCount { get; set; }
         public string? DefaultBackupDirectoryToReturn { get; set; } = @"C:\SQLBackups";
-        public bool BackupDirectoryExistsOnServer { get; set; } = true;
         public Func<CancellationToken, Task>? OnGetServerInitializationData { get; set; }
-        public Exception? GetServerInitializationDataExceptionToThrow { get; set; }
 
         public virtual async Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
         {
@@ -101,10 +81,6 @@ namespace CollationModifier.Tests
                 await OnTestConnection(cancellationToken);
             }
             cancellationToken.ThrowIfCancellationRequested();
-            if (GetServerInitializationDataExceptionToThrow != null)
-            {
-                throw GetServerInitializationDataExceptionToThrow;
-            }
             if (ThrowOnGetDatabases)
             {
                 throw new InvalidOperationException("Failed to reach database catalog.");
@@ -113,46 +89,12 @@ namespace CollationModifier.Tests
             var collations = await GetSupportedCollationsAsync(cancellationToken);
             var backupDir = DefaultBackupDirectoryToReturn;
 
-            var initData = new ServerInitializationData
+            return new ServerInitializationData
             {
                 DefaultBackupDirectory = backupDir,
                 Databases = new List<DatabaseInfo>(dbs),
                 SupportedCollations = new List<string>(collations)
             };
-
-            if (CollationDescriptionsToReturn != null)
-            {
-                foreach (var kvp in CollationDescriptionsToReturn)
-                {
-                    initData.CollationDescriptions[kvp.Key] = kvp.Value;
-                }
-            }
-
-            if (CollationCatalogToReturn != null)
-            {
-                initData.CollationCatalog = new List<CollationInfo>(CollationCatalogToReturn);
-                foreach (var item in CollationCatalogToReturn)
-                {
-                    if (!string.IsNullOrWhiteSpace(item.Name) && !initData.CollationDescriptions.ContainsKey(item.Name))
-                    {
-                        initData.CollationDescriptions[item.Name] = item.Description;
-                    }
-                }
-            }
-            else if (CollationDescriptionsToReturn != null)
-            {
-                foreach (var name in collations)
-                {
-                    CollationDescriptionsToReturn.TryGetValue(name, out string? desc);
-                    initData.CollationCatalog.Add(new CollationInfo
-                    {
-                        Name = name,
-                        Description = desc ?? string.Empty
-                    });
-                }
-            }
-
-            return initData;
         }
 
         public async Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default)
@@ -180,11 +122,6 @@ namespace CollationModifier.Tests
         public Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
         {
             TrySetMultiUserCount++;
-            if (TrySetMultiUserExceptionToThrow != null)
-            {
-                IsMultiUser = false;
-                throw TrySetMultiUserExceptionToThrow;
-            }
             if (ShouldTrySetMultiUserFail)
             {
                 IsMultiUser = false;
@@ -266,7 +203,7 @@ namespace CollationModifier.Tests
                 }
 
                 var currentDb = DatabasesToReturn.FirstOrDefault(d => string.Equals(d.Name, databaseName, StringComparison.OrdinalIgnoreCase));
-                var currentCollation = CurrentCollationToReturn ?? currentDb?.Collation;
+                var currentCollation = currentDb?.Collation;
                 if (!string.IsNullOrEmpty(currentCollation))
                 {
                     DatabaseService.EvaluateCollation(databaseName, currentCollation, targetCollation, PreflightReportToReturn);
@@ -283,16 +220,6 @@ namespace CollationModifier.Tests
                             : currentDb.UserCharacterColumnCount;
                     }
                 }
-            }
-
-            if (!BackupDirectoryExistsOnServer)
-            {
-                DatabaseService.EvaluateBackupDirectoryExistence(
-                    PreflightReportToReturn.BackupDirectory,
-                    directoryExists: false,
-                    fileExists: false,
-                    PreflightReportToReturn,
-                    LastServer);
             }
 
             if (PreflightReportToReturn.IsValid)
@@ -316,10 +243,7 @@ namespace CollationModifier.Tests
             {
                 await OnBackupDatabase(cancellationToken);
             }
-            if (!AllowBackupCompletionWhenCancelled)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-            }
+            cancellationToken.ThrowIfCancellationRequested();
             BackupProgressSimulator?.Invoke(progress);
             BackupCount++;
             return "/tmp/mock.bak";
@@ -328,10 +252,6 @@ namespace CollationModifier.Tests
         public async Task RestoreDatabaseAsync(string databaseName, string backupFile, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             LastRestoreCancellationToken = cancellationToken;
-            if (OnRestoreDatabase != null)
-            {
-                await OnRestoreDatabase(cancellationToken);
-            }
             cancellationToken.ThrowIfCancellationRequested();
             RestoreCount++;
             IsMultiUser = true;
@@ -358,11 +278,9 @@ namespace CollationModifier.Tests
             }
             cancellationToken.ThrowIfCancellationRequested();
             AlterCollationCount++;
-            LastAlteredDatabase = databaseName;
-            LastTargetCollation = newCollation;
             if (ShouldAlterCollationThrow)
             {
-                var primaryEx = AlterCollationExceptionToThrow ?? new InvalidOperationException("Table constraint violation during collation alter.");
+                var primaryEx = new InvalidOperationException("Table constraint violation during collation alter.");
                 try
                 {
                     await TrySetMultiUserAsync(databaseName, CancellationToken.None);
@@ -375,10 +293,6 @@ namespace CollationModifier.Tests
                 }
                 throw primaryEx;
             }
-            if (AlterCollationExceptionToThrow != null)
-            {
-                throw AlterCollationExceptionToThrow;
-            }
         }
 
         public async Task<CollationAlterationResult> AlterCollationWithRollbackAsync(
@@ -388,17 +302,11 @@ namespace CollationModifier.Tests
             IProgress<int>? restoreProgress = null,
             CancellationToken cancellationToken = default)
         {
-            AlterCollationWithRollbackCount++;
             DatabaseService.ValidateCollationFormat(newCollation);
 
             bool singleUserStarted = false;
             try
             {
-                if (ShouldFailOpenBeforeSingleUser || OpenBeforeSingleUserExceptionToThrow != null)
-                {
-                    throw OpenBeforeSingleUserExceptionToThrow ?? new InvalidOperationException("Failed to open SQL connection before SINGLE_USER.");
-                }
-
                 cancellationToken.ThrowIfCancellationRequested();
 
                 singleUserStarted = true;
@@ -412,17 +320,10 @@ namespace CollationModifier.Tests
                 cancellationToken.ThrowIfCancellationRequested();
 
                 AlterCollationCount++;
-                LastAlteredDatabase = databaseName;
-                LastTargetCollation = newCollation;
 
                 if (ShouldAlterCollationThrow)
                 {
-                    throw AlterCollationExceptionToThrow ?? new InvalidOperationException("Table constraint violation during collation alter.");
-                }
-
-                if (AlterCollationExceptionToThrow != null)
-                {
-                    throw AlterCollationExceptionToThrow;
+                    throw new InvalidOperationException("Table constraint violation during collation alter.");
                 }
 
                 IsMultiUser = true;
@@ -465,17 +366,6 @@ namespace CollationModifier.Tests
                 {
                     LastRestoreCancellationToken = CancellationToken.None;
                     Exception? simulatedRestoreEx = RestoreExceptionToThrow;
-                    if (OnRestoreDatabase != null)
-                    {
-                        try
-                        {
-                            await OnRestoreDatabase(CancellationToken.None);
-                        }
-                        catch (Exception hookRestoreEx)
-                        {
-                            simulatedRestoreEx = hookRestoreEx;
-                        }
-                    }
 
                     RestoreCount++;
                     RestoreProgressSimulator?.Invoke(restoreProgress);
@@ -605,25 +495,20 @@ namespace CollationModifier.Tests
     public sealed class RecordedSqlCommand
     {
         public string CommandText { get; }
-        public int TimeoutSeconds { get; }
         public CancellationToken CancellationToken { get; }
         public bool CanBeCanceled { get; }
-        public bool WasCancellationRequestedAtEntry { get; }
         public SqlParameter[] Parameters { get; }
         public SqlConnection? Connection { get; }
 
         public RecordedSqlCommand(
             string commandText,
-            int timeoutSeconds,
             CancellationToken cancellationToken,
             SqlParameter[] parameters,
             SqlConnection? connection = null)
         {
             CommandText = commandText;
-            TimeoutSeconds = timeoutSeconds;
             CancellationToken = cancellationToken;
             CanBeCanceled = cancellationToken.CanBeCanceled;
-            WasCancellationRequestedAtEntry = cancellationToken.IsCancellationRequested;
             Parameters = parameters;
             Connection = connection;
         }
@@ -643,8 +528,6 @@ namespace CollationModifier.Tests
         public bool ThrowOnGetSupportedCollations { get; set; } = false;
 
         public bool SimulateConnectionOpen { get; set; } = false;
-        public ServerInitializationData? InitializationDataToReturn { get; set; }
-        public bool SkipInternalCacheInInit { get; set; } = false;
         public Func<SqlConnection, CancellationToken, Task>? OnOpenConnection { get; set; }
         public Func<SqlCommand, CancellationToken, Task<int>>? OnExecuteCommand { get; set; }
         public Func<SqlCommand, CancellationToken, Task<System.Data.Common.DbDataReader>>? OnExecuteReader { get; set; }
@@ -656,21 +539,6 @@ namespace CollationModifier.Tests
         public List<RecordedSqlCommand> ExecutedReaderCommands { get; } = new List<RecordedSqlCommand>();
 
         public TestableDatabaseService(LoggerService logger) : base(logger) { }
-
-        public override Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
-        {
-            if (InitializationDataToReturn != null)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!SkipInternalCacheInInit)
-                {
-                    CacheSupportedCollations(InitializationDataToReturn.SupportedCollations);
-                }
-                return Task.FromResult(InitializationDataToReturn);
-            }
-
-            return base.GetServerInitializationDataAsync(cancellationToken);
-        }
 
         public void MarkConnectionOpen(SqlConnection connection)
         {
@@ -786,7 +654,6 @@ namespace CollationModifier.Tests
 
             ExecutedReaderCommands.Add(new RecordedSqlCommand(
                 command.CommandText,
-                command.CommandTimeout,
                 cancellationToken,
                 recordedParams,
                 command.Connection));
@@ -884,7 +751,6 @@ namespace CollationModifier.Tests
         {
             ExecutedCommands.Add(new RecordedSqlCommand(
                 commandText,
-                timeoutSeconds,
                 cancellationToken,
                 parameters ?? Array.Empty<SqlParameter>(),
                 connection));
@@ -985,28 +851,6 @@ namespace CollationModifier.Tests
         private readonly List<Exception> _unhandledExceptions = new List<Exception>();
         private readonly object _lock = new object();
 
-        public IReadOnlyList<Exception> UnhandledExceptions
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    return _unhandledExceptions.ToArray();
-                }
-            }
-        }
-
-        public bool HasUnhandledExceptions
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    return _unhandledExceptions.Count > 0;
-                }
-            }
-        }
-
         public void ThrowIfUnhandledExceptions()
         {
             List<Exception> snapshot;
@@ -1098,7 +942,6 @@ namespace CollationModifier.Tests
             public string? LastResetDatabaseName { get; private set; }
             public CancellationToken LastResetCancellationToken { get; private set; }
             public Exception? ResetExceptionToThrow { get; set; }
-            public bool SimulateOpenSuccess { get; set; } = true;
 
             public EmergencyRecoveryTestDatabaseService(LoggerService logger) : base(logger)
             {
@@ -1108,12 +951,7 @@ namespace CollationModifier.Tests
                 SqlConnection connection,
                 CancellationToken cancellationToken = default)
             {
-                if (SimulateOpenSuccess)
-                {
-                    return Task.CompletedTask;
-                }
-
-                return base.OpenConnectionAsync(connection, cancellationToken);
+                return Task.CompletedTask;
             }
 
             protected internal override async Task<int> ExecuteNonQueryAsync(
@@ -1123,18 +961,13 @@ namespace CollationModifier.Tests
                 CancellationToken cancellationToken = default,
                 params SqlParameter[] parameters)
             {
-                if (SimulateOpenSuccess)
+                if (string.Equals(commandText, "USE [master];", StringComparison.Ordinal))
                 {
-                    if (string.Equals(commandText, "USE [master];", StringComparison.Ordinal))
-                    {
-                        return 0;
-                    }
-
-                    await base.OpenConnectionAsync(connection, cancellationToken);
                     return 0;
                 }
 
-                return await base.ExecuteNonQueryAsync(connection, commandText, timeoutSeconds, cancellationToken, parameters);
+                await base.OpenConnectionAsync(connection, cancellationToken);
+                return 0;
             }
 
             public override Task TrySetMultiUserAsync(string databaseName, CancellationToken cancellationToken = default)
@@ -5952,26 +5785,6 @@ namespace CollationModifier.Tests
                     }
                 }
                 return sb.ToString();
-            }
-
-            static char? ExtractWpfAccessKey(string? text)
-            {
-                if (string.IsNullOrEmpty(text)) return null;
-                for (int i = 0; i < text.Length; i++)
-                {
-                    if (text[i] == '_')
-                    {
-                        if (i + 1 < text.Length && text[i + 1] == '_')
-                        {
-                            i++;
-                        }
-                        else if (i + 1 < text.Length)
-                        {
-                            return char.ToUpperInvariant(text[i + 1]);
-                        }
-                    }
-                }
-                return null;
             }
 
             RunSyncTest("ErrorDetailsWindowXaml_ActionButtons_AutomationProperties_Configured", () =>
