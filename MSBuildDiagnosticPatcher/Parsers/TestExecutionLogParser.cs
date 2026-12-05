@@ -8,45 +8,61 @@ namespace MSBuildDiagnosticPatcher.Parsers
 {
     public class TestExecutionLogParser
     {
+        internal static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(250);
+
         // Matches custom runner: "[FAIL] Class.Method - Details", "[FAIL] Class.Method: Details", "FAIL: Class.Method - Details"
         private static readonly Regex CustomRunnerFailRegex = new Regex(
             @"^(?:\[FAIL\]|FAIL:)\s+(?<test>[A-Za-z0-9_.+`]+(?:<[^>]+>)?(?:\([^)]*\))?)(?:\s*(?:-|:)\s*(?<details>.*))?$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.NonBacktracking | RegexOptions.IgnoreCase,
+            RegexMatchTimeout);
 
         // Matches .NET runtime crashes: "Unhandled exception. ..." and "Unhandled Exception: ..."
         private static readonly Regex UnhandledExceptionRegex = new Regex(
             @"^(?:Testhost process exited with error:\s*|Test host process crashed\s*:\s*)?(?<prefix>Unhandled\s+exception(?:\.|:))\s*(?<details>.*)$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.NonBacktracking | RegexOptions.IgnoreCase,
+            RegexMatchTimeout);
 
         // Matches trailing VSTest duration brackets such as [45 ms], [< 1 ms], [1 s], [1 m 23 s]
         private static readonly Regex DurationBracketRegex = new Regex(
             @"\s*\[(?:<\s*)?\d+(?:[.,]\d+)?\s*(?:ms|s|m|h|d)(?:\s+\d+(?:[.,]\d+)?\s*(?:ms|s|m|h|d))*\]$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.NonBacktracking | RegexOptions.IgnoreCase,
+            RegexMatchTimeout);
 
         // Matches custom runner pass/skip or banner boundaries
         private static readonly Regex RunnerBoundaryRegex = new Regex(
-            @"^(?:(?:\[PASS\]|PASS:|\[SKIP\]|SKIP:)\s+|===\s+.*===$|={5,}$|-{5,}$|Test Run Finished:|Test Suite Summary:|ALL TESTS PASSED|TEST SUITE FAILED|Build (?:FAILED|succeeded)\.|Time Elapsed\s+|\d+\s+(?:Warning|Error)\(s\)$|\[(?:INFO|WARN|WARNING|ERROR|SUCCESS|PATCH|Perf|Verify|Test Failures|Compiler Errors|Generated Candidate Patches)\])",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            @"^(?:(?:\[PASS\]|PASS:|\[SKIP\]|SKIP:)\s+|===\s.*===$|={5,}$|-{5,}$|Test Run Finished:|Test Suite Summary:|ALL TESTS PASSED|TEST SUITE FAILED|Build (?:FAILED|succeeded)\.|Time Elapsed\s+|\d+\s+(?:Warning|Error)\(s\)$)",
+            RegexOptions.NonBacktracking | RegexOptions.IgnoreCase,
+            RegexMatchTimeout);
+
+        // Matches bracketed diagnostic/patcher section headers (factored to stay below SymbolicRegex 1000-node threshold)
+        private static readonly Regex RunnerReportTagRegex = new Regex(
+            @"^\[(?:INFO|WARN|WARNING|ERROR|SUCCESS|PATCH|Perf|Verify|Test Failures|Compiler Errors|Generated Candidate Patches)\]",
+            RegexOptions.NonBacktracking | RegexOptions.IgnoreCase,
+            RegexMatchTimeout);
 
         // Matches compiler/MSBuild error/warning lines so they terminate preceding crash/failure blocks cleanly
         private static readonly Regex CompilerDiagnosticBoundaryRegex = new Regex(
             @":\s*(?:fatal error|error|warning)\s+[A-Za-z]{2,8}\d{4,5}[A-Za-z]?\s*:",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.NonBacktracking | RegexOptions.IgnoreCase,
+            RegexMatchTimeout);
 
         // Extracts target method from a stack frame line: "at Namespace.Class.Method(..."
         private static readonly Regex StackFrameTargetRegex = new Regex(
             @"^at\s+(?<target>[^\(\s]+)",
-            RegexOptions.Compiled);
+            RegexOptions.NonBacktracking,
+            RegexMatchTimeout);
 
         // Normalizes compiler-generated async/closure targets such as Namespace.Class.<Method>d__5.MoveNext
         private static readonly Regex GeneratedMemberRegex = new Regex(
             @"^(?<owner>.+?)\.(?:<>c(?:__DisplayClass\d+_\d+)?\.)?<+(?<method>[A-Za-z_][A-Za-z0-9_]*)>",
-            RegexOptions.Compiled);
+            RegexOptions.NonBacktracking,
+            RegexMatchTimeout);
 
         // Strips leading "System.SomeException: " only when immediately wrapping "Assertion Failed:"
         private static readonly Regex LeadingExceptionBeforeAssertionRegex = new Regex(
             @"^(?:[A-Za-z_][A-Za-z0-9_.]*Exception\s*:\s*)+(?=Assertion\s+Failed\s*:)",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            RegexOptions.Compiled | RegexOptions.IgnoreCase,
+            RegexMatchTimeout);
 
         internal const int MaxFailureLookaheadLines = 4096;
 
@@ -189,8 +205,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 // 1. Custom runner pattern: "[FAIL] ..." or "FAIL: ..."
                 if (firstChar == '[' || firstChar == 'F' || firstChar == 'f')
                 {
-                    var customMatch = CustomRunnerFailRegex.Match(cleanLine);
-                    if (customMatch.Success)
+                    if (TryMatch(CustomRunnerFailRegex, cleanLine, out Match customMatch))
                     {
                         string fullName = customMatch.Groups["test"].Value.Trim();
                         string details = customMatch.Groups["details"].Success
@@ -227,8 +242,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 // 3. Unhandled .NET runtime crash pattern: "Unhandled exception." or "Unhandled Exception:"
                 if (firstChar == 'U' || firstChar == 'u' || firstChar == 'T' || firstChar == 't')
                 {
-                    var crashMatch = UnhandledExceptionRegex.Match(cleanLine);
-                    if (crashMatch.Success)
+                    if (TryMatch(UnhandledExceptionRegex, cleanLine, out Match crashMatch))
                     {
                         string prefix = crashMatch.Groups["prefix"].Value.Trim();
                         string details = crashMatch.Groups["details"].Value.Trim();
@@ -522,12 +536,12 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 return false;
             }
 
-            if (RunnerBoundaryRegex.IsMatch(cleanLine) ||
-                   CustomRunnerFailRegex.IsMatch(cleanLine) ||
-                   UnhandledExceptionRegex.IsMatch(cleanLine) ||
+            if (IsRunnerBoundary(cleanLine) ||
+                   SafeIsMatch(CustomRunnerFailRegex, cleanLine) ||
+                   SafeIsMatch(UnhandledExceptionRegex, cleanLine) ||
                    TryParseDotnetTestFailedHeader(cleanLine, out _) ||
                    IsVstestSummaryOrOutcomeLine(cleanLine) ||
-                   CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine))
+                   SafeIsMatch(CompilerDiagnosticBoundaryRegex, cleanLine))
             {
                 return true;
             }
@@ -544,10 +558,16 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             return TryParseDotnetTestFailedHeader(cleanLine, out _) ||
                    IsVstestSummaryOrOutcomeLine(cleanLine) ||
-                   CustomRunnerFailRegex.IsMatch(cleanLine) ||
-                   UnhandledExceptionRegex.IsMatch(cleanLine) ||
-                   RunnerBoundaryRegex.IsMatch(cleanLine) ||
-                   CompilerDiagnosticBoundaryRegex.IsMatch(cleanLine);
+                   SafeIsMatch(CustomRunnerFailRegex, cleanLine) ||
+                   SafeIsMatch(UnhandledExceptionRegex, cleanLine) ||
+                   IsRunnerBoundary(cleanLine) ||
+                   SafeIsMatch(CompilerDiagnosticBoundaryRegex, cleanLine);
+        }
+
+        private static bool IsRunnerBoundary(string cleanLine)
+        {
+            return SafeIsMatch(RunnerBoundaryRegex, cleanLine) ||
+                   SafeIsMatch(RunnerReportTagRegex, cleanLine);
         }
 
         private static bool IsVstestSummaryOrOutcomeLine(string cleanLine)
@@ -578,8 +598,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             bool hasDuration = false;
             if (rest.EndsWith("]", StringComparison.Ordinal))
             {
-                var durMatch = DurationBracketRegex.Match(rest);
-                if (durMatch.Success)
+                if (TryMatch(DurationBracketRegex, rest, out Match durMatch))
                 {
                     hasDuration = true;
                     rest = rest.Substring(0, durMatch.Index).TrimEnd();
@@ -709,7 +728,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
 
             string trimmed = rawDetails.Trim();
-            string stripped = LeadingExceptionBeforeAssertionRegex.Replace(trimmed, string.Empty);
+            string stripped = SafeReplace(LeadingExceptionBeforeAssertionRegex, trimmed, string.Empty);
             return stripped.Trim();
         }
 
@@ -722,8 +741,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
                 foreach (string line in stackLines)
                 {
-                    var match = StackFrameTargetRegex.Match(line.Trim());
-                    if (!match.Success)
+                    if (!TryMatch(StackFrameTargetRegex, line.Trim(), out Match match))
                     {
                         continue;
                     }
@@ -761,13 +779,50 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
         private static (string ClassName, string MethodName) ParseStackFrameTarget(string target)
         {
-            var generatedMatch = GeneratedMemberRegex.Match(target);
-            if (generatedMatch.Success)
+            if (TryMatch(GeneratedMemberRegex, target, out Match generatedMatch))
             {
                 return (generatedMatch.Groups["owner"].Value, generatedMatch.Groups["method"].Value);
             }
 
             return SplitTestName(target);
+        }
+
+        internal static bool SafeIsMatch(Regex regex, string input)
+        {
+            try
+            {
+                return regex.IsMatch(input);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
+        }
+
+        internal static bool TryMatch(Regex regex, string input, out Match match)
+        {
+            try
+            {
+                match = regex.Match(input);
+                return match.Success;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                match = Match.Empty;
+                return false;
+            }
+        }
+
+        internal static string SafeReplace(Regex regex, string input, string replacement)
+        {
+            try
+            {
+                return regex.Replace(input, replacement);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return input;
+            }
         }
 
         private static string ExtractLeadingExceptionType(string details)

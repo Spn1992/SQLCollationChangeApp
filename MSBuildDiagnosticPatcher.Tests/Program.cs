@@ -73,6 +73,8 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces", Test_TestExecutionLogParser_ParseCustomSuites_ExactFailureCountsAndStackTraces);
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
             RunTest("TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds", Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds);
+            RunTest("TestExecutionLogParser_InteriorSpaces10000To160000_ParsesLinearlyUnder100msAndPreservesBanners", Test_TestExecutionLogParser_InteriorSpaces10000To160000_ParsesLinearlyUnder100msAndPreservesBanners);
+            RunTest("TestExecutionLogParser_RegexOptionsAndTimeoutFallbacks_InitializedAndBounded", Test_TestExecutionLogParser_RegexOptionsAndTimeoutFallbacks_InitializedAndBounded);
             RunTest("TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases", Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases);
             RunTest("LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures", Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures);
             RunTest("LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader", Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader);
@@ -1336,6 +1338,186 @@ TEST SUITE FAILED with 2 failures.
             Assert(failures[0].TestMethod == "SampleCase", $"Expected TestMethod 'SampleCase', got '{failures[0].TestMethod}'.");
             Assert(failures[0].AssertionFailureMessage == "marker", $"Expected AssertionFailureMessage 'marker', got '{failures[0].AssertionFailureMessage}'.");
             Assert(string.IsNullOrEmpty(failures[0].StackTrace), $"Expected StackTrace beyond MaxFailureLookaheadLines cap ({TestExecutionLogParser.MaxFailureLookaheadLines}) to be omitted cleanly, got '{failures[0].StackTrace}'.");
+        }
+
+        static void Test_TestExecutionLogParser_InteriorSpaces10000To160000_ParsesLinearlyUnder100msAndPreservesBanners()
+        {
+            // Warm up JIT and NonBacktracking automata before timing sub-100ms assertions
+            using (var warmupReader = new StringReader(
+                "=== Running Warmup Suite ===\n[FAIL] WarmupSuite.WarmupCase - warmup\n===   warmup\nFailed WarmupSuite.WarmupVstest [< 1 ms]\n  Error Message:\n   ===   warmup\n"))
+            {
+                LogStreamParser.Parse(warmupReader, new MSBuildLogParser(), new TestExecutionLogParser());
+            }
+
+            // 1. Verify linear parse time from 10,000 to 160,000 interior spaces on both custom and VSTest continuation lines
+            int[] spaceCounts = { 10_000, 20_000, 40_000, 80_000, 160_000 };
+            var customDurationsMs = new double[spaceCounts.Length];
+            var vstestDurationsMs = new double[spaceCounts.Length];
+
+            for (int i = 0; i < spaceCounts.Length; i++)
+            {
+                int spaces = spaceCounts[i];
+                string customScalingInput = "[FAIL] InertSuite.InertTest - inert failure header\n===" + new string(' ', spaces) + "inert\n";
+                var swCustom = Stopwatch.StartNew();
+                using (var customReader = new StringReader(customScalingInput))
+                {
+                    var customParsed = LogStreamParser.Parse(customReader, new MSBuildLogParser(), new TestExecutionLogParser());
+                    swCustom.Stop();
+                    Assert(customParsed.TestFailures.Count == 1, $"Expected 1 custom failure for {spaces} spaces, got {customParsed.TestFailures.Count}.");
+                }
+                customDurationsMs[i] = swCustom.Elapsed.TotalMilliseconds;
+                Assert(customDurationsMs[i] < 100.0, $"Expected custom parse for {spaces} interior spaces under 100 ms, got {customDurationsMs[i]:F2} ms.");
+
+                string vstestScalingInput = "Failed InertSuite.InertTest [12 ms]\n  Error Message:\n   ===" + new string(' ', spaces) + "inert\n";
+                var swVstest = Stopwatch.StartNew();
+                using (var vstestReader = new StringReader(vstestScalingInput))
+                {
+                    var vstestParsed = LogStreamParser.Parse(vstestReader, new MSBuildLogParser(), new TestExecutionLogParser());
+                    swVstest.Stop();
+                    Assert(vstestParsed.TestFailures.Count == 1, $"Expected 1 VSTest failure for {spaces} spaces, got {vstestParsed.TestFailures.Count}.");
+                    Assert(vstestParsed.TestFailures[0].AssertionFailureMessage.EndsWith("inert", StringComparison.Ordinal),
+                        $"Expected VSTest continuation line to remain intact for {spaces} spaces.");
+                }
+                vstestDurationsMs[i] = swVstest.Elapsed.TotalMilliseconds;
+                Assert(vstestDurationsMs[i] < 100.0, $"Expected VSTest parse for {spaces} interior spaces under 100 ms, got {vstestDurationsMs[i]:F2} ms.");
+            }
+
+            // 16x input growth (10k -> 160k) would be 256x under quadratic backtracking; verify linear bounded scaling
+            double customBaselineFloorMs = Math.Max(customDurationsMs[0], 3.0);
+            double vstestBaselineFloorMs = Math.Max(vstestDurationsMs[0], 3.0);
+            Assert(customDurationsMs[spaceCounts.Length - 1] <= customBaselineFloorMs * 32.0,
+                $"Expected linear custom scaling from 10000 ({customDurationsMs[0]:F2} ms) to 160000 ({customDurationsMs[spaceCounts.Length - 1]:F2} ms) interior spaces.");
+            Assert(vstestDurationsMs[spaceCounts.Length - 1] <= vstestBaselineFloorMs * 32.0,
+                $"Expected linear VSTest scaling from 10000 ({vstestDurationsMs[0]:F2} ms) to 160000 ({vstestDurationsMs[spaceCounts.Length - 1]:F2} ms) interior spaces.");
+
+            // 2. Run file-backed StreamReader proof inputs and assert LogStreamParser.Parse finishes under 100 ms
+            string tempDir = Path.Combine(Path.GetTempPath(), "patcher-redos-proof-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string custom = "[FAIL] InertSuite.InertTest - inert failure header\n===" + new string(' ', 160000) + "inert\n";
+                string customLogPath = Path.Combine(tempDir, "custom.log");
+                File.WriteAllText(customLogPath, custom);
+
+                var swProofCustom = Stopwatch.StartNew();
+                (List<CompilerDiagnostic> Diagnostics, List<TestFailure> TestFailures) parsedCustom;
+                using (var reader = new StreamReader(customLogPath))
+                {
+                    parsedCustom = LogStreamParser.Parse(reader, new MSBuildLogParser(), new TestExecutionLogParser());
+                }
+                swProofCustom.Stop();
+
+                Console.WriteLine($"    Custom 160000-space StreamReader proof parsed in {swProofCustom.Elapsed.TotalMilliseconds:F2} ms.");
+                Assert(swProofCustom.Elapsed.TotalMilliseconds < 100.0,
+                    $"Expected custom 160000-space StreamReader parse under 100 ms, got {swProofCustom.Elapsed.TotalMilliseconds:F2} ms.");
+                Assert(parsedCustom.TestFailures.Count == 1 &&
+                       parsedCustom.TestFailures[0].TestClass == "InertSuite" &&
+                       parsedCustom.TestFailures[0].TestMethod == "InertTest",
+                    "Expected InertSuite.InertTest failure from custom proof input.");
+
+                string vstest = "Failed InertSuite.InertTest [12 ms]\n  Error Message:\n   ===" + new string(' ', 160000) + "inert\n";
+                string vstestLogPath = Path.Combine(tempDir, "vstest.log");
+                File.WriteAllText(vstestLogPath, vstest);
+
+                var swProofVstest = Stopwatch.StartNew();
+                (List<CompilerDiagnostic> Diagnostics, List<TestFailure> TestFailures) parsedVstest;
+                using (var reader = new StreamReader(vstestLogPath))
+                {
+                    parsedVstest = LogStreamParser.Parse(reader, new MSBuildLogParser(), new TestExecutionLogParser());
+                }
+                swProofVstest.Stop();
+
+                Console.WriteLine($"    VSTest 160000-space StreamReader proof parsed in {swProofVstest.Elapsed.TotalMilliseconds:F2} ms.");
+                Assert(swProofVstest.Elapsed.TotalMilliseconds < 100.0,
+                    $"Expected VSTest 160000-space StreamReader parse under 100 ms, got {swProofVstest.Elapsed.TotalMilliseconds:F2} ms.");
+                Assert(parsedVstest.TestFailures.Count == 1 &&
+                       parsedVstest.TestFailures[0].TestClass == "InertSuite" &&
+                       parsedVstest.TestFailures[0].TestMethod == "InertTest" &&
+                       parsedVstest.TestFailures[0].AssertionFailureMessage.Contains(new string(' ', 160000) + "inert"),
+                    "Expected InertSuite.InertTest failure with full continuation message from VSTest proof input.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+
+            // 3. Verify valid === ... === banners (single-space, multi-space, minimal) still act as boundaries
+            string bannerLog = @"
+[FAIL] BannerSuite.FirstCustom - System.Exception: Assertion Failed: First custom failure
+   at BannerSuite.FirstCustom() in /src/BannerSuite.cs:line 10
+=== Running CollationModifier Unit Tests ===
+Non-failure banner body line that must not be attached to FirstCustom
+Failed BannerSuite.SecondVstest [< 1 ms]
+  Error Message:
+   Expected banner boundary to stop VSTest Error Message
+===   Multi-Space Banner Header   ===
+Trailing informational output after multi-space banner
+=== ===
+[FAIL] BannerSuite.ThirdCustom - Third failure after minimal banner
+";
+            var bannerFailures = new TestExecutionLogParser().ParseText(bannerLog);
+            Assert(bannerFailures.Count == 3, $"Expected 3 failures separated by valid === ... === banners, got {bannerFailures.Count}.");
+            Assert(bannerFailures[0].AssertionFailureMessage == "Assertion Failed: First custom failure",
+                $"Expected LeadingExceptionBeforeAssertionRegex normalization on FirstCustom, got '{bannerFailures[0].AssertionFailureMessage}'.");
+            Assert(!bannerFailures[1].AssertionFailureMessage.Contains("Trailing informational output") &&
+                   !bannerFailures[1].AssertionFailureMessage.Contains("Multi-Space Banner Header"),
+                $"Expected === ... === banner to terminate VSTest Error Message block, got:\n{bannerFailures[1].AssertionFailureMessage}");
+            Assert(bannerFailures[2].TestMethod == "ThirdCustom", $"Expected ThirdCustom, got '{bannerFailures[2].TestMethod}'.");
+        }
+
+        static void Test_TestExecutionLogParser_RegexOptionsAndTimeoutFallbacks_InitializedAndBounded()
+        {
+            // Force static constructor / static Regex initialization and inspect all static Regex fields
+            var parser = new TestExecutionLogParser();
+            Assert(parser.ParseText(string.Empty).Count == 0, "Expected empty parse result.");
+            Assert(TestExecutionLogParser.RegexMatchTimeout == TimeSpan.FromMilliseconds(250),
+                $"Expected 250 ms RegexMatchTimeout, got {TestExecutionLogParser.RegexMatchTimeout.TotalMilliseconds} ms.");
+
+            FieldInfo[] regexFields = typeof(TestExecutionLogParser)
+                .GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)
+                .Where(f => f.FieldType == typeof(Regex))
+                .ToArray();
+
+            Assert(regexFields.Length >= 8, $"Expected at least 8 static Regex fields on TestExecutionLogParser, found {regexFields.Length}.");
+
+            foreach (FieldInfo field in regexFields)
+            {
+                var regex = (Regex?)field.GetValue(null);
+                Assert(regex != null, $"Expected static Regex field '{field.Name}' to be initialized.");
+                Assert(regex!.MatchTimeout == TimeSpan.FromMilliseconds(250),
+                    $"Expected '{field.Name}' MatchTimeout to be 250 ms, got {regex.MatchTimeout.TotalMilliseconds} ms.");
+
+                if (field.Name == "LeadingExceptionBeforeAssertionRegex")
+                {
+                    Assert((regex.Options & RegexOptions.NonBacktracking) == 0,
+                        "LeadingExceptionBeforeAssertionRegex uses a lookahead and must not pass RegexOptions.NonBacktracking unless lookahead is removed.");
+                }
+                else
+                {
+                    Assert((regex.Options & RegexOptions.NonBacktracking) == RegexOptions.NonBacktracking,
+                        $"Expected '{field.Name}' to enable RegexOptions.NonBacktracking, got {regex.Options}.");
+                    Assert((regex.Options & RegexOptions.Compiled) == 0,
+                        $"Expected '{field.Name}' to omit RegexOptions.Compiled when using NonBacktracking, got {regex.Options}.");
+                }
+            }
+
+            // Verify timeout-safe helpers swallow RegexMatchTimeoutException and return false / unstripped text
+            var pathologicalRegex = new Regex(
+                @"^(a+)+b$",
+                RegexOptions.None,
+                TimeSpan.FromMilliseconds(1));
+            string pathologicalInput = new string('a', 50000) + "!";
+
+            Assert(!TestExecutionLogParser.SafeIsMatch(pathologicalRegex, pathologicalInput),
+                "Expected SafeIsMatch to return false on RegexMatchTimeoutException.");
+            Assert(!TestExecutionLogParser.TryMatch(pathologicalRegex, pathologicalInput, out Match timedOutMatch) && !timedOutMatch.Success,
+                "Expected TryMatch to return false and Match.Empty on RegexMatchTimeoutException.");
+            string unstripped = TestExecutionLogParser.SafeReplace(pathologicalRegex, pathologicalInput, "replaced");
+            Assert(ReferenceEquals(unstripped, pathologicalInput) || unstripped == pathologicalInput,
+                "Expected SafeReplace to return the original unstripped input on RegexMatchTimeoutException.");
         }
 
         static void Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases()
