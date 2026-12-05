@@ -10,6 +10,10 @@ namespace CollationModifier.Services
     {
         void SetConnectionString(string server, string authType, string username, string password, bool trustServerCertificate = false);
         Task<List<DatabaseInfo>> GetDatabasesAsync(CancellationToken cancellationToken = default);
+        Task<(List<DatabaseInfo> Databases, (int UserCharacterColumnCount, int RetainedColumnCount)? SelectedDatabaseScope)> GetDatabasesWithScopeAsync(
+            string? selectedDatabaseName,
+            string targetCollation = "",
+            CancellationToken cancellationToken = default);
         Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default);
         Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default);
         Task<(int UserCharacterColumnCount, int RetainedColumnCount)> GetColumnCollationScopeAsync(string databaseName, string targetCollation = "", CancellationToken cancellationToken = default);

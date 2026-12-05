@@ -159,7 +159,7 @@ namespace CollationModifier.Services
                     await OpenConnectionAsync(connection, cancellationToken);
 
                     using (var command = new SqlCommand(DatabaseCatalogQuery, connection))
-                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                    using (var reader = await ExecuteReaderAsync(command, cancellationToken))
                     {
                         while (await reader.ReadAsync(cancellationToken))
                         {
@@ -185,6 +185,100 @@ namespace CollationModifier.Services
             }
 
             return databases;
+        }
+
+        public virtual async Task<(List<DatabaseInfo> Databases, (int UserCharacterColumnCount, int RetainedColumnCount)? SelectedDatabaseScope)> GetDatabasesWithScopeAsync(
+            string? selectedDatabaseName,
+            string targetCollation = "",
+            CancellationToken cancellationToken = default)
+        {
+            var databases = new List<DatabaseInfo>();
+            (int UserCharacterColumnCount, int RetainedColumnCount)? selectedScope = null;
+
+            try
+            {
+                using (var connection = new SqlConnection(_connectionString))
+                {
+                    await OpenConnectionAsync(connection, cancellationToken);
+
+                    if (string.IsNullOrWhiteSpace(selectedDatabaseName))
+                    {
+                        using (var command = new SqlCommand(DatabaseCatalogQuery, connection))
+                        using (var reader = await ExecuteReaderAsync(command, cancellationToken))
+                        {
+                            while (await reader.ReadAsync(cancellationToken))
+                            {
+                                databases.Add(MapDatabaseInfo(reader));
+                            }
+                        }
+
+                        return (databases, null);
+                    }
+
+                    var safeDbName = EscapeIdentifier(selectedDatabaseName);
+                    string normalizedTarget = targetCollation?.Trim() ?? string.Empty;
+
+                    var batchedQuery = $@"{DatabaseCatalogQuery};
+
+                        BEGIN TRY
+                            USE [{safeDbName}];
+                            SELECT
+                                COUNT(*) AS user_character_column_count,
+                                ISNULL(SUM(CASE WHEN @TargetCollation <> N'' AND c.collation_name COLLATE Latin1_General_CI_AS <> @TargetCollation COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END), 0) AS retained_column_count
+                            FROM sys.columns c
+                            JOIN sys.tables t ON c.object_id = t.object_id
+                            WHERE t.is_ms_shipped = 0
+                              AND c.is_computed = 0
+                              AND c.collation_name IS NOT NULL;
+                        END TRY
+                        BEGIN CATCH
+                            SELECT
+                                CAST(NULL AS INT) AS user_character_column_count,
+                                CAST(NULL AS INT) AS retained_column_count;
+                        END CATCH;";
+
+                    using (var command = new SqlCommand(batchedQuery, connection))
+                    {
+                        command.Parameters.AddWithValue("@TargetCollation", normalizedTarget);
+                        using (var reader = await ExecuteReaderAsync(command, cancellationToken))
+                        {
+                            while (await reader.ReadAsync(cancellationToken))
+                            {
+                                databases.Add(MapDatabaseInfo(reader));
+                            }
+
+                            if (await reader.NextResultAsync(cancellationToken) &&
+                                await reader.ReadAsync(cancellationToken) &&
+                                reader.FieldCount > 0 &&
+                                !reader.IsDBNull(0))
+                            {
+                                int totalCount = Math.Max(0, Convert.ToInt32(reader.GetValue(0)));
+                                int retainedCount = reader.FieldCount > 1 && !reader.IsDBNull(1)
+                                    ? Math.Max(0, Convert.ToInt32(reader.GetValue(1)))
+                                    : 0;
+                                selectedScope = (totalCount, retainedCount);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (SqlException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInfo("Fetching databases was cancelled.");
+                throw new OperationCanceledException("Fetching databases was cancelled.", ex, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogInfo("Fetching databases was cancelled.");
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError("Failed to fetch databases.", ex);
+                throw;
+            }
+
+            return (databases, selectedScope);
         }
 
         public static DatabaseInfo MapDatabaseInfo(IDataRecord record)
@@ -577,7 +671,7 @@ namespace CollationModifier.Services
                     using (var command = new SqlCommand(query, connection))
                     {
                         command.Parameters.AddWithValue("@TargetCollation", normalizedTarget);
-                        using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                        using (var reader = await ExecuteReaderAsync(command, cancellationToken))
                         {
                             if (await reader.ReadAsync(cancellationToken))
                             {
@@ -1572,9 +1666,9 @@ namespace CollationModifier.Services
             ExceptionDispatchInfo.Capture(primaryEx).Throw();
         }
 
-        private static string EscapeIdentifier(string identifier)
+        internal static string EscapeIdentifier(string identifier)
         {
-            return identifier.Replace("]", "]]");
+            return (identifier ?? string.Empty).Replace("]", "]]");
         }
 
         internal Func<SqlCommand, CancellationToken, Task<int>>? NonQueryCommandExecutor { get; set; }
