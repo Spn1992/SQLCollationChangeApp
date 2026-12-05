@@ -23,9 +23,9 @@ namespace MSBuildDiagnosticPatcher.Parsers
             @"\s*\[(?:<\s*)?\d+(?:[.,]\d+)?\s*(?:ms|s|m|h|d)(?:\s+\d+(?:[.,]\d+)?\s*(?:ms|s|m|h|d))*\]$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        // Matches custom runner pass/skip or banner boundaries
+        // Matches custom runner pass/skip, buffered suite log boundaries, or banner boundaries
         private static readonly Regex RunnerBoundaryRegex = new Regex(
-            @"^(?:(?:\[PASS\]|PASS:|\[SKIP\]|SKIP:)\s+|===\s+.*===$|={5,}$|-{5,}$|Test Run Finished:|Test Suite Summary:|ALL TESTS PASSED|TEST SUITE FAILED|Build (?:FAILED|succeeded)\.|Time Elapsed\s+|\d+\s+(?:Warning|Error)\(s\)$|\[(?:INFO|WARN|WARNING|ERROR|SUCCESS|PATCH|Perf|Verify|Test Failures|Compiler Errors|Generated Candidate Patches)\])",
+            @"^(?:\d+(?::\d+)?>\s*)?(?:(?:\[PASS\]|PASS:|\[SKIP\]|SKIP:)\s+|===\s+.*===$|={5,}$|-{5,}$|Console Test Suite (?:Start|End)\b|\[ConsoleTestSuite\b[^\]]*\]|Test Run Finished:|Test Suite Summary:|ALL TESTS PASSED|TEST SUITE FAILED|Test run for\s+|Starting test execution,\s*please wait|A total of\s+\d+\s+test files?\s+matched|Microsoft \(R\) Test Execution Command Line Tool|Build (?:FAILED|succeeded)\.|Time Elapsed\s+|\d+\s+(?:Warning|Error)\(s\)$|\[(?:INFO|WARN|WARNING|ERROR|SUCCESS|PATCH|Perf|Verify|Test Failures|Compiler Errors|Generated Candidate Patches)\])",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         // Matches compiler/MSBuild error/warning lines so they terminate preceding crash/failure blocks cleanly

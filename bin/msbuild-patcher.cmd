@@ -14,11 +14,13 @@ powershell -NoProfile -NonInteractive -Command "$dll = [IO.File]::GetLastWriteTi
 if not errorlevel 1 goto :run_patcher
 
 :build_patcher
+set "MSBUILDDISABLENODEREUSE=1"
 dotnet build "%PATCHER_PROJECT%" -c Debug -p:UseSharedCompilation=false --nologo -v quiet 1>&2
 if errorlevel 1 exit /b %ERRORLEVEL%
 powershell -NoProfile -NonInteractive -Command "if ([IO.File]::Exists($env:PATCHER_DLL)) { [IO.File]::SetLastWriteTimeUtc($env:PATCHER_DLL, [DateTime]::UtcNow) }" >nul 2>nul
 
 :run_patcher
+set "MSBUILDDISABLENODEREUSE=1"
 if "%~1"=="" (
     dotnet "%PATCHER_DLL%"
 ) else (

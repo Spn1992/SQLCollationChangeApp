@@ -15,6 +15,8 @@ elif [ -n "$(find "$PATCHER_DIR" \( -path "$PATCHER_DIR/bin" -o -path "$PATCHER_
   needs_build=1
 fi
 
+export MSBUILDDISABLENODEREUSE=1
+
 if [ "$needs_build" -eq 1 ]; then
   dotnet build "$PATCHER_PROJECT" -c Debug -p:UseSharedCompilation=false --nologo -v quiet >&2
   touch -c "$PATCHER_DLL"

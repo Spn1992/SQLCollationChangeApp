@@ -5,19 +5,39 @@
       <DOTNET_HOST_PATH>dotnet</DOTNET_HOST_PATH>
     </PropertyGroup>
 
+    <PropertyGroup>
+      <ConsoleTestRunnerTimeoutMs Condition="'$(ConsoleTestRunnerTimeoutMs)' == ''">300000</ConsoleTestRunnerTimeoutMs>
+      <_ConsoleTestLogDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)'))</_ConsoleTestLogDir>
+      <_ConsoleTestLogFile>$(_ConsoleTestLogDir)$(MSBuildProjectName).console-test.log</_ConsoleTestLogFile>
+    </PropertyGroup>
+
     <MSBuild Projects="$(MSBuildProjectFullPath)"
              Targets="Build"
              Properties="UseSharedCompilation=false"
              Condition="'$(VSTestNoBuild)' != 'true'" />
 
-    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot;"
+    <MakeDir Directories="$(_ConsoleTestLogDir)" />
+    <Delete Files="$(_ConsoleTestLogFile)" Condition="Exists('$(_ConsoleTestLogFile)')" />
+
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; &gt; &quot;$(_ConsoleTestLogFile)&quot; 2&gt;&amp;1"
           WorkingDirectory="$(MSBuildProjectDirectory)"
-          StandardOutputImportance="High"
-          StandardErrorImportance="High"
+          EnvironmentVariables="MSBUILDDISABLENODEREUSE=1"
+          Timeout="$(ConsoleTestRunnerTimeoutMs)"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low"
           IgnoreStandardErrorWarningFormat="true"
-          IgnoreExitCode="true">
+          IgnoreExitCode="true"
+          ContinueOnError="WarnAndContinue">
       <Output TaskParameter="ExitCode" PropertyName="_ConsoleTestExitCode" />
     </Exec>
+
+    <PropertyGroup Condition="Exists('$(_ConsoleTestLogFile)')">
+      <_ConsoleTestSuiteLog>$([MSBuild]::Escape($([System.IO.File]::ReadAllText('$(_ConsoleTestLogFile)'))))</_ConsoleTestSuiteLog>
+    </PropertyGroup>
+
+    <Message Importance="High"
+             Condition="Exists('$(_ConsoleTestLogFile)')"
+             Text="=== Console Test Suite Start: $(MSBuildProjectName) ===%0A$(_ConsoleTestSuiteLog)%0A=== Console Test Suite End: $(MSBuildProjectName) (Exit Code: $(_ConsoleTestExitCode)) ===" />
 
     <Error Condition="'$(_ConsoleTestExitCode)' != '0'"
            Code="MSB3073"
