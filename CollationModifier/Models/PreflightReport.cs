@@ -25,14 +25,11 @@ namespace CollationModifier.Models
         public string SchemaName { get; set; } = string.Empty;
         public string Details { get; set; } = string.Empty;
 
-        public string DisplaySummary
-        {
-            get
-            {
-                var schemaObj = string.IsNullOrWhiteSpace(SchemaName) ? ObjectName : $"{SchemaName}.{ObjectName}";
-                return $"[{ObjectType}] {schemaObj}: {Details}";
-            }
-        }
+        internal string GetQualifiedObjectName() =>
+            string.IsNullOrWhiteSpace(SchemaName) ? (ObjectName ?? string.Empty) : $"{SchemaName}.{ObjectName}";
+
+        public string DisplaySummary =>
+            $"[{ObjectType}] {GetQualifiedObjectName()}: {Details}";
 
         public override string ToString() => DisplaySummary;
     }
@@ -192,18 +189,15 @@ namespace CollationModifier.Models
         public virtual string GetDiagnosticSummary()
         {
             int totalSessions = TotalActiveSessionCount;
-            int renderedSessions = ActiveSessions != null ? Math.Min(ActiveSessions.Count, MaxDiagnosticItemsPerSection) : 0;
-
             int totalDependencies = TotalSchemaDependencyCount;
-            int renderedDependencies = SchemaDependencies != null ? Math.Min(SchemaDependencies.Count, MaxDiagnosticItemsPerSection) : 0;
-
             int totalPermissions = MissingPermissions?.Count ?? 0;
-            int renderedPermissions = Math.Min(totalPermissions, MaxDiagnosticItemsPerSection);
-
             int totalValidationErrors = ValidationErrors?.Count ?? 0;
-            int renderedValidationErrors = Math.Min(totalValidationErrors, MaxDiagnosticItemsPerSection);
 
-            int totalRenderedItems = renderedSessions + renderedDependencies + renderedPermissions + renderedValidationErrors;
+            int totalRenderedItems =
+                GetRenderedItemCount(ActiveSessions) +
+                GetRenderedItemCount(SchemaDependencies) +
+                GetRenderedItemCount(MissingPermissions) +
+                GetRenderedItemCount(ValidationErrors);
             int estimatedCapacity = 512 + (totalRenderedItems * 128);
 
             var sb = new StringBuilder(estimatedCapacity);
@@ -228,71 +222,76 @@ namespace CollationModifier.Models
                 }
             }
 
-            if (HasActiveSessions)
-            {
-                sb.AppendLine($"\n[Active User Sessions ({totalSessions})]");
-                for (int i = 0; i < renderedSessions; i++)
-                {
-                    var s = ActiveSessions![i];
-                    sb.AppendLine(
-                        $"  - Session ID: {s.SessionId}, User: {NormalizeSingleLine(s.LoginName, 128)}, Host: {NormalizeSingleLine(s.HostName, 128)}, Program: {NormalizeSingleLine(s.ProgramName, 128)}, Status: {NormalizeSingleLine(s.Status, 64)}");
-                }
+            AppendDiagnosticSection(
+                sb,
+                "Active User Sessions",
+                ActiveSessions,
+                totalSessions,
+                "active session(s)",
+                static (builder, s) => builder.Append(
+                    $"Session ID: {s.SessionId}, User: {NormalizeSingleLine(s.LoginName, 128)}, Host: {NormalizeSingleLine(s.HostName, 128)}, Program: {NormalizeSingleLine(s.ProgramName, 128)}, Status: {NormalizeSingleLine(s.Status, 64)}"));
 
-                int omittedSessions = totalSessions - renderedSessions;
-                if (omittedSessions > 0)
-                {
-                    sb.AppendLine($"  ... ({omittedSessions} additional active session(s) omitted)");
-                }
-            }
+            AppendDiagnosticSection(
+                sb,
+                "Schema Dependencies",
+                SchemaDependencies,
+                totalDependencies,
+                "schema dependency item(s)",
+                static (builder, dep) => builder.Append(
+                    $"[{dep.ObjectType}] {dep.GetQualifiedObjectName()}: {NormalizeSingleLine(dep.Details, MaxRenderedDetailLength)}"));
 
-            if (HasSchemaDependencies)
-            {
-                sb.AppendLine($"\n[Schema Dependencies ({totalDependencies})]");
-                for (int i = 0; i < renderedDependencies; i++)
-                {
-                    var dep = SchemaDependencies![i];
-                    var schemaObj = string.IsNullOrWhiteSpace(dep.SchemaName) ? dep.ObjectName : $"{dep.SchemaName}.{dep.ObjectName}";
-                    sb.AppendLine($"  - [{dep.ObjectType}] {schemaObj}: {NormalizeSingleLine(dep.Details, MaxRenderedDetailLength)}");
-                }
+            AppendDiagnosticSection(
+                sb,
+                "Missing Permissions",
+                MissingPermissions,
+                totalPermissions,
+                "missing permission(s)",
+                static (builder, permission) => builder.Append(NormalizeSingleLine(permission, MaxRenderedDetailLength)));
 
-                int omittedDependencies = totalDependencies - renderedDependencies;
-                if (omittedDependencies > 0)
-                {
-                    sb.AppendLine($"  ... ({omittedDependencies} additional schema dependency item(s) omitted)");
-                }
-            }
-
-            if (HasMissingPermissions)
-            {
-                sb.AppendLine($"\n[Missing Permissions ({totalPermissions})]");
-                for (int i = 0; i < renderedPermissions; i++)
-                {
-                    sb.AppendLine($"  - {NormalizeSingleLine(MissingPermissions![i], MaxRenderedDetailLength)}");
-                }
-
-                int omittedPermissions = totalPermissions - renderedPermissions;
-                if (omittedPermissions > 0)
-                {
-                    sb.AppendLine($"  ... ({omittedPermissions} additional missing permission(s) omitted)");
-                }
-            }
-
-            if (HasValidationErrors)
-            {
-                sb.AppendLine($"\n[Validation Errors ({totalValidationErrors})]");
-                for (int i = 0; i < renderedValidationErrors; i++)
-                {
-                    sb.AppendLine($"  - {NormalizeSingleLine(ValidationErrors![i], MaxRenderedDetailLength)}");
-                }
-
-                int omittedValidationErrors = totalValidationErrors - renderedValidationErrors;
-                if (omittedValidationErrors > 0)
-                {
-                    sb.AppendLine($"  ... ({omittedValidationErrors} additional validation error(s) omitted)");
-                }
-            }
+            AppendDiagnosticSection(
+                sb,
+                "Validation Errors",
+                ValidationErrors,
+                totalValidationErrors,
+                "validation error(s)",
+                static (builder, error) => builder.Append(NormalizeSingleLine(error, MaxRenderedDetailLength)));
 
             return sb.ToString();
+        }
+
+        private static int GetRenderedItemCount<T>(IReadOnlyList<T>? items) =>
+            items != null ? Math.Min(items.Count, MaxDiagnosticItemsPerSection) : 0;
+
+        private static void AppendDiagnosticSection<T>(
+            StringBuilder sb,
+            string sectionTitle,
+            IReadOnlyList<T>? items,
+            int totalCount,
+            string omittedItemLabel,
+            Action<StringBuilder, T> formatItem)
+        {
+            if (totalCount <= 0)
+            {
+                return;
+            }
+
+            int renderedCount = GetRenderedItemCount(items);
+            sb.AppendLine($"\n[{sectionTitle} ({totalCount})]");
+            if (items != null)
+            {
+                for (int i = 0; i < renderedCount; i++)
+                {
+                    sb.Append("  - ");
+                    formatItem(sb, items[i]);
+                    sb.AppendLine();
+                }
+            }
+
+            int omittedCount = totalCount - renderedCount;
+            if (omittedCount > 0)
+            {
+                sb.AppendLine($"  ... ({omittedCount} additional {omittedItemLabel} omitted)");
+            }
         }
 
         internal static string NormalizeSingleLine(string? text, int maxLength)

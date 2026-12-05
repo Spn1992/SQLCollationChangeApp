@@ -7181,8 +7181,24 @@ namespace CollationModifier.Tests
                 var inMemoryReport = new PreflightReport { DatabaseName = "InMemoryDB" };
                 inMemoryReport.ActiveSessions.Add(new ActiveSessionInfo { SessionId = 55, LoginName = "sa", HostName = "db01", ProgramName = "SSMS", Status = "sleeping" });
                 inMemoryReport.SchemaDependencies.Add(new SchemaDependencyInfo { SchemaName = "dbo", ObjectName = "vw_Test", ObjectType = "Schema-Bound Object", Details = "Bound view" });
+                var unqualifiedEmptySchemaDep = new SchemaDependencyInfo { SchemaName = string.Empty, ObjectName = "trg_DatabaseAudit", ObjectType = "Database Trigger", Details = "DDL trigger" };
+                var unqualifiedWhitespaceSchemaDep = new SchemaDependencyInfo { SchemaName = "   ", ObjectName = "fn_GlobalHelper", ObjectType = "Scalar Function", Details = "Unqualified helper" };
+                inMemoryReport.SchemaDependencies.Add(unqualifiedEmptySchemaDep);
+                inMemoryReport.SchemaDependencies.Add(unqualifiedWhitespaceSchemaDep);
                 Assert(inMemoryReport.TotalActiveSessionCount == 1, "TotalActiveSessionCount must default to ActiveSessions.Count when not explicitly set.");
-                Assert(inMemoryReport.TotalSchemaDependencyCount == 1, "TotalSchemaDependencyCount must default to SchemaDependencies.Count when not explicitly set.");
+                Assert(inMemoryReport.TotalSchemaDependencyCount == 3, "TotalSchemaDependencyCount must default to SchemaDependencies.Count when not explicitly set.");
+                Assert(unqualifiedEmptySchemaDep.DisplaySummary == "[Database Trigger] trg_DatabaseAudit: DDL trigger",
+                    $"DisplaySummary must omit schema dot when SchemaName is empty, got '{unqualifiedEmptySchemaDep.DisplaySummary}'.");
+                Assert(unqualifiedWhitespaceSchemaDep.DisplaySummary == "[Scalar Function] fn_GlobalHelper: Unqualified helper",
+                    $"DisplaySummary must omit schema dot when SchemaName is whitespace, got '{unqualifiedWhitespaceSchemaDep.DisplaySummary}'.");
+
+                string inMemorySummary = inMemoryReport.GetDiagnosticSummary();
+                Assert(inMemorySummary.Contains("  - [Schema-Bound Object] dbo.vw_Test: Bound view", StringComparison.Ordinal),
+                    "GetDiagnosticSummary must qualify object name when SchemaName is present.");
+                Assert(inMemorySummary.Contains("  - [Database Trigger] trg_DatabaseAudit: DDL trigger", StringComparison.Ordinal),
+                    "GetDiagnosticSummary must keep unqualified ObjectName when SchemaName is empty.");
+                Assert(inMemorySummary.Contains("  - [Scalar Function] fn_GlobalHelper: Unqualified helper", StringComparison.Ordinal),
+                    "GetDiagnosticSummary must keep unqualified ObjectName when SchemaName is whitespace.");
 
                 var cappedReport = new PreflightReport
                 {
@@ -7210,22 +7226,78 @@ namespace CollationModifier.Tests
                         Details = new string('x', 500)
                     });
                 }
+                for (int i = 1; i <= 32; i++)
+                {
+                    cappedReport.MissingPermissions.Add($"Missing permission #{i}: ALTER ANY SCHEMA");
+                }
+                for (int i = 1; i <= 40; i++)
+                {
+                    cappedReport.ValidationErrors.Add($"Validation error #{i}: Unsupported option");
+                }
 
                 Assert(cappedReport.TotalActiveSessionCount == 60, "TotalActiveSessionCount must stay >= ActiveSessions.Count.");
                 Assert(cappedReport.TotalSchemaDependencyCount == 10000, "TotalSchemaDependencyCount must preserve exact SQL total.");
 
                 string summary = cappedReport.GetDiagnosticSummary();
-                Assert(summary.Contains("[Active User Sessions (60)]"), "Summary header must report exact total active sessions.");
-                Assert(summary.Contains("... (35 additional active session(s) omitted)"), "Summary must report omitted active session count.");
-                Assert(summary.Contains("[Schema Dependencies (10000)]"), "Summary header must report exact total schema dependencies.");
-                Assert(summary.Contains("... (9975 additional schema dependency item(s) omitted)"), "Summary must report omitted schema dependency count.");
+                Assert(summary.Contains("[Active User Sessions (60)]", StringComparison.Ordinal), "Summary header must report exact total active sessions.");
+                Assert(summary.Contains("... (35 additional active session(s) omitted)", StringComparison.Ordinal), "Summary must report omitted active session count.");
+                Assert(summary.Contains("[Schema Dependencies (10000)]", StringComparison.Ordinal), "Summary header must report exact total schema dependencies.");
+                Assert(summary.Contains("... (9975 additional schema dependency item(s) omitted)", StringComparison.Ordinal), "Summary must report omitted schema dependency count.");
+                Assert(summary.Contains("[Missing Permissions (32)]", StringComparison.Ordinal), "Summary header must report exact total missing permissions.");
+                Assert(summary.Contains("... (7 additional missing permission(s) omitted)", StringComparison.Ordinal), "Summary must report omitted missing permission count.");
+                Assert(summary.Contains("[Validation Errors (40)]", StringComparison.Ordinal), "Summary header must report exact total validation errors.");
+                Assert(summary.Contains("... (15 additional validation error(s) omitted)", StringComparison.Ordinal), "Summary must report omitted validation error count.");
 
-                int renderedSessionLines = summary.Split('\n').Count(l => l.TrimStart().StartsWith("- Session ID:", StringComparison.Ordinal));
-                int renderedDependencyLines = summary.Split('\n').Count(l => l.TrimStart().StartsWith("- [Check Constraint]", StringComparison.Ordinal));
+                string[] summaryLines = summary.Split('\n');
+                int renderedSessionLines = summaryLines.Count(l => l.TrimStart().StartsWith("- Session ID:", StringComparison.Ordinal));
+                int renderedDependencyLines = summaryLines.Count(l => l.TrimStart().StartsWith("- [Check Constraint]", StringComparison.Ordinal));
+                int renderedPermissionLines = summaryLines.Count(l => l.TrimStart().StartsWith("- Missing permission #", StringComparison.Ordinal));
+                int renderedValidationErrorLines = summaryLines.Count(l => l.TrimStart().StartsWith("- Validation error #", StringComparison.Ordinal));
                 Assert(renderedSessionLines == PreflightReport.MaxDiagnosticItemsPerSection,
                     $"Expected {PreflightReport.MaxDiagnosticItemsPerSection} rendered session lines, got {renderedSessionLines}.");
                 Assert(renderedDependencyLines == PreflightReport.MaxDiagnosticItemsPerSection,
                     $"Expected {PreflightReport.MaxDiagnosticItemsPerSection} rendered dependency lines, got {renderedDependencyLines}.");
+                Assert(renderedPermissionLines == PreflightReport.MaxDiagnosticItemsPerSection,
+                    $"Expected {PreflightReport.MaxDiagnosticItemsPerSection} rendered missing permission lines, got {renderedPermissionLines}.");
+                Assert(renderedValidationErrorLines == PreflightReport.MaxDiagnosticItemsPerSection,
+                    $"Expected {PreflightReport.MaxDiagnosticItemsPerSection} rendered validation error lines, got {renderedValidationErrorLines}.");
+
+                var nullListsPassedReport = new PreflightReport
+                {
+                    DatabaseName = "NullListsPassedDB",
+                    ActiveSessions = null!,
+                    SchemaDependencies = null!,
+                    MissingPermissions = null!,
+                    ValidationErrors = null!
+                };
+                string nullListsPassedSummary = nullListsPassedReport.GetDiagnosticSummary();
+                Assert(nullListsPassedSummary.Contains("Status: PASSED", StringComparison.Ordinal),
+                    "Report with null blocker lists and zero totals must render PASSED status.");
+                Assert(!nullListsPassedSummary.Contains("[Active User Sessions", StringComparison.Ordinal) &&
+                       !nullListsPassedSummary.Contains("[Schema Dependencies", StringComparison.Ordinal) &&
+                       !nullListsPassedSummary.Contains("[Missing Permissions", StringComparison.Ordinal) &&
+                       !nullListsPassedSummary.Contains("[Validation Errors", StringComparison.Ordinal),
+                    "Report with null blocker lists and zero totals must omit all blocker sections.");
+
+                var nullListsWithTotalsReport = new PreflightReport
+                {
+                    DatabaseName = "NullListsBlockedDB",
+                    TotalActiveSessionCount = 4,
+                    TotalSchemaDependencyCount = 9,
+                    ActiveSessions = null!,
+                    SchemaDependencies = null!,
+                    MissingPermissions = null!,
+                    ValidationErrors = null!
+                };
+                string nullListsBlockedSummary = nullListsWithTotalsReport.GetDiagnosticSummary();
+                Assert(nullListsBlockedSummary.Contains("Status: FAILED (Blocking items found)", StringComparison.Ordinal),
+                    "Report with positive totals and null blocker lists must render FAILED status.");
+                Assert(nullListsBlockedSummary.Contains("[Active User Sessions (4)]", StringComparison.Ordinal) &&
+                       nullListsBlockedSummary.Contains("... (4 additional active session(s) omitted)", StringComparison.Ordinal),
+                    "Report with TotalActiveSessionCount > 0 and null ActiveSessions list must still print section header and omitted footer.");
+                Assert(nullListsBlockedSummary.Contains("[Schema Dependencies (9)]", StringComparison.Ordinal) &&
+                       nullListsBlockedSummary.Contains("... (9 additional schema dependency item(s) omitted)", StringComparison.Ordinal),
+                    "Report with TotalSchemaDependencyCount > 0 and null SchemaDependencies list must still print section header and omitted footer.");
             });
 
             RunSyncTest("ErrorFormattingHelper_PreflightValidationException_SkipsLockScanAndProducesSingleLineStatusAndSingleReportCopy", () =>
