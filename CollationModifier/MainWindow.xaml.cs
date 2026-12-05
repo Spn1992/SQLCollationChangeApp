@@ -14,6 +14,8 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private MainViewModel? _subscribedViewModel;
 
         public MainWindow()
@@ -27,6 +29,7 @@ namespace CollationModifier
             (DataContext as IDisposable)?.Dispose();
             DataContextChanged += MainWindow_DataContextChanged;
             DataContext = new MainViewModel(logger: logger);
+            ((MainViewModel)DataContext).SelectionScopeDebounceDelay = TimeSpan.FromMilliseconds(120);
             Closing += MainWindow_Closing;
             Closed += MainWindow_Closed;
         }
@@ -71,29 +74,6 @@ namespace CollationModifier
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         }
 
-        private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
-        {
-            if (sender is not MainViewModel viewModel || !AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
-            {
-                return;
-            }
-
-            TextBlock? errorElement = e.PropertyName switch
-            {
-                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
-                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
-                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
-                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
-                _ => null
-            };
-
-            if (errorElement != null)
-            {
-                var peer = UIElementAutomationPeer.FromElement(errorElement) ?? UIElementAutomationPeer.CreatePeerForElement(errorElement);
-                peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-            }
-        }
-
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (sender is not MainViewModel viewModel)
@@ -106,6 +86,14 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            {
+                if (viewModel.CurrentPreflightReport != null)
+                {
+                    QueuePreflightLiveRegionAnnouncement(viewModel);
+                }
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +101,40 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -227,6 +249,12 @@ namespace CollationModifier
 
         private async void MainWindow_Closed(object? sender, EventArgs e)
         {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+
             if (_subscribedViewModel != null)
             {
                 DetachViewModelHandlers(_subscribedViewModel);

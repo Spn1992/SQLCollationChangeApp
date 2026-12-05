@@ -170,6 +170,93 @@ namespace CollationModifier.Tests
             return DatabasesToReturn;
         }
 
+        public int GetDatabasesWithScopeCount { get; private set; }
+        public List<(string? SelectedDatabaseName, string TargetCollation)> BatchedRefreshScopeCalls { get; } = new();
+        public (int UserCharacterColumnCount, int RetainedColumnCount)? BatchedScopeToReturn { get; set; }
+        public bool ForceNullBatchedScope { get; set; }
+        public Func<string?, string, CancellationToken, Task<(List<DatabaseInfo> Databases, (int UserCharacterColumnCount, int RetainedColumnCount)? SelectedDatabaseScope)>>? OnGetDatabasesWithScope { get; set; }
+
+        public async Task<(List<DatabaseInfo> Databases, (int UserCharacterColumnCount, int RetainedColumnCount)? SelectedDatabaseScope)> GetDatabasesWithScopeAsync(
+            string? selectedDatabaseName,
+            string targetCollation = "",
+            CancellationToken cancellationToken = default)
+        {
+            if (OnGetDatabases != null)
+            {
+                await OnGetDatabases(cancellationToken);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            GetDatabasesCount++;
+            GetDatabasesWithScopeCount++;
+            BatchedRefreshScopeCalls.Add((selectedDatabaseName, targetCollation));
+            if (ThrowOnGetDatabases)
+            {
+                throw new InvalidOperationException("Failed to reach database catalog.");
+            }
+
+            if (OnGetDatabasesWithScope != null)
+            {
+                return await OnGetDatabasesWithScope(selectedDatabaseName, targetCollation, cancellationToken);
+            }
+
+            if (string.IsNullOrWhiteSpace(selectedDatabaseName) || ForceNullBatchedScope)
+            {
+                return (DatabasesToReturn, null);
+            }
+
+            if (BatchedScopeToReturn.HasValue)
+            {
+                return (DatabasesToReturn, BatchedScopeToReturn.Value);
+            }
+
+            if (ColumnScopeToReturn.HasValue)
+            {
+                return (DatabasesToReturn, ColumnScopeToReturn.Value);
+            }
+
+            if (OnGetColumnCollationScope != null)
+            {
+                try
+                {
+                    var dynamicScope = await OnGetColumnCollationScope(selectedDatabaseName, targetCollation, cancellationToken);
+                    return (DatabasesToReturn, dynamicScope);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    return (DatabasesToReturn, null);
+                }
+            }
+
+            var currentDb = DatabasesToReturn.FirstOrDefault(d =>
+                d != null && string.Equals(d.Name, selectedDatabaseName, StringComparison.OrdinalIgnoreCase));
+            if (currentDb == null)
+            {
+                return (DatabasesToReturn, null);
+            }
+
+            int total = currentDb.UserCharacterColumnCount > 0
+                ? currentDb.UserCharacterColumnCount
+                : PreflightReportToReturn.UserCharacterColumnCount;
+            int retained = 0;
+            if (!string.IsNullOrWhiteSpace(targetCollation))
+            {
+                if (!string.Equals(currentDb.Collation, targetCollation, StringComparison.OrdinalIgnoreCase))
+                {
+                    retained = currentDb.RetainedColumnCount > 0 ? currentDb.RetainedColumnCount : total;
+                }
+                else
+                {
+                    retained = PreflightReportToReturn.RetainedColumnCount;
+                }
+            }
+
+            return (DatabasesToReturn, (total, retained));
+        }
+
         public Task<List<string>> GetSupportedCollationsAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -871,6 +958,41 @@ namespace CollationModifier.Tests
             dirExistsTable.Columns.Add("parent_directory_exists", typeof(int));
             dirExistsTable.Rows.Add(fileExists, fileIsDirectory, parentDirectoryExists);
             dataSet.Tables.Add(dirExistsTable);
+
+            return dataSet.CreateDataReader();
+        }
+
+        public static System.Data.Common.DbDataReader CreateBatchedCatalogWithScopeDataReader(
+            IEnumerable<(string Name, string Collation, byte CompatibilityLevel, string Owner, long SizeMb)> catalogRows,
+            bool includeScopeResultSet = true,
+            int? userCharacterColumnCount = null,
+            int? retainedColumnCount = null)
+        {
+            var dataSet = new DataSet();
+
+            var catalogTable = new DataTable("DatabaseCatalog");
+            catalogTable.Columns.Add("name", typeof(string));
+            catalogTable.Columns.Add("collation_name", typeof(string));
+            catalogTable.Columns.Add("compatibility_level", typeof(byte));
+            catalogTable.Columns.Add("Owner", typeof(string));
+            catalogTable.Columns.Add("SizeMB", typeof(long));
+
+            foreach (var row in catalogRows)
+            {
+                catalogTable.Rows.Add(row.Name, row.Collation, row.CompatibilityLevel, row.Owner, row.SizeMb);
+            }
+            dataSet.Tables.Add(catalogTable);
+
+            if (includeScopeResultSet)
+            {
+                var scopeTable = new DataTable("SelectedDatabaseScope");
+                scopeTable.Columns.Add("user_character_column_count", typeof(int));
+                scopeTable.Columns.Add("retained_column_count", typeof(int));
+                scopeTable.Rows.Add(
+                    userCharacterColumnCount.HasValue ? (object)userCharacterColumnCount.Value : DBNull.Value,
+                    retainedColumnCount.HasValue ? (object)retainedColumnCount.Value : DBNull.Value);
+                dataSet.Tables.Add(scopeTable);
+            }
 
             return dataSet.CreateDataReader();
         }
@@ -9283,6 +9405,479 @@ namespace CollationModifier.Tests
                     $"PreflightCheckAsync must refresh RetainedColumnCount (17) before confirmation prompt, got {confirmedRetainedCount}.");
                 Assert(confirmedPrompt.Contains("17 existing character columns", StringComparison.Ordinal),
                     $"Confirmation prompt must disclose refreshed retained column count, got: {confirmedPrompt}");
+            });
+
+            await RunAsyncTest("DatabaseService_GetDatabasesWithScopeAsync_ExecutesSingleConnectionMultiResultBatch_EscapesIdentifier_AndHandlesTryCatchNullFallback", async () =>
+            {
+                var logger = new LoggerService(System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"test_batched_refresh_{Guid.NewGuid()}.log"));
+
+                // Case 1: Online selected database with special identifier characters
+                var onlineService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteReader = (_, _) => Task.FromResult(
+                        TestableDatabaseService.CreateBatchedCatalogWithScopeDataReader(
+                            new[]
+                            {
+                                ("AlphaDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 128L),
+                                ("Bracket]O'ReillyDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 256L)
+                            },
+                            includeScopeResultSet: true,
+                            userCharacterColumnCount: 42,
+                            retainedColumnCount: 19))
+                };
+                onlineService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var (onlineDbs, onlineScope) = await onlineService.GetDatabasesWithScopeAsync(
+                    "Bracket]O'ReillyDB",
+                    "  Latin1_General_100_CI_AS  ");
+
+                Assert(onlineService.OpenedConnections.Count == 1,
+                    $"GetDatabasesWithScopeAsync must open exactly 1 SqlConnection, got {onlineService.OpenedConnections.Count}.");
+                Assert(onlineService.ExecutedReaderCommands.Count == 1,
+                    $"GetDatabasesWithScopeAsync must execute 1 batched SQL command roundtrip, got {onlineService.ExecutedReaderCommands.Count}.");
+
+                var batchedCmd = onlineService.ExecutedReaderCommands[0];
+                Assert(batchedCmd.CommandText.Contains(DatabaseService.DatabaseCatalogQuery, StringComparison.Ordinal),
+                    "Batched command must begin with DatabaseService.DatabaseCatalogQuery.");
+                Assert(batchedCmd.CommandText.Contains("BEGIN TRY", StringComparison.Ordinal) &&
+                       batchedCmd.CommandText.Contains("BEGIN CATCH", StringComparison.Ordinal),
+                    "Batched command must wrap Result Set 2 in T-SQL TRY...CATCH so offline/restricted/dropped databases do not abort catalog refresh.");
+                Assert(batchedCmd.CommandText.Contains("USE [Bracket]]O'ReillyDB];", StringComparison.Ordinal),
+                    $"Batched command must bracket-escape database identifier (']' -> ']]'), got: {batchedCmd.CommandText}");
+                Assert(!batchedCmd.CommandText.Contains("sp_executesql", StringComparison.OrdinalIgnoreCase),
+                    "Batched command must not use sp_executesql.");
+                Assert(batchedCmd.Parameters.Length == 1 &&
+                       batchedCmd.Parameters[0].ParameterName == "@TargetCollation" &&
+                       Equals(batchedCmd.Parameters[0].Value, "Latin1_General_100_CI_AS"),
+                    "Batched command must bind trimmed @TargetCollation as a SQL parameter.");
+                Assert(onlineDbs.Count == 2 && onlineDbs[1].Name == "Bracket]O'ReillyDB",
+                    "Result Set 1 must return all catalog databases.");
+                Assert(onlineScope.HasValue && onlineScope.Value == (42, 19),
+                    $"Result Set 2 must parse (42, 19) scope tuple, got {onlineScope}.");
+
+                // Case 2: Selected database went offline/restricted/dropped -> T-SQL CATCH returns (NULL, NULL)
+                var offlineService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteReader = (_, _) => Task.FromResult(
+                        TestableDatabaseService.CreateBatchedCatalogWithScopeDataReader(
+                            new[]
+                            {
+                                ("AlphaDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 128L),
+                                ("OfflineDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 64L)
+                            },
+                            includeScopeResultSet: true,
+                            userCharacterColumnCount: null,
+                            retainedColumnCount: null))
+                };
+                offlineService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var (offlineDbs, offlineScope) = await offlineService.GetDatabasesWithScopeAsync("OfflineDB", "Latin1_General_100_CI_AS");
+                Assert(offlineDbs.Count == 2,
+                    "T-SQL CATCH fallback must preserve all Result Set 1 catalog rows without throwing.");
+                Assert(!offlineScope.HasValue,
+                    "T-SQL CATCH (NULL, NULL) result set must yield SelectedDatabaseScope == null.");
+
+                // Case 3: Unselected database (null/empty) executes catalog query only (0 scope queries)
+                var unselectedService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteReader = (_, _) => Task.FromResult(
+                        TestableDatabaseService.CreateBatchedCatalogWithScopeDataReader(
+                            new[] { ("AlphaDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 128L) },
+                            includeScopeResultSet: false))
+                };
+                unselectedService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                var (unselectedDbs, unselectedScope) = await unselectedService.GetDatabasesWithScopeAsync(null, "Latin1_General_100_CI_AS");
+                Assert(unselectedDbs.Count == 1 && !unselectedScope.HasValue,
+                    "Null selectedDatabaseName must return catalog rows and null scope.");
+                Assert(!unselectedService.ExecutedReaderCommands[0].CommandText.Contains("sys.columns", StringComparison.OrdinalIgnoreCase),
+                    "Unselected call must not append sys.columns scope query.");
+
+                // Case 4: Cancelled token translates attention SqlException to OperationCanceledException
+                var attentionSqlEx = TestableDatabaseService.CreateSimulatedSqlException("Operation cancelled by user.");
+                using var cancelCts = new CancellationTokenSource();
+                var cancelService = new TestableDatabaseService(logger)
+                {
+                    OnOpenConnection = (_, ct) =>
+                    {
+                        cancelCts.Cancel();
+                        if (ct.IsCancellationRequested)
+                        {
+                            throw attentionSqlEx;
+                        }
+                        return Task.CompletedTask;
+                    }
+                };
+                cancelService.SetConnectionString("localhost", "Windows Authentication", "", "");
+
+                bool caughtCanceled = false;
+                try
+                {
+                    await cancelService.GetDatabasesWithScopeAsync("AlphaDB", "Latin1_General_100_CI_AS", cancelCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    caughtCanceled = true;
+                }
+
+                Assert(caughtCanceled,
+                    "GetDatabasesWithScopeAsync must translate SqlException to OperationCanceledException when token is cancelled.");
+                Assert(cancelService.RecordedOpenTokens.Count == 1 && cancelService.RecordedOpenTokens[0] == cancelCts.Token,
+                    "GetDatabasesWithScopeAsync must forward CancellationToken to OpenConnectionAsync.");
+            });
+
+            await RunAsyncTest("RefreshDatabasesAsync_WithActiveSelectedDatabase_UsesSingleBatchedRoundtrip_WithoutFlashingUnknown_AndSuppressesFollowUpScope", async () =>
+            {
+                var logger = new LoggerService(System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"test_zero_flicker_refresh_{Guid.NewGuid()}.log"));
+                int readerPhase = 0;
+
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    InitializationDataToReturn = new ServerInitializationData
+                    {
+                        Databases = new List<DatabaseInfo>
+                        {
+                            new DatabaseInfo { Name = "AlphaDB", Collation = "SQL_Latin1_General_CP1_CI_AS", CompatibilityLevel = "160", Owner = "sa", Size = "128 MB" },
+                            new DatabaseInfo { Name = "BetaDB", Collation = "SQL_Latin1_General_CP1_CI_AS", CompatibilityLevel = "160", Owner = "sa", Size = "256 MB" }
+                        },
+                        SupportedCollations = new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" },
+                        DefaultBackupDirectory = @"C:\SQLBackups"
+                    },
+                    OnExecuteReader = (_, _) =>
+                    {
+                        readerPhase++;
+                        if (readerPhase == 1)
+                        {
+                            // Standalone GetColumnCollationScopeAsync when selecting BetaDB initially
+                            var scopeTable = new DataTable();
+                            scopeTable.Columns.Add("user_character_column_count", typeof(int));
+                            scopeTable.Columns.Add("retained_column_count", typeof(int));
+                            scopeTable.Rows.Add(48, 30);
+                            return Task.FromResult<System.Data.Common.DbDataReader>(scopeTable.CreateDataReader());
+                        }
+
+                        // RefreshDatabasesAsync batched catalog + scope roundtrip
+                        return Task.FromResult(
+                            TestableDatabaseService.CreateBatchedCatalogWithScopeDataReader(
+                                new[]
+                                {
+                                    ("AlphaDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 128L),
+                                    ("BetaDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 260L)
+                                },
+                                includeScopeResultSet: true,
+                                userCharacterColumnCount: 52,
+                                retainedColumnCount: 35));
+                    }
+                };
+
+                using var vm = new MainViewModel(dbService, logger)
+                {
+                    ServerName = "localhost"
+                };
+
+                await vm.ConnectAsync();
+                Assert(dbService.OpenedConnections.Count == 0 && dbService.ExecutedReaderCommands.Count == 0,
+                    "ConnectAsync with SelectedDatabase == null must execute 0 column scope queries.");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.SelectedDatabase = vm.Databases[1]; // BetaDB -> triggers 1 scope query -> (48, 30)
+                Assert(vm.SelectedDatabase!.UserCharacterColumns == "48" && vm.SelectedDatabase.RetainedColumnCount == 30,
+                    $"Expected initial BetaDB scope (48, 30), got ({vm.SelectedDatabase.UserCharacterColumns}, {vm.SelectedDatabase.RetainedColumnCount}).");
+                Assert(dbService.OpenedConnections.Count == 1 && dbService.ExecutedReaderCommands.Count == 1,
+                    "Selecting BetaDB must open 1 connection and execute 1 scope query.");
+
+                var observedSelectedColumnTexts = new List<string>();
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.SelectedDatabase) && vm.SelectedDatabase != null)
+                    {
+                        observedSelectedColumnTexts.Add(vm.SelectedDatabase.UserCharacterColumns);
+                    }
+                };
+
+                await vm.RefreshDatabasesAsync();
+
+                Assert(dbService.OpenedConnections.Count == 2 && dbService.ExecutedReaderCommands.Count == 2,
+                    $"RefreshDatabasesAsync with active selection must open 1 SqlConnection and execute 1 batched SQL roundtrip (expected total 2, got {dbService.OpenedConnections.Count} connections / {dbService.ExecutedReaderCommands.Count} commands).");
+                Assert(vm.SelectedDatabase != null &&
+                       vm.SelectedDatabase.Name == "BetaDB" &&
+                       vm.SelectedDatabase.Size == "260 MB" &&
+                       vm.SelectedDatabase.UserCharacterColumns == "52" &&
+                       vm.SelectedDatabase.UserCharacterColumnCount == 52 &&
+                       vm.SelectedDatabase.RetainedColumnCount == 35,
+                    $"Refreshed BetaDB must preserve fresh batched scope (52, 35), got ({vm.SelectedDatabase?.UserCharacterColumns}, {vm.SelectedDatabase?.RetainedColumnCount}).");
+                Assert(observedSelectedColumnTexts.Count > 0 &&
+                       !observedSelectedColumnTexts.Contains("Unknown", StringComparer.Ordinal),
+                    $"SelectedDatabase.UserCharacterColumns must never flash 'Unknown' during RefreshDatabasesAsync; observed: [{string.Join(", ", observedSelectedColumnTexts)}].");
+                Assert(vm.Databases[0].UserCharacterColumns == "Unknown",
+                    "Unselected databases in refreshed catalog must remain 'Unknown' without per-database fan-out.");
+            });
+
+            await RunAsyncTest("RefreshDatabasesAsync_WhenSelectedDatabaseGoesOfflineOrIsDropped_LoadsCatalogAndMarksUnknownWithoutThrowing", async () =>
+            {
+                var initialAlpha = new DatabaseInfo { Name = "AlphaDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var initialTarget = new DatabaseInfo { Name = "TransientDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { initialAlpha, initialTarget },
+                    ColumnScopeToReturn = (31, 14)
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+
+                // Verify RefreshDatabasesAsync with SelectedDatabase == null executes 0 scope queries
+                await vm.RefreshDatabasesAsync();
+                Assert(mockService.GetColumnCollationScopeCount == 0 && mockService.GetDatabasesWithScopeCount == 0,
+                    "RefreshDatabasesAsync with SelectedDatabase == null must execute 0 column scope queries.");
+
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+                vm.SelectedDatabase = vm.Databases[1]; // TransientDB -> (31, 14)
+                Assert(vm.SelectedDatabase!.UserCharacterColumns == "31" && vm.SelectedDatabase.RetainedColumnCount == 14,
+                    "TransientDB should have initial scope (31, 14).");
+                int scopeCallsBeforeRefresh = mockService.GetColumnCollationScopeCount;
+
+                // Scenario A: Selected database stays in catalog rowset (or restricted), but Result Set 2 returns NULL scope
+                mockService.DatabasesToReturn = new List<DatabaseInfo>
+                {
+                    new DatabaseInfo { Name = "AlphaDB", Collation = "SQL_Latin1_General_CP1_CI_AS" },
+                    new DatabaseInfo { Name = "TransientDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                };
+                mockService.ForceNullBatchedScope = true;
+
+                await vm.RefreshDatabasesAsync();
+
+                Assert(!vm.HasDetailedError,
+                    "RefreshDatabasesAsync must not surface an error when selected database goes restricted/offline.");
+                Assert(vm.Databases.Count == 2,
+                    "RefreshDatabasesAsync must still populate the refreshed catalog.");
+                Assert(vm.SelectedDatabase != null &&
+                       vm.SelectedDatabase.Name == "TransientDB" &&
+                       vm.SelectedDatabase.UserCharacterColumns == "Unknown" &&
+                       vm.SelectedDatabase.UserCharacterColumnCount == 0 &&
+                       vm.SelectedDatabase.RetainedColumnCount == 0,
+                    $"Restricted/offline selected database must mark scope as 'Unknown' (0, 0), got ('{vm.SelectedDatabase?.UserCharacterColumns}', {vm.SelectedDatabase?.UserCharacterColumnCount}, {vm.SelectedDatabase?.RetainedColumnCount}).");
+                Assert(mockService.GetColumnCollationScopeCount == scopeCallsBeforeRefresh,
+                    "Batched refresh returning null scope must suppress duplicate follow-up GetColumnCollationScopeAsync call.");
+
+                // Scenario B: Selected database was dropped before refresh
+                var droppedReference = vm.SelectedDatabase!;
+                droppedReference.UserCharacterColumnCount = 19;
+                droppedReference.RetainedColumnCount = 7;
+                mockService.DatabasesToReturn = new List<DatabaseInfo>
+                {
+                    new DatabaseInfo { Name = "AlphaDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                };
+
+                await vm.RefreshDatabasesAsync();
+
+                Assert(!vm.HasDetailedError && vm.Databases.Count == 1 && vm.Databases[0].Name == "AlphaDB",
+                    "RefreshDatabasesAsync must load remaining catalog when selected database was dropped.");
+                Assert(vm.SelectedDatabase == null,
+                    "SelectedDatabase must clear to null when dropped database is absent from refreshed catalog.");
+                Assert(droppedReference.UserCharacterColumns == "Unknown" &&
+                       droppedReference.UserCharacterColumnCount == 0 &&
+                       droppedReference.RetainedColumnCount == 0,
+                    "Dropped database instance must have scope reset to 'Unknown'.");
+            });
+
+            await RunAsyncTest("SelectedDatabase_SteppingAcross20DatabasesWithin120msDebounce_Cancels19TimersBeforeOpenConnection_AndRuns1ScopeQuery", async () =>
+            {
+                var logger = new LoggerService(System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"test_debounce_20dbs_{Guid.NewGuid()}.log"));
+                var twentyDatabases = Enumerable.Range(1, 20)
+                    .Select(i => new DatabaseInfo
+                    {
+                        Name = $"PerfDb_{i:D2}",
+                        Collation = "SQL_Latin1_General_CP1_CI_AS",
+                        CompatibilityLevel = "160",
+                        Owner = "sa",
+                        Size = "100 MB"
+                    })
+                    .ToList();
+
+                var scopeQueryCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    InitializationDataToReturn = new ServerInitializationData
+                    {
+                        Databases = twentyDatabases,
+                        SupportedCollations = new List<string> { "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_100_CI_AS" },
+                        DefaultBackupDirectory = @"C:\SQLBackups"
+                    },
+                    OnExecuteReader = (_, _) =>
+                    {
+                        var scopeTable = new DataTable();
+                        scopeTable.Columns.Add("user_character_column_count", typeof(int));
+                        scopeTable.Columns.Add("retained_column_count", typeof(int));
+                        scopeTable.Rows.Add(64, 29);
+                        scopeQueryCompleted.TrySetResult(true);
+                        return Task.FromResult<System.Data.Common.DbDataReader>(scopeTable.CreateDataReader());
+                    }
+                };
+
+                using var vm = new MainViewModel(
+                    dbService,
+                    logger,
+                    selectionScopeDebounceDelay: MainViewModel.DefaultSelectionScopeDebounceDelay)
+                {
+                    ServerName = "localhost"
+                };
+
+                Assert(vm.SelectionScopeDebounceDelay == TimeSpan.FromMilliseconds(120),
+                    $"DefaultSelectionScopeDebounceDelay must be 120 ms, got {vm.SelectionScopeDebounceDelay.TotalMilliseconds} ms.");
+
+                await vm.ConnectAsync();
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                bool busyObservedDuringDebounce = false;
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.IsBusy) && vm.IsBusy)
+                    {
+                        busyObservedDuringDebounce = true;
+                    }
+                };
+
+                // Rapidly keyboard-step across all 20 databases at 30 ms per step inside the 120 ms settle window
+                for (int i = 0; i < vm.Databases.Count; i++)
+                {
+                    vm.SelectedDatabase = vm.Databases[i];
+                    if (i < vm.Databases.Count - 1)
+                    {
+                        await Task.Delay(30);
+                    }
+                }
+
+                // Immediately after stepping onto the 20th database, 0 connections should have been opened yet
+                Assert(dbService.OpenedConnections.Count == 0,
+                    $"All 19 intermediate timers must cancel before OpenConnectionAsync; expected 0 opened connections immediately after step 20, got {dbService.OpenedConnections.Count}.");
+
+                var completed = await Task.WhenAny(scopeQueryCompleted.Task, Task.Delay(3000));
+                Assert(completed == scopeQueryCompleted.Task,
+                    "Final debounced scope query for the 20th database must complete after the 120 ms settle window.");
+
+                // Allow continuation after ExecuteReaderAsync to finish updating DatabaseInfo properties
+                await Task.Delay(30);
+
+                Assert(!busyObservedDuringDebounce && !vm.IsBusy,
+                    "IsBusy must remain false throughout debounced background selection scope checks.");
+                Assert(dbService.OpenedConnections.Count == 1 && dbService.ExecutedReaderCommands.Count == 1,
+                    $"Stepping across 20 databases within 120 ms settle window must open 1 connection and run 1 scope query, got {dbService.OpenedConnections.Count} connections and {dbService.ExecutedReaderCommands.Count} queries.");
+                Assert(dbService.ExecutedReaderCommands[0].CommandText.Contains("USE [PerfDb_20];", StringComparison.Ordinal),
+                    $"The single executed scope query must target PerfDb_20, got: {dbService.ExecutedReaderCommands[0].CommandText}");
+
+                for (int i = 0; i < 19; i++)
+                {
+                    Assert(vm.Databases[i].UserCharacterColumns == "Unknown",
+                        $"Intermediate database {vm.Databases[i].Name} must remain 'Unknown', got '{vm.Databases[i].UserCharacterColumns}'.");
+                }
+                Assert(vm.Databases[19].UserCharacterColumns == "64" && vm.Databases[19].RetainedColumnCount == 29,
+                    $"Settled database PerfDb_20 must update to (64, 29), got ({vm.Databases[19].UserCharacterColumns}, {vm.Databases[19].RetainedColumnCount}).");
+            });
+
+            await RunAsyncTest("TargetCollation_PartialInvalidEditsFireZeroQueries_AndValidSelectionSchedulesDebouncedRetainedCountUpdate", async () =>
+            {
+                var db = new DatabaseInfo { Name = "CollationEditDB", Collation = "SQL_Latin1_General_CP1_CI_AS" };
+                var scopeUpdatedTcs = new TaskCompletionSource<(int Total, int Retained)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo> { db },
+                    CollationsToReturn = new List<string>
+                    {
+                        "SQL_Latin1_General_CP1_CI_AS",
+                        "Latin1_General_100_CI_AS",
+                        "Latin1_General_100_BIN2"
+                    }
+                };
+
+                int callIndex = 0;
+                mockService.OnGetColumnCollationScope = async (_, targetCollation, ct) =>
+                {
+                    await Task.Yield();
+                    ct.ThrowIfCancellationRequested();
+                    callIndex++;
+                    var result = string.IsNullOrEmpty(targetCollation) ? (40, 0) : (40, 27);
+                    if (!string.IsNullOrEmpty(targetCollation))
+                    {
+                        scopeUpdatedTcs.TrySetResult(result);
+                    }
+                    return result;
+                };
+
+                using var vm = new MainViewModel(mockService);
+                await vm.ConnectAsync();
+
+                // Select database first with TimeSpan.Zero -> runs initial scope check with empty TargetCollation -> (40, 0)
+                vm.SelectedDatabase = vm.Databases[0];
+                await Task.Delay(20);
+                Assert(mockService.GetColumnCollationScopeCount == 1 &&
+                       vm.SelectedDatabase!.UserCharacterColumnCount == 40 &&
+                       vm.SelectedDatabase.RetainedColumnCount == 0,
+                    $"Initial selection must record (40, 0) in 1 scope call, got count={mockService.GetColumnCollationScopeCount}, retained={vm.SelectedDatabase?.RetainedColumnCount}.");
+
+                // Enable 80 ms debounce for interactive TargetCollation typing simulation
+                vm.SelectionScopeDebounceDelay = TimeSpan.FromMilliseconds(80);
+                bool busyObserved = false;
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.IsBusy) && vm.IsBusy)
+                    {
+                        busyObserved = true;
+                    }
+                };
+
+                // Partial / invalid / redundant collation edits must fire 0 SQL queries even after waiting past debounce window
+                vm.TargetCollation = "L";
+                vm.TargetCollation = "Latin1_General_";
+                vm.TargetCollation = "Invalid!Collation;";
+                vm.TargetCollation = "SQL_Latin1_General_CP1_CI_AS"; // Matches current DB collation -> invalid target
+                vm.TargetCollation = "";
+                await Task.Delay(130);
+
+                Assert(mockService.GetColumnCollationScopeCount == 1,
+                    $"Partial/invalid/matching TargetCollation edits must fire 0 SQL queries; expected 1 total call, got {mockService.GetColumnCollationScopeCount}.");
+
+                // Rapidly switch between two valid collations inside debounce window -> only final valid collation runs
+                vm.TargetCollation = "Latin1_General_100_BIN2";
+                await Task.Delay(10);
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                Assert(mockService.GetColumnCollationScopeCount == 1,
+                    "Debounced valid TargetCollation edit must wait for settle window before calling GetColumnCollationScopeAsync.");
+
+                var completed = await Task.WhenAny(scopeUpdatedTcs.Task, Task.Delay(2000));
+                Assert(completed == scopeUpdatedTcs.Task,
+                    "Valid TargetCollation must trigger debounced scope update after settle window.");
+                await Task.Delay(30);
+
+                Assert(!busyObserved && !vm.IsBusy,
+                    "IsBusy must stay false during debounced TargetCollation scope refresh.");
+                Assert(mockService.GetColumnCollationScopeCount == 2 &&
+                       mockService.ScopeInspectedCalls[1] == ("CollationEditDB", "Latin1_General_100_CI_AS"),
+                    $"Expected exactly 1 debounced query for 'Latin1_General_100_CI_AS', got {mockService.GetColumnCollationScopeCount - 1} calls.");
+                Assert(vm.SelectedDatabase != null &&
+                       vm.SelectedDatabase.RetainedColumnCount == 27 &&
+                       vm.SelectedDatabase.UserCharacterColumns == "40",
+                    $"SelectedDatabase must update RetainedColumnCount to 27 while keeping 40 total columns, got ({vm.SelectedDatabase?.UserCharacterColumns}, {vm.SelectedDatabase?.RetainedColumnCount}).");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_Configures120msSelectionScopeDebounceDelay_WhileViewModelDefaultsToZeroForTests", () =>
+            {
+                using var defaultVm = new MainViewModel(new MockDatabaseService());
+                Assert(defaultVm.SelectionScopeDebounceDelay == TimeSpan.Zero,
+                    "MainViewModel default SelectionScopeDebounceDelay must be TimeSpan.Zero for deterministic synchronous unit tests.");
+                Assert(MainViewModel.DefaultSelectionScopeDebounceDelay == TimeSpan.FromMilliseconds(120),
+                    "MainViewModel.DefaultSelectionScopeDebounceDelay must be 120 ms.");
+
+                string csPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csContent = System.IO.File.ReadAllText(csPath);
+                Assert(csContent.Contains("SelectionScopeDebounceDelay = TimeSpan.FromMilliseconds(120);", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must configure SelectionScopeDebounceDelay = TimeSpan.FromMilliseconds(120) for interactive UI usage.");
             });
 
             RunSyncTest("AppXaml_FluidControlStyles_SecondaryButtonSmall_ComboBoxItem_AndCardHeader_Configured", () =>
