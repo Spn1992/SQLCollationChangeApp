@@ -55,12 +55,14 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes", Test_MSBuildLogParser_ParseText_DeduplicatesAnsiFormattingAndPathSlashes);
             RunTest("MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics", Test_MSBuildLogParser_ParseText_PreservesSameLineDistinctErrorsAndMultiProjectDiagnostics);
             RunTest("MSBuildLogParser_ParseLine_And_ParseText_ExtractsMSB3073RunnerErrors", Test_MSBuildLogParser_ParseLine_And_ParseText_ExtractsMSB3073RunnerErrors);
+            RunTest("MSBuildLogParser_ParseLine_UnicodeSpecialPathsBalancedBracketsAndAnalyzerCodes", Test_MSBuildLogParser_ParseLine_UnicodeSpecialPathsBalancedBracketsAndAnalyzerCodes);
 
             // 1.5 AnsiCleaner Tests
             RunTest("AnsiCleaner_Clean_HandlesNullAndEmpty", Test_AnsiCleaner_Clean_HandlesNullAndEmpty);
             RunTest("AnsiCleaner_Clean_RemovesColorCodes", Test_AnsiCleaner_Clean_RemovesColorCodes);
             RunTest("AnsiCleaner_Clean_RemovesCursorMovementCodes", Test_AnsiCleaner_Clean_RemovesCursorMovementCodes);
             RunTest("AnsiCleaner_Clean_PreservesRegularLogTextAndPunctuation", Test_AnsiCleaner_Clean_PreservesRegularLogTextAndPunctuation);
+            RunTest("AnsiCleaner_CleanAndStripEscapeSequences_Osc8Osc9AndIndentation", Test_AnsiCleaner_CleanAndStripEscapeSequences_Osc8Osc9AndIndentation);
 
             // 2. TestExecutionLogParser Tests
             RunTest("TestExecutionLogParser_ParseCustomRunner_ExtractsFailedClassAndAssertion", Test_TestExecutionLogParser_ParseCustomRunner);
@@ -74,8 +76,11 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("TestExecutionLogParser_ParsePerformance_Under10Seconds", Test_TestExecutionLogParser_ParsePerformance_Under10Seconds);
             RunTest("TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds", Test_TestExecutionLogParser_BlankLineRun80000_ParsesLinearlyUnder2Seconds);
             RunTest("TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases", Test_TestExecutionLogParser_BlankLineLookaheadJumpAndCap_PreservesEdgeCases);
+            RunTest("TestExecutionLogParser_MultiParagraphBlankLinesAndTrimBlankEdges", Test_TestExecutionLogParser_MultiParagraphBlankLinesAndTrimBlankEdges);
+            RunTest("TestExecutionLogParser_BalancedFailHeadersAndClrFatalCrashes", Test_TestExecutionLogParser_BalancedFailHeadersAndClrFatalCrashes);
             RunTest("LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures", Test_LogStreamParser_Parse_SinglePassDeduplicatesDiagnosticsAndExtractsMultilineFailures);
             RunTest("LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader", Test_LogStreamParser_Parse_HandlesNullParsersAnsiWhitespaceEmptyStreamAndNullReader);
+            RunTest("LogStreamParser_Parse_IsolatesActiveFailureBlocksFromCompilerDiagnostics", Test_LogStreamParser_Parse_IsolatesActiveFailureBlocksFromCompilerDiagnostics);
 
             // 3. InterfaceDefinitionResolver Tests
             RunTest("InterfaceDefinitionResolver_ParseCs0535Message_ExtractsComponents", Test_InterfaceDefinitionResolver_ParseCs0535Message);
@@ -1686,6 +1691,315 @@ Inner continuation detail
                 threwArgNull = true;
             }
             Assert(threwArgNull, "Expected LogStreamParser.Parse(null, ...) to throw ArgumentNullException for 'reader'.");
+        }
+
+        static void Test_MSBuildLogParser_ParseLine_UnicodeSpecialPathsBalancedBracketsAndAnalyzerCodes()
+        {
+            var parser = new MSBuildLogParser();
+
+            // 1. Unicode, #, $, [, ] in <file> and nested/balanced brackets in <project>, plus String[] in IL2026 message
+            string il2026WithBracketedProject =
+                "/app/Données/Übung#1/$build/[generated]/Sérialiseur.cs(42,13): warning IL2026: Using member 'JsonHelper.Deserialize<String[]>(String[])' which has '[RequiresUnreferencedCode]' [/app/Données/Übung#1/$build/[generated]/MyApp.csproj]";
+            var il2026 = parser.ParseLine(il2026WithBracketedProject);
+            Assert(il2026 != null, "Expected IL2026 with Unicode/#/$ and [generated] paths to parse.");
+            Assert(il2026!.Code == "IL2026", $"Expected IL2026, got {il2026.Code}");
+            Assert(il2026.Severity == DiagnosticSeverity.Warning, $"Expected Warning, got {il2026.Severity}");
+            Assert(il2026.FilePath == "/app/Données/Übung#1/$build/[generated]/Sérialiseur.cs", $"Unexpected FilePath '{il2026.FilePath}'");
+            Assert(il2026.ProjectPath == "/app/Données/Übung#1/$build/[generated]/MyApp.csproj", $"Unexpected ProjectPath '{il2026.ProjectPath}'");
+            Assert(il2026.Message == "Using member 'JsonHelper.Deserialize<String[]>(String[])' which has '[RequiresUnreferencedCode]'",
+                $"Expected String[] and [RequiresUnreferencedCode] preserved in Message, got '{il2026.Message}'");
+
+            // 2. IL2026 without [project] suffix ending with String[] and [System.String[]] keeps Message intact and ProjectPath empty
+            string il2026TrailingArrayToken =
+                "Services/TrimTarget.cs(19,9): warning IL2026: Member [TrimTarget] references unreferenced array type String[]";
+            var il2026NoProj = parser.ParseLine(il2026TrailingArrayToken);
+            Assert(il2026NoProj != null, "Expected project-free IL2026 ending in String[] to parse.");
+            Assert(il2026NoProj!.Message == "Member [TrimTarget] references unreferenced array type String[]",
+                $"Expected full IL2026 message preserved, got '{il2026NoProj.Message}'");
+            Assert(string.IsNullOrEmpty(il2026NoProj.ProjectPath), $"Expected empty ProjectPath, got '{il2026NoProj.ProjectPath}'");
+
+            string il2026BracketedArrayType =
+                "Services/TrimTarget.cs(21,9): warning IL2026: Unreferenced parameter type [System.String[]]";
+            var il2026BracketArr = parser.ParseLine(il2026BracketedArrayType);
+            Assert(il2026BracketArr != null, "Expected IL2026 ending in [System.String[]] to parse.");
+            Assert(il2026BracketArr!.Message == "Unreferenced parameter type [System.String[]]",
+                $"Expected [System.String[]] kept in Message, got '{il2026BracketArr.Message}'");
+            Assert(string.IsNullOrEmpty(il2026BracketArr.ProjectPath), $"Expected empty ProjectPath, got '{il2026BracketArr.ProjectPath}'");
+
+            // 3. Windows drive with nested balanced brackets, #, $, and Unicode, plus 3-digit VSTHRD200 and 4-digit IL3050 / AD0001
+            string vsthrdCoord =
+                @"C:\Work\Проект#2\$Out\[outer [generated]]\AsyncWorker.cs(88,21): warning VSTHRD200: Use ""Async"" suffix for async methods [C:\Work\Проект#2\$Out\[outer [generated]]\Worker.csproj]";
+            var vsthrd = parser.ParseLine(vsthrdCoord);
+            Assert(vsthrd != null, "Expected coordinate VSTHRD200 with nested Windows bracketed paths to parse.");
+            Assert(vsthrd!.Code == "VSTHRD200" && vsthrd.Severity == DiagnosticSeverity.Warning, $"Unexpected VSTHRD200 result: {vsthrd.Code}/{vsthrd.Severity}");
+            Assert(vsthrd.FilePath == @"C:\Work\Проект#2\$Out\[outer [generated]]\AsyncWorker.cs", $"Unexpected FilePath '{vsthrd.FilePath}'");
+            Assert(vsthrd.ProjectPath == @"C:\Work\Проект#2\$Out\[outer [generated]]\Worker.csproj", $"Unexpected ProjectPath '{vsthrd.ProjectPath}'");
+
+            string ad0001CoordFree =
+                "CSC : warning AD0001: Analyzer 'CustomAnalyzer' threw an exception of type 'System.NullReferenceException' [/work/C#Solution/$src/[generated]/App.csproj]";
+            var ad0001 = parser.ParseLine(ad0001CoordFree);
+            Assert(ad0001 != null, "Expected coordinate-free AD0001 warning to parse.");
+            Assert(ad0001!.Code == "AD0001" && ad0001.FilePath == "CSC", $"Unexpected AD0001 parse: {ad0001.Code} / {ad0001.FilePath}");
+            Assert(ad0001.ProjectPath == "/work/C#Solution/$src/[generated]/App.csproj", $"Unexpected AD0001 ProjectPath '{ad0001.ProjectPath}'");
+
+            string il3050CoordFree =
+                "/work/日本語/$aot/[generated]/NativeHost.csproj : error IL3050: Using member 'System.Type.MakeGenericType(Type[])' which has 'RequiresDynamicCodeAttribute' [/work/日本語/$aot/[generated]/NativeHost.csproj]";
+            var il3050 = parser.ParseLine(il3050CoordFree);
+            Assert(il3050 != null, "Expected coordinate-free IL3050 error to parse.");
+            Assert(il3050!.Code == "IL3050" && il3050.Severity == DiagnosticSeverity.Error, $"Unexpected IL3050 parse: {il3050.Code}/{il3050.Severity}");
+            Assert(il3050.FilePath == "/work/日本語/$aot/[generated]/NativeHost.csproj", $"Unexpected IL3050 FilePath '{il3050.FilePath}'");
+            Assert(il3050.ProjectPath == "/work/日本語/$aot/[generated]/NativeHost.csproj", $"Unexpected IL3050 ProjectPath '{il3050.ProjectPath}'");
+
+            string vsthrdCoordFree =
+                "CSC : error VSTHRD200: Missing Async suffix in public contract [App.csproj]";
+            var vsthrdFree = parser.ParseLine(vsthrdCoordFree);
+            Assert(vsthrdFree != null && vsthrdFree.Code == "VSTHRD200" && vsthrdFree.Severity == DiagnosticSeverity.Error,
+                "Expected coordinate-free 3-digit VSTHRD200 error to parse.");
+
+            // 4. Reject invalid path characters :*?"<>| in <file> and <project>, and reject message severities
+            string[] invalidFileLines =
+            {
+                "bad*path.cs(10,5): error CS1002: ; expected",
+                "bad?path.cs(10,5): error CS1002: ; expected",
+                "\"quoted.cs\"(10,5): error CS1002: ; expected",
+                "bad<path>.cs(10,5): error CS1002: ; expected",
+                "bad|path.cs(10,5): error CS1002: ; expected",
+                "bad:path.cs(10,5): error CS1002: ; expected",
+                "bad*path.csproj : error NU1605: Package downgrade",
+                "message VSTHRD200: Informational analyzer output",
+                "CSC : message AD0001: error CS1002: Quoted error inside message severity"
+            };
+            foreach (string invalid in invalidFileLines)
+            {
+                Assert(parser.ParseLine(invalid) == null, $"Expected invalid/message line to be rejected: {invalid}");
+            }
+
+            string urlTrailingBracket =
+                "Program.cs(10,5): warning IL2026: Trimming warning details [https://aka.ms/dotnet-illink]";
+            var diagUrl = parser.ParseLine(urlTrailingBracket);
+            Assert(diagUrl != null, "Expected diagnostic with trailing URL bracket in message to parse.");
+            Assert(string.IsNullOrEmpty(diagUrl!.ProjectPath), $"Expected URL with ':' to be rejected as ProjectPath, got '{diagUrl.ProjectPath}'");
+            Assert(diagUrl.Message.EndsWith("[https://aka.ms/dotnet-illink]", StringComparison.Ordinal),
+                $"Expected trailing URL bracket to remain in Message, got '{diagUrl.Message}'");
+        }
+
+        static void Test_AnsiCleaner_CleanAndStripEscapeSequences_Osc8Osc9AndIndentation()
+        {
+            // OSC-8 BEL-terminated hyperlink
+            string osc8Bel = "\u001b]8;;file:///app/Services/DatabaseService.cs\u0007Services/DatabaseService.cs\u001b]8;;\u0007(11,36): error CS0535: Missing member";
+            Assert(AnsiCleaner.Clean(osc8Bel) == "Services/DatabaseService.cs(11,36): error CS0535: Missing member",
+                $"Failed BEL-terminated OSC-8 stripping: '{AnsiCleaner.Clean(osc8Bel)}'");
+
+            // OSC-8 ST-terminated hyperlink with parameters + CSI colors
+            string osc8St = "  \u001b[31;1m\u001b]8;id=diag-1;https://learn.microsoft.com/dotnet/csharp/cs0535\u001b\\error CS0535\u001b]8;;\u001b\\\u001b[0m  ";
+            Assert(AnsiCleaner.Clean(osc8St) == "error CS0535",
+                $"Failed ST-terminated OSC-8 + CSI stripping: '{AnsiCleaner.Clean(osc8St)}'");
+
+            // OSC-9 BEL and ST terminal progress / ConEmu sequences
+            string osc9Mixed = "\u001b]9;4;1;35\u0007  Building project... \u001b]9;4;0;\u001b\\";
+            Assert(AnsiCleaner.Clean(osc9Mixed) == "Building project...",
+                $"Failed OSC-9 BEL/ST stripping: '{AnsiCleaner.Clean(osc9Mixed)}'");
+
+            // StripEscapeSequences preserves leading/trailing whitespace for indentation boundary checks
+            string indentedEscaped = "    \u001b[33m\u001b]8;;file:///app/Foo.cs\u0007Foo.cs\u001b]8;;\u0007(10,5): warning VSTHRD200: Use Async suffix\u001b[0m  ";
+            string untrimmed = AnsiCleaner.StripEscapeSequences(indentedEscaped);
+            Assert(untrimmed == "    Foo.cs(10,5): warning VSTHRD200: Use Async suffix  ",
+                $"Expected StripEscapeSequences to preserve exact indentation, got '{untrimmed}'");
+
+            // MSBuildLogParser parses OSC-8 wrapped file and code diagnostic lines end-to-end
+            var msbuildParser = new MSBuildLogParser();
+            string oscDiagLine = "\u001b]9;4;1;80\u0007\u001b]8;;file:///app/Program.cs\u001b\\Program.cs\u001b]8;;\u001b\\(12,5): warning \u001b]8;;https://aka.ms/vsthrd200\u0007VSTHRD200\u001b]8;;\u0007: Use Async suffix [App.csproj]\u001b]9;4;0\u0007";
+            var parsed = msbuildParser.ParseLine(oscDiagLine);
+            Assert(parsed != null && parsed.FilePath == "Program.cs" && parsed.Code == "VSTHRD200" && parsed.ProjectPath == "App.csproj",
+                "Expected MSBuildLogParser to parse diagnostic wrapped in OSC-8 and OSC-9 sequences.");
+        }
+
+        static void Test_TestExecutionLogParser_MultiParagraphBlankLinesAndTrimBlankEdges()
+        {
+            var parser = new TestExecutionLogParser();
+            string log = @"
+  [FAIL] PreflightValidationTests.ValidateSchema_BlocksDependentObjects - CollationModifier.Exceptions.PreflightValidationException: Pre-flight validation failed:
+
+1. Index 'IX_Orders_Code' depends on column 'Code'.
+2. Function 'fn_NormalizeCode' is schema-bound.
+
+Drop blocking objects and retry the collation change.
+
+
+   at CollationModifier.Services.DatabaseService.RunPreflightAsync() in /app/DatabaseService.cs:line 214
+   at CollationModifier.Tests.PreflightValidationTests.ValidateSchema_BlocksDependentObjects() in /app/PreflightTests.cs:line 72
+
+  [FAIL] AssertionFormattingTests.MultiParagraphWithoutStack - Assertion Failed: Values diverged
+
+Context paragraph describing input batch #42.
+
+Expected: ""SQL_Latin1_General_CP1_CI_AS""
+Actual:   ""Latin1_General_100_CI_AS_SC_UTF8""
+
+
+  [PASS] PreflightValidationTests.CleanSchema_Passes
+";
+
+            var failures = parser.ParseText(log);
+            Assert(failures.Count == 2, $"Expected 2 multi-paragraph failures, got {failures.Count}");
+
+            string expectedMsg1 = string.Join("\n", new[]
+            {
+                "CollationModifier.Exceptions.PreflightValidationException: Pre-flight validation failed:",
+                "",
+                "1. Index 'IX_Orders_Code' depends on column 'Code'.",
+                "2. Function 'fn_NormalizeCode' is schema-bound.",
+                "",
+                "Drop blocking objects and retry the collation change."
+            });
+            Assert(failures[0].AssertionFailureMessage == expectedMsg1,
+                $"Expected multi-paragraph message with interior blank lines and trimmed outer blanks, got:\n'{failures[0].AssertionFailureMessage}'");
+            Assert(failures[0].StackTrace.Contains("RunPreflightAsync") &&
+                   failures[0].StackTrace.Contains("ValidateSchema_BlocksDependentObjects"),
+                $"Expected trailing stack trace after multi-paragraph message, got:\n'{failures[0].StackTrace}'");
+
+            string expectedMsg2 = string.Join("\n", new[]
+            {
+                "Assertion Failed: Values diverged",
+                "",
+                "Context paragraph describing input batch #42.",
+                "",
+                "Expected: \"SQL_Latin1_General_CP1_CI_AS\"",
+                "Actual:   \"Latin1_General_100_CI_AS_SC_UTF8\""
+            });
+            Assert(failures[1].AssertionFailureMessage == expectedMsg2,
+                $"Expected multi-paragraph stackless assertion message preserved intact, got:\n'{failures[1].AssertionFailureMessage}'");
+            Assert(string.IsNullOrEmpty(failures[1].StackTrace), $"Expected empty StackTrace for second failure, got '{failures[1].StackTrace}'");
+        }
+
+        static void Test_TestExecutionLogParser_BalancedFailHeadersAndClrFatalCrashes()
+        {
+            var parser = new TestExecutionLogParser();
+            string log = @"
+  [FAIL] CollationModifier.Tests.GenericSuite<System.Collections.Generic.Dictionary<string, int[]>>.Validate<(int Id, string Label)>(expr: ""a(1) - b:2"", delim: ')', tag: ""x:y"") - Assertion Failed: Mismatch on parameterized generic case
+   at CollationModifier.Tests.GenericSuite`1.Validate[T](String expr, Char delim, String tag) in /app/GenericSuite.cs:line 54
+FAIL: ParserSuite.ScanTokens(input: ""say \""hello - world: (ok)\"""", predicate: x => x > 0) : Expected 3 tokens
+   at CollationModifier.Tests.ParserSuite.ScanTokens(String input, Func`2 predicate) in /app/ParserSuite.cs:line 88
+Testhost process exited with error: Stack overflow.
+Repeat 18420 times:
+--------------------------------
+   at CollationModifier.Services.RecursiveScanner.VisitNode(Int32)
+   at CollationModifier.Services.RecursiveScanner.Step(Int32)
+--------------------------------
+   at CollationModifier.Tests.ScannerTests.DeepCycle_TriggersOverflow()
+   at CollationModifier.Tests.Program.Main(System.String[])
+Test host process crashed : Process terminated. Assertion failed.
+Corrupted state detected in transaction coordinator.
+   at System.Environment.FailFast(System.String, System.Exception)
+   at CollationModifier.Services.TransactionCoordinator.AbortFatal() in /app/TransactionCoordinator.cs:line 91
+System.InvalidOperationException: Transaction journal checksum mismatch
+   at CollationModifier.Services.TransactionCoordinator.VerifyChecksum() in /app/TransactionCoordinator.cs:line 44
+Stack overflow.
+Process terminated. Assertion failed.
+";
+
+            var failures = parser.ParseText(log);
+            Assert(failures.Count == 6, $"Expected 6 failures (2 complex [FAIL] + 2 stacked crashes + 2 stackless crashes), got {failures.Count}");
+
+            // 1. Nested generic class + tuple generic method + quoted ')', '-', ':'
+            Assert(failures[0].TestClass == "CollationModifier.Tests.GenericSuite<System.Collections.Generic.Dictionary<string, int[]>>",
+                $"Unexpected generic TestClass: '{failures[0].TestClass}'");
+            Assert(failures[0].TestMethod == "Validate<(int Id, string Label)>(expr: \"a(1) - b:2\", delim: ')', tag: \"x:y\")",
+                $"Unexpected generic parameterized TestMethod: '{failures[0].TestMethod}'");
+            Assert(failures[0].AssertionFailureMessage == "Assertion Failed: Mismatch on parameterized generic case",
+                $"Unexpected message: '{failures[0].AssertionFailureMessage}'");
+
+            // 2. Escaped quotes + lambda '>' inside parens before ':'
+            Assert(failures[1].TestClass == "ParserSuite", $"Expected ParserSuite, got '{failures[1].TestClass}'");
+            Assert(failures[1].TestMethod == "ScanTokens(input: \"say \\\"hello - world: (ok)\\\"\", predicate: x => x > 0)",
+                $"Unexpected TestMethod: '{failures[1].TestMethod}'");
+            Assert(failures[1].AssertionFailureMessage == "Expected 3 tokens", $"Unexpected message: '{failures[1].AssertionFailureMessage}'");
+
+            // 3. CLR Stack overflow with Repeat <N> times: and ---- dividers
+            Assert(failures[2].TestClass == "CollationModifier.Services.RecursiveScanner" && failures[2].TestMethod == "VisitNode",
+                $"Expected crash origin RecursiveScanner.VisitNode, got '{failures[2].TestClass}.{failures[2].TestMethod}'");
+            Assert(failures[2].AssertionFailureMessage == "Stack overflow.",
+                $"Expected 'Stack overflow.' message, got '{failures[2].AssertionFailureMessage}'");
+            Assert(failures[2].StackTrace.Contains("Repeat 18420 times:") &&
+                   failures[2].StackTrace.Contains("VisitNode(Int32)") &&
+                   failures[2].StackTrace.Contains("DeepCycle_TriggersOverflow()"),
+                $"Expected frames both inside and after Repeat divider block, got:\n{failures[2].StackTrace}");
+
+            // 4. CLR Process terminated (FailFast with secondary exception stack)
+            Assert(failures[3].TestClass == "CollationModifier.Services.TransactionCoordinator" && failures[3].TestMethod == "AbortFatal",
+                $"Expected crash origin TransactionCoordinator.AbortFatal, got '{failures[3].TestClass}.{failures[3].TestMethod}'");
+            Assert(failures[3].AssertionFailureMessage.Contains("Process terminated. Assertion failed.") &&
+                   failures[3].AssertionFailureMessage.Contains("Corrupted state detected") &&
+                   failures[3].AssertionFailureMessage.Contains("System.InvalidOperationException: Transaction journal checksum mismatch"),
+                $"Expected full FailFast message and exception details, got:\n{failures[3].AssertionFailureMessage}");
+            Assert(failures[3].StackTrace.Contains("AbortFatal()") && failures[3].StackTrace.Contains("VerifyChecksum()"),
+                $"Expected both FailFast stack and exception stack, got:\n{failures[3].StackTrace}");
+
+            // 5 & 6. Stackless crashes resolve descriptive fallback names
+            Assert(failures[4].TestClass == "StackOverflow" && failures[4].TestMethod == "StackOverflowException",
+                $"Expected StackOverflow.StackOverflowException fallback, got '{failures[4].TestClass}.{failures[4].TestMethod}'");
+            Assert(failures[5].TestClass == "ProcessTerminated" && failures[5].TestMethod == "AssertionFailed",
+                $"Expected ProcessTerminated.AssertionFailed fallback, got '{failures[5].TestClass}.{failures[5].TestMethod}'");
+        }
+
+        static void Test_LogStreamParser_Parse_IsolatesActiveFailureBlocksFromCompilerDiagnostics()
+        {
+            var msbuildParser = new MSBuildLogParser();
+            var testParser = new TestExecutionLogParser();
+
+            string topLevelPreWarning = "Services/Startup.cs(14,9): warning VSTHRD200: Use \"Async\" suffix in method name [CollationModifier.csproj]";
+            string topLevelPostRunnerError = "/app/SQLCollationChangeApp/Directory.ConsoleTestRunner.targets(22,5): error MSB3073: Console test runner 'MSBuildDiagnosticPatcher.Tests' failed with exit code 1. [/app/SQLCollationChangeApp/MSBuildDiagnosticPatcher.Tests/MSBuildDiagnosticPatcher.Tests.csproj]";
+            string topLevelPostCompilerError = "Services/DatabaseService.cs(11,36): error CS0535: 'DatabaseService' does not implement interface member 'IDatabaseService.PingAsync()' [CollationModifier.csproj]";
+
+            string log = string.Join("\n", new[]
+            {
+                topLevelPreWarning,
+                "  [FAIL] DiagnosticParserTests.ShouldNotPolluteReport - Assertion Failed: Unexpected build output:",
+                "\"Services/Quoted.cs(10,5): error CS1002: ; expected [App.csproj]\"",
+                "    Services/Indented.cs(20,9): warning IL2026: Indented diagnostic inside failure block [App.csproj]",
+                "Services/UnindentedBeforeStack.cs(30,1): error IL3050: Unindented diagnostic inside exception message [App.csproj]",
+                "   at MSBuildDiagnosticPatcher.Tests.DiagnosticParserTests.ShouldNotPolluteReport() in /app/Tests.cs:line 101",
+                topLevelPostRunnerError,
+                "  Failed VstestDiagnosticIsolationTests.CapturesEmbeddedDiagnostics [18 ms]",
+                "  Error Message:",
+                "   Expected clean build, got:",
+                "   Services/VstestIndented.cs(12,4): error CS0103: The name 'missing' does not exist [App.csproj]",
+                "Services/VstestUnindented.cs(15,8): warning AD0001: Analyzer threw inside VSTest message [App.csproj]",
+                "  Stack Trace:",
+                "     at VstestDiagnosticIsolationTests.CapturesEmbeddedDiagnostics() in /app/VstestTests.cs:line 55",
+                "  Standard Output Messages:",
+                "   Services/VstestStdout.cs(99,1): error MSB1003: Diagnostic printed to test stdout [App.csproj]",
+                topLevelPostCompilerError,
+                "Build FAILED."
+            });
+
+            using var reader = new StringReader(log);
+            var (diagnostics, testFailures) = LogStreamParser.Parse(reader, msbuildParser, testParser);
+
+            Assert(testFailures.Count == 2, $"Expected 2 isolated test failures, got {testFailures.Count}");
+            Assert(testFailures[0].TestClass == "DiagnosticParserTests" && testFailures[0].TestMethod == "ShouldNotPolluteReport",
+                $"Unexpected first failure: {testFailures[0].TestClass}.{testFailures[0].TestMethod}");
+            Assert(testFailures[0].AssertionFailureMessage.Contains("Services/Quoted.cs") &&
+                   testFailures[0].AssertionFailureMessage.Contains("Services/Indented.cs") &&
+                   testFailures[0].AssertionFailureMessage.Contains("Services/UnindentedBeforeStack.cs"),
+                $"Expected quoted, indented, and stack-followed diagnostic lines preserved in [FAIL] message, got:\n{testFailures[0].AssertionFailureMessage}");
+            Assert(testFailures[0].StackTrace.Contains("ShouldNotPolluteReport()"),
+                $"Expected [FAIL] stack trace preserved after embedded diagnostics, got:\n{testFailures[0].StackTrace}");
+
+            Assert(testFailures[1].TestClass == "VstestDiagnosticIsolationTests" && testFailures[1].TestMethod == "CapturesEmbeddedDiagnostics",
+                $"Unexpected second failure: {testFailures[1].TestClass}.{testFailures[1].TestMethod}");
+            Assert(testFailures[1].AssertionFailureMessage.Contains("Services/VstestIndented.cs") &&
+                   testFailures[1].AssertionFailureMessage.Contains("Services/VstestUnindented.cs"),
+                $"Expected VSTest Error Message to retain embedded diagnostics without premature boundary break, got:\n{testFailures[1].AssertionFailureMessage}");
+            Assert(testFailures[1].StackTrace.Contains("CapturesEmbeddedDiagnostics()"),
+                $"Expected VSTest Stack Trace preserved, got:\n{testFailures[1].StackTrace}");
+
+            // Only the 3 real top-level diagnostics (VSTHRD200, MSB3073, CS0535) must be recorded!
+            Assert(diagnostics.Count == 3,
+                $"Expected exactly 3 top-level diagnostics (0 from active test blocks), got {diagnostics.Count}: {string.Join(", ", diagnostics.Select(d => d.Code + "@" + d.FilePath))}");
+            Assert(diagnostics[0].Code == "VSTHRD200" && diagnostics[0].FilePath == "Services/Startup.cs", $"Unexpected diag[0]: {diagnostics[0]}");
+            Assert(diagnostics[1].Code == "MSB3073", $"Unexpected diag[1]: {diagnostics[1]}");
+            Assert(diagnostics[2].Code == "CS0535" && diagnostics[2].FilePath == "Services/DatabaseService.cs", $"Unexpected diag[2]: {diagnostics[2]}");
         }
 
         // 3. InterfaceDefinitionResolver Tests

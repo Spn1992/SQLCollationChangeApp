@@ -8,12 +8,18 @@ namespace MSBuildDiagnosticPatcher.Parsers
 {
     public class MSBuildLogParser
     {
+        private const string FileOriginPattern =
+            @"(?<file>(?:[a-zA-Z]:(?=[^\s:*?""<>|\x00-\x1F]))?[^\s:*?""<>|'\x00-\x1F][^:*?""<>|\r\n\x00-\x1F]*?)";
+
+        private const string ProjectSuffixPattern =
+            @"(?:\s+\[(?<project>(?:[a-zA-Z]:(?=[^\s:*?""<>|\x00-\x1F]))?(?=[^\s:*?""<>|\x00-\x1F])(?=.*(?:[/\\]|\.[\p{L}\p{N}]))(?:(?>[^:*?""<>|\[\]\r\n\x00-\x1F]+)|(?<pbr>\[)|(?<-pbr>\]))+(?(pbr)(?!))(?<!\[\]\s*))\])?\s*$";
+
         private static readonly Regex CompilerDiagnosticRegex = new Regex(
-            @"^(?>\d+(?::\d+)?>\s*|)(?<file>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~][a-zA-Z0-9_\-./\\ ()@+~]*?)\((?<line>\d+)(?:,(?<col>\d+)(?:,\d+){0,2})?\):\s*(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>[A-Za-z]{1,8}\d{4,5}[a-zA-Z]?):\s*(?<message>.*?)(?:\s+\[(?<project>[^\]]+)\])?\s*$",
+            @"^(?>\d+(?::\d+)?>\s*|)" + FileOriginPattern + @"\((?<line>\d+)(?:,(?<col>\d+)(?:,\d+){0,2})?\):\s*(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>[A-Za-z]{1,8}\d{3,5}[a-zA-Z]?):\s*(?<message>.*?)" + ProjectSuffixPattern,
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static readonly Regex MSBuildErrorRegex = new Regex(
-            @"^(?>\d+(?::\d+)?>\s*|)(?:(?!(?:[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?:fatal error|error|warning|info|message)\s+[A-Za-z]{1,8}\d{3,5}[a-zA-Z]?\s*:)(?<file>(?:[a-zA-Z]:)?[a-zA-Z0-9_\-./\\()@+~][a-zA-Z0-9_\-./\\ ()@+~]*?)\s*:\s*)?(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>(?:CS|BC|FS|MSB|NETSDK|NU|MC|CA|SYSLIB)\d{4,5}[a-zA-Z]?):\s*(?<message>.*?)(?:\s+\[(?<project>[^\]]+)\])?\s*$",
+            @"^(?>\d+(?::\d+)?>\s*|)(?:(?!(?:[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?:fatal error|error|warning|info|message)\s+[A-Za-z]{1,8}\d{3,5}[a-zA-Z]?\s*:)" + FileOriginPattern + @"\s*:\s*)?(?:(?!fatal\s+error\b)[a-zA-Z][a-zA-Z0-9_\-]*\s+){0,3}(?<severity>fatal error|error|warning|info)\s+(?<code>(?:CS|BC|FS|MSB|NETSDK|NU|MC|CA|SYSLIB|AD|IL|VSTHRD)\d{3,5}[a-zA-Z]?):\s*(?<message>.*?)" + ProjectSuffixPattern,
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public List<CompilerDiagnostic> ParseText(string logContent)
@@ -130,7 +136,7 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 idx--;
             }
 
-            // 4 or 5 digits
+            // 3 to 5 digits
             int digits = 0;
             while (idx >= 0 && line[idx] >= '0' && line[idx] <= '9')
             {
@@ -138,12 +144,12 @@ namespace MSBuildDiagnosticPatcher.Parsers
                 idx--;
             }
 
-            if (digits < 4 || digits > 5)
+            if (digits < 3 || digits > 5)
             {
                 return false;
             }
 
-            // Prefix letters (CS, BC, FS, NU, MC, CA, MSB, NETSDK, SYSLIB)
+            // Prefix letters (CS, BC, FS, NU, MC, CA, MSB, NETSDK, SYSLIB, AD, IL, VSTHRD)
             int prefixEnd = idx + 1;
             while (idx >= 0 && IsAsciiLetter(line[idx]))
             {
@@ -166,7 +172,10 @@ namespace MSBuildDiagnosticPatcher.Parsers
                    prefix.Equals("CA", StringComparison.OrdinalIgnoreCase) ||
                    prefix.Equals("MSB", StringComparison.OrdinalIgnoreCase) ||
                    prefix.Equals("NETSDK", StringComparison.OrdinalIgnoreCase) ||
-                   prefix.Equals("SYSLIB", StringComparison.OrdinalIgnoreCase);
+                   prefix.Equals("SYSLIB", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("AD", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("IL", StringComparison.OrdinalIgnoreCase) ||
+                   prefix.Equals("VSTHRD", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');

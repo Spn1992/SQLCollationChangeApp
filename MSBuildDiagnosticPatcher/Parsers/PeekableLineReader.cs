@@ -43,7 +43,11 @@ namespace MSBuildDiagnosticPatcher.Parsers
 
             rawLine = line;
             cleanLine = AnsiCleaner.Clean(line);
+            return true;
+        }
 
+        public void RecordDiagnostic(string rawLine, string cleanLine)
+        {
             if (_msbuildParser != null && _diagnostics != null && _seenDiagnosticKeys != null && cleanLine.Length > 0)
             {
                 var diag = _msbuildParser.ParseCleanedLine(rawLine, cleanLine);
@@ -52,8 +56,6 @@ namespace MSBuildDiagnosticPatcher.Parsers
                     _diagnostics.Add(diag);
                 }
             }
-
-            return true;
         }
     }
 
@@ -87,8 +89,9 @@ namespace MSBuildDiagnosticPatcher.Parsers
             }
             else
             {
-                while (lineReader.TryRead(out _, out _))
+                while (lineReader.TryRead(out string rawLine, out string cleanLine))
                 {
+                    lineReader.RecordDiagnostic(rawLine, cleanLine);
                 }
             }
 
