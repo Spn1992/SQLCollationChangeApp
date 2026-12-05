@@ -1365,11 +1365,17 @@ namespace CollationModifier.Tests
             await RunAsyncTest("DatabaseService_PreflightCheckAsync_HandlesConnectionErrorGracefully", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    ThrowOnGetSupportedCollations = true,
+                    OnOpenConnection = (_, _) => throw TestableDatabaseService.CreateSimulatedSqlException(
+                        "A network-related or instance-specific error occurred while establishing a connection to SQL Server.")
+                };
                 dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
 
                 var report = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
 
+                Assert(dbService.RecordedOpenTokens.Count == 1, $"Expected 1 intercepted connection open, got {dbService.RecordedOpenTokens.Count}");
                 Assert(report != null, "Report should not be null");
                 Assert(report!.DatabaseName == "TestDB", "Report DatabaseName should match requested database");
                 Assert(report.ValidationErrors.Count > 0, "PreflightReport should contain validation error when server connection fails");
@@ -2464,7 +2470,15 @@ namespace CollationModifier.Tests
             await RunAsyncTest("DatabaseService_TrySetMultiUserAsync_ExecutesWithoutCancellation_WhenTokenIsCancelled", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnOpenConnection = (_, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        throw TestableDatabaseService.CreateSimulatedSqlException(
+                            "A network-related or instance-specific error occurred while establishing a connection to SQL Server.");
+                    }
+                };
                 dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
 
                 using var cts = new CancellationTokenSource();
@@ -2487,12 +2501,18 @@ namespace CollationModifier.Tests
 
                 Assert(!wasCanceled, "TrySetMultiUserAsync must not throw OperationCanceledException when called with cancelled token.");
                 Assert(wasOtherException, "TrySetMultiUserAsync should attempt connection execution without checking cancellation state.");
+                Assert(dbService.RecordedOpenTokens.Count == 1, $"Expected 1 connection open attempt, got {dbService.RecordedOpenTokens.Count}.");
+                Assert(!dbService.RecordedOpenTokens[0].CanBeCanceled, "TrySetMultiUserAsync must pass CancellationToken.None to OpenConnectionAsync.");
             });
 
             await RunAsyncTest("DatabaseService_TrySetMultiUserAsync_ThrowsException_WhenConnectionFails", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new DatabaseService(logger);
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    OnOpenConnection = (_, _) => throw TestableDatabaseService.CreateSimulatedSqlException(
+                        "A network-related or instance-specific error occurred while establishing a connection to SQL Server.")
+                };
                 dbService.SetConnectionString("invalid_server_xyz_12345", "Windows Authentication", "", "");
 
                 bool exceptionThrown = false;
@@ -2506,6 +2526,7 @@ namespace CollationModifier.Tests
                 }
 
                 Assert(exceptionThrown, "TrySetMultiUserAsync must throw an exception when reset command fails (no swallowed exceptions).");
+                Assert(dbService.RecordedOpenTokens.Count == 1, $"Expected 1 connection open attempt, got {dbService.RecordedOpenTokens.Count}.");
             });
 
             await RunAsyncTest("DatabaseService_AlterCollationAsync_RaisesAggregateException_WhenResetAlsoFails", async () =>
@@ -2938,7 +2959,11 @@ namespace CollationModifier.Tests
             await RunAsyncTest("SetConnectionString_ClearsCollationCache_WhenCredentialsChange", async () =>
             {
                 using var logger = new LoggerService();
-                var dbService = new TestableDatabaseService(logger);
+                var dbService = new TestableDatabaseService(logger)
+                {
+                    SimulateConnectionOpen = true,
+                    OnExecuteReader = (_, _) => Task.FromResult(TestableDatabaseService.CreatePreflightDataReader())
+                };
                 dbService.SetConnectionString("ServerA", "Windows Authentication", "", "");
 
                 var report1 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
@@ -2953,6 +2978,7 @@ namespace CollationModifier.Tests
                 dbService.SetConnectionString("ServerB", "Windows Authentication", "", "");
                 var report3 = await dbService.PreflightCheckAsync("TestDB", @"C:\SQLBackups", "SQL_Latin1_General_CP1_CI_AS");
                 Assert(dbService.GetSupportedCollationsCallCount == 2, $"Expected cache to be re-populated after connection string changed, got {dbService.GetSupportedCollationsCallCount}");
+                Assert(dbService.RecordedOpenTokens.Count == 3, $"Expected 3 simulated connection opens across preflight checks, got {dbService.RecordedOpenTokens.Count}");
             });
 
             await RunAsyncTest("PreflightCheckAsync_WhenCachePopulationFails_LogsWarningAndDoesNotBlockExecution", async () =>
