@@ -6221,8 +6221,8 @@ namespace CollationModifier.Tests
                 Assert(operationsScrollViewer != null, "MainWindow.xaml must declare OperationsScrollViewer.");
                 Assert(operationsScrollViewer!.Attribute("Focusable")?.Value == "False",
                     "OperationsScrollViewer must set Focusable=\"False\" so the scroll container cannot capture keyboard focus when disconnected.");
-                Assert(operationsScrollViewer.Attribute("IsEnabled")?.Value == "{Binding IsConnected}",
-                    "OperationsScrollViewer must bind IsEnabled=\"{Binding IsConnected}\".");
+                Assert(operationsScrollViewer.Attribute("IsEnabled")?.Value == "{Binding IsOperationsPaneEnabled}",
+                    "OperationsScrollViewer must bind IsEnabled=\"{Binding IsOperationsPaneEnabled}\".");
                 Assert(operationsScrollViewer.Attribute("Visibility")?.Value == "{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}",
                     "OperationsScrollViewer must bind Visibility to IsConnected via BooleanToVisibilityConverter.");
 
@@ -9406,7 +9406,7 @@ namespace CollationModifier.Tests
                 var preflightButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnRunPreflightCheck");
                 var processButton = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute("Content")?.Value == "Process Collation Change");
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && StripWpfAccessKey(e.Attribute("Content")?.Value) == "Process Collation Change");
                 var cancelOpButton = doc.Descendants()
                     .FirstOrDefault(e => e.Name.LocalName == "Button" && e.Attribute(xNs + "Name")?.Value == "btnCancel");
                 Assert(processButton?.Parent != null && processButton.Parent.Name.LocalName == "WrapPanel",
@@ -10162,6 +10162,381 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must set TextWrapping='Wrap' for narrow viewports.");
                 Assert(hintTextBlock.Attribute("Foreground") == null,
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
+            });
+
+            RunSyncTest("AppXaml_AlertBannerGroupBox_AndDangerOutlineButton_AccessKeysFocusAndHighContrast_Configured", () =>
+            {
+                string appXamlPath = ResolveCollationModifierFilePath("App.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(appXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. Verify AlertBannerGroupBox style
+                var alertBannerStyle = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Style" &&
+                                         (string?)e.Attribute(xNs + "Key") == "AlertBannerGroupBox");
+                Assert(alertBannerStyle != null, "App.xaml must define Style x:Key='AlertBannerGroupBox'.");
+                Assert((string?)alertBannerStyle!.Attribute("TargetType") == "GroupBox",
+                    "AlertBannerGroupBox must target GroupBox so WPF exposes a GroupBoxAutomationPeer.");
+
+                var bannerSetters = alertBannerStyle.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(bannerSetters.Any(s => (string?)s.Attribute("Property") == "Focusable" && (string?)s.Attribute("Value") == "False"),
+                    "AlertBannerGroupBox must default Focusable='False'.");
+                Assert(bannerSetters.Any(s => (string?)s.Attribute("Property") == "IsTabStop" && (string?)s.Attribute("Value") == "False"),
+                    "AlertBannerGroupBox must default IsTabStop='False'.");
+                Assert(bannerSetters.Any(s => (string?)s.Attribute("Property") == "FocusVisualStyle" && (string?)s.Attribute("Value") == "{StaticResource FocusVisualStyle}"),
+                    "AlertBannerGroupBox must set FocusVisualStyle='{StaticResource FocusVisualStyle}'.");
+
+                var bannerControlTemplate = alertBannerStyle.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ControlTemplate" && (string?)e.Attribute("TargetType") == "GroupBox");
+                Assert(bannerControlTemplate != null, "AlertBannerGroupBox must define a GroupBox ControlTemplate.");
+
+                var bannerBorder = bannerControlTemplate!.Elements().FirstOrDefault(e => e.Name.LocalName == "Border");
+                Assert(bannerBorder != null && (string?)bannerBorder.Attribute("CornerRadius") == "8",
+                    "AlertBannerGroupBox ControlTemplate must wrap content in a rounded Border with CornerRadius='8'.");
+
+                var bannerContentPresenter = bannerBorder!.Descendants().FirstOrDefault(e => e.Name.LocalName == "ContentPresenter");
+                Assert(bannerContentPresenter != null &&
+                       (string?)bannerContentPresenter.Attribute("ContentSource") == "Content" &&
+                       (string?)bannerContentPresenter.Attribute("RecognizesAccessKey") == "True",
+                    "AlertBannerGroupBox ContentPresenter must set ContentSource='Content' and RecognizesAccessKey='True'.");
+
+                bool hasKeyboardFocusedBorderTrigger = alertBannerStyle.Descendants()
+                    .Where(e => e.Name.LocalName == "Trigger" &&
+                                (string?)e.Attribute("Property") == "IsKeyboardFocused" &&
+                                (string?)e.Attribute("Value") == "True")
+                    .SelectMany(t => t.Elements().Where(s => s.Name.LocalName == "Setter"))
+                    .Any(s => (string?)s.Attribute("Property") == "BorderBrush" &&
+                              (string?)s.Attribute("Value") == "{StaticResource FocusBorderBrush}");
+                Assert(hasKeyboardFocusedBorderTrigger,
+                    "AlertBannerGroupBox must highlight BorderBrush with FocusBorderBrush when IsKeyboardFocused is True.");
+
+                var bannerHighContrastTrigger = alertBannerStyle.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "DataTrigger" &&
+                                         ((string?)e.Attribute("Binding"))?.Contains("SystemParameters.HighContrast", StringComparison.Ordinal) == true &&
+                                         (string?)e.Attribute("Value") == "True");
+                Assert(bannerHighContrastTrigger != null,
+                    "AlertBannerGroupBox must define a SystemParameters.HighContrast DataTrigger.");
+                var bannerHcSetters = bannerHighContrastTrigger!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(bannerHcSetters.Any(s => (string?)s.Attribute("Property") == "Background" && ((string?)s.Attribute("Value"))?.Contains("SystemColors.", StringComparison.Ordinal) == true) &&
+                       bannerHcSetters.Any(s => (string?)s.Attribute("Property") == "BorderBrush" && ((string?)s.Attribute("Value"))?.Contains("SystemColors.", StringComparison.Ordinal) == true) &&
+                       bannerHcSetters.Any(s => (string?)s.Attribute("Property") == "Foreground" && ((string?)s.Attribute("Value"))?.Contains("SystemColors.", StringComparison.Ordinal) == true),
+                    "AlertBannerGroupBox HighContrast trigger must bind Background, BorderBrush, and Foreground to SystemColors.");
+
+                // 2. Verify DangerOutlineButton RecognizesAccessKey and HighContrast triggers
+                var dangerButtonStyle = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Style" &&
+                                         (string?)e.Attribute(xNs + "Key") == "DangerOutlineButton");
+                Assert(dangerButtonStyle != null, "App.xaml must define Style x:Key='DangerOutlineButton'.");
+
+                var dangerPresenter = dangerButtonStyle!.Descendants().FirstOrDefault(e => e.Name.LocalName == "ContentPresenter");
+                Assert(dangerPresenter != null && (string?)dangerPresenter.Attribute("RecognizesAccessKey") == "True",
+                    "DangerOutlineButton ContentPresenter must set RecognizesAccessKey='True' for keyboard access keys.");
+
+                var dangerHighContrastTrigger = dangerButtonStyle.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "DataTrigger" &&
+                                         ((string?)e.Attribute("Binding"))?.Contains("SystemParameters.HighContrast", StringComparison.Ordinal) == true &&
+                                         (string?)e.Attribute("Value") == "True");
+                Assert(dangerHighContrastTrigger != null,
+                    "DangerOutlineButton must define a SystemParameters.HighContrast DataTrigger.");
+                var dangerHcSetters = dangerHighContrastTrigger!.Elements().Where(e => e.Name.LocalName == "Setter").ToList();
+                Assert(dangerHcSetters.Any(s => (string?)s.Attribute("Property") == "Background" && ((string?)s.Attribute("Value"))?.Contains("SystemColors.", StringComparison.Ordinal) == true) &&
+                       dangerHcSetters.Any(s => (string?)s.Attribute("Property") == "BorderBrush" && ((string?)s.Attribute("Value"))?.Contains("SystemColors.", StringComparison.Ordinal) == true) &&
+                       dangerHcSetters.Any(s => (string?)s.Attribute("Property") == "Foreground" && ((string?)s.Attribute("Value"))?.Contains("SystemColors.", StringComparison.Ordinal) == true),
+                    "DangerOutlineButton HighContrast trigger must bind Background, BorderBrush, and Foreground to SystemColors.");
+            });
+
+            RunSyncTest("MainWindowXaml_CloseProtectionBanner_GroupBoxSemanticsDecorativePathEscapeAndAccessKeys_Configured", () =>
+            {
+                string mainWindowXamlPath = ResolveCollationModifierFilePath("MainWindow.xaml");
+                var doc = System.Xml.Linq.XDocument.Load(mainWindowXamlPath);
+                System.Xml.Linq.XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+                // 1. CloseProtectionBanner must be a GroupBox with AlertBannerGroupBox, Name, LabeledBy, Assertive LiveSetting, and rollback Focusable/IsTabStop bindings
+                var banner = doc.Descendants()
+                    .FirstOrDefault(e => (string?)e.Attribute(xNs + "Name") == "CloseProtectionBanner");
+                Assert(banner != null, "MainWindow.xaml must declare CloseProtectionBanner.");
+                Assert(banner!.Name.LocalName == "GroupBox",
+                    $"CloseProtectionBanner must be a GroupBox (not a peerless Border), got '{banner.Name.LocalName}'.");
+                Assert((string?)banner.Attribute("Style") == "{StaticResource AlertBannerGroupBox}",
+                    "CloseProtectionBanner must use Style='{StaticResource AlertBannerGroupBox}'.");
+                Assert((string?)banner.Attribute("AutomationProperties.Name") == "{Binding CloseBannerTitle}",
+                    "CloseProtectionBanner must bind AutomationProperties.Name to CloseBannerTitle.");
+                Assert((string?)banner.Attribute("AutomationProperties.LabeledBy") == "{Binding ElementName=CloseBannerTitleTextBlock}",
+                    "CloseProtectionBanner must bind AutomationProperties.LabeledBy to CloseBannerTitleTextBlock.");
+                Assert((string?)banner.Attribute("AutomationProperties.LiveSetting") == "Assertive",
+                    "CloseProtectionBanner must keep AutomationProperties.LiveSetting='Assertive'.");
+                Assert(!string.IsNullOrWhiteSpace((string?)banner.Attribute("AutomationProperties.HelpText")),
+                    "CloseProtectionBanner must retain AutomationProperties.HelpText.");
+                Assert((string?)banner.Attribute("Focusable") == "{Binding IsPendingSafeExit}",
+                    "CloseProtectionBanner must bind Focusable='{Binding IsPendingSafeExit}' so it accepts focus during rollback.");
+                Assert((string?)banner.Attribute("IsTabStop") == "{Binding IsPendingSafeExit}",
+                    "CloseProtectionBanner must bind IsTabStop='{Binding IsPendingSafeExit}' during rollback.");
+
+                // 2. Decorative icon must use a peerless Path and must NOT expose a U+26A0 TextBlock glyph
+                var glyphTextBlocks = banner.Descendants()
+                    .Where(e => e.Name.LocalName == "TextBlock" &&
+                                (((string?)e.Attribute("Text"))?.Contains('\u26A0') == true || e.Value.Contains('\u26A0')))
+                    .ToList();
+                Assert(glyphTextBlocks.Count == 0,
+                    "CloseProtectionBanner must not expose a decorative U+26A0 TextBlock to assistive technology.");
+
+                var warningPath = banner.Descendants().FirstOrDefault(e => e.Name.LocalName == "Path");
+                Assert(warningPath != null && !string.IsNullOrWhiteSpace((string?)warningPath.Attribute("Data")),
+                    "CloseProtectionBanner must render its warning badge icon with a peerless vector Path.");
+                Assert((string?)warningPath!.Attribute("IsHitTestVisible") == "False" &&
+                       (string?)warningPath.Attribute("Focusable") == "False",
+                    "Decorative warning Path must set IsHitTestVisible='False' and Focusable='False'.");
+
+                // 3. Banner buttons must configure IsCancel='True' and non-colliding access keys
+                var keepRunningBtn = banner.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnKeepRunning");
+                Assert(keepRunningBtn != null, "CloseProtectionBanner must contain btnKeepRunning.");
+                Assert((string?)keepRunningBtn!.Attribute("IsCancel") == "True",
+                    "btnKeepRunning must set IsCancel='True' so Escape dismisses the close warning.");
+                Assert((string?)keepRunningBtn.Attribute("Content") == "_Keep Running",
+                    "btnKeepRunning must declare access-key Content='_Keep Running'.");
+                Assert((string?)keepRunningBtn.Attribute("AutomationProperties.Name") == "Keep Running",
+                    "btnKeepRunning must preserve clean AutomationProperties.Name='Keep Running'.");
+
+                var cancelExitBtn = banner.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnCancelAndExitSafely");
+                Assert(cancelExitBtn != null, "CloseProtectionBanner must contain btnCancelAndExitSafely.");
+                Assert((string?)cancelExitBtn!.Attribute("Content") == "Cancel & E_xit Safely",
+                    "btnCancelAndExitSafely must declare access-key Content='Cancel & E_xit Safely'.");
+                Assert((string?)cancelExitBtn.Attribute("Style") == "{StaticResource DangerOutlineButton}",
+                    "btnCancelAndExitSafely must use Style='{StaticResource DangerOutlineButton}'.");
+                Assert((string?)cancelExitBtn.Attribute("AutomationProperties.Name") == "Cancel & Exit Safely",
+                    "btnCancelAndExitSafely must preserve clean AutomationProperties.Name='Cancel & Exit Safely'.");
+
+                // Verify zero mnemonic collisions across all controls in MainWindow.xaml
+                var mnemonics = new Dictionary<char, string>();
+                foreach (var elem in doc.Descendants())
+                {
+                    string? rawContent = (string?)elem.Attribute("Content");
+                    if (string.IsNullOrEmpty(rawContent))
+                    {
+                        continue;
+                    }
+
+                    for (int i = 0; i < rawContent.Length - 1; i++)
+                    {
+                        if (rawContent[i] == '_')
+                        {
+                            if (rawContent[i + 1] == '_')
+                            {
+                                i++;
+                                continue;
+                            }
+
+                            char key = char.ToUpperInvariant(rawContent[i + 1]);
+                            string controlId = (string?)elem.Attribute(xNs + "Name") ?? rawContent;
+                            Assert(!mnemonics.ContainsKey(key),
+                                $"Duplicate mnemonic access key '{key}' between '{mnemonics.GetValueOrDefault(key)}' and '{controlId}'.");
+                            mnemonics[key] = controlId;
+                            break;
+                        }
+                    }
+                }
+                Assert(mnemonics.ContainsKey('K') && mnemonics.ContainsKey('X'),
+                    "MainWindow.xaml must register unique access keys 'K' (_Keep Running) and 'X' (Cancel & E_xit Safely).");
+
+                // 4. Background panes and status bar buttons must bind IsEnabled to isolation properties
+                var authScrollViewer = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ScrollViewer" && (string?)e.Attribute(xNs + "Name") == "AuthenticationScrollViewer");
+                Assert(authScrollViewer != null && (string?)authScrollViewer.Attribute("IsEnabled") == "{Binding IsBackgroundInteractionEnabled}",
+                    "AuthenticationScrollViewer must bind IsEnabled='{Binding IsBackgroundInteractionEnabled}'.");
+
+                var opsScrollViewer = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "ScrollViewer" && (string?)e.Attribute(xNs + "Name") == "OperationsScrollViewer");
+                Assert(opsScrollViewer != null && (string?)opsScrollViewer.Attribute("IsEnabled") == "{Binding IsOperationsPaneEnabled}",
+                    "OperationsScrollViewer must bind IsEnabled='{Binding IsOperationsPaneEnabled}'.");
+
+                var btnOpenLog = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnOpenLog");
+                Assert(btnOpenLog != null && (string?)btnOpenLog.Attribute("IsEnabled") == "{Binding IsBackgroundInteractionEnabled}",
+                    "btnOpenLog must bind IsEnabled='{Binding IsBackgroundInteractionEnabled}'.");
+
+                var btnErrorDetails = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName == "Button" && (string?)e.Attribute(xNs + "Name") == "btnErrorDetails");
+                Assert(btnErrorDetails != null && (string?)btnErrorDetails.Attribute("IsEnabled") == "{Binding IsBackgroundInteractionEnabled}",
+                    "btnErrorDetails must bind IsEnabled='{Binding IsBackgroundInteractionEnabled}'.");
+            });
+
+            await RunAsyncTest("MainViewModel_CloseBannerIsolationProperties_GatePanesAndNotifyAcrossOpenDismissAutoClearAndSafeExit", async () =>
+            {
+                var preflightGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var preflightStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var mockService = new MockDatabaseService
+                {
+                    DatabasesToReturn = new List<DatabaseInfo>
+                    {
+                        new DatabaseInfo { Name = "BillingDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                    },
+                    DefaultBackupDirectoryToReturn = @"C:\SQLBackups"
+                };
+
+                using var vm = new MainViewModel(mockService);
+
+                // Initial disconnected state
+                Assert(vm.IsBackgroundInteractionEnabled, "IsBackgroundInteractionEnabled must be true initially.");
+                Assert(!vm.IsOperationsPaneEnabled, "IsOperationsPaneEnabled must be false while disconnected.");
+
+                var changedProps = new List<string>();
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (!string.IsNullOrEmpty(e.PropertyName))
+                    {
+                        changedProps.Add(e.PropertyName);
+                    }
+                };
+
+                await vm.ConnectAsync();
+                Assert(vm.IsConnected && vm.IsBackgroundInteractionEnabled && vm.IsOperationsPaneEnabled,
+                    "Connecting must enable IsOperationsPaneEnabled while keeping IsBackgroundInteractionEnabled true.");
+                Assert(changedProps.Contains(nameof(MainViewModel.IsOperationsPaneEnabled)),
+                    "IsConnected transition must raise PropertyChanged for IsOperationsPaneEnabled.");
+
+                vm.SelectedDatabase = vm.Databases[0];
+                vm.TargetCollation = "Latin1_General_100_CI_AS";
+
+                // 1. Open close banner during active pre-flight check, then dismiss via KeepRunning()
+                mockService.OnPreflightCheck = async ct =>
+                {
+                    preflightStarted.TrySetResult(true);
+                    await preflightGate.Task.WaitAsync(ct);
+                };
+
+                Task preflightTask = vm.RunPreflightCheckAsync();
+                await preflightStarted.Task;
+
+                changedProps.Clear();
+                bool canClose = vm.TryRequestClose();
+                Assert(!canClose && vm.IsCloseConfirmationVisible, "TryRequestClose must block closure and show banner while busy.");
+                Assert(!vm.IsBackgroundInteractionEnabled && !vm.IsOperationsPaneEnabled,
+                    "Opening CloseProtectionBanner must disable both IsBackgroundInteractionEnabled and IsOperationsPaneEnabled.");
+
+                int openBgIdx = changedProps.IndexOf(nameof(MainViewModel.IsBackgroundInteractionEnabled));
+                int openOpsIdx = changedProps.IndexOf(nameof(MainViewModel.IsOperationsPaneEnabled));
+                int openVisibleIdx = changedProps.IndexOf(nameof(MainViewModel.IsCloseConfirmationVisible));
+                Assert(openBgIdx >= 0 && openOpsIdx >= 0 && openVisibleIdx > openBgIdx && openVisibleIdx > openOpsIdx,
+                    "IsBackgroundInteractionEnabled and IsOperationsPaneEnabled must notify before IsCloseConfirmationVisible.");
+
+                changedProps.Clear();
+                vm.KeepRunning();
+                Assert(!vm.IsCloseConfirmationVisible && vm.IsBackgroundInteractionEnabled && vm.IsOperationsPaneEnabled,
+                    "KeepRunning must hide CloseProtectionBanner and re-enable background and operations panes.");
+
+                int keepBgIdx = changedProps.IndexOf(nameof(MainViewModel.IsBackgroundInteractionEnabled));
+                int keepOpsIdx = changedProps.IndexOf(nameof(MainViewModel.IsOperationsPaneEnabled));
+                int keepVisibleIdx = changedProps.IndexOf(nameof(MainViewModel.IsCloseConfirmationVisible));
+                Assert(keepBgIdx >= 0 && keepOpsIdx >= 0 && keepVisibleIdx > keepBgIdx && keepVisibleIdx > keepOpsIdx,
+                    "KeepRunning must re-enable background and operations panes before IsCloseConfirmationVisible notifies focus restoration.");
+
+                // 2. Re-open close banner and verify IsBusy auto-clear updates IsNotBusy and re-enables panes before IsCloseConfirmationVisible clears
+                Assert(!vm.TryRequestClose() && vm.IsCloseConfirmationVisible, "Second TryRequestClose while busy must re-open banner.");
+                changedProps.Clear();
+                preflightGate.TrySetResult(true);
+                await preflightTask;
+
+                Assert(!vm.IsBusy && !vm.IsCloseConfirmationVisible && vm.IsBackgroundInteractionEnabled && vm.IsOperationsPaneEnabled,
+                    "Completing active operation must auto-clear IsCloseConfirmationVisible and re-enable panes.");
+                int autoNotBusyIdx = changedProps.IndexOf(nameof(MainViewModel.IsNotBusy));
+                int autoVisibleIdx = changedProps.IndexOf(nameof(MainViewModel.IsCloseConfirmationVisible));
+                Assert(autoNotBusyIdx >= 0 && autoVisibleIdx > autoNotBusyIdx,
+                    "IsBusy = false must notify IsNotBusy before auto-clearing IsCloseConfirmationVisible so collapsed buttons are updated before focus fallback.");
+
+                // 3. CancelAndExitSafelyAsync recovery failure must clear banner and restore pane gating BEFORE ShowErrorDetails() runs
+                mockService.OnPreflightCheck = null;
+                var alterStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                mockService.OnAlterCollation = async ct =>
+                {
+                    alterStarted.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, ct);
+                };
+                mockService.RestoreExceptionToThrow = new InvalidOperationException("Simulated restore failure during safe exit.");
+                mockService.ShouldTrySetMultiUserFail = true;
+                vm.ConfirmCollationChangeWithScopeHandler = (_, _, _, _) => true;
+
+                bool errorDetailsCalled = false;
+                bool bannerClearedBeforeErrorDetails = false;
+                bool panesEnabledBeforeErrorDetails = false;
+                bool requestCloseFired = false;
+                vm.RequestCloseWindow += (_, _) => requestCloseFired = true;
+                vm.ShowErrorDetailsHandler = _ =>
+                {
+                    errorDetailsCalled = true;
+                    bannerClearedBeforeErrorDetails = !vm.IsCloseConfirmationVisible && !vm.IsPendingSafeExit;
+                    panesEnabledBeforeErrorDetails = vm.IsBackgroundInteractionEnabled && vm.IsOperationsPaneEnabled;
+                };
+
+                Task processTask = vm.ProcessCollationChangeAsync();
+                await alterStarted.Task;
+
+                Assert(!vm.TryRequestClose() && vm.IsCloseConfirmationVisible, "TryRequestClose during alter collation must open banner.");
+
+                bool observedPendingSafeExit = false;
+                vm.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) && vm.IsPendingSafeExit)
+                    {
+                        observedPendingSafeExit = true;
+                    }
+                };
+
+                await vm.CancelAndExitSafelyAsync();
+                await processTask;
+
+                Assert(observedPendingSafeExit, "CancelAndExitSafelyAsync must transition IsPendingSafeExit to true during rollback.");
+                Assert(errorDetailsCalled, "CancelAndExitSafelyAsync must invoke ShowErrorDetails when database recovery fails.");
+                Assert(bannerClearedBeforeErrorDetails && panesEnabledBeforeErrorDetails,
+                    "CancelAndExitSafelyAsync must clear IsCloseConfirmationVisible and re-enable panes before invoking ShowErrorDetails so window focus restores cleanly.");
+                Assert(!requestCloseFired, "CancelAndExitSafelyAsync must abort window closure when recovery fails.");
+            });
+
+            RunSyncTest("MainWindowCodeBehind_CloseBannerFocusLifecycle_CapturesPreCloseFocusFocusesBannerOnRollbackAndRestoresWithFallback", () =>
+            {
+                string mainWindowCsPath = ResolveCollationModifierFilePath("MainWindow.xaml.cs");
+                string csCode = System.IO.File.ReadAllText(mainWindowCsPath);
+
+                // 1. MainWindow_Closing must record Keyboard.FocusedElement BEFORE TryRequestClose() disables panes and moves focus
+                int closingStart = csCode.IndexOf("private void MainWindow_Closing(", StringComparison.Ordinal);
+                Assert(closingStart >= 0, "MainWindow.xaml.cs must define MainWindow_Closing.");
+                int closingEnd = csCode.IndexOf("private void ViewModel_CloseBannerFocusRequested(", closingStart, StringComparison.Ordinal);
+                Assert(closingEnd > closingStart, "MainWindow_Closing must precede ViewModel_CloseBannerFocusRequested.");
+                string closingBody = csCode.Substring(closingStart, closingEnd - closingStart);
+
+                int captureFocusIdx = closingBody.IndexOf("Keyboard.FocusedElement", StringComparison.Ordinal);
+                int captureHelperIdx = closingBody.IndexOf("CapturePreCloseBannerFocus(", StringComparison.Ordinal);
+                int tryRequestCloseIdx = closingBody.IndexOf("viewModel.TryRequestClose()", StringComparison.Ordinal);
+                Assert(captureFocusIdx >= 0 && captureHelperIdx > captureFocusIdx && tryRequestCloseIdx > captureHelperIdx,
+                    "MainWindow_Closing must record Keyboard.FocusedElement via CapturePreCloseBannerFocus before calling viewModel.TryRequestClose().");
+                Assert(closingBody.Contains("!wasBannerVisible", StringComparison.Ordinal) &&
+                       csCode.Contains("!IsElementInsideCloseBanner(", StringComparison.Ordinal),
+                    "MainWindow.xaml.cs must guard against overwriting saved focus when CloseProtectionBanner is already open.");
+
+                // 2. ViewModel_PropertyChanged must focus CloseProtectionBanner when IsPendingSafeExit turns true, and restore focus when IsCloseConfirmationVisible clears
+                int propChangedStart = csCode.IndexOf("private void ViewModel_PropertyChanged(", StringComparison.Ordinal);
+                int propChangedEnd = csCode.IndexOf("private void QueuePreflightLiveRegionAnnouncement(", propChangedStart, StringComparison.Ordinal);
+                Assert(propChangedStart >= 0 && propChangedEnd > propChangedStart, "MainWindow.xaml.cs must define ViewModel_PropertyChanged.");
+                string propChangedBody = csCode.Substring(propChangedStart, propChangedEnd - propChangedStart);
+
+                Assert(propChangedBody.Contains("nameof(MainViewModel.IsPendingSafeExit)", StringComparison.Ordinal) &&
+                       propChangedBody.Contains("viewModel.IsPendingSafeExit", StringComparison.Ordinal) &&
+                       propChangedBody.Contains("FocusCloseProtectionBanner();", StringComparison.Ordinal),
+                    "ViewModel_PropertyChanged must focus CloseProtectionBanner when IsPendingSafeExit becomes true.");
+                Assert(propChangedBody.Contains("nameof(MainViewModel.IsCloseConfirmationVisible)", StringComparison.Ordinal) &&
+                       propChangedBody.Contains("!viewModel.IsCloseConfirmationVisible", StringComparison.Ordinal) &&
+                       propChangedBody.Contains("RestoreFocusAfterCloseBannerDismissed();", StringComparison.Ordinal),
+                    "ViewModel_PropertyChanged must restore focus when IsCloseConfirmationVisible clears.");
+
+                // 3. FocusCloseProtectionBanner and RestoreFocusAfterCloseBannerDismissed must guard focusability and provide an enabled workspace fallback
+                Assert(csCode.Contains("CloseProtectionBanner.Focus()", StringComparison.Ordinal) &&
+                       csCode.Contains("Keyboard.Focus(CloseProtectionBanner)", StringComparison.Ordinal),
+                    "FocusCloseProtectionBanner must focus CloseProtectionBanner via UIElement.Focus and Keyboard.Focus.");
+                Assert(csCode.Contains("CanReceiveKeyboardFocus(savedTarget)", StringComparison.Ordinal) &&
+                       csCode.Contains("ResolveCloseBannerFallbackFocusTarget()", StringComparison.Ordinal) &&
+                       csCode.Contains("uiElement.Focusable && uiElement.IsEnabled && uiElement.IsVisible", StringComparison.Ordinal),
+                    "RestoreFocusAfterCloseBannerDismissed must verify savedTarget is focusable, enabled, and visible, or fall back to an enabled workspace control.");
             });
 
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");

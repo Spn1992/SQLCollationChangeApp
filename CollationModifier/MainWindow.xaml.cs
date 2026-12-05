@@ -5,6 +5,7 @@ using System.Windows.Automation;
 using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using CollationModifier.Services;
 using CollationModifier.ViewModels;
@@ -14,7 +15,10 @@ namespace CollationModifier
     public partial class MainWindow : Window
     {
         private bool _isSyncingPassword;
+        private bool _isSyncingCollationInput;
+        private TextBox? _editableCollationTextBox;
         private MainViewModel? _subscribedViewModel;
+        private IInputElement? _preCloseBannerFocusedElement;
 
         public MainWindow()
             : this((Application.Current as App)?.Logger)
@@ -44,6 +48,8 @@ namespace CollationModifier
                 DetachViewModelHandlers(oldViewModel);
             }
 
+            _preCloseBannerFocusedElement = null;
+
             if (e.NewValue is MainViewModel viewModel)
             {
                 _subscribedViewModel = viewModel;
@@ -71,29 +77,6 @@ namespace CollationModifier
             viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         }
 
-        private void ViewModel_ErrorsChanged(object? sender, DataErrorsChangedEventArgs e)
-        {
-            if (sender is not MainViewModel viewModel || !AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
-            {
-                return;
-            }
-
-            TextBlock? errorElement = e.PropertyName switch
-            {
-                nameof(MainViewModel.ServerName) => viewModel.HasServerNameError ? ServerNameErrorText : null,
-                nameof(MainViewModel.Username) => viewModel.HasUsernameError ? UsernameErrorText : null,
-                nameof(MainViewModel.SelectedDatabase) => viewModel.HasSelectedDatabaseError ? SelectDatabaseErrorText : null,
-                nameof(MainViewModel.TargetCollation) => viewModel.HasTargetCollationError ? TargetCollationErrorText : null,
-                _ => null
-            };
-
-            if (errorElement != null)
-            {
-                var peer = UIElementAutomationPeer.FromElement(errorElement) ?? UIElementAutomationPeer.CreatePeerForElement(errorElement);
-                peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-            }
-        }
-
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (sender is not MainViewModel viewModel)
@@ -106,6 +89,21 @@ namespace CollationModifier
                 SyncPasswordBoxFromViewModel(viewModel);
             }
 
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(MainViewModel.CurrentPreflightReport))
+            {
+                if (viewModel.CurrentPreflightReport != null)
+                {
+                    QueuePreflightLiveRegionAnnouncement(viewModel);
+                }
+            }
+
+            if (e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) &&
+                viewModel.IsPendingSafeExit &&
+                viewModel.IsCloseConfirmationVisible)
+            {
+                FocusCloseProtectionBanner();
+            }
+
             if (viewModel.IsCloseConfirmationVisible &&
                 (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) ||
                  e.PropertyName == nameof(MainViewModel.IsPendingSafeExit) ||
@@ -113,6 +111,45 @@ namespace CollationModifier
             {
                 RaiseCloseBannerLiveRegionChanged();
             }
+            else if (e.PropertyName == nameof(MainViewModel.IsCloseConfirmationVisible) &&
+                     !viewModel.IsCloseConfirmationVisible)
+            {
+                RestoreFocusAfterCloseBannerDismissed();
+            }
+        }
+
+        private void QueuePreflightLiveRegionAnnouncement(MainViewModel viewModel)
+        {
+            if (viewModel.CurrentPreflightReport == null)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!ReferenceEquals(DataContext, viewModel) ||
+                    viewModel.CurrentPreflightReport == null ||
+                    !IsVisible ||
+                    PreflightReadinessCard == null ||
+                    !PreflightReadinessCard.IsVisible)
+                {
+                    return;
+                }
+
+                RaiseLiveRegionChanged(PreflightStatusBadge);
+                RaiseLiveRegionChanged(PreflightSummaryText);
+            }));
+        }
+
+        private static void RaiseLiveRegionChanged(UIElement? element)
+        {
+            if (element == null || !element.IsVisible)
+            {
+                return;
+            }
+
+            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         private void SyncPasswordBoxFromViewModel(MainViewModel viewModel)
@@ -155,21 +192,51 @@ namespace CollationModifier
                 return;
             }
 
+            bool wasBannerVisible = viewModel.IsCloseConfirmationVisible;
+            IInputElement? previouslyFocused = Keyboard.FocusedElement ?? FocusManager.GetFocusedElement(this);
+            if (!wasBannerVisible)
+            {
+                CapturePreCloseBannerFocus(previouslyFocused);
+            }
+
             if (!viewModel.TryRequestClose())
             {
                 e.Cancel = true;
                 RaiseCloseBannerLiveRegionChanged();
-                if (!viewModel.IsPendingSafeExit)
+                if (viewModel.IsPendingSafeExit)
+                {
+                    FocusCloseProtectionBanner();
+                }
+                else
                 {
                     FocusKeepRunningButton();
                 }
+            }
+            else
+            {
+                _preCloseBannerFocusedElement = null;
             }
         }
 
         private void ViewModel_CloseBannerFocusRequested(object? sender, EventArgs e)
         {
+            if (_preCloseBannerFocusedElement == null)
+            {
+                CapturePreCloseBannerFocus(Keyboard.FocusedElement ?? FocusManager.GetFocusedElement(this));
+            }
+
             RaiseCloseBannerLiveRegionChanged();
             FocusKeepRunningButton();
+        }
+
+        private void CapturePreCloseBannerFocus(IInputElement? focusedElement)
+        {
+            if (focusedElement != null &&
+                !ReferenceEquals(focusedElement, this) &&
+                !IsElementInsideCloseBanner(focusedElement))
+            {
+                _preCloseBannerFocusedElement = focusedElement;
+            }
         }
 
         private void RaiseCloseBannerLiveRegionChanged()
@@ -215,8 +282,14 @@ namespace CollationModifier
                     DispatcherPriority.Input,
                     new Action(() =>
                     {
-                        btnKeepRunning.Focus();
-                        Keyboard.Focus(btnKeepRunning);
+                        if (DataContext is MainViewModel vm &&
+                            vm.IsCloseConfirmationVisible &&
+                            !vm.IsPendingSafeExit &&
+                            btnKeepRunning != null)
+                        {
+                            btnKeepRunning.Focus();
+                            Keyboard.Focus(btnKeepRunning);
+                        }
                     }));
             }
             else
@@ -225,8 +298,181 @@ namespace CollationModifier
             }
         }
 
+        private void FocusCloseProtectionBanner()
+        {
+            if (CloseProtectionBanner == null)
+            {
+                return;
+            }
+
+            UpdateLayout();
+            if (!CloseProtectionBanner.Focus())
+            {
+                Dispatcher.BeginInvoke(
+                    DispatcherPriority.Input,
+                    new Action(() =>
+                    {
+                        if (DataContext is MainViewModel vm &&
+                            vm.IsCloseConfirmationVisible &&
+                            vm.IsPendingSafeExit &&
+                            CloseProtectionBanner != null)
+                        {
+                            CloseProtectionBanner.Focus();
+                            Keyboard.Focus(CloseProtectionBanner);
+                        }
+                    }));
+            }
+            else
+            {
+                Keyboard.Focus(CloseProtectionBanner);
+            }
+        }
+
+        private void RestoreFocusAfterCloseBannerDismissed()
+        {
+            IInputElement? savedTarget = _preCloseBannerFocusedElement;
+            _preCloseBannerFocusedElement = null;
+
+            UpdateLayout();
+
+            IInputElement targetToFocus = CanReceiveKeyboardFocus(savedTarget)
+                ? savedTarget!
+                : ResolveCloseBannerFallbackFocusTarget();
+
+            FocusElement(targetToFocus);
+        }
+
+        private IInputElement ResolveCloseBannerFallbackFocusTarget()
+        {
+            UIElement?[] candidates =
+            {
+                btnCancel,
+                btnCancelConnect,
+                btnProcessCollationChange,
+                btnRunPreflightCheck,
+                SelectDatabaseInput,
+                btnRefreshDatabases,
+                btnErrorDetails,
+                btnConnect,
+                ServerNameInput,
+                btnOpenLog
+            };
+
+            foreach (UIElement? candidate in candidates)
+            {
+                if (CanReceiveKeyboardFocus(candidate))
+                {
+                    return candidate!;
+                }
+            }
+
+            return this;
+        }
+
+        private bool CanReceiveKeyboardFocus(IInputElement? element)
+        {
+            if (element == null || IsElementInsideCloseBanner(element))
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(element, this))
+            {
+                return IsVisible && IsEnabled;
+            }
+
+            if (element is UIElement uiElement)
+            {
+                return uiElement.Focusable && uiElement.IsEnabled && uiElement.IsVisible;
+            }
+
+            if (element is ContentElement contentElement)
+            {
+                return contentElement.Focusable && contentElement.IsEnabled;
+            }
+
+            return false;
+        }
+
+        private bool IsElementInsideCloseBanner(IInputElement? element)
+        {
+            if (element == null || CloseProtectionBanner == null)
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(element, CloseProtectionBanner))
+            {
+                return true;
+            }
+
+            DependencyObject? current = element as DependencyObject;
+            while (current != null)
+            {
+                if (ReferenceEquals(current, CloseProtectionBanner))
+                {
+                    return true;
+                }
+
+                current = LogicalTreeHelper.GetParent(current)
+                    ?? (current is Visual || current is System.Windows.Media.Media3D.Visual3D
+                        ? VisualTreeHelper.GetParent(current)
+                        : null);
+            }
+
+            return false;
+        }
+
+        private void FocusElement(IInputElement target)
+        {
+            bool focused = target is UIElement uiElement
+                ? uiElement.Focus()
+                : (target is ContentElement contentElement && contentElement.Focus());
+
+            if (!focused && !ReferenceEquals(target, this))
+            {
+                Dispatcher.BeginInvoke(
+                    DispatcherPriority.Input,
+                    new Action(() =>
+                    {
+                        if (DataContext is MainViewModel vm && vm.IsCloseConfirmationVisible)
+                        {
+                            return;
+                        }
+
+                        UpdateLayout();
+                        IInputElement effectiveTarget = CanReceiveKeyboardFocus(target)
+                            ? target
+                            : ResolveCloseBannerFallbackFocusTarget();
+
+                        if (effectiveTarget is UIElement deferredUi)
+                        {
+                            deferredUi.Focus();
+                        }
+                        else if (effectiveTarget is ContentElement deferredContent)
+                        {
+                            deferredContent.Focus();
+                        }
+
+                        Keyboard.Focus(effectiveTarget);
+                    }));
+            }
+            else
+            {
+                Keyboard.Focus(target);
+            }
+        }
+
         private async void MainWindow_Closed(object? sender, EventArgs e)
         {
+            if (_editableCollationTextBox != null)
+            {
+                _editableCollationTextBox.TextChanged -= EditableCollationTextBox_TextChanged;
+                _editableCollationTextBox = null;
+            }
+
+            _preCloseBannerFocusedElement = null;
+
             if (_subscribedViewModel != null)
             {
                 DetachViewModelHandlers(_subscribedViewModel);
