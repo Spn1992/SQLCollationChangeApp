@@ -10164,6 +10164,560 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
             });
 
+            RunSyncTest("ObservableRangeCollection_ReplaceRange_PreSizesBackingListCapacity_AndRaisesSingleResetNotification", () =>
+            {
+                var rangeCollection = new CollationModifier.Collections.ObservableRangeCollection<string>();
+                var resetEvents = new List<System.Collections.Specialized.NotifyCollectionChangedEventArgs>();
+                var propertyEvents = new List<string?>();
+                rangeCollection.CollectionChanged += (_, e) => resetEvents.Add(e);
+                ((INotifyPropertyChanged)rangeCollection).PropertyChanged += (_, e) => propertyEvents.Add(e.PropertyName);
+
+                var sourceList = new List<string>(3885);
+                for (int i = 0; i < 3885; i++)
+                {
+                    sourceList.Add($"Collation_{i:D4}_CI_AS");
+                }
+
+                rangeCollection.ReplaceRange(sourceList);
+
+                Assert(rangeCollection.Count == 3885, $"Expected 3885 items, got {rangeCollection.Count}.");
+                Assert(resetEvents.Count == 1 && resetEvents[0].Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset,
+                    $"Expected a single Reset notification, got {resetEvents.Count}.");
+                Assert(propertyEvents.Contains("Count") && propertyEvents.Contains("Item[]"),
+                    "ReplaceRange must notify Count and Item[] property changes.");
+
+                var itemsProp = typeof(System.Collections.ObjectModel.Collection<string>)
+                    .GetProperty("Items", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var backingList = itemsProp?.GetValue(rangeCollection) as List<string>;
+                Assert(backingList != null, "Expected ObservableRangeCollection backing Items to be List<string>.");
+                Assert(backingList!.Capacity == 3885,
+                    $"ReplaceRange should pre-size List<T>.Capacity to exact input size 3885 without doubling to 4096, got {backingList.Capacity}.");
+
+                // Verify IReadOnlyCollection<T> (non-ICollection<T>) pre-sizing path
+                var readOnlyOnlyCollection = new ReadOnlyCountOnlyEnumerable<int>(Enumerable.Range(1, 2500).ToArray());
+                var intRange = new CollationModifier.Collections.ObservableRangeCollection<int>();
+                intRange.ReplaceRange(readOnlyOnlyCollection);
+                var intItemsProp = typeof(System.Collections.ObjectModel.Collection<int>)
+                    .GetProperty("Items", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var intBackingList = intItemsProp?.GetValue(intRange) as List<int>;
+                Assert(intRange.Count == 2500 && intBackingList!.Capacity == 2500,
+                    $"Expected IReadOnlyCollection<int> path to pre-size Capacity to 2500, got Count={intRange.Count}, Capacity={intBackingList?.Capacity}.");
+
+                // Self-assignment must be a safe no-op
+                resetEvents.Clear();
+                rangeCollection.ReplaceRange(rangeCollection);
+                Assert(rangeCollection.Count == 3885 && resetEvents.Count == 0,
+                    "ReplaceRange(self) must be a no-op without clearing items.");
+            });
+
+            await RunAsyncTest("DatabaseService_GetServerInitializationDataAsync_StreamsSingleCanonicalCatalogAndLookup_WithoutPopulatingDescriptionsDictionary", async () =>
+            {
+                const int collationCount = 3885;
+                var collationRows = BuildSyntheticCollationRows(collationCount);
+                var dbRows = new[]
+                {
+                    ("PrimaryOrders", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 512L)
+                };
+
+                using var logger = new LoggerService();
+                var dbService = new StreamingDatabaseServiceProbe(
+                    logger,
+                    () => new FastServerInitializationDataReader(@"D:\SQLBackups", dbRows, collationRows),
+                    () => new FastCollationsOnlyDataReader(collationRows));
+                dbService.SetConnectionString("sql-perf-01", "Windows Authentication", "", "");
+
+                var initData = await dbService.GetServerInitializationDataAsync();
+
+                Assert(initData.DefaultBackupDirectory == @"D:\SQLBackups",
+                    $"Expected DefaultBackupDirectory 'D:\\SQLBackups', got '{initData.DefaultBackupDirectory}'.");
+                Assert(initData.Databases.Count == 1 && initData.Databases[0].Name == "PrimaryOrders",
+                    "Expected streamed database catalog entry 'PrimaryOrders'.");
+                Assert(initData.SupportedCollations.Count == collationCount,
+                    $"Expected {collationCount} SupportedCollations, got {initData.SupportedCollations.Count}.");
+                Assert(initData.CollationCatalog.Count == collationCount,
+                    $"Expected {collationCount} CollationCatalog items, got {initData.CollationCatalog.Count}.");
+                Assert(initData.CollationDescriptions.Count == 0,
+                    $"Expected CollationDescriptions to remain empty (0 entries) during canonical streaming, got {initData.CollationDescriptions.Count}.");
+
+                var lookupProp = typeof(ServerInitializationData).GetProperty(
+                    "SupportedCollationLookup",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                Assert(lookupProp != null, "ServerInitializationData must expose internal SupportedCollationLookup handoff property.");
+                var handoffLookup = lookupProp!.GetValue(initData) as HashSet<string>;
+                Assert(handoffLookup != null && handoffLookup.Count == collationCount,
+                    $"Expected SupportedCollationLookup count {collationCount}, got {handoffLookup?.Count}.");
+                Assert(Equals(handoffLookup!.Comparer, StringComparer.OrdinalIgnoreCase),
+                    "SupportedCollationLookup must use StringComparer.OrdinalIgnoreCase.");
+                Assert(handoffLookup.Contains(collationRows[0].Name.ToLowerInvariant()),
+                    "SupportedCollationLookup must match collation names case-insensitively.");
+
+                var cacheField = typeof(DatabaseService).GetField(
+                    "_cachedSupportedCollations",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var serviceCachedSet = cacheField?.GetValue(dbService) as HashSet<string>;
+                Assert(ReferenceEquals(handoffLookup, serviceCachedSet),
+                    "DatabaseService._cachedSupportedCollations must share the exact lookup HashSet built during streaming.");
+
+                // Also verify standalone GetSupportedCollationsAsync populates _cachedSupportedCollations in one pass
+                var standaloneService = new StreamingDatabaseServiceProbe(
+                    logger,
+                    () => new FastServerInitializationDataReader(@"D:\SQLBackups", dbRows, collationRows),
+                    () => new FastCollationsOnlyDataReader(collationRows));
+                standaloneService.SetConnectionString("sql-perf-02", "Windows Authentication", "", "");
+                var standaloneNames = await standaloneService.GetSupportedCollationsAsync();
+                var standaloneCached = cacheField?.GetValue(standaloneService) as HashSet<string>;
+                Assert(standaloneNames.Count == collationCount && standaloneCached != null && standaloneCached.Count == collationCount,
+                    "GetSupportedCollationsAsync must populate both returned names and _cachedSupportedCollations.");
+            });
+
+            await RunAsyncTest("ConnectAsync_WithCanonical3885Collations_SharesCollationInstancesAndLookup_WithoutOverwritingServiceCache", async () =>
+            {
+                const int collationCount = 3885;
+                var collationRows = BuildSyntheticCollationRows(collationCount);
+                var dbRows = new[]
+                {
+                    ("AnalyticsDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 1024L)
+                };
+
+                using var logger = new LoggerService();
+                ServerInitializationData? capturedInitData = null;
+                HashSet<string>? cachedSetImmediatelyAfterInit = null;
+
+                var cacheField = typeof(DatabaseService).GetField(
+                    "_cachedSupportedCollations",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var vmCatalogField = typeof(MainViewModel).GetField(
+                    "_collationCatalog",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var vmLookupField = typeof(MainViewModel).GetField(
+                    "_supportedCollationLookup",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var vmDescriptionsField = typeof(MainViewModel).GetField(
+                    "_collationDescriptionsByName",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+                var dbService = new StreamingDatabaseServiceProbe(
+                    logger,
+                    () => new FastServerInitializationDataReader(@"D:\SQLBackups", dbRows, collationRows),
+                    () => new FastCollationsOnlyDataReader(collationRows))
+                {
+                    OnInitCompleted = (svc, data) =>
+                    {
+                        capturedInitData = data;
+                        cachedSetImmediatelyAfterInit = cacheField.GetValue(svc) as HashSet<string>;
+                    }
+                };
+
+                using var vm = new MainViewModel(dbService, logger);
+                vm.ServerName = "sql-canonical-01";
+
+                var supportedCollationEvents = new List<System.Collections.Specialized.NotifyCollectionChangedEventArgs>();
+                vm.SupportedCollations.CollectionChanged += (_, e) => supportedCollationEvents.Add(e);
+
+                await vm.ConnectAsync();
+
+                Assert(vm.IsConnected, "Expected MainViewModel to be connected.");
+                Assert(capturedInitData != null, "Expected GetServerInitializationDataAsync to execute.");
+                Assert(supportedCollationEvents.Count == 1 &&
+                       supportedCollationEvents[0].Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset,
+                    $"Expected SupportedCollations.CollectionChanged to fire once with Reset on connect, got {supportedCollationEvents.Count}.");
+
+                var cachedSetAfterConnect = cacheField.GetValue(dbService) as HashSet<string>;
+                Assert(cachedSetImmediatelyAfterInit != null && ReferenceEquals(cachedSetImmediatelyAfterInit, cachedSetAfterConnect),
+                    "DatabaseService._cachedSupportedCollations must NOT be overwritten during MainViewModel.ConnectCoreAsync when HasCachedSupportedCollations is true.");
+
+                var vmCatalog = vmCatalogField.GetValue(vm) as List<CollationInfo>;
+                var vmLookup = vmLookupField.GetValue(vm) as HashSet<string>;
+                var vmDescriptions = vmDescriptionsField.GetValue(vm) as Dictionary<string, string>;
+
+                Assert(ReferenceEquals(capturedInitData!.CollationCatalog, vmCatalog),
+                    "MainViewModel._collationCatalog must adopt initData.CollationCatalog directly without allocating a duplicate list.");
+                Assert(ReferenceEquals(cachedSetAfterConnect, vmLookup),
+                    "MainViewModel._supportedCollationLookup must share the exact case-insensitive lookup set from DatabaseService.");
+                Assert(vmDescriptions != null && vmDescriptions.Count == 0,
+                    $"MainViewModel._collationDescriptionsByName must stay empty during canonical hydration, got {vmDescriptions?.Count}.");
+
+                Assert(string.IsNullOrEmpty(vm.TargetCollation), "TargetCollation should start empty after connect.");
+                Assert(vm.FilteredCollations.Count == collationCount,
+                    $"Expected FilteredCollations count {collationCount}, got {vm.FilteredCollations.Count}.");
+
+                for (int i = 0; i < collationCount; i++)
+                {
+                    if (!ReferenceEquals(vm.FilteredCollations[i], capturedInitData.CollationCatalog[i]))
+                    {
+                        Assert(false, $"FilteredCollations[{i}] must reference the exact CollationInfo instance built in DatabaseService.");
+                    }
+                }
+
+                // Multi-token search must keep working and return canonical CollationInfo instances
+                string sampleName = capturedInitData.CollationCatalog[1234].Name;
+                vm.TargetCollation = sampleName;
+                Assert(vm.IsTargetCollationValid, $"Expected '{sampleName}' to validate in memory.");
+                Assert(vm.FilteredCollations.Any(c => ReferenceEquals(c, capturedInitData.CollationCatalog[1234])),
+                    "FilteredCollations search results must reference canonical CollationInfo instances.");
+
+                vm.TargetCollation = string.Empty;
+                Assert(vm.FilteredCollations.Count == collationCount &&
+                       ReferenceEquals(vm.FilteredCollations[0], capturedInitData.CollationCatalog[0]),
+                    "Clearing TargetCollation must restore full canonical FilteredCollations.");
+            });
+
+            await RunAsyncTest("ConnectAsync_PartialPayloads_SkipInternalCacheInInit_DirectMutations_AndDisconnect_MaintainFullSynchronization", async () =>
+            {
+                using var logger = new LoggerService();
+                var cacheField = typeof(DatabaseService).GetField(
+                    "_cachedSupportedCollations",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var vmCatalogField = typeof(MainViewModel).GetField(
+                    "_collationCatalog",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var vmLookupField = typeof(MainViewModel).GetField(
+                    "_supportedCollationLookup",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var vmDescriptionsField = typeof(MainViewModel).GetField(
+                    "_collationDescriptionsByName",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+                // 1. TestableDatabaseService with SkipInternalCacheInInit = true still hydrates _cachedSupportedCollations
+                var skipCacheService = new TestableDatabaseService(logger)
+                {
+                    SkipInternalCacheInInit = true,
+                    InitializationDataToReturn = new ServerInitializationData
+                    {
+                        DefaultBackupDirectory = @"C:\SQLBackups",
+                        Databases = new List<DatabaseInfo>
+                        {
+                            new DatabaseInfo { Name = "SkipCacheDB", Collation = "SQL_Latin1_General_CP1_CI_AS" }
+                        },
+                        SupportedCollations = new List<string>
+                        {
+                            "SQL_Latin1_General_CP1_CI_AS",
+                            "Latin1_General_100_CI_AS_SC_UTF8"
+                        },
+                        CollationCatalog = new List<CollationInfo>
+                        {
+                            new CollationInfo { Name = "SQL_Latin1_General_CP1_CI_AS", Description = "Legacy default" },
+                            new CollationInfo { Name = "Latin1_General_100_CI_AS_SC_UTF8", Description = "UTF-8 supplementary" }
+                        }
+                    }
+                };
+
+                using (var skipCacheVm = new MainViewModel(skipCacheService, logger))
+                {
+                    await skipCacheVm.ConnectAsync();
+                    var hydratedServiceCache = cacheField.GetValue(skipCacheService) as HashSet<string>;
+                    Assert(hydratedServiceCache != null && hydratedServiceCache.Contains("latin1_general_100_ci_as_sc_utf8"),
+                        "ConnectCoreAsync must still hydrate DatabaseService._cachedSupportedCollations when SkipInternalCacheInInit leaves HasCachedSupportedCollations false.");
+                    Assert(skipCacheVm.FilteredCollations.Count == 2 &&
+                           skipCacheVm.FilteredCollations[1].Description == "UTF-8 supplementary",
+                        "SkipInternalCacheInInit path must still hydrate FilteredCollations with descriptions.");
+
+                    // Direct mutation to SupportedCollations after canonical connect must rebuild FilteredCollations and preserve descriptions
+                    skipCacheVm.SupportedCollations.Add("Japanese_Bushu_Kakusu_140_CI_AS");
+                    Assert(skipCacheVm.FilteredCollations.Count == 3,
+                        $"Direct SupportedCollations.Add must rebuild FilteredCollations to 3 items, got {skipCacheVm.FilteredCollations.Count}.");
+                    Assert(skipCacheVm.FilteredCollations[0].Description == "Legacy default" &&
+                           skipCacheVm.FilteredCollations[1].Description == "UTF-8 supplementary" &&
+                           skipCacheVm.FilteredCollations[2].Name == "Japanese_Bushu_Kakusu_140_CI_AS",
+                        "Post-connect SupportedCollations mutation must preserve existing canonical descriptions.");
+                    Assert(!hydratedServiceCache.Contains("Japanese_Bushu_Kakusu_140_CI_AS"),
+                        "Post-connect ViewModel mutation must replace _supportedCollationLookup without mutating shared DatabaseService HashSet in place.");
+
+                    // Disconnect must clear all collation caches
+                    skipCacheVm.Disconnect();
+                    var clearedCatalog = vmCatalogField.GetValue(skipCacheVm) as List<CollationInfo>;
+                    var clearedLookup = vmLookupField.GetValue(skipCacheVm) as HashSet<string>;
+                    var clearedDescriptions = vmDescriptionsField.GetValue(skipCacheVm) as Dictionary<string, string>;
+                    Assert(skipCacheVm.SupportedCollations.Count == 0 &&
+                           skipCacheVm.FilteredCollations.Count == 0 &&
+                           clearedCatalog != null && clearedCatalog.Count == 0 &&
+                           clearedLookup != null && clearedLookup.Count == 0 &&
+                           clearedDescriptions != null && clearedDescriptions.Count == 0,
+                        "Disconnect must clear SupportedCollations, FilteredCollations, _collationCatalog, _supportedCollationLookup, and _collationDescriptionsByName.");
+                }
+
+                // 2. Partial payload: names + descriptions only (empty CollationCatalog)
+                var descriptionsOnlyService = new TestableDatabaseService(logger)
+                {
+                    InitializationDataToReturn = new ServerInitializationData
+                    {
+                        DefaultBackupDirectory = @"C:\SQLBackups",
+                        SupportedCollations = new List<string> { "French_100_CI_AI", "German_PhoneBook_100_CI_AS" },
+                        CollationDescriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            ["French_100_CI_AI"] = "French-100, case-insensitive, accent-insensitive",
+                            ["German_PhoneBook_100_CI_AS"] = "German-PhoneBook-100, case-insensitive"
+                        }
+                    }
+                };
+                using (var descVm = new MainViewModel(descriptionsOnlyService, logger))
+                {
+                    await descVm.ConnectAsync();
+                    Assert(descVm.FilteredCollations.Count == 2 &&
+                           descVm.FilteredCollations[0].Description == "French-100, case-insensitive, accent-insensitive",
+                        "Fallback hydration must synthesize CollationInfo items when only SupportedCollations + CollationDescriptions are supplied.");
+                }
+
+                // 3. Partial payload: CollationCatalog only (empty SupportedCollations)
+                var catalogEntry = new CollationInfo { Name = "Korean_100_CI_AS", Description = "Korean-100 case-insensitive" };
+                var catalogOnlyService = new TestableDatabaseService(logger)
+                {
+                    SkipInternalCacheInInit = true,
+                    InitializationDataToReturn = new ServerInitializationData
+                    {
+                        DefaultBackupDirectory = @"C:\SQLBackups",
+                        CollationCatalog = new List<CollationInfo> { catalogEntry }
+                    }
+                };
+                using (var catVm = new MainViewModel(catalogOnlyService, logger))
+                {
+                    await catVm.ConnectAsync();
+                    Assert(catVm.SupportedCollations.Count == 1 && catVm.SupportedCollations[0] == "Korean_100_CI_AS",
+                        "Catalog-only initialization must populate SupportedCollations.");
+                    Assert(catVm.FilteredCollations.Count == 1 && ReferenceEquals(catVm.FilteredCollations[0], catalogEntry),
+                        "Catalog-only initialization must adopt valid CollationInfo instances directly.");
+                }
+            });
+
+            await RunAsyncTest("ConnectCollationHydration_3885Collations_BenchmarkConfirmsOver70PercentAllocationAndLatencyReduction", async () =>
+            {
+                const int collationCount = 3885;
+                var collationRows = BuildSyntheticCollationRows(collationCount);
+                var dbRows = new[]
+                {
+                    ("PerfBenchDB", "SQL_Latin1_General_CP1_CI_AS", (byte)160, "sa", 256L)
+                };
+
+                using var logger = new LoggerService();
+
+                // Apples-to-apples Legacy 10-collection pipeline including ObservableRangeCollection notifications
+                var legacySupportedCollations = new CollationModifier.Collections.ObservableRangeCollection<string>();
+                var legacyFilteredCollations = new CollationModifier.Collections.ObservableRangeCollection<CollationInfo>();
+                var legacyDescriptionsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                List<CollationInfo> legacyCatalog = new();
+                HashSet<string> legacyLookup = new(StringComparer.OrdinalIgnoreCase);
+
+                legacySupportedCollations.CollectionChanged += (_, _) =>
+                {
+                    if (legacySupportedCollations.Count == 0)
+                    {
+                        return;
+                    }
+
+                    var rebuiltLookup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var rebuiltCatalog = new List<CollationInfo>(legacySupportedCollations.Count);
+                    for (int i = 0; i < legacySupportedCollations.Count; i++)
+                    {
+                        string name = legacySupportedCollations[i];
+                        string trimmed = name.Trim();
+                        rebuiltLookup.Add(trimmed);
+                        legacyDescriptionsByName.TryGetValue(trimmed, out string? desc);
+                        rebuiltCatalog.Add(new CollationInfo { Name = name, Description = desc ?? string.Empty });
+                    }
+                    legacyCatalog = rebuiltCatalog;
+                    legacyLookup = rebuiltLookup;
+
+                    // Pre-optimization ReplaceRange loop without pre-sizing
+                    legacyFilteredCollations.Clear();
+                    foreach (var item in legacyCatalog)
+                    {
+                        legacyFilteredCollations.Add(item);
+                    }
+                };
+
+                string legacyConnectionString = new SqlConnectionStringBuilder
+                {
+                    DataSource = "sql-bench-01",
+                    InitialCatalog = "master",
+                    ApplicationName = "CollationModifier",
+                    Encrypt = SqlConnectionEncryptOption.Mandatory,
+                    IntegratedSecurity = true
+                }.ConnectionString;
+                string legacyBatchedSql = $"SELECT 1;\n{DatabaseService.DatabaseCatalogQuery};\n{DatabaseService.SupportedCollationsQuery}";
+
+                async Task RunLegacyDuplicatedPipelineOnceAsync()
+                {
+                    var initData = new ServerInitializationData();
+                    using (var connection = new SqlConnection(legacyConnectionString))
+                    using (var command = new SqlCommand(legacyBatchedSql, connection))
+                    using (var reader = new FastServerInitializationDataReader(@"D:\SQLBackups", dbRows, collationRows))
+                    {
+                        await reader.ReadAsync();
+                        initData.DefaultBackupDirectory = reader.GetString(0).Trim();
+                        logger.LogInfo($"Retrieved SQL Server default backup path: {initData.DefaultBackupDirectory}");
+                        await reader.NextResultAsync();
+                        while (await reader.ReadAsync())
+                        {
+                            initData.Databases.Add(DatabaseService.MapDatabaseInfo(reader));
+                        }
+                        logger.LogInfo($"Retrieved {initData.Databases.Count} databases.");
+                        await reader.NextResultAsync();
+                        while (await reader.ReadAsync())
+                        {
+                            var info = DatabaseService.MapCollationInfo(reader);
+                            if (!string.IsNullOrEmpty(info.Name))
+                            {
+                                initData.SupportedCollations.Add(info.Name);
+                                initData.CollationCatalog.Add(info);
+                                initData.CollationDescriptions[info.Name] = info.Description;
+                            }
+                        }
+                        logger.LogInfo($"Retrieved {initData.SupportedCollations.Count} supported collations.");
+                    }
+
+                    var serviceCache1 = new HashSet<string>(initData.SupportedCollations, StringComparer.OrdinalIgnoreCase);
+
+                    legacyDescriptionsByName.Clear();
+                    foreach (var kvp in initData.CollationDescriptions)
+                    {
+                        legacyDescriptionsByName[kvp.Key.Trim()] = kvp.Value ?? string.Empty;
+                    }
+                    foreach (var item in initData.CollationCatalog)
+                    {
+                        legacyDescriptionsByName[item.Name.Trim()] = item.Description ?? string.Empty;
+                    }
+
+                    // Pre-optimization SupportedCollations.ReplaceRange without pre-sizing
+                    var rawNames = new List<string>();
+                    foreach (var n in initData.SupportedCollations)
+                    {
+                        rawNames.Add(n);
+                    }
+                    legacySupportedCollations.ReplaceRange(rawNames);
+
+                    var serviceCache2 = new HashSet<string>(legacySupportedCollations, StringComparer.OrdinalIgnoreCase);
+                    GC.KeepAlive(serviceCache1);
+                    GC.KeepAlive(serviceCache2);
+                    GC.KeepAlive(legacyLookup);
+                }
+
+                var sharedService = new StreamingDatabaseServiceProbe(
+                    logger,
+                    () => new FastServerInitializationDataReader(@"D:\SQLBackups", dbRows, collationRows),
+                    () => new FastCollationsOnlyDataReader(collationRows));
+                sharedService.SetConnectionString("sql-bench-01", "Windows Authentication", "", "");
+
+                using var benchVm = new MainViewModel(sharedService, logger);
+                benchVm.ServerName = "sql-bench-01";
+
+                var suppressField = typeof(MainViewModel).GetField(
+                    "_suppressCollationCatalogRebuild",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var hydrateDelegate = (Func<ServerInitializationData, bool>)Delegate.CreateDelegate(
+                    typeof(Func<ServerInitializationData, bool>),
+                    benchVm,
+                    typeof(MainViewModel).GetMethod(
+                        "TryHydrateCanonicalCollationCatalog",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!);
+
+                void ResetVmForCleanConnect(MainViewModel targetVm)
+                {
+                    suppressField.SetValue(targetVm, true);
+                    targetVm.SupportedCollations.Clear();
+                    targetVm.FilteredCollations.Clear();
+                    suppressField.SetValue(targetVm, false);
+                }
+
+                async Task RunOptimizedDirectOnceAsync(MainViewModel targetVm, Func<ServerInitializationData, bool> hydrate)
+                {
+                    var initData = await sharedService.GetServerInitializationDataAsync();
+                    if (!hydrate(initData))
+                    {
+                        throw new InvalidOperationException("Expected canonical hydration fast-path.");
+                    }
+                    if (!sharedService.HasCachedSupportedCollations)
+                    {
+                        sharedService.CacheSupportedCollations(targetVm.SupportedCollations);
+                    }
+                }
+
+                // Warmup JIT
+                for (int w = 0; w < 8; w++)
+                {
+                    legacyDescriptionsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    await RunLegacyDuplicatedPipelineOnceAsync();
+                    ResetVmForCleanConnect(benchVm);
+                    await RunOptimizedDirectOnceAsync(benchVm, hydrateDelegate);
+                }
+
+                // Reset fresh collections before allocation measurement
+                legacyDescriptionsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                legacySupportedCollations = new CollationModifier.Collections.ObservableRangeCollection<string>();
+                legacyFilteredCollations = new CollationModifier.Collections.ObservableRangeCollection<CollationInfo>();
+                legacySupportedCollations.CollectionChanged += (_, _) =>
+                {
+                    if (legacySupportedCollations.Count == 0) return;
+                    var rebuiltLookup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var rebuiltCatalog = new List<CollationInfo>(legacySupportedCollations.Count);
+                    for (int i = 0; i < legacySupportedCollations.Count; i++)
+                    {
+                        string name = legacySupportedCollations[i];
+                        string trimmed = name.Trim();
+                        rebuiltLookup.Add(trimmed);
+                        legacyDescriptionsByName.TryGetValue(trimmed, out string? desc);
+                        rebuiltCatalog.Add(new CollationInfo { Name = name, Description = desc ?? string.Empty });
+                    }
+                    legacyCatalog = rebuiltCatalog;
+                    legacyLookup = rebuiltLookup;
+                    var unpresizedFiltered = new List<CollationInfo>();
+                    foreach (var item in legacyCatalog) unpresizedFiltered.Add(item);
+                    GC.KeepAlive(unpresizedFiltered);
+                };
+
+                using var freshBenchVm = new MainViewModel(sharedService, logger);
+                var freshHydrateDelegate = (Func<ServerInitializationData, bool>)Delegate.CreateDelegate(
+                    typeof(Func<ServerInitializationData, bool>),
+                    freshBenchVm,
+                    typeof(MainViewModel).GetMethod(
+                        "TryHydrateCanonicalCollationCatalog",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!);
+
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+
+                long legacyBytesBefore = GC.GetAllocatedBytesForCurrentThread();
+                await RunLegacyDuplicatedPipelineOnceAsync();
+                long legacyBytes = GC.GetAllocatedBytesForCurrentThread() - legacyBytesBefore;
+
+                long optimizedBytesBefore = GC.GetAllocatedBytesForCurrentThread();
+                await RunOptimizedDirectOnceAsync(freshBenchVm, freshHydrateDelegate);
+                long optimizedBytes = GC.GetAllocatedBytesForCurrentThread() - optimizedBytesBefore;
+
+                const int timingIterations = 50;
+                double legacyTotalTicks = 0;
+                double optimizedTotalTicks = 0;
+
+                for (int i = 0; i < timingIterations; i++)
+                {
+                    legacyDescriptionsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    await RunLegacyDuplicatedPipelineOnceAsync();
+                    legacyTotalTicks += (System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+
+                    ResetVmForCleanConnect(freshBenchVm);
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    await RunOptimizedDirectOnceAsync(freshBenchVm, freshHydrateDelegate);
+                    optimizedTotalTicks += (System.Diagnostics.Stopwatch.GetTimestamp() - t1);
+                }
+
+                double ticksToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                double legacyAvgMs = (legacyTotalTicks / timingIterations) * ticksToMs;
+                double optimizedAvgMs = (optimizedTotalTicks / timingIterations) * ticksToMs;
+                double allocationReductionPct = (1.0 - ((double)optimizedBytes / legacyBytes)) * 100.0;
+                double latencyReductionPct = (1.0 - (optimizedAvgMs / legacyAvgMs)) * 100.0;
+
+                Console.WriteLine(
+                    $"  [Perf] 3,885 collations connect hydration: Legacy={legacyBytes:N0} B ({legacyAvgMs:F3} ms) -> Canonical={optimizedBytes:N0} B ({optimizedAvgMs:F3} ms) | Reduction: {allocationReductionPct:F1}% bytes, {latencyReductionPct:F1}% time.");
+
+                Assert(allocationReductionPct >= 70.0,
+                    $"Expected at least 70% reduction in connection collation allocations at 3,885 collations, got {allocationReductionPct:F1}% (Legacy={legacyBytes:N0} B, Canonical={optimizedBytes:N0} B).");
+#if !DEBUG
+                Assert(latencyReductionPct >= 70.0,
+                    $"Expected at least 70% reduction in Release connection collation hydration time at 3,885 collations, got {latencyReductionPct:F1}% (Legacy={legacyAvgMs:F3} ms, Canonical={optimizedAvgMs:F3} ms).");
+#endif
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
 
@@ -10200,5 +10754,273 @@ namespace CollationModifier.Tests
                     throw new InvalidOperationException($"Assertion failed: {message}");
             }
         }
+
+        private static (string Name, string Description)[] BuildSyntheticCollationRows(int count)
+        {
+            var rows = new (string Name, string Description)[count];
+            for (int i = 0; i < count; i++)
+            {
+                rows[i] = (
+                    $"Latin1_General_100_{i:D4}_CI_AS_SC_UTF8",
+                    $"Latin1-General-100, case-insensitive, accent-sensitive, supplementary characters, UTF-8 ({i:D4})");
+            }
+
+            return rows;
+        }
+    }
+
+    internal sealed class ReadOnlyCountOnlyEnumerable<T> : IReadOnlyCollection<T>
+    {
+        private readonly T[] _items;
+
+        public ReadOnlyCountOnlyEnumerable(T[] items)
+        {
+            _items = items;
+        }
+
+        public int Count => _items.Length;
+
+        public IEnumerator<T> GetEnumerator()
+        {
+            for (int i = 0; i < _items.Length; i++)
+            {
+                yield return _items[i];
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    internal sealed class StreamingDatabaseServiceProbe : DatabaseService
+    {
+        private readonly Func<System.Data.Common.DbDataReader> _initReaderFactory;
+        private readonly Func<System.Data.Common.DbDataReader> _collationsReaderFactory;
+
+        public Action<StreamingDatabaseServiceProbe, ServerInitializationData>? OnInitCompleted { get; set; }
+
+        public StreamingDatabaseServiceProbe(
+            LoggerService logger,
+            Func<System.Data.Common.DbDataReader> initReaderFactory,
+            Func<System.Data.Common.DbDataReader> collationsReaderFactory)
+            : base(logger)
+        {
+            _initReaderFactory = initReaderFactory;
+            _collationsReaderFactory = collationsReaderFactory;
+        }
+
+        protected internal override Task OpenConnectionAsync(SqlConnection connection, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        protected internal override Task<System.Data.Common.DbDataReader> ExecuteReaderAsync(SqlCommand command, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (command.CommandText.Contains("DefaultBackupPath", StringComparison.Ordinal))
+            {
+                return Task.FromResult(_initReaderFactory());
+            }
+
+            return Task.FromResult(_collationsReaderFactory());
+        }
+
+        public override async Task<ServerInitializationData> GetServerInitializationDataAsync(CancellationToken cancellationToken = default)
+        {
+            var data = await base.GetServerInitializationDataAsync(cancellationToken);
+            OnInitCompleted?.Invoke(this, data);
+            return data;
+        }
+    }
+
+    internal sealed class FastServerInitializationDataReader : System.Data.Common.DbDataReader
+    {
+        private readonly string _defaultBackupPath;
+        private readonly (string Name, string Collation, byte CompatibilityLevel, string Owner, long SizeMb)[] _databases;
+        private readonly (string Name, string Description)[] _collations;
+        private int _resultSetIndex;
+        private int _rowIndex = -1;
+
+        public FastServerInitializationDataReader(
+            string defaultBackupPath,
+            (string Name, string Collation, byte CompatibilityLevel, string Owner, long SizeMb)[] databases,
+            (string Name, string Description)[] collations)
+        {
+            _defaultBackupPath = defaultBackupPath;
+            _databases = databases;
+            _collations = collations;
+        }
+
+        public override int FieldCount => _resultSetIndex switch
+        {
+            0 => 1,
+            1 => 5,
+            2 => 2,
+            _ => 0
+        };
+
+        public override bool HasRows => _resultSetIndex switch
+        {
+            0 => true,
+            1 => _databases.Length > 0,
+            2 => _collations.Length > 0,
+            _ => false
+        };
+
+        public override bool IsClosed => false;
+        public override int RecordsAffected => -1;
+        public override int Depth => 0;
+
+        public override bool Read()
+        {
+            _rowIndex++;
+            return _resultSetIndex switch
+            {
+                0 => _rowIndex == 0,
+                1 => _rowIndex < _databases.Length,
+                2 => _rowIndex < _collations.Length,
+                _ => false
+            };
+        }
+
+        public override Task<bool> ReadAsync(CancellationToken cancellationToken)
+        {
+            return Read() ? CachedTrueTask : CachedFalseTask;
+        }
+
+        public override bool NextResult()
+        {
+            if (_resultSetIndex >= 2)
+            {
+                return false;
+            }
+
+            _resultSetIndex++;
+            _rowIndex = -1;
+            return true;
+        }
+
+        public override Task<bool> NextResultAsync(CancellationToken cancellationToken)
+        {
+            return NextResult() ? CachedTrueTask : CachedFalseTask;
+        }
+
+        private static readonly Task<bool> CachedTrueTask = Task.FromResult(true);
+        private static readonly Task<bool> CachedFalseTask = Task.FromResult(false);
+
+        public override bool IsDBNull(int ordinal) => false;
+
+        public override string GetString(int ordinal)
+        {
+            return _resultSetIndex switch
+            {
+                0 => _defaultBackupPath,
+                1 => ordinal switch
+                {
+                    0 => _databases[_rowIndex].Name,
+                    1 => _databases[_rowIndex].Collation,
+                    3 => _databases[_rowIndex].Owner,
+                    _ => throw new IndexOutOfRangeException()
+                },
+                2 => ordinal switch
+                {
+                    0 => _collations[_rowIndex].Name,
+                    1 => _collations[_rowIndex].Description,
+                    _ => throw new IndexOutOfRangeException()
+                },
+                _ => throw new InvalidOperationException()
+            };
+        }
+
+        public override byte GetByte(int ordinal) => _databases[_rowIndex].CompatibilityLevel;
+        public override long GetInt64(int ordinal) => _databases[_rowIndex].SizeMb;
+
+        public override object GetValue(int ordinal) => _resultSetIndex switch
+        {
+            0 => _defaultBackupPath,
+            1 => ordinal switch
+            {
+                0 => _databases[_rowIndex].Name,
+                1 => _databases[_rowIndex].Collation,
+                2 => _databases[_rowIndex].CompatibilityLevel,
+                3 => _databases[_rowIndex].Owner,
+                4 => _databases[_rowIndex].SizeMb,
+                _ => throw new IndexOutOfRangeException()
+            },
+            2 => GetString(ordinal),
+            _ => throw new InvalidOperationException()
+        };
+
+        public override int GetValues(object[] values) => throw new NotSupportedException();
+        public override int GetOrdinal(string name) => throw new NotSupportedException();
+        public override string GetName(int ordinal) => ordinal.ToString();
+        public override string GetDataTypeName(int ordinal) => GetFieldType(ordinal).Name;
+        public override Type GetFieldType(int ordinal) => typeof(object);
+        public override bool GetBoolean(int ordinal) => throw new NotSupportedException();
+        public override char GetChar(int ordinal) => throw new NotSupportedException();
+        public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => throw new NotSupportedException();
+        public override Guid GetGuid(int ordinal) => throw new NotSupportedException();
+        public override short GetInt16(int ordinal) => throw new NotSupportedException();
+        public override int GetInt32(int ordinal) => throw new NotSupportedException();
+        public override float GetFloat(int ordinal) => throw new NotSupportedException();
+        public override double GetDouble(int ordinal) => throw new NotSupportedException();
+        public override decimal GetDecimal(int ordinal) => throw new NotSupportedException();
+        public override DateTime GetDateTime(int ordinal) => throw new NotSupportedException();
+        public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => throw new NotSupportedException();
+        public override object this[int ordinal] => GetValue(ordinal);
+        public override object this[string name] => throw new NotSupportedException();
+        public override System.Collections.IEnumerator GetEnumerator() => throw new NotSupportedException();
+    }
+
+    internal sealed class FastCollationsOnlyDataReader : System.Data.Common.DbDataReader
+    {
+        private readonly (string Name, string Description)[] _collations;
+        private int _rowIndex = -1;
+        private static readonly Task<bool> CachedTrueTask = Task.FromResult(true);
+        private static readonly Task<bool> CachedFalseTask = Task.FromResult(false);
+
+        public FastCollationsOnlyDataReader((string Name, string Description)[] collations)
+        {
+            _collations = collations;
+        }
+
+        public override int FieldCount => 2;
+        public override bool HasRows => _collations.Length > 0;
+        public override bool IsClosed => false;
+        public override int RecordsAffected => -1;
+        public override int Depth => 0;
+
+        public override bool Read()
+        {
+            _rowIndex++;
+            return _rowIndex < _collations.Length;
+        }
+
+        public override Task<bool> ReadAsync(CancellationToken cancellationToken) => Read() ? CachedTrueTask : CachedFalseTask;
+        public override bool NextResult() => false;
+        public override bool IsDBNull(int ordinal) => false;
+        public override string GetString(int ordinal) => ordinal == 0 ? _collations[_rowIndex].Name : _collations[_rowIndex].Description;
+        public override object GetValue(int ordinal) => GetString(ordinal);
+        public override int GetValues(object[] values) => throw new NotSupportedException();
+        public override int GetOrdinal(string name) => throw new NotSupportedException();
+        public override string GetName(int ordinal) => ordinal.ToString();
+        public override string GetDataTypeName(int ordinal) => nameof(String);
+        public override Type GetFieldType(int ordinal) => typeof(string);
+        public override bool GetBoolean(int ordinal) => throw new NotSupportedException();
+        public override byte GetByte(int ordinal) => throw new NotSupportedException();
+        public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => throw new NotSupportedException();
+        public override char GetChar(int ordinal) => throw new NotSupportedException();
+        public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => throw new NotSupportedException();
+        public override Guid GetGuid(int ordinal) => throw new NotSupportedException();
+        public override short GetInt16(int ordinal) => throw new NotSupportedException();
+        public override int GetInt32(int ordinal) => throw new NotSupportedException();
+        public override long GetInt64(int ordinal) => throw new NotSupportedException();
+        public override float GetFloat(int ordinal) => throw new NotSupportedException();
+        public override double GetDouble(int ordinal) => throw new NotSupportedException();
+        public override decimal GetDecimal(int ordinal) => throw new NotSupportedException();
+        public override DateTime GetDateTime(int ordinal) => throw new NotSupportedException();
+        public override object this[int ordinal] => GetValue(ordinal);
+        public override object this[string name] => throw new NotSupportedException();
+        public override System.Collections.IEnumerator GetEnumerator() => throw new NotSupportedException();
     }
 }
