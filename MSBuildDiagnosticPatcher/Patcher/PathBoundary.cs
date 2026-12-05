@@ -507,15 +507,60 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string s = memberName.Trim();
-            if (ContainsDisallowedTypeCharacters(s) || s.IndexOf('.') >= 0 || s.IndexOf(':') >= 0)
+            if (ContainsDisallowedTypeCharacters(s) || !ValidateColonsAreOnlyGlobalAlias(s))
             {
                 return false;
+            }
+
+            // Support indexer member syntax: this[T1, T2] (including tuple, array, generic, and global:: types)
+            if (s.StartsWith("this", StringComparison.Ordinal) && s.Length > 4)
+            {
+                int pos = 4;
+                while (pos < s.Length && char.IsWhiteSpace(s[pos]))
+                {
+                    pos++;
+                }
+
+                if (pos < s.Length && s[pos] == '[')
+                {
+                    if (!s.EndsWith("]", StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    // Ensure the opening '[' at pos matches the final ']' (reject e.g. "this[int][string]")
+                    int bracketDepth = 0;
+                    for (int i = pos; i < s.Length; i++)
+                    {
+                        if (s[i] == '[') bracketDepth++;
+                        else if (s[i] == ']')
+                        {
+                            bracketDepth--;
+                            if (bracketDepth == 0 && i != s.Length - 1)
+                            {
+                                return false;
+                            }
+                            if (bracketDepth < 0)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+
+                    if (bracketDepth != 0)
+                    {
+                        return false;
+                    }
+
+                    string indexerParams = s.Substring(pos + 1, s.Length - pos - 2);
+                    return ValidateBalancedTypeArgumentList(indexerParams);
+                }
             }
 
             int openAngle = s.IndexOf('<');
             if (openAngle < 0)
             {
-                if (s.IndexOf('>') >= 0)
+                if (s.IndexOf('>') >= 0 || s.IndexOf('.') >= 0 || s.IndexOf(':') >= 0)
                 {
                     return false;
                 }
@@ -529,7 +574,31 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             string baseId = s.Substring(0, openAngle).Trim();
-            if (!IsValidCSharpIdentifier(baseId))
+            if (baseId.IndexOf('.') >= 0 || baseId.IndexOf(':') >= 0 || !IsValidCSharpIdentifier(baseId))
+            {
+                return false;
+            }
+
+            // Ensure '<' at openAngle matches the final '>' (reject e.g. "Foo<int>.Bar<string>")
+            int angleDepth = 0;
+            for (int i = openAngle; i < s.Length; i++)
+            {
+                if (s[i] == '<') angleDepth++;
+                else if (s[i] == '>')
+                {
+                    angleDepth--;
+                    if (angleDepth == 0 && i != s.Length - 1)
+                    {
+                        return false;
+                    }
+                    if (angleDepth < 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if (angleDepth != 0)
             {
                 return false;
             }
@@ -676,7 +745,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return true;
             }
 
-            if (ContainsDisallowedTypeCharacters(expectedParams) || !ValidateColonsAreOnlyGlobalAlias(expectedParams))
+            if (ContainsDisallowedTypeCharacters(expectedParams) ||
+                !ValidateColonsAreOnlyGlobalAlias(expectedParams) ||
+                expectedParams.Contains("..", StringComparison.Ordinal))
             {
                 return false;
             }
@@ -705,7 +776,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            if (ContainsDisallowedTypeCharacters(innerArgs) || !ValidateColonsAreOnlyGlobalAlias(innerArgs))
+            if (ContainsDisallowedTypeCharacters(innerArgs) ||
+                !ValidateColonsAreOnlyGlobalAlias(innerArgs) ||
+                innerArgs.Contains("..", StringComparison.Ordinal))
             {
                 return false;
             }
@@ -713,18 +786,35 @@ namespace MSBuildDiagnosticPatcher.Patcher
             int angle = 0;
             int paren = 0;
             int bracket = 0;
+            int itemStart = 0;
+            bool itemHasIdentifier = false;
+
             for (int i = 0; i < innerArgs.Length; i++)
             {
                 char c = innerArgs[i];
+                if (IsIdentifierStartChar(c))
+                {
+                    itemHasIdentifier = true;
+                }
+
                 if (c == '<') angle++;
                 else if (c == '>') { if (--angle < 0) return false; }
                 else if (c == '(') paren++;
                 else if (c == ')') { if (--paren < 0) return false; }
                 else if (c == '[') bracket++;
                 else if (c == ']') { if (--bracket < 0) return false; }
+                else if (c == ',' && angle == 0 && paren == 0 && bracket == 0)
+                {
+                    if (i == itemStart || !itemHasIdentifier)
+                    {
+                        return false;
+                    }
+                    itemStart = i + 1;
+                    itemHasIdentifier = false;
+                }
             }
 
-            return angle == 0 && paren == 0 && bracket == 0;
+            return angle == 0 && paren == 0 && bracket == 0 && itemStart < innerArgs.Length && itemHasIdentifier;
         }
 
         private static bool ContainsDisallowedTypeCharacters(string text)
@@ -775,7 +865,13 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     return false;
                 }
 
-                idx = colon + 2;
+                int afterAlias = colon + 2;
+                if (afterAlias >= text.Length || (!IsIdentifierStartChar(text[afterAlias]) && text[afterAlias] != '@'))
+                {
+                    return false;
+                }
+
+                idx = afterAlias;
             }
 
             return true;

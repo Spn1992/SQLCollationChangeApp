@@ -26,6 +26,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
             ["Void"] = "void"
         };
 
+        public static string SanitizePreserveLength(string source)
+        {
+            return CSharpLexer.MaskCommentsAndLiterals(source, preserveQuoteDelimiters: false);
+        }
+
         public static int FindMatchingParen(string sanitized, int openParenIndex)
         {
             if (openParenIndex < 0 || openParenIndex >= sanitized.Length || sanitized[openParenIndex] != '(')
@@ -171,8 +176,12 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return string.Empty;
             }
 
+            string strippedTuples = rawType.IndexOf('(') >= 0
+                ? InterfaceDefinitionResolver.StripTupleElementNames(rawType)
+                : rawType;
+
             // Collapse whitespace and nullable annotations
-            string t = Regex.Replace(rawType, @"\s+", "");
+            string t = Regex.Replace(strippedTuples, @"\s+", "");
             t = t.Replace("?", "");
             t = t.Replace("global::", "");
 
@@ -190,13 +199,24 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static string BuildMemberIdentityKey(InterfaceMemberInfo member)
         {
+            if (member.IsEvent)
+            {
+                return $"event:{member.MemberName.TrimStart('@')}";
+            }
+
+            if (member.IsIndexer)
+            {
+                var indexerNormTypes = ExtractNormalizedParameterTypes(member.ParameterList, hasParameterNames: true);
+                return $"indexer:({string.Join(",", indexerNormTypes)})";
+            }
+
             if (member.IsProperty)
             {
-                return $"prop:{member.MemberName}";
+                return $"prop:{member.MemberName.TrimStart('@')}";
             }
 
             var normTypes = ExtractNormalizedParameterTypes(member.ParameterList, hasParameterNames: true);
-            return $"method:{member.MemberName}({string.Join(",", normTypes)})";
+            return $"method:{member.MemberName.TrimStart('@')}({string.Join(",", normTypes)})";
         }
 
         private static List<(int Start, int Length)> SplitAtTopLevelCommas(string sanitized)

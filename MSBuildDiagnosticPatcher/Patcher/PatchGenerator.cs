@@ -86,7 +86,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             foreach (var diag in diagnostics)
             {
-                if (diag == null || !diag.Code.Equals("CS0535", StringComparison.OrdinalIgnoreCase))
+                if (diag == null ||
+                    (!diag.Code.Equals("CS0535", StringComparison.OrdinalIgnoreCase) &&
+                     !diag.Code.Equals("CS0277", StringComparison.OrdinalIgnoreCase) &&
+                     !diag.Code.Equals("CS0737", StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
@@ -143,10 +146,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 patchedClasses.Add($"{verifiedTargetPath}|{targetClassName}");
 
-                var (contentWithoutBom, _, hasUtf8Bom) = ReadFileWithEncoding(verifiedTargetPath);
-                string newline = DetectNewline(contentWithoutBom);
-
                 var memberInfos = new List<InterfaceMemberInfo>();
+                var memberByIdentity = new Dictionary<string, InterfaceMemberInfo>(StringComparer.Ordinal);
                 var seenMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var resolvedMemberKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var distinctInterfaces = new List<string>();
@@ -189,7 +190,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                     if (member != null)
                     {
-                        memberInfos.Add(member);
+                        string identityKey = CSharpSourceSanitizer.BuildMemberIdentityKey(member);
+                        if (memberByIdentity.TryGetValue(identityKey, out var existingMember))
+                        {
+                            if (existingMember.IsProperty || existingMember.IsIndexer)
+                            {
+                                existingMember.HasGetter |= member.HasGetter;
+                                existingMember.HasSetter |= member.HasSetter;
+                                existingMember.HasInit |= member.HasInit;
+                            }
+                        }
+                        else
+                        {
+                            memberByIdentity[identityKey] = member;
+                            memberInfos.Add(member);
+                        }
+
                         resolvedMemberKeys.Add(memberKey);
                         if (entry.Severity == DiagnosticSeverity.Error)
                         {
@@ -210,7 +226,20 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                var scannedClass = CSharpLexer.Scan(contentWithoutBom);
+                if (!scannedFileCache.TryGetValue(group.Key.FileKey, out var cachedFile))
+                {
+                    var (readContent, _, readBom) = ReadFileWithEncoding(verifiedTargetPath);
+                    string readNewline = DetectNewline(readContent);
+                    var readScanned = CSharpLexer.Scan(readContent);
+                    cachedFile = (readContent, readBom, readNewline, readScanned);
+                    scannedFileCache[group.Key.FileKey] = cachedFile;
+                }
+
+                string contentWithoutBom = cachedFile.ContentWithoutBom;
+                bool hasUtf8Bom = cachedFile.HasUtf8Bom;
+                string newline = cachedFile.Newline;
+                ScannedSource scannedClass = cachedFile.Scanned;
+
                 bool omitVirtual = false;
                 string searchScopeSource = scannedClass.CommentStripped;
                 if (CSharpLexer.TryFindTypeScopeFromMasked(scannedClass.CommentsAndLiteralsMasked, targetClassName, out var targetScope))
@@ -231,13 +260,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string rawStub = GenerateMemberStubCore(member, omitVirtual, searchScopeSource, overloadCache).Trim('\r', '\n');
                     string normalizedStub = NormalizeNewlines(rawStub, newline);
                     string signature = BuildMemberSignature(member, omitVirtual);
+                    string effectiveParamList = (member.IsProperty || member.IsEvent)
+                        ? string.Empty
+                        : EnsureNamedParameters(member.ParameterList);
 
                     memberEntries.Add(new PatchMemberEntry
                     {
-                        MemberName = member.MemberName,
+                        MemberName = member.IsIndexer ? "this" : member.MemberName,
                         ReturnType = member.ReturnType,
-                        ParameterList = member.ParameterList,
-                        ParameterTypes = ExtractNormalizedParameterTypes(member.ParameterList),
+                        ParameterList = effectiveParamList,
+                        ParameterTypes = ExtractNormalizedParameterTypes(effectiveParamList),
                         IsProperty = member.IsProperty,
                         MemberSignature = signature,
                         GeneratedCode = normalizedStub
@@ -250,10 +282,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 bool hasMultipleTypesInFile = typeCountPerFile.TryGetValue(group.Key.FileKey, out int count) && count > 1;
                 string patchFileName = BuildUniquePatchFileName(verifiedTargetPath, targetClassName, hasMultipleTypesInFile, usedPatchFileNames);
 
-                var patchCandidate = CreatePatchForFile(
+                var patchCandidate = CreatePatchForFileCore(
                     verifiedTargetPath,
                     diffSourceContent,
-                    hasUtf8Bom ? " " + scanned.CommentsAndLiteralsMasked : scanned.CommentsAndLiteralsMasked,
+                    hasUtf8Bom ? " " + scannedClass.CommentsAndLiteralsMasked : scannedClass.CommentsAndLiteralsMasked,
                     checkDiskBom: false,
                     stubsCode,
                     targetClassName,
@@ -303,7 +335,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             {
                 string interfaceName = kvp.Key;
                 var combined = new List<InterfaceMemberInfo>();
-                var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+                var byKey = new Dictionary<string, InterfaceMemberInfo>(StringComparer.Ordinal);
 
                 var requiredFromSource = _resolver.ResolveRequiredInterfaceMembers(
                     interfaceName,
@@ -312,16 +344,38 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 foreach (var m in requiredFromSource)
                 {
-                    if (seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
+                    string key = CSharpSourceSanitizer.BuildMemberIdentityKey(m);
+                    if (byKey.TryGetValue(key, out var existing))
                     {
+                        if (existing.IsProperty || existing.IsIndexer)
+                        {
+                            existing.HasGetter |= m.HasGetter;
+                            existing.HasSetter |= m.HasSetter;
+                            existing.HasInit |= m.HasInit;
+                        }
+                    }
+                    else
+                    {
+                        byKey[key] = m;
                         combined.Add(m);
                     }
                 }
 
                 foreach (var m in kvp.Value.DiagnosticMembers)
                 {
-                    if (seenKeys.Add(CSharpSourceSanitizer.BuildMemberIdentityKey(m)))
+                    string key = CSharpSourceSanitizer.BuildMemberIdentityKey(m);
+                    if (byKey.TryGetValue(key, out var existing))
                     {
+                        if (existing.IsProperty || existing.IsIndexer)
+                        {
+                            existing.HasGetter |= m.HasGetter;
+                            existing.HasSetter |= m.HasSetter;
+                            existing.HasInit |= m.HasInit;
+                        }
+                    }
+                    else
+                    {
+                        byKey[key] = m;
                         combined.Add(m);
                     }
                 }
@@ -381,12 +435,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
 
-                    var (implementedMethods, implementedProperties) = ExtractImplementedClassMembers(
+                    var existingClassDecls = ExtractClassMemberDeclarations(
                         cls.OriginalBody,
-                        cls.SanitizedBody);
+                        cls.SanitizedBody,
+                        0,
+                        cls.SanitizedBody.Length);
 
                     var missingMembers = new List<InterfaceMemberInfo>();
-                    var seenMissing = new HashSet<string>(StringComparer.Ordinal);
+                    var missingByKey = new Dictionary<string, InterfaceMemberInfo>(StringComparer.Ordinal);
                     string primaryInterface = cls.ImplementedInterfaces[0];
 
                     foreach (string ifaceName in cls.ImplementedInterfaces)
@@ -398,15 +454,25 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                         foreach (var req in reqMembers)
                         {
-                            if (IsMemberImplemented(req, implementedMethods, implementedProperties))
+                            if (IsMemberImplementedInClass(req, existingClassDecls))
                             {
                                 continue;
                             }
 
                             string key = CSharpSourceSanitizer.BuildMemberIdentityKey(req);
-                            if (seenMissing.Add(key))
+                            if (missingByKey.TryGetValue(key, out var existingMissing))
+                            {
+                                if (existingMissing.IsProperty || existingMissing.IsIndexer)
+                                {
+                                    existingMissing.HasGetter |= req.HasGetter;
+                                    existingMissing.HasSetter |= req.HasSetter;
+                                    existingMissing.HasInit |= req.HasInit;
+                                }
+                            }
+                            else
                             {
                                 primaryInterface = ifaceName;
+                                missingByKey[key] = req;
                                 missingMembers.Add(req);
                             }
                         }
@@ -426,13 +492,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         string rawStub = GenerateMemberStub(member, contentWithoutBom, cls.ClassName).Trim('\r', '\n');
                         string normalizedStub = NormalizeNewlines(rawStub, newline);
                         string signature = BuildMemberSignature(member, omitVirtual);
+                        string effectiveParamList = (member.IsProperty || member.IsEvent)
+                            ? string.Empty
+                            : EnsureNamedParameters(member.ParameterList);
 
                         memberEntries.Add(new PatchMemberEntry
                         {
-                            MemberName = member.MemberName,
+                            MemberName = member.IsIndexer ? "this" : member.MemberName,
                             ReturnType = member.ReturnType,
-                            ParameterList = member.ParameterList,
-                            ParameterTypes = ExtractNormalizedParameterTypes(member.ParameterList),
+                            ParameterList = effectiveParamList,
+                            ParameterTypes = ExtractNormalizedParameterTypes(effectiveParamList),
                             IsProperty = member.IsProperty,
                             MemberSignature = signature,
                             GeneratedCode = normalizedStub
@@ -632,9 +701,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                     string unqualifiedBase = outerPart + genericSuffix;
 
-                    if (targetSet.Contains(unqualifiedBase) && !matchedInterfaces.Contains(unqualifiedBase))
+                    foreach (string targetKey in targetSet)
                     {
-                        matchedInterfaces.Add(unqualifiedBase);
+                        string compactTarget = Regex.Replace(targetKey, @"\s+", "").Replace("global::", "");
+                        if (compactTarget.Equals(cleanBase, StringComparison.Ordinal) ||
+                            compactTarget.Equals(unqualifiedBase, StringComparison.Ordinal) ||
+                            compactTarget.EndsWith("." + cleanBase, StringComparison.Ordinal))
+                        {
+                            if (!matchedInterfaces.Contains(targetKey))
+                            {
+                                matchedInterfaces.Add(targetKey);
+                            }
+                        }
                     }
                 }
 
@@ -661,12 +739,19 @@ namespace MSBuildDiagnosticPatcher.Patcher
         {
             var list = new List<string>();
             int angleDepth = 0;
+            int parenDepth = 0;
+            int bracketDepth = 0;
             int start = 0;
             for (int i = 0; i < baseClause.Length; i++)
             {
-                if (baseClause[i] == '<') angleDepth++;
-                else if (baseClause[i] == '>' && angleDepth > 0) angleDepth--;
-                else if (baseClause[i] == ',' && angleDepth == 0)
+                char c = baseClause[i];
+                if (c == '<') angleDepth++;
+                else if (c == '>' && angleDepth > 0) angleDepth--;
+                else if (c == '(') parenDepth++;
+                else if (c == ')' && parenDepth > 0) parenDepth--;
+                else if (c == '[') bracketDepth++;
+                else if (c == ']' && bracketDepth > 0) bracketDepth--;
+                else if (c == ',' && angleDepth == 0 && parenDepth == 0 && bracketDepth == 0)
                 {
                     list.Add(baseClause.Substring(start, i - start));
                     start = i + 1;
@@ -679,164 +764,58 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return list;
         }
 
-        private static (List<(string Name, List<string> ParamTypes)> Methods, HashSet<string> Properties) ExtractImplementedClassMembers(
-            string origBody,
-            string sanBody)
+        private static bool IsMemberImplementedInClass(
+            InterfaceMemberInfo required,
+            List<ClassMemberDeclaration> existingDecls)
         {
-            var methods = new List<(string Name, List<string> ParamTypes)>();
-            var properties = new HashSet<string>(StringComparer.Ordinal);
-
-            var spans = CSharpSourceSanitizer.SplitTopLevelMemberSpans(sanBody, 0, sanBody.Length);
-            foreach (var (spanStart, spanEnd) in spans)
+            string cleanReqName = required.MemberName.TrimStart('@');
+            if (required.IsEvent)
             {
-                int declStart = CSharpSourceSanitizer.StripLeadingAttributes(sanBody, spanStart, spanEnd + 1);
-                if (declStart > spanEnd) continue;
+                return existingDecls.Any(d =>
+                    d.Kind == MemberDeclarationKind.Event &&
+                    d.IsPublicOrExplicit &&
+                    d.MemberName.Equals(cleanReqName, StringComparison.Ordinal));
+            }
 
-                string sanDecl = sanBody.Substring(declStart, spanEnd - declStart + 1);
-                string origDecl = origBody.Substring(declStart, spanEnd - declStart + 1);
-
-                int delimiterIdx = -1;
-                string delimiterKind = string.Empty;
-                int bracketDepth = 0;
-
-                for (int i = 0; i < sanDecl.Length; i++)
+            if (required.IsIndexer)
+            {
+                var reqTypes = ExtractNormalizedParameterTypes(required.ParameterList);
+                foreach (var decl in existingDecls)
                 {
-                    char c = sanDecl[i];
-                    if (c == '[') bracketDepth++;
-                    else if (c == ']' && bracketDepth > 0) bracketDepth--;
-                    else if (bracketDepth == 0)
-                    {
-                        if (c == '(')
-                        {
-                            delimiterIdx = i;
-                            delimiterKind = "(";
-                            break;
-                        }
-                        if (c == '{')
-                        {
-                            delimiterIdx = i;
-                            delimiterKind = "{";
-                            break;
-                        }
-                        if (c == '=' && i + 1 < sanDecl.Length && sanDecl[i + 1] == '>')
-                        {
-                            delimiterIdx = i;
-                            delimiterKind = "=>";
-                            break;
-                        }
-                        if (c == '=')
-                        {
-                            delimiterIdx = i;
-                            delimiterKind = "=";
-                            break;
-                        }
-                    }
-                }
-
-                if (delimiterIdx < 0 || delimiterKind == "=")
-                {
-                    continue;
-                }
-
-                string headerSan = sanDecl.Substring(0, delimiterIdx).Trim();
-                string headerOrig = origDecl.Substring(0, delimiterIdx).Trim();
-
-                if (delimiterKind == "(")
-                {
-                    int closeParen = CSharpSourceSanitizer.FindMatchingParen(sanDecl, delimiterIdx);
-                    if (closeParen < 0) continue;
-
-                    string? mName = ExtractDeclarationMemberName(headerOrig);
-                    if (string.IsNullOrWhiteSpace(mName)) continue;
-
-                    string paramList = origDecl.Substring(delimiterIdx + 1, closeParen - delimiterIdx - 1);
-                    var paramTypes = CSharpSourceSanitizer.ExtractNormalizedParameterTypes(paramList, hasParameterNames: true);
-                    methods.Add((mName, paramTypes));
-                }
-                else if (delimiterKind == "{" || delimiterKind == "=>")
-                {
-                    if (Regex.IsMatch(headerSan, @"\b(?:class|struct|interface|enum|record|event)\b") ||
-                        Regex.IsMatch(headerSan, @"\bthis\s*\["))
+                    if (decl.Kind != MemberDeclarationKind.Indexer ||
+                        !ParamTypeListsEqual(reqTypes, decl.NormalizedParamTypes))
                     {
                         continue;
                     }
 
-                    string? pName = ExtractDeclarationMemberName(headerOrig);
-                    if (!string.IsNullOrWhiteSpace(pName))
-                    {
-                        properties.Add(pName);
-                    }
+                    return IsAccessorRequirementSatisfied(decl, required.HasGetter, required.HasSetter, required.HasInit);
                 }
+                return false;
             }
 
-            return (methods, properties);
-        }
-
-        private static string? ExtractDeclarationMemberName(string headerOrig)
-        {
-            string cleaned = headerOrig.Trim();
-
-            if (cleaned.EndsWith(">", StringComparison.Ordinal))
-            {
-                int depth = 0;
-                for (int i = cleaned.Length - 1; i >= 0; i--)
-                {
-                    if (cleaned[i] == '>') depth++;
-                    else if (cleaned[i] == '<')
-                    {
-                        depth--;
-                        if (depth == 0)
-                        {
-                            cleaned = cleaned.Substring(0, i).TrimEnd();
-                            break;
-                        }
-                    }
-                }
-            }
-
-            var match = Regex.Match(cleaned, @"(?:[A-Za-z_][A-Za-z0-9_<>]*\.)?(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*$");
-            if (!match.Success)
-            {
-                return null;
-            }
-
-            return match.Groups["name"].Value.TrimStart('@');
-        }
-
-        private static bool IsMemberImplemented(
-            InterfaceMemberInfo required,
-            List<(string Name, List<string> ParamTypes)> implementedMethods,
-            HashSet<string> implementedProperties)
-        {
             if (required.IsProperty)
             {
-                return implementedProperties.Contains(required.MemberName);
+                foreach (var decl in existingDecls)
+                {
+                    if (decl.Kind != MemberDeclarationKind.Property ||
+                        !decl.MemberName.Equals(cleanReqName, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    return IsAccessorRequirementSatisfied(decl, required.HasGetter, required.HasSetter, required.HasInit);
+                }
+                return false;
             }
 
-            var reqTypes = CSharpSourceSanitizer.ExtractNormalizedParameterTypes(required.ParameterList, hasParameterNames: true);
-            foreach (var (name, implTypes) in implementedMethods)
+            string expectedMethodName = BuildComparableMethodName(required.MemberName);
+            var reqMethodParams = ExtractNormalizedParameterTypes(required.ParameterList);
+            foreach (var decl in existingDecls)
             {
-                if (!name.Equals(required.MemberName, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (reqTypes.Count != implTypes.Count)
-                {
-                    continue;
-                }
-
-                bool allMatch = true;
-                for (int i = 0; i < reqTypes.Count; i++)
-                {
-                    if (!reqTypes[i].Equals(implTypes[i], StringComparison.Ordinal))
-                    {
-                        allMatch = false;
-                        break;
-                    }
-                }
-
-                if (allMatch)
+                if (decl.Kind == MemberDeclarationKind.Method &&
+                    decl.IsPublicOrExplicit &&
+                    decl.MemberName.Equals(expectedMethodName, StringComparison.Ordinal) &&
+                    ParamTypeListsEqual(reqMethodParams, decl.NormalizedParamTypes))
                 {
                     return true;
                 }
@@ -941,11 +920,70 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private static string BuildMemberSignature(InterfaceMemberInfo member, bool omitVirtual = false)
         {
             string modifierPrefix = omitVirtual ? "public" : "public virtual";
+            if (member.IsEvent)
+            {
+                return $"{modifierPrefix} event {member.ReturnType} {member.MemberName}";
+            }
+            if (member.IsIndexer)
+            {
+                string idxParams = EnsureNamedParameters(member.ParameterList);
+                return $"{modifierPrefix} {member.ReturnType} this[{idxParams}]";
+            }
             if (member.IsProperty)
             {
                 return $"{modifierPrefix} {member.ReturnType} {member.MemberName}";
             }
-            return $"{modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})";
+            string methodParams = EnsureNamedParameters(member.ParameterList);
+            return $"{modifierPrefix} {member.ReturnType} {member.MemberName}({methodParams})";
+        }
+
+        internal static string EnsureNamedParameters(string? paramList)
+        {
+            if (string.IsNullOrWhiteSpace(paramList))
+            {
+                return string.Empty;
+            }
+
+            var parts = SplitTopLevelParameters(paramList!);
+            if (parts.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            var rebuilt = new List<string>(parts.Count);
+            int pIndex = 1;
+            foreach (string rawPart in parts)
+            {
+                string withoutDefault = StripTopLevelDefaultValue(rawPart, out bool hasDefault, out string defaultVal);
+                string extractedType = InterfaceDefinitionResolver.ExtractParameterType(withoutDefault);
+                // Check whether withoutDefault already has a parameter identifier after extractedType
+                bool hasName = false;
+                if (!string.IsNullOrEmpty(extractedType) && withoutDefault.Length > extractedType.Length)
+                {
+                    int idx = withoutDefault.LastIndexOf(extractedType, StringComparison.Ordinal);
+                    if (idx >= 0)
+                    {
+                        string afterType = withoutDefault.Substring(idx + extractedType.Length).Trim();
+                        if (!string.IsNullOrEmpty(afterType) && PathBoundary.IsValidCSharpIdentifier(afterType))
+                        {
+                            hasName = true;
+                        }
+                    }
+                }
+
+                if (hasName)
+                {
+                    rebuilt.Add(rawPart.Trim());
+                }
+                else
+                {
+                    string generatedName = $"param{pIndex++}";
+                    string paramCore = $"{withoutDefault.Trim()} {generatedName}";
+                    rebuilt.Add(hasDefault ? $"{paramCore} = {defaultVal}" : paramCore);
+                }
+            }
+
+            return string.Join(", ", rebuilt);
         }
 
         private string GenerateMemberStubCore(
@@ -957,26 +995,88 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var sb = new StringBuilder();
             string modifierPrefix = omitVirtual ? "public" : "public virtual";
 
-            if (member.IsProperty)
+            if (member.IsEvent)
             {
-                sb.AppendLine($"        {modifierPrefix} {member.ReturnType} {member.MemberName}");
+                sb.AppendLine($"        {modifierPrefix} event {member.ReturnType} {member.MemberName}");
                 sb.AppendLine("        {");
+                sb.AppendLine("            add => throw new NotImplementedException();");
+                sb.AppendLine("            remove => throw new NotImplementedException();");
+                sb.AppendLine("        }");
+                return sb.ToString();
+            }
+
+            if (member.IsIndexer)
+            {
+                string idxParams = EnsureNamedParameters(member.ParameterList);
+                sb.AppendLine($"        {modifierPrefix} {member.ReturnType} this[{idxParams}]");
+                sb.AppendLine("        {");
+                bool emittedAny = false;
                 if (member.HasGetter)
                 {
                     sb.AppendLine("            get => throw new NotImplementedException();");
+                    emittedAny = true;
                 }
                 if (member.HasSetter)
                 {
                     sb.AppendLine("            set => throw new NotImplementedException();");
+                    emittedAny = true;
+                }
+                else if (member.HasInit)
+                {
+                    sb.AppendLine("            init => throw new NotImplementedException();");
+                    emittedAny = true;
+                }
+                if (!emittedAny)
+                {
+                    sb.AppendLine("            get => throw new NotImplementedException();");
                 }
                 sb.AppendLine("        }");
                 return sb.ToString();
             }
 
-            // Check if target class has an existing overload of the same method
-            string? delegationCall = FindDelegationCall(member, searchScopeSource, overloadCache);
+            if (member.IsProperty)
+            {
+                sb.AppendLine($"        {modifierPrefix} {member.ReturnType} {member.MemberName}");
+                sb.AppendLine("        {");
+                bool emittedAny = false;
+                if (member.HasGetter)
+                {
+                    sb.AppendLine("            get => throw new NotImplementedException();");
+                    emittedAny = true;
+                }
+                if (member.HasSetter)
+                {
+                    sb.AppendLine("            set => throw new NotImplementedException();");
+                    emittedAny = true;
+                }
+                else if (member.HasInit)
+                {
+                    sb.AppendLine("            init => throw new NotImplementedException();");
+                    emittedAny = true;
+                }
+                if (!emittedAny)
+                {
+                    sb.AppendLine("            get => throw new NotImplementedException();");
+                }
+                sb.AppendLine("        }");
+                return sb.ToString();
+            }
 
-            sb.AppendLine($"        {modifierPrefix} {member.ReturnType} {member.MemberName}({member.ParameterList})");
+            string methodParams = EnsureNamedParameters(member.ParameterList);
+            var effectiveMember = methodParams == member.ParameterList
+                ? member
+                : new InterfaceMemberInfo
+                {
+                    MemberName = member.MemberName,
+                    ReturnType = member.ReturnType,
+                    ParameterList = methodParams,
+                    IsProperty = false
+                };
+
+            // Check if target class has an existing overload of the same method
+            string? delegationCall = FindDelegationCall(effectiveMember, searchScopeSource, overloadCache);
+
+            sb.AppendLine($"        {modifierPrefix} {member.ReturnType} {member.MemberName}({methodParams})");
             sb.AppendLine("        {");
 
             if (delegationCall != null)
@@ -1146,20 +1246,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     }
                 }
 
-            for (int i = 0; i < masked.Length; i++)
-            {
-                char c = masked[i];
-                if (c == '<') angle++;
-                else if (c == '>' && angle > 0) angle--;
-                else if (c == '[') bracket++;
-                else if (c == ']' && bracket > 0) bracket--;
-                else if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '=' && angle == 0 && bracket == 0 && paren == 0)
+                int end = clean.Length - 1;
+                int idStart = end;
+                while (idStart >= 0 && (char.IsLetterOrDigit(clean[idStart]) || clean[idStart] == '_' || clean[idStart] == '@'))
                 {
-                    hasDefault = true;
-                    defaultValue = paramText.Substring(i + 1).Trim();
-                    return paramText.Substring(0, i).Trim();
+                    idStart--;
+                }
+
+                if (idStart >= 0 && idStart < end)
+                {
+                    string rawType = clean.Substring(0, idStart + 1);
+                    string name = clean.Substring(idStart + 1).Trim();
+                    string type = CollapseWhitespace(rawType);
+                    if (!string.IsNullOrEmpty(type) && !string.IsNullOrEmpty(name))
+                    {
+                        result.Add((type, name, hasDefault, defVal));
+                    }
                 }
             }
 
@@ -1206,9 +1308,58 @@ namespace MSBuildDiagnosticPatcher.Patcher
             IReadOnlyList<PatchMemberEntry>? members = null,
             string? patchFileNameOverride = null)
         {
-            string effectiveOriginal = !originalContent.StartsWith('\uFEFF') && HasUtf8BomOnDisk(targetFilePath)
-                ? "\uFEFF" + originalContent
-                : originalContent;
+            return CreatePatchForFileCore(
+                targetFilePath,
+                originalContent,
+                preScannedMasked: null,
+                checkDiskBom: true,
+                stubsCode,
+                className,
+                interfaceName,
+                projectRoot,
+                members,
+                patchFileNameOverride);
+        }
+
+        private PatchCandidate? CreatePatchForFileCore(
+            string targetFilePath,
+            string originalContent,
+            string? preScannedMasked,
+            bool checkDiskBom,
+            string stubsCode,
+            string className,
+            string interfaceName,
+            string projectRoot,
+            IReadOnlyList<PatchMemberEntry>? members,
+            string? patchFileNameOverride)
+        {
+            if (string.IsNullOrWhiteSpace(className) || !PathBoundary.IsValidTypeOrInterfaceName(className.Trim()))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.TryNormalizeProjectRoot(projectRoot, out string canonicalRoot))
+            {
+                return null;
+            }
+
+            if (!PathBoundary.HasExtension(targetFilePath, ".cs") ||
+                !PathBoundary.TryResolveConfinedPath(targetFilePath, canonicalRoot, out string confinedTargetPath) ||
+                !PathBoundary.HasExtension(confinedTargetPath, ".cs"))
+            {
+                return null;
+            }
+
+            string effectiveOriginal = originalContent;
+            string? effectiveMasked = preScannedMasked;
+            if (checkDiskBom && !effectiveOriginal.StartsWith('\uFEFF') && HasUtf8BomOnDisk(confinedTargetPath))
+            {
+                effectiveOriginal = "\uFEFF" + effectiveOriginal;
+                if (effectiveMasked != null)
+                {
+                    effectiveMasked = " " + effectiveMasked;
+                }
+            }
 
             // Find insertion point before class closing brace
             int insertPos = effectiveMasked != null
@@ -1221,7 +1372,28 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             string newline = DetectNewline(effectiveOriginal);
             string normalizedStubs = NormalizeNewlines(stubsCode.Trim('\r', '\n'), newline);
-            string newContent = SpliceCodeAtInsertionPoint(effectiveOriginal, insertPos, normalizedStubs, newline);
+
+            List<PatchMemberEntry> resolvedMembers = members != null && members.Count > 0
+                ? members.Select(m => new PatchMemberEntry
+                {
+                    MemberName = m.MemberName,
+                    ReturnType = m.ReturnType,
+                    ParameterList = m.ParameterList,
+                    ParameterTypes = new List<string>(m.ParameterTypes),
+                    IsProperty = m.IsProperty,
+                    MemberSignature = m.MemberSignature,
+                    GeneratedCode = NormalizeNewlines(m.GeneratedCode.Trim('\r', '\n'), newline)
+                }).ToList()
+                : ParseMemberEntriesFromCode(normalizedStubs, null);
+
+            string newContent = ComputePatchedClassContent(
+                effectiveOriginal,
+                effectiveMasked,
+                className,
+                resolvedMembers,
+                normalizedStubs,
+                insertPos,
+                newline);
 
             // Format relative path for diff headers (prefer git root within canonicalRoot if found)
             string baseDir = FindRepoRoot(confinedTargetPath, canonicalRoot) ?? canonicalRoot;
@@ -1237,19 +1409,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
             string patchFileName = string.IsNullOrWhiteSpace(patchFileNameOverride)
                 ? $"{safeFileName}.patch"
                 : patchFileNameOverride!;
-
-            List<PatchMemberEntry> resolvedMembers = members != null && members.Count > 0
-                ? members.Select(m => new PatchMemberEntry
-                {
-                    MemberName = m.MemberName,
-                    ReturnType = m.ReturnType,
-                    ParameterList = m.ParameterList,
-                    ParameterTypes = new List<string>(m.ParameterTypes),
-                    IsProperty = m.IsProperty,
-                    MemberSignature = m.MemberSignature,
-                    GeneratedCode = NormalizeNewlines(m.GeneratedCode.Trim('\r', '\n'), newline)
-                }).ToList()
-                : ParseMemberEntriesFromCode(normalizedStubs, null);
 
             string combinedSignature = resolvedMembers.Count > 0
                 ? string.Join("; ", resolvedMembers
@@ -1295,12 +1454,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             var scanned = CSharpLexer.Scan(source);
-            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, className);
+            return FindClassInsertionPointFromMasked(source, scanned.CommentsAndLiteralsMasked, trimmedClassName);
         }
 
         internal static int FindClassInsertionPointFromMasked(string source, string masked, string? className)
         {
-            if (string.IsNullOrEmpty(source))
+            if (string.IsNullOrEmpty(source) || string.IsNullOrWhiteSpace(className))
+            {
+                return -1;
+            }
+
+            string trimmedClassName = className.Trim();
+            if (!PathBoundary.IsValidTypeOrInterfaceName(trimmedClassName))
             {
                 return -1;
             }
@@ -1779,6 +1944,1131 @@ namespace MSBuildDiagnosticPatcher.Patcher
             };
         }
 
+        internal enum MemberDeclarationKind
+        {
+            Method,
+            Property,
+            Indexer,
+            Event
+        }
+
+        internal sealed class ClassMemberDeclaration
+        {
+            public MemberDeclarationKind Kind { get; init; }
+            public string MemberName { get; init; } = string.Empty;
+            public string ReturnType { get; init; } = string.Empty;
+            public string RawParamList { get; init; } = string.Empty;
+            public List<string> NormalizedParamTypes { get; init; } = new List<string>();
+            public bool IsPublicOrExplicit { get; init; }
+            public bool IsExplicitInterfaceImpl { get; init; }
+            public bool HasPublicGet { get; init; }
+            public bool HasPublicSet { get; init; }
+            public bool HasPublicInit { get; init; }
+            public bool HasAnyGet { get; init; }
+            public bool HasAnySet { get; init; }
+            public bool HasAnyInit { get; init; }
+            public bool IsAutoAccessorBlock { get; init; }
+            public bool IsExpressionBodied { get; init; }
+            public int HeaderTokensStart { get; init; }
+            public int OpenBraceIndex { get; init; } = -1;
+            public int CloseBraceIndex { get; init; } = -1;
+            public int ArrowIndex { get; init; } = -1;
+            public int SemicolonIndex { get; init; } = -1;
+        }
+
+        internal static bool IsEventMemberEntry(PatchMemberEntry entry)
+        {
+            if (!string.IsNullOrWhiteSpace(entry.MemberSignature) &&
+                Regex.IsMatch(entry.MemberSignature, @"\bevent\b"))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.GeneratedCode))
+            {
+                string masked = CSharpLexer.MaskCommentsAndLiterals(entry.GeneratedCode, preserveQuoteDelimiters: false);
+                string stripped = StripLeadingAttributes(masked).TrimStart();
+                int brace = stripped.IndexOf('{');
+                int semi = stripped.IndexOf(';');
+                int headerLen = brace >= 0 ? brace : (semi >= 0 ? semi : stripped.Length);
+                string header = stripped.Substring(0, headerLen);
+                return Regex.IsMatch(header, @"\bevent\b");
+            }
+
+            return false;
+        }
+
+        internal static bool IsIndexerMemberEntry(PatchMemberEntry entry)
+        {
+            if (entry.MemberName.Equals("this", StringComparison.Ordinal) ||
+                entry.MemberName.StartsWith("this[", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.MemberSignature) &&
+                Regex.IsMatch(entry.MemberSignature, @"\bthis\s*\["))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        internal static (bool ReqGet, bool ReqSet, bool ReqInit, bool HasExplicitAccessors) GetRequiredStubAccessors(PatchMemberEntry entry)
+        {
+            if (string.IsNullOrWhiteSpace(entry.GeneratedCode))
+            {
+                return (false, false, false, false);
+            }
+
+            string masked = CSharpLexer.MaskCommentsAndLiterals(entry.GeneratedCode, preserveQuoteDelimiters: false);
+            int openBrace = masked.IndexOf('{');
+            int closeBrace = openBrace >= 0 ? CSharpLexer.FindMatchingBrace(masked, openBrace) : -1;
+            if (openBrace >= 0 && closeBrace > openBrace)
+            {
+                string body = masked.Substring(openBrace + 1, closeBrace - openBrace - 1);
+                AnalyzeClassPropertyAccessors(
+                    body,
+                    headerPublicOrExplicit: true,
+                    out bool pubGet,
+                    out bool pubSet,
+                    out bool pubInit,
+                    out _,
+                    out _,
+                    out _,
+                    out _);
+                return (pubGet, pubSet, pubInit, pubGet || pubSet || pubInit);
+            }
+
+            int arrow = FindArrowOutsideParens(masked);
+            if (arrow >= 0)
+            {
+                return (true, false, false, true);
+            }
+
+            return (false, false, false, false);
+        }
+
+        internal static bool IsAccessorRequirementSatisfied(
+            ClassMemberDeclaration existing,
+            bool reqGet,
+            bool reqSet,
+            bool reqInit)
+        {
+            if (!existing.IsPublicOrExplicit)
+            {
+                return false;
+            }
+
+            if (reqGet && !existing.HasPublicGet)
+            {
+                return false;
+            }
+
+            if (reqSet && !existing.HasPublicSet)
+            {
+                return false;
+            }
+
+            if (reqInit && !reqSet && !existing.HasPublicInit)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        internal static bool ParamTypeListsEqual(IReadOnlyList<string> a, IReadOnlyList<string> b)
+        {
+            if (a.Count != b.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (!a[i].Equals(b[i], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        internal static string BuildComparableMethodName(string rawMemberName)
+        {
+            string trimmed = rawMemberName.Trim();
+            int lt = trimmed.IndexOf('<');
+            int gt = trimmed.LastIndexOf('>');
+            if (lt > 0 && gt > lt)
+            {
+                string baseName = ExtractUnqualifiedMemberName(trimmed.Substring(0, lt)).TrimStart('@');
+                int arity = SplitTopLevelParameters(trimmed.Substring(lt + 1, gt - lt - 1)).Count;
+                return $"{baseName}`{arity}";
+            }
+
+            return ExtractUnqualifiedMemberName(trimmed).TrimStart('@');
+        }
+
+        private static string ComputePatchedClassContent(
+            string source,
+            string? preScannedMasked,
+            string className,
+            IReadOnlyList<PatchMemberEntry> members,
+            string fallbackNormalizedStubs,
+            int insertPos,
+            string newline)
+        {
+            string masked = preScannedMasked ?? CSharpLexer.MaskCommentsAndLiterals(source, preserveQuoteDelimiters: false);
+            if (!CSharpLexer.TryFindTypeScopeFromMasked(masked, className.Trim(), out var scope) ||
+                scope.CloseBraceIndex <= scope.OpenBraceIndex)
+            {
+                return SpliceCodeAtInsertionPoint(source, insertPos, fallbackNormalizedStubs, newline);
+            }
+
+            var existingDecls = ExtractClassMemberDeclarations(
+                source,
+                masked,
+                scope.OpenBraceIndex + 1,
+                scope.CloseBraceIndex);
+
+            var replacementsByDeclStart = new Dictionary<int, (ClassMemberDeclaration Decl, bool ReqGet, bool ReqSet, bool ReqInit)>();
+            var newMemberStubs = new List<string>();
+
+            foreach (var entry in members)
+            {
+                if ((entry.IsProperty || IsIndexerMemberEntry(entry)) &&
+                    TryFindMatchingIncompletePropertyOrIndexer(entry, existingDecls, out var matchedDecl, out bool rGet, out bool rSet, out bool rInit))
+                {
+                    if (replacementsByDeclStart.TryGetValue(matchedDecl.HeaderTokensStart, out var prev))
+                    {
+                        replacementsByDeclStart[matchedDecl.HeaderTokensStart] = (
+                            matchedDecl,
+                            prev.ReqGet || rGet,
+                            prev.ReqSet || rSet,
+                            prev.ReqInit || rInit);
+                    }
+                    else
+                    {
+                        replacementsByDeclStart[matchedDecl.HeaderTokensStart] = (matchedDecl, rGet, rSet, rInit);
+                    }
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(entry.GeneratedCode))
+                {
+                    newMemberStubs.Add(NormalizeNewlines(entry.GeneratedCode.Trim('\r', '\n'), newline));
+                }
+            }
+
+            if (replacementsByDeclStart.Count == 0)
+            {
+                return SpliceCodeAtInsertionPoint(source, insertPos, fallbackNormalizedStubs, newline);
+            }
+
+            var splices = new List<(int StartPos, int ReplaceLength, string ReplacementText)>();
+            foreach (var item in replacementsByDeclStart.Values)
+            {
+                if (TryBuildAugmentedMemberReplacement(
+                    source,
+                    masked,
+                    item.Decl,
+                    item.ReqGet,
+                    item.ReqSet,
+                    item.ReqInit,
+                    newline,
+                    out int repStart,
+                    out int repLen,
+                    out string repText))
+                {
+                    splices.Add((repStart, repLen, repText));
+                }
+            }
+
+            if (newMemberStubs.Count > 0)
+            {
+                string combinedNew = string.Join(newline + newline, newMemberStubs);
+                splices.Add((insertPos, 0, newline + combinedNew + newline));
+            }
+
+            if (splices.Count == 0)
+            {
+                return source;
+            }
+
+            splices.Sort(static (a, b) => b.StartPos.CompareTo(a.StartPos));
+            return ApplySplicesDescending(source, splices);
+        }
+
+        internal static bool TryFindMatchingIncompletePropertyOrIndexer(
+            PatchMemberEntry entry,
+            IReadOnlyList<ClassMemberDeclaration> existingDecls,
+            out ClassMemberDeclaration matchedDecl,
+            out bool reqGet,
+            out bool reqSet,
+            out bool reqInit)
+        {
+            matchedDecl = null!;
+            var (g, s, ini, hasExplicit) = GetRequiredStubAccessors(entry);
+            reqGet = g;
+            reqSet = s;
+            reqInit = ini;
+
+            if (!hasExplicit)
+            {
+                return false;
+            }
+
+            if (IsIndexerMemberEntry(entry))
+            {
+                var expectedParams = entry.ParameterTypes != null && entry.ParameterTypes.Count > 0
+                    ? entry.ParameterTypes
+                    : ExtractNormalizedParameterTypes(entry.ParameterList);
+
+                foreach (var decl in existingDecls)
+                {
+                    if (decl.Kind == MemberDeclarationKind.Indexer &&
+                        ParamTypeListsEqual(expectedParams, decl.NormalizedParamTypes))
+                    {
+                        if (!IsAccessorRequirementSatisfied(decl, reqGet, reqSet, reqInit))
+                        {
+                            matchedDecl = decl;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                return false;
+            }
+
+            if (entry.IsProperty && !string.IsNullOrWhiteSpace(entry.MemberName))
+            {
+                string cleanName = entry.MemberName.TrimStart('@');
+                foreach (var decl in existingDecls)
+                {
+                    if (decl.Kind == MemberDeclarationKind.Property &&
+                        decl.MemberName.Equals(cleanName, StringComparison.Ordinal))
+                    {
+                        if (!IsAccessorRequirementSatisfied(decl, reqGet, reqSet, reqInit))
+                        {
+                            matchedDecl = decl;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        internal static bool TryBuildAugmentedMemberReplacement(
+            string source,
+            string masked,
+            ClassMemberDeclaration decl,
+            bool reqGet,
+            bool reqSet,
+            bool reqInit,
+            string newline,
+            out int replaceStart,
+            out int replaceLength,
+            out string replacementText)
+        {
+            replaceStart = decl.HeaderTokensStart;
+            replaceLength = 0;
+            replacementText = string.Empty;
+
+            string indent = DetectLineIndentation(source, decl.HeaderTokensStart);
+
+            // Form 1: Auto-property '{ get; }' / '{ get; private set; }'
+            if (!decl.IsExpressionBodied &&
+                decl.Kind == MemberDeclarationKind.Property &&
+                decl.IsAutoAccessorBlock &&
+                decl.OpenBraceIndex > decl.HeaderTokensStart &&
+                decl.CloseBraceIndex > decl.OpenBraceIndex)
+            {
+                string rawHeader = source.Substring(decl.HeaderTokensStart, decl.OpenBraceIndex - decl.HeaderTokensStart).TrimEnd();
+                string updatedHeader = EnsurePublicHeaderVisibility(rawHeader, decl.IsExplicitInterfaceImpl);
+
+                bool emitGet = decl.HasAnyGet || reqGet;
+                bool emitSet = reqSet || (decl.HasAnySet && !reqInit);
+                bool emitInit = !emitSet && (decl.HasAnyInit || reqInit);
+
+                var accessors = new List<string>(3);
+                if (emitGet) accessors.Add("get;");
+                if (emitSet) accessors.Add("set;");
+                if (emitInit) accessors.Add("init;");
+
+                replaceStart = decl.HeaderTokensStart;
+                replaceLength = decl.CloseBraceIndex - decl.HeaderTokensStart + 1;
+                replacementText = $"{updatedHeader} {{ {string.Join(" ", accessors)} }}";
+                return true;
+            }
+
+            // Form 2: Body-accessor property or indexer '{ get => _x; }' / '{ get { return _x; } }'
+            if (!decl.IsExpressionBodied &&
+                decl.OpenBraceIndex > decl.HeaderTokensStart &&
+                decl.CloseBraceIndex > decl.OpenBraceIndex)
+            {
+                string rawHeader = source.Substring(decl.HeaderTokensStart, decl.OpenBraceIndex - decl.HeaderTokensStart).TrimEnd();
+                string updatedHeader = EnsurePublicHeaderVisibility(rawHeader, decl.IsExplicitInterfaceImpl);
+                string wsBeforeBrace = source.Substring(
+                    decl.HeaderTokensStart + rawHeader.Length,
+                    decl.OpenBraceIndex - (decl.HeaderTokensStart + rawHeader.Length));
+
+                string innerOriginal = source.Substring(decl.OpenBraceIndex + 1, decl.CloseBraceIndex - decl.OpenBraceIndex - 1);
+                string innerMasked = masked.Substring(decl.OpenBraceIndex + 1, decl.CloseBraceIndex - decl.OpenBraceIndex - 1);
+
+                string upgradedInner = UpgradeRestrictiveAccessorVisibility(innerOriginal, innerMasked, reqGet, reqSet, reqInit);
+
+                var missingLines = new List<string>();
+                if (reqGet && !decl.HasAnyGet)
+                {
+                    missingLines.Add("get => throw new NotImplementedException();");
+                }
+                if (reqSet && !decl.HasAnySet)
+                {
+                    missingLines.Add("set => throw new NotImplementedException();");
+                }
+                else if (reqInit && !reqSet && !decl.HasAnyInit && !decl.HasAnySet)
+                {
+                    missingLines.Add("init => throw new NotImplementedException();");
+                }
+
+                bool isMultiLine = innerOriginal.IndexOfAny(new[] { '\r', '\n' }) >= 0;
+                string newBlock;
+                if (missingLines.Count == 0)
+                {
+                    newBlock = "{" + upgradedInner + "}";
+                }
+                else if (isMultiLine)
+                {
+                    string trimmedInner = upgradedInner.TrimEnd();
+                    string accIndent = indent + "    ";
+                    var sb = new StringBuilder();
+                    sb.Append('{');
+                    sb.Append(trimmedInner);
+                    foreach (string line in missingLines)
+                    {
+                        sb.Append(newline).Append(accIndent).Append(line);
+                    }
+                    sb.Append(newline).Append(indent).Append('}');
+                    newBlock = sb.ToString();
+                }
+                else
+                {
+                    string trimmedInner = upgradedInner.Trim();
+                    string joinedMissing = string.Join(" ", missingLines);
+                    string combinedInner = string.IsNullOrEmpty(trimmedInner)
+                        ? joinedMissing
+                        : $"{trimmedInner} {joinedMissing}";
+                    newBlock = $"{{ {combinedInner} }}";
+                }
+
+                replaceStart = decl.HeaderTokensStart;
+                replaceLength = decl.CloseBraceIndex - decl.HeaderTokensStart + 1;
+                replacementText = updatedHeader + (wsBeforeBrace.Length > 0 ? wsBeforeBrace : " ") + newBlock;
+                return true;
+            }
+
+            // Form 3: Expression-bodied property or indexer 'public T Name => _name;'
+            if (decl.IsExpressionBodied &&
+                decl.ArrowIndex > decl.HeaderTokensStart &&
+                decl.SemicolonIndex > decl.ArrowIndex)
+            {
+                string rawHeader = source.Substring(decl.HeaderTokensStart, decl.ArrowIndex - decl.HeaderTokensStart).TrimEnd();
+                string updatedHeader = EnsurePublicHeaderVisibility(rawHeader, decl.IsExplicitInterfaceImpl);
+                string expr = source.Substring(decl.ArrowIndex + 2, decl.SemicolonIndex - (decl.ArrowIndex + 2)).Trim();
+
+                string accIndent = indent + "    ";
+                var sb = new StringBuilder();
+                sb.Append(updatedHeader).Append(newline);
+                sb.Append(indent).Append('{').Append(newline);
+                sb.Append(accIndent).Append("get => ").Append(expr).Append(';').Append(newline);
+                if (reqSet)
+                {
+                    sb.Append(accIndent).Append("set => throw new NotImplementedException();").Append(newline);
+                }
+                else if (reqInit)
+                {
+                    sb.Append(accIndent).Append("init => throw new NotImplementedException();").Append(newline);
+                }
+                sb.Append(indent).Append('}');
+
+                replaceStart = decl.HeaderTokensStart;
+                replaceLength = decl.SemicolonIndex - decl.HeaderTokensStart + 1;
+                replacementText = sb.ToString();
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string DetectLineIndentation(string source, int pos)
+        {
+            int lineStart = pos;
+            while (lineStart > 0 && source[lineStart - 1] != '\n' && source[lineStart - 1] != '\r')
+            {
+                lineStart--;
+            }
+
+            int wsEnd = lineStart;
+            while (wsEnd < pos && (source[wsEnd] == ' ' || source[wsEnd] == '\t'))
+            {
+                wsEnd++;
+            }
+
+            return source.Substring(lineStart, wsEnd - lineStart);
+        }
+
+        private static string EnsurePublicHeaderVisibility(string rawHeader, bool isExplicitInterfaceImpl)
+        {
+            if (isExplicitInterfaceImpl)
+            {
+                return rawHeader;
+            }
+
+            string masked = CSharpLexer.MaskCommentsAndLiterals(rawHeader, preserveQuoteDelimiters: false);
+            int attrEnd = CSharpSourceSanitizer.StripLeadingAttributes(masked, 0, masked.Length);
+            string afterAttrMasked = masked.Substring(attrEnd);
+            if (Regex.IsMatch(afterAttrMasked, @"\bpublic\b"))
+            {
+                return rawHeader;
+            }
+
+            // Replace leading private/protected/internal modifier with public, or prepend public
+            string prefixAttrs = rawHeader.Substring(0, attrEnd);
+            string remainder = rawHeader.Substring(attrEnd);
+            string cleanedRemainder = Regex.Replace(
+                remainder,
+                @"^(\s*)(?:private\s+protected|protected\s+internal|private|protected|internal)\b\s*",
+                "$1");
+            int leadingWs = 0;
+            while (leadingWs < cleanedRemainder.Length && char.IsWhiteSpace(cleanedRemainder[leadingWs]))
+            {
+                leadingWs++;
+            }
+
+            return prefixAttrs +
+                   cleanedRemainder.Substring(0, leadingWs) +
+                   "public " +
+                   cleanedRemainder.Substring(leadingWs);
+        }
+
+        private static string UpgradeRestrictiveAccessorVisibility(
+            string innerOriginal,
+            string innerMasked,
+            bool reqGet,
+            bool reqSet,
+            bool reqInit)
+        {
+            string result = innerOriginal;
+            if (reqGet)
+            {
+                result = Regex.Replace(result, @"\b(?:private\s+protected|protected\s+internal|private|protected|internal)\s+(?=get\b)", "");
+            }
+            if (reqSet)
+            {
+                result = Regex.Replace(result, @"\b(?:private\s+protected|protected\s+internal|private|protected|internal)\s+(?=set\b)", "");
+            }
+            if (reqInit && !reqSet)
+            {
+                result = Regex.Replace(result, @"\b(?:private\s+protected|protected\s+internal|private|protected|internal)\s+(?=init\b)", "");
+            }
+            return result;
+        }
+
+        internal static string ApplySplicesDescending(
+            string source,
+            List<(int StartPos, int ReplaceLength, string ReplacementText)> descendingSplices)
+        {
+            if (descendingSplices.Count == 0)
+            {
+                return source;
+            }
+
+            if (descendingSplices.Count == 1)
+            {
+                var single = descendingSplices[0];
+                if (single.ReplaceLength == 0)
+                {
+                    return source.Insert(single.StartPos, single.ReplacementText);
+                }
+
+                return string.Concat(
+                    source.AsSpan(0, single.StartPos),
+                    single.ReplacementText.AsSpan(),
+                    source.AsSpan(single.StartPos + single.ReplaceLength));
+            }
+
+            int netDelta = 0;
+            foreach (var sp in descendingSplices)
+            {
+                netDelta += sp.ReplacementText.Length - sp.ReplaceLength;
+            }
+
+            int finalLength = checked(source.Length + netDelta);
+            return string.Create(finalLength, (Source: source, Splices: descendingSplices), static (dest, state) =>
+            {
+                ReadOnlySpan<char> src = state.Source.AsSpan();
+                int writePos = dest.Length;
+                int readEnd = src.Length;
+
+                foreach (var splice in state.Splices)
+                {
+                    int spliceEnd = splice.StartPos + splice.ReplaceLength;
+                    int tailLen = readEnd - spliceEnd;
+                    if (tailLen > 0)
+                    {
+                        writePos -= tailLen;
+                        src.Slice(spliceEnd, tailLen).CopyTo(dest.Slice(writePos, tailLen));
+                    }
+
+                    ReadOnlySpan<char> rep = splice.ReplacementText.AsSpan();
+                    writePos -= rep.Length;
+                    rep.CopyTo(dest.Slice(writePos, rep.Length));
+
+                    readEnd = splice.StartPos;
+                }
+
+                if (readEnd > 0)
+                {
+                    src.Slice(0, readEnd).CopyTo(dest.Slice(0, readEnd));
+                }
+            });
+        }
+
+        internal static List<ClassMemberDeclaration> ExtractClassMemberDeclarations(
+            string source,
+            string masked,
+            int bodyStart,
+            int bodyEnd)
+        {
+            var declarations = new List<ClassMemberDeclaration>();
+            if (bodyStart < 0 || bodyEnd <= bodyStart || bodyEnd > masked.Length || bodyEnd > source.Length)
+            {
+                return declarations;
+            }
+
+            int headerStart = bodyStart;
+            int parenDepth = 0;
+            int bracketDepth = 0;
+
+            for (int i = bodyStart; i < bodyEnd; i++)
+            {
+                char c = masked[i];
+                if (c == '(')
+                {
+                    parenDepth++;
+                }
+                else if (c == ')' && parenDepth > 0)
+                {
+                    parenDepth--;
+                }
+                else if (parenDepth == 0 && c == '[')
+                {
+                    bracketDepth++;
+                }
+                else if (parenDepth == 0 && c == ']' && bracketDepth > 0)
+                {
+                    bracketDepth--;
+                }
+                else if (parenDepth == 0 && bracketDepth == 0 && c == '=' && i + 1 < bodyEnd && masked[i + 1] == '>')
+                {
+                    int arrowIdx = i;
+                    int tokStart = SkipWhitespaceIndex(masked, headerStart, arrowIdx);
+                    string headerMasked = masked.Substring(tokStart, arrowIdx - tokStart);
+
+                    i += 2;
+                    int exprBraceDepth = 0;
+                    int exprParenDepth = 0;
+                    int exprBracketDepth = 0;
+                    while (i < bodyEnd)
+                    {
+                        char ec = masked[i];
+                        if (ec == '{') exprBraceDepth++;
+                        else if (ec == '}' && exprBraceDepth > 0) exprBraceDepth--;
+                        else if (ec == '(') exprParenDepth++;
+                        else if (ec == ')' && exprParenDepth > 0) exprParenDepth--;
+                        else if (ec == '[') exprBracketDepth++;
+                        else if (ec == ']' && exprBracketDepth > 0) exprBracketDepth--;
+                        else if (ec == ';' && exprBraceDepth == 0 && exprParenDepth == 0 && exprBracketDepth == 0)
+                        {
+                            break;
+                        }
+                        i++;
+                    }
+
+                    int semiIdx = i < bodyEnd ? i : bodyEnd - 1;
+                    if (TryBuildClassMemberDeclaration(headerMasked, null, isExpressionBodied: true, isSemicolonOnly: false, tokStart, -1, -1, arrowIdx, semiIdx, out var exprDecl))
+                    {
+                        declarations.Add(exprDecl);
+                    }
+                    headerStart = i + 1;
+                }
+                else if (parenDepth == 0 && bracketDepth == 0 && c == ';')
+                {
+                    int tokStart = SkipWhitespaceIndex(masked, headerStart, i);
+                    string headerMasked = masked.Substring(tokStart, i - tokStart);
+                    if (TryBuildClassMemberDeclaration(headerMasked, null, isExpressionBodied: false, isSemicolonOnly: true, tokStart, -1, -1, -1, i, out var semiDecl))
+                    {
+                        declarations.Add(semiDecl);
+                    }
+                    headerStart = i + 1;
+                }
+                else if (parenDepth == 0 && bracketDepth == 0 && c == '{')
+                {
+                    int openBrace = i;
+                    int tokStart = SkipWhitespaceIndex(masked, headerStart, openBrace);
+                    string headerMasked = masked.Substring(tokStart, openBrace - tokStart);
+
+                    int closeBrace = CSharpLexer.FindMatchingBrace(masked, openBrace);
+                    if (closeBrace < 0 || closeBrace >= bodyEnd)
+                    {
+                        break;
+                    }
+
+                    string blockBodyMasked = masked.Substring(openBrace + 1, closeBrace - openBrace - 1);
+                    if (TryBuildClassMemberDeclaration(headerMasked, blockBodyMasked, isExpressionBodied: false, isSemicolonOnly: false, tokStart, openBrace, closeBrace, -1, -1, out var blockDecl))
+                    {
+                        declarations.Add(blockDecl);
+                    }
+
+                    // Skip optional auto-property initializer '= ...;' following '}'
+                    int afterBrace = SkipWhitespaceIndex(masked, closeBrace + 1, bodyEnd);
+                    if (afterBrace < bodyEnd && masked[afterBrace] == '=')
+                    {
+                        int k = afterBrace + 1;
+                        int initBrace = 0;
+                        int initParen = 0;
+                        int initBracket = 0;
+                        while (k < bodyEnd)
+                        {
+                            char ic = masked[k];
+                            if (ic == '{') initBrace++;
+                            else if (ic == '}' && initBrace > 0) initBrace--;
+                            else if (ic == '(') initParen++;
+                            else if (ic == ')' && initParen > 0) initParen--;
+                            else if (ic == '[') initBracket++;
+                            else if (ic == ']' && initBracket > 0) initBracket--;
+                            else if (ic == ';' && initBrace == 0 && initParen == 0 && initBracket == 0)
+                            {
+                                break;
+                            }
+                            k++;
+                        }
+                        i = k;
+                    }
+                    else
+                    {
+                        i = closeBrace;
+                    }
+
+                    headerStart = i + 1;
+                }
+            }
+
+            return declarations;
+        }
+
+        private static int SkipWhitespaceIndex(string text, int start, int end)
+        {
+            while (start < end && char.IsWhiteSpace(text[start]))
+            {
+                start++;
+            }
+            return start;
+        }
+
+        private static bool TryBuildClassMemberDeclaration(
+            string maskedHeader,
+            string? maskedBlockBody,
+            bool isExpressionBodied,
+            bool isSemicolonOnly,
+            int headerTokensStart,
+            int openBraceIdx,
+            int closeBraceIdx,
+            int arrowIdx,
+            int semiIdx,
+            out ClassMemberDeclaration decl)
+        {
+            decl = null!;
+            string clean = StripLeadingAttributes(maskedHeader).Trim();
+            if (string.IsNullOrWhiteSpace(clean))
+            {
+                return false;
+            }
+
+            if (Regex.IsMatch(clean, @"\b(?:class|struct|interface|record|enum|delegate|namespace|operator)\b"))
+            {
+                return false;
+            }
+
+            bool isStatic = Regex.IsMatch(clean, @"\bstatic\b");
+            if (isStatic)
+            {
+                return false;
+            }
+
+            bool isHeaderPublic = Regex.IsMatch(clean, @"\bpublic\b");
+
+            // Event declaration: field-like 'public event EventHandler Changed;' or 'public event EventHandler Changed = null!;' or block-bodied
+            if (Regex.IsMatch(clean, @"\bevent\b"))
+            {
+                string withoutInit = clean;
+                int eq = FindTopLevelEquals(withoutInit);
+                if (eq > 0)
+                {
+                    withoutInit = withoutInit.Substring(0, eq).Trim();
+                }
+
+                var (evRet, evRawName) = SplitReturnTypeAndMemberNameAfterEvent(withoutInit);
+                if (string.IsNullOrWhiteSpace(evRawName) || string.IsNullOrWhiteSpace(evRet))
+                {
+                    return false;
+                }
+
+                bool evExplicit = evRawName.Contains('.');
+                string evSimple = ExtractUnqualifiedMemberName(evRawName).TrimStart('@');
+                decl = new ClassMemberDeclaration
+                {
+                    Kind = MemberDeclarationKind.Event,
+                    MemberName = evSimple,
+                    ReturnType = evRet,
+                    IsPublicOrExplicit = isHeaderPublic || evExplicit,
+                    IsExplicitInterfaceImpl = evExplicit,
+                    HeaderTokensStart = headerTokensStart,
+                    OpenBraceIndex = openBraceIdx,
+                    CloseBraceIndex = closeBraceIdx,
+                    SemicolonIndex = semiIdx
+                };
+                return true;
+            }
+
+            // Indexer declaration: 'public T this[int i] { ... }' or 'public T this[int i] => ...;'
+            if (!isSemicolonOnly && clean.EndsWith("]", StringComparison.Ordinal))
+            {
+                int openBracket = FindMatchingOpenBracketInHeader(clean, clean.Length - 1);
+                if (openBracket > 0)
+                {
+                    string beforeBracket = clean.Substring(0, openBracket).TrimEnd();
+                    var (idxRet, idxRawName) = SplitReturnTypeAndMemberName(beforeBracket);
+                    string idxSimple = ExtractUnqualifiedMemberName(idxRawName).TrimStart('@');
+                    if (idxSimple.Equals("this", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(idxRet))
+                    {
+                        bool idxExplicit = idxRawName.Contains('.');
+                        bool idxPublicOrExplicit = isHeaderPublic || idxExplicit;
+                        string rawIdxParams = clean.Substring(openBracket + 1, clean.Length - openBracket - 2).Trim();
+                        var normIdxParams = ExtractNormalizedParameterTypes(rawIdxParams);
+
+                        bool pubGet = false, pubSet = false, pubInit = false;
+                        bool anyGet = false, anySet = false, anyInit = false;
+                        bool isAuto = false;
+
+                        if (isExpressionBodied)
+                        {
+                            pubGet = idxPublicOrExplicit;
+                            anyGet = true;
+                        }
+                        else if (maskedBlockBody != null)
+                        {
+                            AnalyzeClassPropertyAccessors(
+                                maskedBlockBody,
+                                idxPublicOrExplicit,
+                                out pubGet,
+                                out pubSet,
+                                out pubInit,
+                                out anyGet,
+                                out anySet,
+                                out anyInit,
+                                out isAuto);
+                        }
+
+                        decl = new ClassMemberDeclaration
+                        {
+                            Kind = MemberDeclarationKind.Indexer,
+                            MemberName = "this",
+                            ReturnType = idxRet,
+                            RawParamList = rawIdxParams,
+                            NormalizedParamTypes = normIdxParams,
+                            IsPublicOrExplicit = idxPublicOrExplicit,
+                            IsExplicitInterfaceImpl = idxExplicit,
+                            HasPublicGet = pubGet,
+                            HasPublicSet = pubSet,
+                            HasPublicInit = pubInit,
+                            HasAnyGet = anyGet,
+                            HasAnySet = anySet,
+                            HasAnyInit = anyInit,
+                            IsAutoAccessorBlock = isAuto,
+                            IsExpressionBodied = isExpressionBodied,
+                            HeaderTokensStart = headerTokensStart,
+                            OpenBraceIndex = openBraceIdx,
+                            CloseBraceIndex = closeBraceIdx,
+                            ArrowIndex = arrowIdx,
+                            SemicolonIndex = semiIdx
+                        };
+                        return true;
+                    }
+                }
+            }
+
+            // Method declaration
+            string noConstraints = StripTrailingGenericConstraints(clean).Trim();
+            if (noConstraints.EndsWith(")", StringComparison.Ordinal))
+            {
+                int openParen = FindMatchingOpenParen(noConstraints, noConstraints.Length - 1);
+                if (openParen < 0)
+                {
+                    return false;
+                }
+
+                string beforeParen = noConstraints.Substring(0, openParen).Trim();
+                if (beforeParen.Contains('='))
+                {
+                    return false;
+                }
+
+                string rawParams = noConstraints.Substring(openParen + 1, noConstraints.Length - openParen - 2).Trim();
+                string genericAritySuffix = string.Empty;
+                if (beforeParen.EndsWith(">", StringComparison.Ordinal))
+                {
+                    int openAngle = FindMatchingOpenAngle(beforeParen, beforeParen.Length - 1);
+                    if (openAngle > 0)
+                    {
+                        string typeParams = beforeParen.Substring(openAngle + 1, beforeParen.Length - openAngle - 2);
+                        int arity = SplitTopLevelParameters(typeParams).Count;
+                        genericAritySuffix = $"`{arity}";
+                        beforeParen = beforeParen.Substring(0, openAngle).Trim();
+                    }
+                }
+
+                var (mRet, mRawName) = SplitReturnTypeAndMemberName(beforeParen);
+                if (string.IsNullOrWhiteSpace(mRawName) || string.IsNullOrWhiteSpace(mRet))
+                {
+                    return false;
+                }
+
+                bool mExplicit = mRawName.Contains('.');
+                string mSimple = ExtractUnqualifiedMemberName(mRawName).TrimStart('@') + genericAritySuffix;
+                decl = new ClassMemberDeclaration
+                {
+                    Kind = MemberDeclarationKind.Method,
+                    MemberName = mSimple,
+                    ReturnType = mRet,
+                    RawParamList = rawParams,
+                    NormalizedParamTypes = ExtractNormalizedParameterTypes(rawParams),
+                    IsPublicOrExplicit = isHeaderPublic || mExplicit,
+                    IsExplicitInterfaceImpl = mExplicit,
+                    IsExpressionBodied = isExpressionBodied,
+                    HeaderTokensStart = headerTokensStart,
+                    OpenBraceIndex = openBraceIdx,
+                    CloseBraceIndex = closeBraceIdx,
+                    ArrowIndex = arrowIdx,
+                    SemicolonIndex = semiIdx
+                };
+                return true;
+            }
+
+            // Property declaration (must have '{ ... }' or '=> ...;', never bare ';' which is a field)
+            if (!isSemicolonOnly && !clean.Contains('=') && !clean.Contains('['))
+            {
+                var (pRet, pRawName) = SplitReturnTypeAndMemberName(clean);
+                if (string.IsNullOrWhiteSpace(pRawName) || string.IsNullOrWhiteSpace(pRet))
+                {
+                    return false;
+                }
+
+                bool pExplicit = pRawName.Contains('.');
+                bool pPublicOrExplicit = isHeaderPublic || pExplicit;
+                string pSimple = ExtractUnqualifiedMemberName(pRawName).TrimStart('@');
+
+                bool pubGet = false, pubSet = false, pubInit = false;
+                bool anyGet = false, anySet = false, anyInit = false;
+                bool isAuto = false;
+
+                if (isExpressionBodied)
+                {
+                    pubGet = pPublicOrExplicit;
+                    anyGet = true;
+                }
+                else if (maskedBlockBody != null)
+                {
+                    AnalyzeClassPropertyAccessors(
+                        maskedBlockBody,
+                        pPublicOrExplicit,
+                        out pubGet,
+                        out pubSet,
+                        out pubInit,
+                        out anyGet,
+                        out anySet,
+                        out anyInit,
+                        out isAuto);
+                }
+
+                decl = new ClassMemberDeclaration
+                {
+                    Kind = MemberDeclarationKind.Property,
+                    MemberName = pSimple,
+                    ReturnType = pRet,
+                    IsPublicOrExplicit = pPublicOrExplicit,
+                    IsExplicitInterfaceImpl = pExplicit,
+                    HasPublicGet = pubGet,
+                    HasPublicSet = pubSet,
+                    HasPublicInit = pubInit,
+                    HasAnyGet = anyGet,
+                    HasAnySet = anySet,
+                    HasAnyInit = anyInit,
+                    IsAutoAccessorBlock = isAuto,
+                    IsExpressionBodied = isExpressionBodied,
+                    HeaderTokensStart = headerTokensStart,
+                    OpenBraceIndex = openBraceIdx,
+                    CloseBraceIndex = closeBraceIdx,
+                    ArrowIndex = arrowIdx,
+                    SemicolonIndex = semiIdx
+                };
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void AnalyzeClassPropertyAccessors(
+            string maskedBlockBody,
+            bool headerPublicOrExplicit,
+            out bool hasPublicGet,
+            out bool hasPublicSet,
+            out bool hasPublicInit,
+            out bool hasAnyGet,
+            out bool hasAnySet,
+            out bool hasAnyInit,
+            out bool isAutoAccessorBlock)
+        {
+            hasPublicGet = false;
+            hasPublicSet = false;
+            hasPublicInit = false;
+            hasAnyGet = false;
+            hasAnySet = false;
+            hasAnyInit = false;
+
+            bool sawAnyAccessor = false;
+            bool sawAnyAccessorBody = false;
+
+            int i = 0;
+            int n = maskedBlockBody.Length;
+            while (i < n)
+            {
+                int clauseStart = SkipWhitespaceIndex(maskedBlockBody, i, n);
+                if (clauseStart >= n) break;
+
+                int braceDepth = 0;
+                int parenDepth = 0;
+                int bracketDepth = 0;
+                int clauseEnd = n;
+                bool clauseHasBody = false;
+
+                int j = clauseStart;
+                while (j < n)
+                {
+                    char c = maskedBlockBody[j];
+                    if (c == '[') bracketDepth++;
+                    else if (c == ']' && bracketDepth > 0) bracketDepth--;
+                    else if (c == '(') parenDepth++;
+                    else if (c == ')' && parenDepth > 0) parenDepth--;
+                    else if (c == '{' && parenDepth == 0 && bracketDepth == 0)
+                    {
+                        clauseHasBody = true;
+                        braceDepth++;
+                    }
+                    else if (c == '}' && parenDepth == 0 && bracketDepth == 0 && braceDepth > 0)
+                    {
+                        braceDepth--;
+                        if (braceDepth == 0)
+                        {
+                            clauseEnd = j + 1;
+                            j++;
+                            break;
+                        }
+                    }
+                    else if (c == '=' && j + 1 < n && maskedBlockBody[j + 1] == '>' && braceDepth == 0 && parenDepth == 0 && bracketDepth == 0)
+                    {
+                        clauseHasBody = true;
+                    }
+                    else if (c == ';' && braceDepth == 0 && parenDepth == 0 && bracketDepth == 0)
+                    {
+                        clauseEnd = j + 1;
+                        j++;
+                        break;
+                    }
+                    j++;
+                }
+
+                string clause = maskedBlockBody.Substring(clauseStart, clauseEnd - clauseStart);
+                int headerLimit = clause.IndexOf('{');
+                int arrowPos = FindArrowOutsideParens(clause);
+                if (arrowPos >= 0 && (headerLimit < 0 || arrowPos < headerLimit))
+                {
+                    headerLimit = arrowPos;
+                }
+                string accHeader = headerLimit >= 0 ? clause.Substring(0, headerLimit) : clause;
+                bool hasRestrictiveMod = Regex.IsMatch(accHeader, @"\b(?:private|protected|internal)\b");
+                bool accIsPublic = headerPublicOrExplicit && !hasRestrictiveMod;
+
+                if (Regex.IsMatch(accHeader, @"\bget\b"))
+                {
+                    sawAnyAccessor = true;
+                    hasAnyGet = true;
+                    if (accIsPublic) hasPublicGet = true;
+                    if (clauseHasBody) sawAnyAccessorBody = true;
+                }
+                else if (Regex.IsMatch(accHeader, @"\bset\b"))
+                {
+                    sawAnyAccessor = true;
+                    hasAnySet = true;
+                    if (accIsPublic) hasPublicSet = true;
+                    if (clauseHasBody) sawAnyAccessorBody = true;
+                }
+                else if (Regex.IsMatch(accHeader, @"\binit\b"))
+                {
+                    sawAnyAccessor = true;
+                    hasAnyInit = true;
+                    if (accIsPublic) hasPublicInit = true;
+                    if (clauseHasBody) sawAnyAccessorBody = true;
+                }
+
+                i = j;
+            }
+
+            isAutoAccessorBlock = sawAnyAccessor && !sawAnyAccessorBody;
+        }
+
+        private static (string ReturnType, string MemberName) SplitReturnTypeAndMemberNameAfterEvent(string cleanHeader)
+        {
+            var m = Regex.Match(cleanHeader, @"\bevent\b\s+(?<rest>.+)$");
+            if (!m.Success)
+            {
+                return (string.Empty, string.Empty);
+            }
+
+            return SplitReturnTypeAndMemberName(m.Groups["rest"].Value);
+        }
+
+        private static int FindMatchingOpenBracketInHeader(string text, int closeBracketIndex)
+        {
+            int depth = 0;
+            for (int i = closeBracketIndex; i >= 0; i--)
+            {
+                if (text[i] == ']') depth++;
+                else if (text[i] == '[')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
         internal static (string MemberName, string ReturnType, bool IsProperty, string RawParamList, List<string> NormalizedParamTypes)?
             TryParseMemberHeader(string maskedHeader)
         {
@@ -1788,9 +3078,43 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return null;
             }
 
-            if (Regex.IsMatch(clean, @"\b(?:class|struct|interface|record|enum|event|delegate|namespace)\b"))
+            if (Regex.IsMatch(clean, @"\b(?:class|struct|interface|record|enum|delegate|namespace|operator)\b"))
             {
                 return null;
+            }
+
+            if (Regex.IsMatch(clean, @"\bevent\b"))
+            {
+                string withoutInit = clean;
+                int eq = FindTopLevelEquals(withoutInit);
+                if (eq > 0)
+                {
+                    withoutInit = withoutInit.Substring(0, eq).Trim();
+                }
+
+                var (evRet, evRawName) = SplitReturnTypeAndMemberNameAfterEvent(withoutInit);
+                if (string.IsNullOrWhiteSpace(evRawName) || string.IsNullOrWhiteSpace(evRet))
+                {
+                    return null;
+                }
+
+                return (ExtractUnqualifiedMemberName(evRawName).TrimStart('@'), evRet, false, string.Empty, new List<string>());
+            }
+
+            if (clean.EndsWith("]", StringComparison.Ordinal))
+            {
+                int openBracket = FindMatchingOpenBracketInHeader(clean, clean.Length - 1);
+                if (openBracket > 0)
+                {
+                    string beforeBracket = clean.Substring(0, openBracket).TrimEnd();
+                    var (idxRet, idxRawName) = SplitReturnTypeAndMemberName(beforeBracket);
+                    string idxSimple = ExtractUnqualifiedMemberName(idxRawName).TrimStart('@');
+                    if (idxSimple.Equals("this", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(idxRet))
+                    {
+                        string rawIdxParams = clean.Substring(openBracket + 1, clean.Length - openBracket - 2).Trim();
+                        return ("this", idxRet, false, rawIdxParams, ExtractNormalizedParameterTypes(rawIdxParams));
+                    }
+                }
             }
 
             clean = StripTrailingGenericConstraints(clean).Trim();
@@ -1830,7 +3154,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     return null;
                 }
 
-                string simpleMemberName = ExtractUnqualifiedMemberName(rawMemberName) + genericAritySuffix;
+                string simpleMemberName = ExtractUnqualifiedMemberName(rawMemberName).TrimStart('@') + genericAritySuffix;
                 var normalizedParamTypes = ExtractNormalizedParameterTypes(rawParams);
 
                 return (simpleMemberName, returnType, false, rawParams, normalizedParamTypes);
@@ -1839,14 +3163,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             {
                 if (clean.Contains('=') || clean.Contains('['))
                 {
-                    if (Regex.IsMatch(clean, @"\bthis\s*\["))
-                    {
-                        return null;
-                    }
-                    if (clean.Contains('='))
-                    {
-                        return null;
-                    }
+                    return null;
                 }
 
                 var (returnType, rawMemberName) = SplitReturnTypeAndMemberName(clean);
@@ -1855,7 +3172,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     return null;
                 }
 
-                string simpleMemberName = ExtractUnqualifiedMemberName(rawMemberName);
+                string simpleMemberName = ExtractUnqualifiedMemberName(rawMemberName).TrimStart('@');
                 return (simpleMemberName, returnType, true, string.Empty, new List<string>());
             }
         }
@@ -2333,14 +3650,18 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return result;
             }
 
+            string masked = (list.IndexOf('"') >= 0 || list.IndexOf('\'') >= 0 || list.IndexOf('/') >= 0)
+                ? CSharpLexer.MaskCommentsAndLiterals(list, preserveQuoteDelimiters: false)
+                : list;
+
             int angleDepth = 0;
             int parenDepth = 0;
             int bracketDepth = 0;
             int start = 0;
 
-            for (int i = 0; i < list.Length; i++)
+            for (int i = 0; i < masked.Length; i++)
             {
-                char c = list[i];
+                char c = masked[i];
                 if (c == '<') angleDepth++;
                 else if (c == '>' && angleDepth > 0) angleDepth--;
                 else if (c == '(') parenDepth++;
@@ -2371,7 +3692,9 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static int FindTopLevelEquals(string param)
         {
-            string masked = CSharpLexer.MaskCommentsAndLiterals(param);
+            string masked = (param.IndexOf('"') >= 0 || param.IndexOf('\'') >= 0 || param.IndexOf('/') >= 0)
+                ? CSharpLexer.MaskCommentsAndLiterals(param, preserveQuoteDelimiters: false)
+                : param;
             int angleDepth = 0;
             int parenDepth = 0;
             int bracketDepth = 0;

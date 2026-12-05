@@ -89,6 +89,10 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads", Test_InterfaceDefinitionResolver_ExtractsTupleReturnTypesPropertiesAndOverloads);
             RunTest("InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile", Test_InterfaceDefinitionResolver_ResolvesInterfaceDeclaredInSameContextFile);
             RunTest("InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache", Test_InterfaceDefinitionResolver_RootIndex_SkipsExcludedDirsReusesIndexAndRefreshesOnClearCache);
+            RunTest("InterfaceDefinitionResolver_ParseCs0535Message_AccessorsEventsIndexersAndTuples", Test_InterfaceDefinitionResolver_ParseCs0535Message_AccessorsEventsIndexersAndTuples);
+            RunTest("InterfaceDefinitionResolver_MultiInterfaceIndexNamespaceNestedArityPartialAndInheritance", Test_InterfaceDefinitionResolver_MultiInterfaceIndexNamespaceNestedArityPartialAndInheritance);
+            RunTest("InterfaceDefinitionResolver_GenericSubstitution_SimultaneousSwapShadowingAndParamSlices", Test_InterfaceDefinitionResolver_GenericSubstitution_SimultaneousSwapShadowingAndParamSlices);
+            RunTest("PatchGeneratorAndApplicator_InitEventsIndexersAndIncompletePropertyAugmentation_CompilesCleanly", Test_PatchGeneratorAndApplicator_InitEventsIndexersAndIncompletePropertyAugmentation_CompilesCleanly);
 
             // 4. PatchGenerator Tests
             RunTest("PatchGenerator_FindClassInsertionPoint_FindsClassClosingBrace", Test_PatchGenerator_FindClassInsertionPoint);
@@ -1749,6 +1753,500 @@ public interface IConfigService
             Assert(member.HasGetter && member.HasSetter, "Expected getter and setter");
         }
 
+        static void Test_InterfaceDefinitionResolver_ParseCs0535Message_AccessorsEventsIndexersAndTuples()
+        {
+            // 1. Property accessor suffixes (.get, .set, .init)
+            foreach (string suffix in new[] { "get", "set", "init" })
+            {
+                string propMsg = $"'AppConfig' does not implement interface member 'MyApp.IConfig.Endpoint.{suffix}'";
+                var parsedProp = InterfaceDefinitionResolver.ParseCs0535Message(propMsg);
+                Assert(parsedProp != null, $"Expected CS0535 property .{suffix} message to parse.");
+                Assert(parsedProp!.Value.ClassName == "AppConfig", $"Expected AppConfig, got '{parsedProp.Value.ClassName}'");
+                Assert(parsedProp.Value.InterfaceName == "MyApp.IConfig", $"Expected MyApp.IConfig, got '{parsedProp.Value.InterfaceName}'");
+                Assert(parsedProp.Value.MemberName == "Endpoint", $"Expected Endpoint, got '{parsedProp.Value.MemberName}'");
+                Assert(parsedProp.Value.ExpectedParamTypes == string.Empty, $"Expected empty ExpectedParamTypes, got '{parsedProp.Value.ExpectedParamTypes}'");
+            }
+
+            // 2. Event accessor suffixes (.add, .remove)
+            foreach (string suffix in new[] { "add", "remove" })
+            {
+                string evMsg = $"'EventBus' does not implement interface member 'MyApp.INotifier<string>.StatusChanged.{suffix}'";
+                var parsedEv = InterfaceDefinitionResolver.ParseCs0535Message(evMsg);
+                Assert(parsedEv != null, $"Expected CS0535 event .{suffix} message to parse.");
+                Assert(parsedEv!.Value.InterfaceName == "MyApp.INotifier<string>", $"Expected MyApp.INotifier<string>, got '{parsedEv.Value.InterfaceName}'");
+                Assert(parsedEv.Value.MemberName == "StatusChanged", $"Expected StatusChanged, got '{parsedEv.Value.MemberName}'");
+                Assert(parsedEv.Value.ExpectedParamTypes == string.Empty, $"Expected empty ExpectedParamTypes, got '{parsedEv.Value.ExpectedParamTypes}'");
+            }
+
+            // 3. Tuple inside generic interface argument on property/event must NOT mistake tuple '(' for method '('
+            string tupleGenericPropMsg =
+                "'TupleStore' does not implement interface member 'MyNs.Outer<(int Id, string Name)>.IRepo<(bool Ok, decimal Score)>.Current.get'";
+            var parsedTupleProp = InterfaceDefinitionResolver.ParseCs0535Message(tupleGenericPropMsg);
+            Assert(parsedTupleProp != null, "Expected CS0535 tuple generic property message to parse.");
+            Assert(parsedTupleProp!.Value.InterfaceName == "MyNs.Outer<(int Id, string Name)>.IRepo<(bool Ok, decimal Score)>",
+                $"Expected tuple generic interface name preserved intact, got '{parsedTupleProp.Value.InterfaceName}'");
+            Assert(parsedTupleProp.Value.MemberName == "Current", $"Expected Current, got '{parsedTupleProp.Value.MemberName}'");
+            Assert(parsedTupleProp.Value.ExpectedParamTypes == string.Empty, $"Expected empty ExpectedParamTypes, got '{parsedTupleProp.Value.ExpectedParamTypes}'");
+
+            // 4. Indexers: multi-parameter, tuple keys, nested generic outer types, and .get/.set/.init suffixes
+            string idxGetMsg = "'Matrix' does not implement interface member 'IMatrix.this[int, string].get'";
+            var parsedIdxGet = InterfaceDefinitionResolver.ParseCs0535Message(idxGetMsg);
+            Assert(parsedIdxGet != null, "Expected multi-param indexer .get message to parse.");
+            Assert(parsedIdxGet!.Value.InterfaceName == "IMatrix", $"Expected IMatrix, got '{parsedIdxGet.Value.InterfaceName}'");
+            Assert(parsedIdxGet.Value.MemberName == "this[int, string]", $"Expected 'this[int, string]', got '{parsedIdxGet.Value.MemberName}'");
+            Assert(parsedIdxGet.Value.ExpectedParamTypes == "int, string", $"Expected 'int, string', got '{parsedIdxGet.Value.ExpectedParamTypes}'");
+
+            string idxTupleMsg = "'Matrix' does not implement interface member 'Outer<(int A, string B)>.IMatrix<bool>.this[(int Row, string Col), string[]].init'";
+            var parsedIdxTuple = InterfaceDefinitionResolver.ParseCs0535Message(idxTupleMsg);
+            Assert(parsedIdxTuple != null, "Expected tuple indexer .init message to parse.");
+            Assert(parsedIdxTuple!.Value.InterfaceName == "Outer<(int A, string B)>.IMatrix<bool>",
+                $"Expected 'Outer<(int A, string B)>.IMatrix<bool>', got '{parsedIdxTuple.Value.InterfaceName}'");
+            Assert(parsedIdxTuple.Value.MemberName == "this[(int Row, string Col), string[]]",
+                $"Expected 'this[(int Row, string Col), string[]]', got '{parsedIdxTuple.Value.MemberName}'");
+            Assert(parsedIdxTuple.Value.ExpectedParamTypes == "(int Row, string Col), string[]",
+                $"Expected '(int Row, string Col), string[]', got '{parsedIdxTuple.Value.ExpectedParamTypes}'");
+
+            // 5. Methods literally named 'get' or 'add' with '(' must NOT be stripped as accessors
+            string methodNamedGet = "'Cache' does not implement interface member 'ICache.get(string)'";
+            var parsedMethodGet = InterfaceDefinitionResolver.ParseCs0535Message(methodNamedGet);
+            Assert(parsedMethodGet != null, "Expected method named 'get(string)' to parse.");
+            Assert(parsedMethodGet!.Value.InterfaceName == "ICache", $"Expected ICache, got '{parsedMethodGet.Value.InterfaceName}'");
+            Assert(parsedMethodGet.Value.MemberName == "get", $"Expected 'get', got '{parsedMethodGet.Value.MemberName}'");
+            Assert(parsedMethodGet.Value.ExpectedParamTypes == "string", $"Expected 'string', got '{parsedMethodGet.Value.ExpectedParamTypes}'");
+
+            // 6. Malformed or oversized indexer parameter lists must be rejected safely
+            Assert(InterfaceDefinitionResolver.ParseCs0535Message("'Bad' does not implement interface member 'IBad.this[].get'") == null,
+                "Expected empty indexer 'this[]' to be rejected.");
+            string hugeTypeList = string.Join(", ", Enumerable.Repeat("string", 700)); // > 4096 chars
+            Assert(InterfaceDefinitionResolver.ParseCs0535Message($"'Bad' does not implement interface member 'IBad.this[{hugeTypeList}].get'") == null,
+                "Expected oversized indexer parameter list (>4096 chars) to be rejected.");
+        }
+
+        static void Test_InterfaceDefinitionResolver_MultiInterfaceIndexNamespaceNestedArityPartialAndInheritance()
+        {
+            WithTempDirectory("multi_iface_index_test", tempDir =>
+            {
+                string alphaDir = Path.Combine(tempDir, "Alpha");
+                string betaDir = Path.Combine(tempDir, "Beta");
+                Directory.CreateDirectory(alphaDir);
+                Directory.CreateDirectory(betaDir);
+
+                // Non-matching filename declaring multiple interfaces, nested generic enclosing types, and overloaded generic arities
+                File.WriteAllText(Path.Combine(alphaDir, "ContractsBundle.cs"), @"
+namespace Alpha.Services;
+
+public interface IChannel
+{
+    int OpenAlpha();
+}
+
+public interface IRepo
+{
+    string Ping();
+}
+
+public interface IRepo<T>
+{
+    T GetById(int id);
+}
+
+public interface IRepo<TKey, TVal>
+{
+    TVal Find(TKey key);
+}
+
+public class OuterContainer<TOuter1, TOuter2>
+{
+    public interface INestedContract<TInner>
+    {
+        (TOuter1 First, TOuter2 Second, TInner Third) Combine(TOuter1 a, TInner b);
+    }
+}
+");
+
+                // Competing same-named interface in Beta.Services + cyclic interfaces + multi-hop generic inheritance
+                File.WriteAllText(Path.Combine(betaDir, "DomainInterfaces.cs"), @"
+using System.Collections.Generic;
+
+namespace Beta.Services
+{
+    public interface IChannel
+    {
+        string OpenBeta();
+    }
+
+    public interface IRoot<TRoot>
+    {
+        TRoot ReadRoot(int version);
+    }
+
+    public interface IBase<TBase> : IRoot<(TBase Item, int Revision)>
+    {
+        IReadOnlyList<TBase> ListBase();
+    }
+
+    public interface IDerived<TDerived> : IBase<List<TDerived>>
+    {
+        bool SaveDerived(TDerived entity);
+    }
+
+    public interface ICycleA : ICycleB
+    {
+        int FromA();
+    }
+
+    public interface ICycleB : ICycleA
+    {
+        string FromB();
+    }
+}
+");
+
+                // Partial interface split across two separate non-matching files, including split property accessors
+                File.WriteAllText(Path.Combine(alphaDir, "PartialStore.Read.cs"), @"
+namespace Alpha.Services;
+
+public partial interface ICompositeStore<TItem>
+{
+    TItem Current { get; }
+    TItem ReadItem(string key);
+}
+");
+                File.WriteAllText(Path.Combine(betaDir, "PartialStore.Write.cs"), @"
+namespace Alpha.Services
+{
+    public partial interface ICompositeStore<TItem>
+    {
+        TItem Current { set; }
+        void WriteItem(string key, TItem value);
+    }
+}
+");
+
+                string alphaImplFile = Path.Combine(alphaDir, "AlphaImpl.cs");
+                File.WriteAllText(alphaImplFile, @"
+namespace Alpha.Services.Internal;
+public class AlphaImpl { }
+");
+
+                string betaImplFile = Path.Combine(alphaDir, "BetaConsumer.cs");
+                File.WriteAllText(betaImplFile, @"
+using Beta.Services;
+using AliasedBeta = Beta.Services.IChannel;
+namespace Unrelated.Consumer;
+public class BetaConsumer { }
+");
+
+                var resolver = new InterfaceDefinitionResolver();
+
+                // Namespace disambiguation: Alpha.Services.Internal prefers Alpha.Services.IChannel, while 'using Beta.Services;' prefers Beta.Services.IChannel
+                var alphaOpen = resolver.ResolveInterfaceMember("IChannel", "OpenAlpha", "", alphaImplFile, tempDir);
+                Assert(alphaOpen != null && alphaOpen.ReturnType == "int", "Expected Alpha.Services.IChannel.OpenAlpha to resolve for AlphaImpl.");
+
+                string? resolvedBetaFile = resolver.FindInterfaceFile("IChannel", betaImplFile, tempDir);
+                Assert(resolvedBetaFile != null && resolvedBetaFile.EndsWith("DomainInterfaces.cs", StringComparison.OrdinalIgnoreCase),
+                    $"Expected 'using Beta.Services;' context to disambiguate IChannel to DomainInterfaces.cs, got '{resolvedBetaFile}'");
+
+                var aliasedBeta = resolver.ResolveInterfaceMember("AliasedBeta", "OpenBeta", "", betaImplFile, tempDir);
+                Assert(aliasedBeta != null && aliasedBeta.ReturnType == "string", "Expected using-alias 'AliasedBeta' to resolve Beta.Services.IChannel.OpenBeta.");
+
+                // Arity disambiguation across IRepo, IRepo<T>, and IRepo<TKey, TVal> in ContractsBundle.cs
+                var repo0 = resolver.ResolveInterfaceMember("IRepo", "Ping", "", alphaImplFile, tempDir);
+                var repo1 = resolver.ResolveInterfaceMember("IRepo<Customer>", "GetById", "int", alphaImplFile, tempDir);
+                var repo2 = resolver.ResolveInterfaceMember("IRepo<Guid, Order>", "Find", "Guid", alphaImplFile, tempDir);
+                Assert(repo0 != null && repo0.ReturnType == "string", "Expected non-generic IRepo.Ping.");
+                Assert(repo1 != null && repo1.ReturnType == "Customer", $"Expected IRepo<Customer>.GetById -> Customer, got '{repo1?.ReturnType}'");
+                Assert(repo2 != null && repo2.ReturnType == "Order" && repo2.ParameterList.Contains("Guid key"),
+                    $"Expected IRepo<Guid, Order>.Find(Guid key) -> Order, got '{repo2?.ReturnType}' / '{repo2?.ParameterList}'");
+
+                // Nested generic enclosing type + inner generic interface
+                var nested = resolver.ResolveInterfaceMember(
+                    "Alpha.Services.OuterContainer<int, string>.INestedContract<bool>",
+                    "Combine",
+                    "int, bool",
+                    betaImplFile,
+                    tempDir);
+                Assert(nested != null, "Expected nested generic interface member Combine to resolve.");
+                Assert(nested!.ReturnType == "(int First, string Second, bool Third)",
+                    $"Expected tuple return with outer+inner generic args substituted, got '{nested.ReturnType}'");
+                Assert(nested.ParameterList == "int a, bool b", $"Expected 'int a, bool b', got '{nested.ParameterList}'");
+
+                // Multi-file partial interface aggregation (both methods + merged { get; set; } property)
+                var partialRead = resolver.ResolveInterfaceMember("ICompositeStore<Invoice>", "ReadItem", "string", alphaImplFile, tempDir);
+                var partialWrite = resolver.ResolveInterfaceMember("ICompositeStore<Invoice>", "WriteItem", "string, Invoice", alphaImplFile, tempDir);
+                var partialProp = resolver.ResolveInterfaceMember("ICompositeStore<Invoice>", "Current", "", alphaImplFile, tempDir);
+                Assert(partialRead != null && partialRead.ReturnType == "Invoice", "Expected ReadItem from PartialStore.Read.cs.");
+                Assert(partialWrite != null && partialWrite.ParameterList.Contains("Invoice value"), "Expected WriteItem from PartialStore.Write.cs.");
+                Assert(partialProp != null && partialProp.HasGetter && partialProp.HasSetter && partialProp.ReturnType == "Invoice",
+                    "Expected Current property accessors to merge { get; } + { set; } across partial interface files.");
+
+                var allPartialRequired = resolver.ResolveRequiredInterfaceMembers("ICompositeStore<Invoice>", alphaImplFile, tempDir);
+                Assert(allPartialRequired.Count == 3, $"Expected 3 aggregated members across partial files, got {allPartialRequired.Count}");
+
+                // Transitive generic base-interface inheritance: IDerived<Customer> : IBase<List<Customer>> : IRoot<(List<Customer> Item, int Revision)>
+                var rootFromDerived = resolver.ResolveInterfaceMember("IDerived<Customer>", "ReadRoot", "int", betaImplFile, tempDir);
+                Assert(rootFromDerived != null, "Expected ReadRoot inherited via IBase -> IRoot to resolve on IDerived<Customer>.");
+                Assert(rootFromDerived!.ReturnType == "(List<Customer> Item, int Revision)",
+                    $"Expected composed generic substitution '(List<Customer> Item, int Revision)', got '{rootFromDerived.ReturnType}'");
+
+                var allDerivedRequired = resolver.ResolveRequiredInterfaceMembers("IDerived<Customer>", betaImplFile, tempDir);
+                Assert(allDerivedRequired.Count == 3,
+                    $"Expected SaveDerived + ListBase + ReadRoot (3 total) on IDerived<Customer>, got {allDerivedRequired.Count}");
+
+                // Cyclic base interface guard terminates cleanly without StackOverflowException
+                var cycleMembers = resolver.ResolveRequiredInterfaceMembers("ICycleA", betaImplFile, tempDir);
+                Assert(cycleMembers.Count == 2, $"Expected cyclic ICycleA/ICycleB traversal to terminate with 2 members, got {cycleMembers.Count}");
+            });
+        }
+
+        static void Test_InterfaceDefinitionResolver_GenericSubstitution_SimultaneousSwapShadowingAndParamSlices()
+        {
+            var resolver = new InterfaceDefinitionResolver();
+            string source = @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
+
+public interface IPair<A, B>
+{
+    B Swap(A first, Dictionary<A, B[]> lookup);
+}
+
+public interface IProcessor<T>
+{
+    U Transform<T, U>(T shadowedValue, U other, List<T> shadowedList);
+    T Handle(
+        [NotNull] ref T T,
+        in (T T, int Count) item,
+        string label = ""T"",
+        MyOption mode = MyOption.T);
+    T this[T T, string key = ""T""] { get; init; }
+    event Action<T, (T Value, string T)>? Processed;
+}
+";
+
+            // 1. Simultaneous swap IPair<B, A>: must NOT clobber A -> B -> A!
+            var swapped = resolver.ExtractMemberFromInterfaceSource(
+                source,
+                "IPair<B, A>",
+                "Swap",
+                "B, Dictionary<B, A[]>");
+            Assert(swapped != null, "Expected IPair<B, A>.Swap to resolve.");
+            Assert(swapped!.ReturnType == "A", $"Expected ReturnType 'A' (simultaneous swap), got '{swapped.ReturnType}'");
+            Assert(swapped.ParameterList == "B first, Dictionary<B, A[]> lookup",
+                $"Expected 'B first, Dictionary<B, A[]> lookup', got '{swapped.ParameterList}'");
+
+            // 2. Method-level generic parameter T shadows interface generic parameter T
+            var shadowed = resolver.ExtractMemberFromInterfaceSource(
+                source,
+                "IProcessor<Invoice>",
+                "Transform",
+                "T, U, List<T>");
+            Assert(shadowed != null, "Expected shadowed generic method Transform<T, U> to resolve.");
+            Assert(shadowed!.MemberName == "Transform<T, U>", $"Expected 'Transform<T, U>', got '{shadowed.MemberName}'");
+            Assert(shadowed.ParameterList == "T shadowedValue, U other, List<T> shadowedList",
+                $"Expected shadowed T untouched in parameters, got '{shadowed.ParameterList}'");
+
+            // 3. Parameter-type-only substitution: preserves parameter name 'T', tuple element name 'T', string literal ""T"", and member access 'MyOption.T'
+            var handled = resolver.ExtractMemberFromInterfaceSource(
+                source,
+                "IProcessor<Invoice>",
+                "Handle",
+                "Invoice, (Invoice, int), string, MyOption");
+            Assert(handled != null, "Expected IProcessor<Invoice>.Handle to resolve.");
+            Assert(handled!.ReturnType == "Invoice", $"Expected ReturnType 'Invoice', got '{handled.ReturnType}'");
+            Assert(handled.ParameterList.Contains("[NotNull] ref Invoice T"),
+                $"Expected attribute + ref modifier + parameter name 'T' preserved: '{handled.ParameterList}'");
+            Assert(handled.ParameterList.Contains("in (Invoice T, int Count) item"),
+                $"Expected tuple element name 'T' preserved while tuple element type became 'Invoice': '{handled.ParameterList}'");
+            Assert(handled.ParameterList.Contains("string label = \"T\""),
+                $"Expected string literal default \"T\" preserved: '{handled.ParameterList}'");
+            Assert(handled.ParameterList.Contains("MyOption mode = MyOption.T"),
+                $"Expected enum member access 'MyOption.T' after '.' preserved: '{handled.ParameterList}'");
+
+            // 4. Indexer & event generic substitution
+            var indexer = resolver.ExtractMemberFromInterfaceSource(
+                source,
+                "IProcessor<Invoice>",
+                "this[Invoice, string]",
+                "Invoice, string");
+            Assert(indexer != null && indexer.IsIndexer && indexer.HasGetter && indexer.HasInit && !indexer.HasSetter,
+                "Expected generic indexer with { get; init; } to resolve.");
+            Assert(indexer!.ReturnType == "Invoice" && indexer.ParameterList == "Invoice T, string key = \"T\"",
+                $"Expected indexer parameter name 'T' and default \"T\" preserved, got '{indexer.ParameterList}'");
+
+            var ev = resolver.ExtractMemberFromInterfaceSource(
+                source,
+                "IProcessor<Invoice>",
+                "Processed",
+                "");
+            Assert(ev != null && ev.IsEvent, "Expected generic event Processed to resolve.");
+            Assert(ev!.ReturnType == "Action<Invoice, (Invoice Value, string T)>?",
+                $"Expected event delegate type substitution preserving tuple element name 'T', got '{ev.ReturnType}'");
+        }
+
+        static void Test_PatchGeneratorAndApplicator_InitEventsIndexersAndIncompletePropertyAugmentation_CompilesCleanly()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"augment_e2e_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string csprojPath = Path.Combine(tempDir, "GatewaySample.csproj");
+                File.WriteAllText(csprojPath, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>
+");
+
+                // Declare interfaces inside a non-matching filename with partial + generic base inheritance + init, events, and overloaded indexers
+                File.WriteAllText(Path.Combine(tempDir, "AllContracts.cs"), @"using System;
+
+namespace GatewaySample;
+
+public record OrderRecord(int Id, string Sku);
+
+public interface IBaseAudit<TEntity>
+{
+    TEntity? LastEntity { get; init; }
+}
+
+public partial interface ISampleGateway : IBaseAudit<OrderRecord>
+{
+    string Endpoint { get; init; }
+    string Secret { get; set; }
+    int RetryCount { get; set; }
+    string RegionCode { get; init; }
+
+    event EventHandler? Connected;
+    event Action<int>? ProgressChanged;
+    event Action<string>? IgnoredDefaultEvent { add { } remove { } }
+
+    string this[int index] { get; set; }
+    decimal this[(int Row, string Col) cell] { get; init; }
+    int this[string key] { get; set; }
+}
+");
+
+                File.WriteAllText(Path.Combine(tempDir, "AllContracts.Part2.cs"), @"namespace GatewaySample;
+
+public partial interface ISampleGateway
+{
+    OrderRecord FetchOrder(int id);
+}
+");
+
+                // Primary implementation has 4 forms of incomplete existing properties + 1 incomplete existing indexer,
+                // and is completely missing LastEntity, Connected, ProgressChanged, this[int], this[(int, string)], and FetchOrder.
+                string implPath = Path.Combine(tempDir, "SampleGateway.cs");
+                File.WriteAllText(implPath, @"using System;
+
+namespace GatewaySample;
+
+public class SampleGateway : ISampleGateway
+{
+    private readonly int _retryCount = 3;
+    private readonly string _regionCode = ""us-east"";
+
+    // 1. Auto-property missing 'init' with initializer
+    public string Endpoint { get; } = ""https://api.example.com"";
+
+    // 2. Auto-property with restrictive 'private set' and initializer
+    public string Secret { get; private set; } = ""initial-secret"";
+
+    // 3. Body-getter property missing 'set' (must NOT emit auto 'set;' causing CS0501!)
+    public int RetryCount
+    {
+        get => _retryCount;
+    }
+
+    // 4. Expression-bodied getter missing 'init' (must convert to block with get + init!)
+    public string RegionCode => _regionCode;
+
+    // 5. Incomplete indexer missing 'set'
+    public int this[string key]
+    {
+        get => key.Length;
+    }
+}
+");
+
+                // Uncompiled downstream fake implementing ISampleGateway (tested for downstream discovery)
+                string downstreamPath = Path.Combine(tempDir, "DownstreamGatewayFake.cs");
+                File.WriteAllText(downstreamPath, @"using System;
+
+namespace GatewaySample;
+
+public sealed class DownstreamGatewayFake : ISampleGateway
+{
+    public string Endpoint { get; } = ""https://fake.local"";
+    public OrderRecord FetchOrder(int id) => new OrderRecord(id, ""SKU"");
+}
+");
+
+                var applicator = new PatchApplicator(tempDir);
+                bool preBuildOk = applicator.VerifyProjectBuild(csprojPath, out string buildLog);
+                Assert(!preBuildOk, "Expected initial build to fail with CS0535 diagnostics.");
+
+                var parser = new MSBuildLogParser();
+                var diagnostics = parser.ParseText(buildLog);
+                Assert(diagnostics.Any(d => d.Code == "CS0535"), $"Expected CS0535 diagnostics in initial build log:\n{buildLog}");
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+                Assert(patches.Count == 2, $"Expected patches for SampleGateway and DownstreamGatewayFake, got {patches.Count}");
+
+                // Measure single-scan application on SampleGateway
+                var primaryPatch = patches.First(p => p.TargetTypeName == "SampleGateway");
+                var downstreamPatch = patches.First(p => p.TargetTypeName == "DownstreamGatewayFake");
+
+                CSharpLexer.ResetScanCount();
+                int appliedPrimary = applicator.ApplyPatches(new[] { primaryPatch }, requireConfirmation: false);
+                long primaryScans = CSharpLexer.ScanCount;
+                Assert(appliedPrimary == 1, "Expected SampleGateway patch to apply.");
+                Assert(primaryScans == 1, $"Expected exactly 1 CSharpLexer.Scan during SampleGateway ApplyPatches, got {primaryScans}");
+
+                int appliedDownstream = applicator.ApplyPatches(new[] { downstreamPatch }, requireConfirmation: false);
+                Assert(appliedDownstream == 1, "Expected DownstreamGatewayFake patch to apply.");
+
+                string patchedPrimary = File.ReadAllText(implPath);
+                Assert(patchedPrimary.Contains("Endpoint { get; init; } = \"https://api.example.com\";"),
+                    $"Expected Endpoint auto-property augmented in-place preserving initializer:\n{patchedPrimary}");
+                Assert(!patchedPrimary.Contains("private set;"),
+                    $"Expected restrictive 'private set;' on Secret upgraded to public 'set;':\n{patchedPrimary}");
+                Assert(Regex.Matches(patchedPrimary, @"\bEndpoint\b").Count == 1,
+                    $"Expected no duplicate Endpoint property declaration (no CS0102):\n{patchedPrimary}");
+                Assert(Regex.Matches(patchedPrimary, @"\bRetryCount\b").Count == 1,
+                    $"Expected no duplicate RetryCount property declaration:\n{patchedPrimary}");
+                Assert(Regex.Matches(patchedPrimary, @"\bRegionCode\b").Count == 1,
+                    $"Expected expression-bodied RegionCode converted in-place without duplication:\n{patchedPrimary}");
+
+                // Verify idempotency: re-applying both patches must skip writing to disk and leave file contents byte-for-byte unchanged
+                string patchedDownstream = File.ReadAllText(downstreamPath);
+                DateTime sentinelMtime = new DateTime(2025, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(implPath, sentinelMtime);
+                File.SetLastWriteTimeUtc(downstreamPath, sentinelMtime);
+                int reapplied = applicator.ApplyPatches(patches, requireConfirmation: false);
+                Assert(reapplied == 2 &&
+                       File.GetLastWriteTimeUtc(implPath) == sentinelMtime &&
+                       File.GetLastWriteTimeUtc(downstreamPath) == sentinelMtime,
+                    "Expected second ApplyPatches run to skip disk writes (mtime untouched).");
+                Assert(File.ReadAllText(implPath) == patchedPrimary && File.ReadAllText(downstreamPath) == patchedDownstream,
+                    "Expected patched files to remain byte-for-byte identical after second ApplyPatches run.");
+
+                // Verify genuine Roslyn compilation succeeds with <Nullable>enable</Nullable> and <TreatWarningsAsErrors>true</TreatWarningsAsErrors>!
+                bool postBuildOk = applicator.VerifyProjectBuild(csprojPath, out string postBuildLog);
+                Assert(postBuildOk, $"Expected patched project to compile with 0 errors and 0 warnings:\n{postBuildLog}\n--- SampleGateway.cs ---\n{patchedPrimary}\n--- DownstreamGatewayFake.cs ---\n{File.ReadAllText(downstreamPath)}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
         static void Test_InterfaceDefinitionResolver_Caching_ReadsFileOnce()
         {
             WithTempDirectory("cache_test", tempDir =>
@@ -3065,6 +3563,198 @@ public class AuditSink : IAuditSink
             }
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                // Uncompiled downstream fake contains nested quotes/braces inside interpolated holes and multi-dollar raw strings BEFORE RecordEventAsync
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string tempFile = Path.Combine(tempDir, "FormatterService.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator(tempDir);
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
         static void Test_Launcher_OutsideRootAndFlagOverrides_PreservesRepoRootHelpAndExplicitFlags()
         {
             string originalCwd = Directory.GetCurrentDirectory();
@@ -3479,7 +4169,7 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, new[] { typeof(string) })!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -3595,7 +4285,7 @@ namespace BatchDemo
 ";
                 File.WriteAllText(targetFile, initialSource);
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 // Verify single-candidate ApplyPatch performs exactly 1 CSharpLexer.Scan
                 string singleFile = Path.Combine(tempDir, "SingleTarget.cs");
@@ -3745,7 +4435,7 @@ namespace BatchDemo
                     }
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 using (var reader = new StringReader("y\nn\nyes\n"))
                 using (var writer = new StringWriter())
                 {
@@ -3937,7 +4627,7 @@ public class UnifiedHub : IHubA, IHubB
                         "    public virtual void ThirdAdded(bool force)\n    {\n        throw new NotImplementedException();\n    }"
                 };
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 ResetLexerScanCount();
                 int applied = applicator.ApplyPatches(new[] { cand1, cand2, cand3 }, requireConfirmation: false);
 
@@ -4118,7 +4808,7 @@ public class UnifiedHub : IHubA, IHubB
                 Console.SetOut(quietOut);
 
                 string targetPath = Path.Combine(tempDir, "MainViewModelTestsCopy.cs");
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
 
                 static List<PatchCandidate> BuildCandidates(string path, IEnumerable<string> typeNames)
                 {
@@ -6571,7 +7261,7 @@ public sealed class MemoryKeyStore : IKeyStore
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected unpatched project build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "build-diagnostics");
@@ -6671,7 +7361,7 @@ public sealed class BrokenRecord : IDataRecord
 }
 ");
 
-                var applicator = new PatchApplicator();
+                var applicator = new PatchApplicator(tempDir);
                 Assert(!applicator.VerifyProjectBuild(csprojPath, out string buildLog), "Expected initial build to fail with CS0535.");
 
                 string outputDir = Path.Combine(tempDir, "rollback-diagnostics");
