@@ -10164,6 +10164,198 @@ namespace CollationModifier.Tests
                     "BackupDirectoryHintText must inherit PrimaryTextBrush (#334155) rather than hardcoding a low-contrast gray.");
             });
 
+            RunSyncTest("DatabaseService_BuildPreflightBatchedQuery_EmbedsSharedColumnCollationScopeQueryAndTruncationClauses", () =>
+            {
+                string sql = DatabaseService.BuildPreflightBatchedQuery("EnterpriseDB");
+                int maxLen = DatabaseService.MaxPreflightDefinitionLength;
+                int probeLen = maxLen + 1;
+
+                Assert(sql.Contains(DatabaseService.ColumnCollationScopeQuery, StringComparison.Ordinal),
+                    "BuildPreflightBatchedQuery must embed the shared ColumnCollationScopeQuery constant.");
+
+                foreach (string defExpr in new[] { "c.definition", "chk.definition" })
+                {
+                    Assert(sql.Contains($"WHEN LEN(LEFT(ISNULL({defExpr}, N''), {probeLen}) + N'.') > {probeLen}", StringComparison.Ordinal),
+                        $"Expected probe length truncation condition for {defExpr}.");
+                    Assert(sql.Contains($"THEN LEFT(ISNULL({defExpr}, N''), {maxLen}) + N'...'", StringComparison.Ordinal),
+                        $"Expected ellipsis truncation branch for {defExpr}.");
+                    Assert(sql.Contains($"ELSE LEFT(ISNULL({defExpr}, N''), {maxLen})", StringComparison.Ordinal),
+                        $"Expected non-ellipsis truncation branch for {defExpr}.");
+                }
+            });
+
+            await RunAsyncTest("DatabaseService_PopulatePreflightReportFromReaderAsync_WithoutTotalCountColumns_FallsBackToObservedRowCountsAndMapsRows", async () =>
+            {
+                using var dataSet = new System.Data.DataSet();
+
+                // 1. Permissions
+                var permTable = new System.Data.DataTable("Permissions");
+                permTable.Columns.Add("permission_name", typeof(string));
+                permTable.Rows.Add("ALTER");
+                permTable.Rows.Add("BACKUP DATABASE");
+                dataSet.Tables.Add(permTable);
+
+                // 2. ActiveSessions without total_count column (30 rows -> capped at 25 samples, total = 30)
+                var sessionTable = new System.Data.DataTable("ActiveSessions");
+                sessionTable.Columns.Add("session_id", typeof(int));
+                sessionTable.Columns.Add("login_name", typeof(string));
+                sessionTable.Columns.Add("host_name", typeof(string));
+                sessionTable.Columns.Add("program_name", typeof(string));
+                sessionTable.Columns.Add("status", typeof(string));
+                for (int i = 1; i <= 30; i++)
+                {
+                    sessionTable.Rows.Add(100 + i, $"login_{i}", $"host_{i}", $"prog_{i}", "sleeping");
+                }
+                dataSet.Tables.Add(sessionTable);
+
+                // 3a. SchemaBound without total_count column (8 rows)
+                var schemaBoundTable = new System.Data.DataTable("SchemaBound");
+                schemaBoundTable.Columns.Add("schema_name", typeof(string));
+                schemaBoundTable.Columns.Add("object_name", typeof(string));
+                schemaBoundTable.Columns.Add("object_type", typeof(string));
+                for (int i = 1; i <= 8; i++)
+                {
+                    schemaBoundTable.Rows.Add("dbo", $"vw_Bound_{i}", "VIEW");
+                }
+                dataSet.Tables.Add(schemaBoundTable);
+
+                // 3b. ComputedColumns without total_count column (8 rows)
+                var computedTable = new System.Data.DataTable("ComputedColumns");
+                computedTable.Columns.Add("schema_name", typeof(string));
+                computedTable.Columns.Add("table_name", typeof(string));
+                computedTable.Columns.Add("column_name", typeof(string));
+                computedTable.Columns.Add("expression", typeof(string));
+                for (int i = 1; i <= 8; i++)
+                {
+                    computedTable.Rows.Add("sales", $"Orders_{i}", "DisplayCode", "([Prefix]+[Code])");
+                }
+                dataSet.Tables.Add(computedTable);
+
+                // 3c. ForeignKeys without total_count column (8 rows)
+                var fkTable = new System.Data.DataTable("ForeignKeys");
+                fkTable.Columns.Add("schema_name", typeof(string));
+                fkTable.Columns.Add("constraint_name", typeof(string));
+                fkTable.Columns.Add("parent_table", typeof(string));
+                fkTable.Columns.Add("referenced_table", typeof(string));
+                for (int i = 1; i <= 8; i++)
+                {
+                    fkTable.Rows.Add("sales", $"FK_Orders_{i}", "OrderLines", "Orders");
+                }
+                dataSet.Tables.Add(fkTable);
+
+                // 3d. CheckConstraints without total_count column (8 rows -> 32 total across 3a..3d, 1 sampled before 25 cap)
+                var checkTable = new System.Data.DataTable("CheckConstraints");
+                checkTable.Columns.Add("schema_name", typeof(string));
+                checkTable.Columns.Add("constraint_name", typeof(string));
+                checkTable.Columns.Add("table_name", typeof(string));
+                checkTable.Columns.Add("expression", typeof(string));
+                for (int i = 1; i <= 8; i++)
+                {
+                    checkTable.Rows.Add("sales", $"CK_Qty_{i}", "OrderLines", "([Qty]>(0))");
+                }
+                dataSet.Tables.Add(checkTable);
+
+                // 4. CurrentCollation
+                var collationTable = new System.Data.DataTable("CurrentCollation");
+                collationTable.Columns.Add("collation_name", typeof(string));
+                collationTable.Rows.Add("SQL_Latin1_General_CP1_CI_AS");
+                dataSet.Tables.Add(collationTable);
+
+                // 5. ColumnAudit (with DBNull retained count to verify shared ReadColumnCollationCounts null handling)
+                var columnAuditTable = new System.Data.DataTable("ColumnAudit");
+                columnAuditTable.Columns.Add("user_character_column_count", typeof(int));
+                columnAuditTable.Columns.Add("retained_column_count", typeof(int));
+                columnAuditTable.Rows.Add(19, DBNull.Value);
+                dataSet.Tables.Add(columnAuditTable);
+
+                // 6. BackupDirectoryExists
+                var dirExistsTable = new System.Data.DataTable("BackupDirectoryExists");
+                dirExistsTable.Columns.Add("file_exists", typeof(int));
+                dirExistsTable.Columns.Add("file_is_a_directory", typeof(int));
+                dirExistsTable.Columns.Add("parent_directory_exists", typeof(int));
+                dirExistsTable.Rows.Add(1, 1, 1);
+                dataSet.Tables.Add(dirExistsTable);
+
+                var report = new PreflightReport { DatabaseName = "NoWindowCountDB" };
+                using var reader = dataSet.CreateDataReader();
+                await DatabaseService.PopulatePreflightReportFromReaderAsync(
+                    reader,
+                    "NoWindowCountDB",
+                    "Latin1_General_100_CI_AS",
+                    report,
+                    backupDirectory: @"D:\Backups");
+
+                Assert(report.TotalActiveSessionCount == 30,
+                    $"Expected TotalActiveSessionCount to fall back to 30 observed rows when total_count is absent, got {report.TotalActiveSessionCount}.");
+                Assert(report.ActiveSessions.Count == DatabaseService.MaxPreflightSampleRows,
+                    $"Expected ActiveSessions capped at {DatabaseService.MaxPreflightSampleRows}, got {report.ActiveSessions.Count}.");
+                Assert(!report.ActiveSessionsVerified, "ActiveSessionsVerified must be false when active sessions exist.");
+                Assert(report.ActiveSessions[0].SessionId == 101 &&
+                       report.ActiveSessions[0].LoginName == "login_1" &&
+                       report.ActiveSessions[0].HostName == "host_1" &&
+                       report.ActiveSessions[0].ProgramName == "prog_1" &&
+                       report.ActiveSessions[0].Status == "sleeping",
+                    $"Unexpected first mapped ActiveSessionInfo: {report.ActiveSessions[0].DisplaySummary}");
+
+                Assert(report.TotalSchemaDependencyCount == 32,
+                    $"Expected TotalSchemaDependencyCount to sum 32 observed rows across 4 sections without total_count, got {report.TotalSchemaDependencyCount}.");
+                Assert(report.SchemaDependencies.Count == DatabaseService.MaxPreflightSampleRows,
+                    $"Expected SchemaDependencies capped at {DatabaseService.MaxPreflightSampleRows}, got {report.SchemaDependencies.Count}.");
+                Assert(!report.SchemaDependenciesVerified, "SchemaDependenciesVerified must be false when dependencies exist.");
+
+                Assert(report.SchemaDependencies[0].ObjectType == "Schema-Bound Object" &&
+                       report.SchemaDependencies[0].Details == "Definition is schema-bound (VIEW).",
+                    $"Unexpected mapped Schema-Bound Object: {report.SchemaDependencies[0].DisplaySummary}");
+                Assert(report.SchemaDependencies[8].ObjectType == "Computed Column" &&
+                       report.SchemaDependencies[8].ObjectName == "Orders_1.DisplayCode" &&
+                       report.SchemaDependencies[8].Details == "Computed column expression: ([Prefix]+[Code])",
+                    $"Unexpected mapped Computed Column: {report.SchemaDependencies[8].DisplaySummary}");
+                Assert(report.SchemaDependencies[16].ObjectType == "Foreign Key Constraint" &&
+                       report.SchemaDependencies[16].Details == "Table 'OrderLines' references 'Orders'.",
+                    $"Unexpected mapped Foreign Key Constraint: {report.SchemaDependencies[16].DisplaySummary}");
+                Assert(report.SchemaDependencies[24].ObjectType == "Check Constraint" &&
+                       report.SchemaDependencies[24].Details == "Check constraint on table 'OrderLines': ([Qty]>(0))",
+                    $"Unexpected mapped Check Constraint: {report.SchemaDependencies[24].DisplaySummary}");
+
+                Assert(report.UserCharacterColumnCount == 19 && report.RetainedColumnCount == 0,
+                    $"Expected UserCharacterColumnCount 19 and RetainedColumnCount 0 for DBNull retained count, got ({report.UserCharacterColumnCount}, {report.RetainedColumnCount}).");
+                Assert(report.BackupDirectoryVerified, "Expected BackupDirectoryVerified to be true when directory exists.");
+            });
+
+            await RunAsyncTest("DatabaseService_PopulatePreflightReportFromReaderAsync_WhenReaderStopsBeforeSection2_SkipsActiveSessionUpdates", async () =>
+            {
+                using var dataSet = new System.Data.DataSet();
+
+                // Only Section 1 (Permissions); NextResultAsync returns false on Section 2 and beyond
+                var permTable = new System.Data.DataTable("Permissions");
+                permTable.Columns.Add("permission_name", typeof(string));
+                permTable.Rows.Add("ALTER");
+                permTable.Rows.Add("BACKUP DATABASE");
+                dataSet.Tables.Add(permTable);
+
+                var report = new PreflightReport
+                {
+                    DatabaseName = "SingleResultSetDB",
+                    TotalActiveSessionCount = 4
+                };
+
+                using var reader = dataSet.CreateDataReader();
+                await DatabaseService.PopulatePreflightReportFromReaderAsync(
+                    reader,
+                    "SingleResultSetDB",
+                    "Latin1_General_100_CI_AS",
+                    report);
+
+                Assert(report.PermissionsVerified && !report.HasMissingPermissions,
+                    "Expected Section 1 permissions to be evaluated before reader ends.");
+                Assert(report.TotalActiveSessionCount == 4,
+                    $"Expected TotalActiveSessionCount (4) to remain untouched when NextResultAsync returns false for Section 2, got {report.TotalActiveSessionCount}.");
+                Assert(!report.ActiveSessionsVerified,
+                    "ActiveSessionsVerified must remain false when Section 2 result set is absent.");
+                Assert(report.ActiveSessions.Count == 0,
+                    "ActiveSessions list must remain empty when Section 2 result set is absent.");
+            });
+
             Console.WriteLine("\nTest Run Finished: MainViewModel tests completed.");
             return failed;
 
