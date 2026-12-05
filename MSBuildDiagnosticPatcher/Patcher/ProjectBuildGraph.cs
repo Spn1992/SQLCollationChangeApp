@@ -46,19 +46,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
             public bool ReferenceOutputAssembly { get; }
             public string? SetTargetFramework { get; }
             public string? Condition { get; }
+            public bool HasUnresolvedPathMacros { get; }
 
             public ProjectReferenceEdge(
                 string targetProjectPath,
                 bool buildReference,
                 bool referenceOutputAssembly,
                 string? setTargetFramework,
-                string? condition)
+                string? condition,
+                bool hasUnresolvedPathMacros = false)
             {
                 TargetProjectPath = targetProjectPath;
                 BuildReference = buildReference;
                 ReferenceOutputAssembly = referenceOutputAssembly;
                 SetTargetFramework = setTargetFramework;
                 Condition = condition;
+                HasUnresolvedPathMacros = hasUnresolvedPathMacros;
             }
         }
 
@@ -159,13 +162,23 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
+            string? effectiveCanonicalRoot = null;
+            if (!string.IsNullOrWhiteSpace(canonicalRoot))
+            {
+                if (!PathBoundary.TryNormalizeProjectRoot(canonicalRoot, out string normalizedRoot))
+                {
+                    return false;
+                }
+                effectiveCanonicalRoot = normalizedRoot;
+            }
+
             string rootPath;
             try
             {
-                if (!string.IsNullOrEmpty(canonicalRoot))
+                if (!string.IsNullOrEmpty(effectiveCanonicalRoot))
                 {
                     if (!PathBoundary.HasExtension(projectFilePath, ".csproj") ||
-                        !PathBoundary.TryResolveConfinedPath(projectFilePath, canonicalRoot, out rootPath) ||
+                        !PathBoundary.TryResolveConfinedPath(projectFilePath, effectiveCanonicalRoot, out rootPath) ||
                         !PathBoundary.HasExtension(rootPath, ".csproj"))
                     {
                         return false;
@@ -195,14 +208,14 @@ namespace MSBuildDiagnosticPatcher.Patcher
             while (queue.Count > 0)
             {
                 string current = queue.Dequeue();
-                ProjectMetadata meta = GetOrLoadMetadata(current, metadataCache);
+                ProjectMetadata meta = GetOrLoadMetadata(current, metadataCache, effectiveCanonicalRoot);
                 if (!meta.Exists || !meta.ParseSucceeded || meta.HasUnresolvedIntermediateMacros)
                 {
                     return false;
                 }
 
-                if (!string.IsNullOrEmpty(canonicalRoot) &&
-                    !PathBoundary.TryResolveConfinedPath(meta.IntermediateOutputDirectory, canonicalRoot, out _))
+                if (!string.IsNullOrEmpty(effectiveCanonicalRoot) &&
+                    !PathBoundary.TryResolveConfinedPath(meta.IntermediateOutputDirectory, effectiveCanonicalRoot, out _))
                 {
                     return false;
                 }
@@ -220,11 +233,16 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
 
+                    if (edge.HasUnresolvedPathMacros)
+                    {
+                        return false;
+                    }
+
                     string targetRef = edge.TargetProjectPath;
-                    if (!string.IsNullOrEmpty(canonicalRoot))
+                    if (!string.IsNullOrEmpty(effectiveCanonicalRoot))
                     {
                         if (!PathBoundary.HasExtension(targetRef, ".csproj") ||
-                            !PathBoundary.TryResolveConfinedPath(targetRef, canonicalRoot, out targetRef) ||
+                            !PathBoundary.TryResolveConfinedPath(targetRef, effectiveCanonicalRoot, out targetRef) ||
                             !PathBoundary.HasExtension(targetRef, ".csproj"))
                         {
                             return false;
@@ -248,23 +266,90 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         public static IReadOnlyList<string> GetDirectProjectReferences(string projectFilePath)
         {
+            return GetDirectProjectReferences(projectFilePath, canonicalRoot: null);
+        }
+
+        internal static IReadOnlyList<string> GetDirectProjectReferences(string projectFilePath, string? canonicalRoot)
+        {
             if (string.IsNullOrWhiteSpace(projectFilePath))
             {
                 return Array.Empty<string>();
             }
 
+            string? effectiveCanonicalRoot = null;
+            if (!string.IsNullOrWhiteSpace(canonicalRoot))
+            {
+                if (!PathBoundary.TryNormalizeProjectRoot(canonicalRoot, out string normalizedRoot))
+                {
+                    return Array.Empty<string>();
+                }
+                effectiveCanonicalRoot = normalizedRoot;
+            }
+
+            string normalizedPath;
+            if (!string.IsNullOrEmpty(effectiveCanonicalRoot))
+            {
+                if (!PathBoundary.HasExtension(projectFilePath, ".csproj") ||
+                    !PathBoundary.TryResolveConfinedPath(projectFilePath, effectiveCanonicalRoot, out normalizedPath) ||
+                    !PathBoundary.HasExtension(normalizedPath, ".csproj"))
+                {
+                    return Array.Empty<string>();
+                }
+            }
+            else
+            {
+                normalizedPath = NormalizeProjectPath(projectFilePath);
+            }
+
             var cache = new Dictionary<string, ProjectMetadata>(PathComparer);
-            var meta = GetOrLoadMetadata(NormalizeProjectPath(projectFilePath), cache);
-            return meta.ProjectReferences
-                .Where(e => e.BuildReference && !string.IsNullOrEmpty(e.TargetProjectPath))
-                .Select(e => e.TargetProjectPath)
-                .Distinct(PathComparer)
-                .ToList();
+            var meta = GetOrLoadMetadata(normalizedPath, cache, effectiveCanonicalRoot);
+            var results = new List<string>();
+            var seen = new HashSet<string>(PathComparer);
+
+            foreach (var edge in meta.ProjectReferences)
+            {
+                if (!edge.BuildReference || edge.HasUnresolvedPathMacros || string.IsNullOrEmpty(edge.TargetProjectPath))
+                {
+                    continue;
+                }
+
+                string targetPath = edge.TargetProjectPath;
+                if (!string.IsNullOrEmpty(effectiveCanonicalRoot))
+                {
+                    if (!PathBoundary.HasExtension(targetPath, ".csproj") ||
+                        !PathBoundary.TryResolveConfinedPath(targetPath, effectiveCanonicalRoot, out targetPath) ||
+                        !PathBoundary.HasExtension(targetPath, ".csproj"))
+                    {
+                        continue;
+                    }
+                }
+
+                if (!PathComparer.Equals(targetPath, normalizedPath) && seen.Add(targetPath))
+                {
+                    results.Add(targetPath);
+                }
+            }
+
+            return results;
         }
 
         public static ProjectVerificationPlan BuildVerificationPlan(
             IReadOnlyDictionary<string, List<PatchCandidate>> appliedByProject)
         {
+            return BuildVerificationPlan(appliedByProject, canonicalRoot: null);
+        }
+
+        internal static ProjectVerificationPlan BuildVerificationPlan(
+            IReadOnlyDictionary<string, List<PatchCandidate>> appliedByProject,
+            string? canonicalRoot)
+        {
+            string? effectiveCanonicalRoot = null;
+            if (!string.IsNullOrWhiteSpace(canonicalRoot) &&
+                PathBoundary.TryNormalizeProjectRoot(canonicalRoot, out string normalizedRoot))
+            {
+                effectiveCanonicalRoot = normalizedRoot;
+            }
+
             var metadataCache = new Dictionary<string, ProjectMetadata>(PathComparer);
             var orderedPatchedProjects = new List<string>();
             var patchesByNormalizedProject = new Dictionary<string, List<PatchCandidate>>(PathComparer);
@@ -276,7 +361,22 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     continue;
                 }
 
-                string normPath = NormalizeProjectPath(kvp.Key);
+                string normPath;
+                if (!string.IsNullOrEmpty(effectiveCanonicalRoot))
+                {
+                    if (!PathBoundary.HasExtension(kvp.Key, ".csproj") ||
+                        !PathBoundary.TryResolveConfinedPath(kvp.Key, effectiveCanonicalRoot, out normPath) ||
+                        !PathBoundary.HasExtension(normPath, ".csproj"))
+                    {
+                        continue;
+                    }
+                    normPath = NormalizeProjectPath(normPath);
+                }
+                else
+                {
+                    normPath = NormalizeProjectPath(kvp.Key);
+                }
+
                 if (!patchesByNormalizedProject.TryGetValue(normPath, out var list))
                 {
                     list = new List<PatchCandidate>();
@@ -294,7 +394,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var allReachableProjects = new HashSet<string>(PathComparer);
             foreach (string proj in orderedPatchedProjects)
             {
-                CollectReachableProjects(proj, metadataCache, allReachableProjects);
+                CollectReachableProjects(proj, metadataCache, allReachableProjects, effectiveCanonicalRoot);
             }
 
             // Compute transitive reference closure for every patched project
@@ -302,7 +402,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             foreach (string proj in orderedPatchedProjects)
             {
                 var trans = new HashSet<string>(PathComparer);
-                CollectTransitiveReferences(proj, metadataCache, trans);
+                CollectTransitiveReferences(proj, metadataCache, trans, effectiveCanonicalRoot);
                 transitiveRefsByProject[proj] = trans;
             }
 
@@ -310,7 +410,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var requiresStandalone = new HashSet<string>(PathComparer);
             foreach (string proj in orderedPatchedProjects)
             {
-                var meta = GetOrLoadMetadata(proj, metadataCache);
+                var meta = GetOrLoadMetadata(proj, metadataCache, effectiveCanonicalRoot);
                 var patches = patchesByNormalizedProject[proj];
                 if (RequiresStandaloneVerification(meta, patches))
                 {
@@ -322,7 +422,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             var compatiblyCoveredByDownstream = new Dictionary<string, HashSet<string>>(PathComparer);
             foreach (string downstream in orderedPatchedProjects)
             {
-                compatiblyCoveredByDownstream[downstream] = ComputeCompatiblyBuiltUpstreams(downstream, metadataCache);
+                compatiblyCoveredByDownstream[downstream] = ComputeCompatiblyBuiltUpstreams(downstream, metadataCache, effectiveCanonicalRoot);
             }
 
             // A patched project U can be pruned if:
@@ -573,10 +673,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
         private static HashSet<string> ComputeCompatiblyBuiltUpstreams(
             string rootProjectPath,
-            Dictionary<string, ProjectMetadata> metadataCache)
+            Dictionary<string, ProjectMetadata> metadataCache,
+            string? canonicalRoot = null)
         {
             var result = new HashSet<string>(PathComparer);
-            ProjectMetadata rootMeta = GetOrLoadMetadata(rootProjectPath, metadataCache);
+            ProjectMetadata rootMeta = GetOrLoadMetadata(rootProjectPath, metadataCache, canonicalRoot);
             if (!rootMeta.Exists ||
                 !rootMeta.ParseSucceeded ||
                 rootMeta.HasUnresolvedTfmMacros ||
@@ -586,7 +687,8 @@ namespace MSBuildDiagnosticPatcher.Patcher
             }
 
             // Track active TFMs propagated to each project; only mark an upstream project as compatibly built
-            // when EVERY active TFM of its referencing parent resolves a compatible TFM on the child.
+            // when EVERY active TFM of its referencing parent resolves a compatible TFM on the child AND
+            // the accumulated active TFMs on the child cover ALL of childMeta.DeclaredTargetFrameworks.
             var activeTfmsByProject = new Dictionary<string, HashSet<string>>(PathComparer);
             var initialTfms = new HashSet<string>(rootMeta.DeclaredTargetFrameworks, StringComparer.OrdinalIgnoreCase);
             activeTfmsByProject[rootProjectPath] = initialTfms;
@@ -597,7 +699,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
             while (queue.Count > 0)
             {
                 string parentPath = queue.Dequeue();
-                ProjectMetadata parentMeta = GetOrLoadMetadata(parentPath, metadataCache);
+                ProjectMetadata parentMeta = GetOrLoadMetadata(parentPath, metadataCache, canonicalRoot);
                 if (!activeTfmsByProject.TryGetValue(parentPath, out var parentActiveTfms) || parentActiveTfms.Count == 0)
                 {
                     continue;
@@ -605,24 +707,40 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                 foreach (var edge in parentMeta.ProjectReferences)
                 {
-                    if (!edge.BuildReference || !edge.ReferenceOutputAssembly)
+                    if (!edge.BuildReference || !edge.ReferenceOutputAssembly || edge.HasUnresolvedPathMacros)
                     {
                         continue;
                     }
 
-                    // If ProjectReference has a condition restricting TargetFramework, ensure it applies to ALL active parent TFMs
+                    // Ensure any ProjectReference Condition is strictly verified and holds for ALL active parent TFMs
                     if (!EdgeAppliesToAllTargetFrameworks(edge.Condition, parentActiveTfms))
                     {
                         continue;
                     }
 
                     string childPath = edge.TargetProjectPath;
+                    if (string.IsNullOrEmpty(childPath))
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(canonicalRoot))
+                    {
+                        if (!PathBoundary.HasExtension(childPath, ".csproj") ||
+                            !PathBoundary.TryResolveConfinedPath(childPath, canonicalRoot, out childPath) ||
+                            !PathBoundary.HasExtension(childPath, ".csproj"))
+                        {
+                            continue;
+                        }
+                        childPath = NormalizeProjectPath(childPath);
+                    }
+
                     if (PathComparer.Equals(childPath, rootProjectPath))
                     {
                         continue;
                     }
 
-                    ProjectMetadata childMeta = GetOrLoadMetadata(childPath, metadataCache);
+                    ProjectMetadata childMeta = GetOrLoadMetadata(childPath, metadataCache, canonicalRoot);
                     if (!childMeta.Exists ||
                         !childMeta.ParseSucceeded ||
                         childMeta.HasUnresolvedTfmMacros ||
@@ -638,6 +756,7 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     {
                         string? forcedTfm = ParseSetTargetFrameworkValue(edge.SetTargetFramework!);
                         if (!string.IsNullOrEmpty(forcedTfm) &&
+                            !forcedTfm!.Contains("$(") &&
                             childMeta.DeclaredTargetFrameworks.Contains(forcedTfm, StringComparer.OrdinalIgnoreCase))
                         {
                             resolvedChildTfms.Add(forcedTfm!);
@@ -666,8 +785,6 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         continue;
                     }
 
-                    result.Add(childPath);
-
                     if (!activeTfmsByProject.TryGetValue(childPath, out var existingChildTfms))
                     {
                         existingChildTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -680,6 +797,11 @@ namespace MSBuildDiagnosticPatcher.Patcher
                         existingChildTfms.Add(cTfm);
                     }
 
+                    if (childMeta.DeclaredTargetFrameworks.All(declared => existingChildTfms.Contains(declared)))
+                    {
+                        result.Add(childPath);
+                    }
+
                     if (existingChildTfms.Count > beforeCount)
                     {
                         queue.Enqueue(childPath);
@@ -690,31 +812,269 @@ namespace MSBuildDiagnosticPatcher.Patcher
             return result;
         }
 
-        private static bool EdgeAppliesToAllTargetFrameworks(string? condition, IEnumerable<string> activeTfms)
+        internal static bool EdgeAppliesToAllTargetFrameworks(string? condition, IEnumerable<string> activeTfms)
         {
+            if (activeTfms == null)
+            {
+                return false;
+            }
+
             if (string.IsNullOrWhiteSpace(condition))
             {
                 return true;
             }
 
-            if (!condition.Contains("TargetFramework", StringComparison.OrdinalIgnoreCase))
+            if (!TrySplitTopLevelAndClauses(condition!, out List<string> clauses) || clauses.Count == 0)
             {
-                return true;
+                return false;
             }
 
-            // Simple equality check support: '$(TargetFramework)' == 'net8.0'
-            var eqMatch = Regex.Match(
-                condition,
-                @"^\s*'\$\(TargetFramework\)'\s*==\s*'(?<tfm>[^']+)'\s*$",
+            IReadOnlyCollection<string> tfmList = activeTfms as IReadOnlyCollection<string> ?? activeTfms.ToList();
+
+            foreach (string rawClause in clauses)
+            {
+                string clause = UnwrapBalancedParentheses(rawClause.Trim());
+                if (string.IsNullOrEmpty(clause))
+                {
+                    return false;
+                }
+
+                if (IsAlwaysTrueLiteral(clause))
+                {
+                    continue;
+                }
+
+                if (IsAlwaysFalseLiteral(clause))
+                {
+                    return false;
+                }
+
+                if (TryExtractTargetFrameworkEquality(clause, out string requiredTfm))
+                {
+                    if (tfmList.Count == 0 ||
+                        string.IsNullOrEmpty(requiredTfm) ||
+                        requiredTfm.Contains("$("))
+                    {
+                        return false;
+                    }
+
+                    if (!tfmList.All(t => !string.IsNullOrWhiteSpace(t) &&
+                                          string.Equals(t.Trim(), requiredTfm, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                // Reject OS, Configuration, custom property, !=, or any other unverified condition
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsAlwaysTrueLiteral(string clause)
+        {
+            string trimmed = UnwrapBalancedParentheses(clause.Trim());
+            return trimmed.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("'true'", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("\"true\"", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsAlwaysFalseLiteral(string clause)
+        {
+            string trimmed = UnwrapBalancedParentheses(clause.Trim());
+            return trimmed.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("'false'", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("\"false\"", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string UnwrapBalancedParentheses(string expr)
+        {
+            string current = expr;
+            while (current.Length >= 2 && current[0] == '(' && current[current.Length - 1] == ')')
+            {
+                int depth = 0;
+                char quote = '\0';
+                bool wrapsEntireExpr = true;
+                for (int i = 0; i < current.Length; i++)
+                {
+                    char c = current[i];
+                    if (quote != '\0')
+                    {
+                        if (c == quote)
+                        {
+                            quote = '\0';
+                        }
+                        continue;
+                    }
+
+                    if (c == '\'' || c == '"')
+                    {
+                        quote = c;
+                    }
+                    else if (c == '(')
+                    {
+                        depth++;
+                    }
+                    else if (c == ')')
+                    {
+                        depth--;
+                        if (depth == 0 && i < current.Length - 1)
+                        {
+                            wrapsEntireExpr = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (!wrapsEntireExpr || depth != 0 || quote != '\0')
+                {
+                    break;
+                }
+
+                current = current.Substring(1, current.Length - 2).Trim();
+            }
+
+            return current;
+        }
+
+        private static bool TryExtractTargetFrameworkEquality(string clause, out string requiredTfm)
+        {
+            requiredTfm = string.Empty;
+
+            var lhsMatch = Regex.Match(
+                clause,
+                @"^(?:'\$\(TargetFramework\)'|""\$\(TargetFramework\)""|\$\(TargetFramework\))\s*==\s*(?:'(?<tfm>[^'""]+)'|""(?<tfm>[^'""]+)"")$",
                 RegexOptions.IgnoreCase);
-            if (eqMatch.Success)
+            if (lhsMatch.Success)
             {
-                string requiredTfm = eqMatch.Groups["tfm"].Value.Trim();
-                return activeTfms.All(t => string.Equals(t, requiredTfm, StringComparison.OrdinalIgnoreCase));
+                requiredTfm = lhsMatch.Groups["tfm"].Value.Trim();
+                return !string.IsNullOrEmpty(requiredTfm);
             }
 
-            // Conservative fallback for complex TargetFramework conditions on ProjectReference
+            var rhsMatch = Regex.Match(
+                clause,
+                @"^(?:'(?<tfm>[^'""]+)'|""(?<tfm>[^'""]+)"")\s*==\s*(?:'\$\(TargetFramework\)'|""\$\(TargetFramework\)""|\$\(TargetFramework\))$",
+                RegexOptions.IgnoreCase);
+            if (rhsMatch.Success)
+            {
+                requiredTfm = rhsMatch.Groups["tfm"].Value.Trim();
+                return !string.IsNullOrEmpty(requiredTfm);
+            }
+
             return false;
+        }
+
+        private static bool TrySplitTopLevelAndClauses(string condition, out List<string> clauses)
+        {
+            clauses = new List<string>();
+            int parenDepth = 0;
+            char quote = '\0';
+            int segmentStart = 0;
+
+            for (int i = 0; i < condition.Length; i++)
+            {
+                char c = condition[i];
+                if (quote != '\0')
+                {
+                    if (c == quote)
+                    {
+                        quote = '\0';
+                    }
+                    continue;
+                }
+
+                if (c == '\'' || c == '"')
+                {
+                    quote = c;
+                    continue;
+                }
+
+                if (c == '(')
+                {
+                    parenDepth++;
+                    continue;
+                }
+
+                if (c == ')')
+                {
+                    parenDepth--;
+                    if (parenDepth < 0)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                if (parenDepth != 0)
+                {
+                    continue;
+                }
+
+                if (c == '|' && i + 1 < condition.Length && condition[i + 1] == '|')
+                {
+                    return false;
+                }
+
+                if (IsStandaloneLogicalKeywordAt(condition, i, "or"))
+                {
+                    return false;
+                }
+
+                if (c == '&' && i + 1 < condition.Length && condition[i + 1] == '&')
+                {
+                    clauses.Add(condition.Substring(segmentStart, i - segmentStart));
+                    i++;
+                    segmentStart = i + 1;
+                    continue;
+                }
+
+                if (IsStandaloneLogicalKeywordAt(condition, i, "and"))
+                {
+                    clauses.Add(condition.Substring(segmentStart, i - segmentStart));
+                    i += 2;
+                    segmentStart = i + 1;
+                }
+            }
+
+            if (quote != '\0' || parenDepth != 0)
+            {
+                return false;
+            }
+
+            clauses.Add(condition.Substring(segmentStart));
+            return true;
+        }
+
+        private static bool IsStandaloneLogicalKeywordAt(string text, int index, string keyword)
+        {
+            if (index + keyword.Length > text.Length)
+            {
+                return false;
+            }
+
+            if (!text.AsSpan(index, keyword.Length).Equals(keyword.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            bool validBefore = index == 0 ||
+                               char.IsWhiteSpace(text[index - 1]) ||
+                               text[index - 1] == '\'' ||
+                               text[index - 1] == '"' ||
+                               text[index - 1] == ')';
+            int afterIdx = index + keyword.Length;
+            bool validAfter = afterIdx == text.Length ||
+                              char.IsWhiteSpace(text[afterIdx]) ||
+                              text[afterIdx] == '\'' ||
+                              text[afterIdx] == '"' ||
+                              text[afterIdx] == '(' ||
+                              text[afterIdx] == '$' ||
+                              text[afterIdx] == '!';
+
+            return validBefore && validAfter;
         }
 
         private static string? ParseSetTargetFrameworkValue(string setTargetFramework)
@@ -799,11 +1159,30 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
                     if (verCmp == 0 && candHasPlatform)
                     {
-                        Version candPlatVer = candidate.PlatformVersion ?? new Version(0, 0);
-                        Version bestPlatVer = bestMatch.Value.PlatformVersion ?? new Version(0, 0);
-                        if (candPlatVer.CompareTo(bestPlatVer) > 0)
+                        if (candidate.PlatformVersion != null && consumer.PlatformVersion == null)
                         {
-                            bestMatch = candidate;
+                            continue;
+                        }
+
+                        bool candHasPlatVer = candidate.PlatformVersion != null;
+                        bool bestHasPlatVer = bestMatch.Value.PlatformVersion != null;
+                        if (candHasPlatVer != bestHasPlatVer)
+                        {
+                            if (candHasPlatVer)
+                            {
+                                bestMatch = candidate;
+                            }
+                            continue;
+                        }
+
+                        if (candHasPlatVer && bestHasPlatVer)
+                        {
+                            Version candPlatVer = NormalizePlatformVersion(candidate.PlatformVersion!);
+                            Version bestPlatVer = NormalizePlatformVersion(bestMatch.Value.PlatformVersion!);
+                            if (candPlatVer.CompareTo(bestPlatVer) > 0)
+                            {
+                                bestMatch = candidate;
+                            }
                         }
                     }
                 }
@@ -899,12 +1278,26 @@ namespace MSBuildDiagnosticPatcher.Patcher
                 return false;
             }
 
-            if (dependency.PlatformVersion != null && consumer.PlatformVersion != null)
+            if (dependency.PlatformVersion != null)
             {
-                return consumer.PlatformVersion >= dependency.PlatformVersion;
+                if (consumer.PlatformVersion == null)
+                {
+                    return false;
+                }
+
+                return NormalizePlatformVersion(consumer.PlatformVersion) >= NormalizePlatformVersion(dependency.PlatformVersion);
             }
 
             return true;
+        }
+
+        private static Version NormalizePlatformVersion(Version v)
+        {
+            return new Version(
+                v.Major,
+                v.Minor < 0 ? 0 : v.Minor,
+                v.Build < 0 ? 0 : v.Build,
+                v.Revision < 0 ? 0 : v.Revision);
         }
 
         private static bool TryParseTfm(string rawTfm, out ParsedTfm parsed)
@@ -969,17 +1362,36 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     Version? platformVer = null;
                     if (!string.IsNullOrEmpty(platPart))
                     {
-                        var platMatch = Regex.Match(platPart, @"^(?<name>[a-z]+)(?<ver>\d+(?:\.\d+)+)?$");
+                        var platMatch = Regex.Match(platPart, @"^(?<name>[a-z]+)(?<ver>\d+(?:\.\d+)*)?$");
                         if (!platMatch.Success)
                         {
                             return false;
                         }
 
                         platformName = platMatch.Groups["name"].Value;
-                        if (platMatch.Groups["ver"].Success &&
-                            Version.TryParse(platMatch.Groups["ver"].Value, out Version? pv))
+                        if (platMatch.Groups["ver"].Success)
                         {
-                            platformVer = pv;
+                            string rawPlatVer = platMatch.Groups["ver"].Value;
+                            if (rawPlatVer.Contains('.'))
+                            {
+                                if (!Version.TryParse(rawPlatVer, out Version? pv) || pv == null)
+                                {
+                                    return false;
+                                }
+                                platformVer = NormalizePlatformVersion(pv);
+                            }
+                            else if (int.TryParse(rawPlatVer, NumberStyles.None, CultureInfo.InvariantCulture, out int majorOnly))
+                            {
+                                platformVer = new Version(majorOnly, 0, 0, 0);
+                            }
+                            else
+                            {
+                                return false;
+                            }
+                        }
+                        else if (platformName.Equals("windows", StringComparison.OrdinalIgnoreCase))
+                        {
+                            platformVer = new Version(7, 0, 0, 0);
                         }
                     }
 
@@ -1090,62 +1502,115 @@ namespace MSBuildDiagnosticPatcher.Patcher
         private static void CollectReachableProjects(
             string projectPath,
             Dictionary<string, ProjectMetadata> metadataCache,
-            HashSet<string> visited)
+            HashSet<string> visited,
+            string? canonicalRoot = null)
         {
             if (!visited.Add(projectPath))
             {
                 return;
             }
 
-            ProjectMetadata meta = GetOrLoadMetadata(projectPath, metadataCache);
+            ProjectMetadata meta = GetOrLoadMetadata(projectPath, metadataCache, canonicalRoot);
             foreach (var edge in meta.ProjectReferences)
             {
-                if (edge.BuildReference && !string.IsNullOrEmpty(edge.TargetProjectPath))
+                if (!edge.BuildReference || edge.HasUnresolvedPathMacros || string.IsNullOrEmpty(edge.TargetProjectPath))
                 {
-                    CollectReachableProjects(edge.TargetProjectPath, metadataCache, visited);
+                    continue;
                 }
+
+                string targetPath = edge.TargetProjectPath;
+                if (!string.IsNullOrEmpty(canonicalRoot))
+                {
+                    if (!PathBoundary.HasExtension(targetPath, ".csproj") ||
+                        !PathBoundary.TryResolveConfinedPath(targetPath, canonicalRoot, out targetPath) ||
+                        !PathBoundary.HasExtension(targetPath, ".csproj"))
+                    {
+                        continue;
+                    }
+                    targetPath = NormalizeProjectPath(targetPath);
+                }
+
+                CollectReachableProjects(targetPath, metadataCache, visited, canonicalRoot);
             }
         }
 
         private static void CollectTransitiveReferences(
             string projectPath,
             Dictionary<string, ProjectMetadata> metadataCache,
-            HashSet<string> accumulator)
+            HashSet<string> accumulator,
+            string? canonicalRoot = null)
         {
-            var meta = GetOrLoadMetadata(projectPath, metadataCache);
+            var meta = GetOrLoadMetadata(projectPath, metadataCache, canonicalRoot);
             foreach (var edge in meta.ProjectReferences)
             {
-                if (!edge.BuildReference || string.IsNullOrEmpty(edge.TargetProjectPath))
+                if (!edge.BuildReference || edge.HasUnresolvedPathMacros || string.IsNullOrEmpty(edge.TargetProjectPath))
                 {
                     continue;
                 }
 
-                if (!PathComparer.Equals(edge.TargetProjectPath, projectPath) &&
-                    accumulator.Add(edge.TargetProjectPath))
+                string targetPath = edge.TargetProjectPath;
+                if (!string.IsNullOrEmpty(canonicalRoot))
                 {
-                    CollectTransitiveReferences(edge.TargetProjectPath, metadataCache, accumulator);
+                    if (!PathBoundary.HasExtension(targetPath, ".csproj") ||
+                        !PathBoundary.TryResolveConfinedPath(targetPath, canonicalRoot, out targetPath) ||
+                        !PathBoundary.HasExtension(targetPath, ".csproj"))
+                    {
+                        continue;
+                    }
+                    targetPath = NormalizeProjectPath(targetPath);
+                }
+
+                if (!PathComparer.Equals(targetPath, projectPath) &&
+                    accumulator.Add(targetPath))
+                {
+                    CollectTransitiveReferences(targetPath, metadataCache, accumulator, canonicalRoot);
                 }
             }
         }
 
         private static ProjectMetadata GetOrLoadMetadata(
             string normalizedProjectPath,
-            Dictionary<string, ProjectMetadata> cache)
+            Dictionary<string, ProjectMetadata> cache,
+            string? canonicalRoot = null)
         {
             if (cache.TryGetValue(normalizedProjectPath, out var existing))
             {
                 return existing;
             }
 
-            var loaded = LoadProjectMetadata(normalizedProjectPath);
+            var loaded = LoadProjectMetadata(normalizedProjectPath, canonicalRoot);
             cache[normalizedProjectPath] = loaded;
             return loaded;
         }
 
-        private static ProjectMetadata LoadProjectMetadata(string normalizedProjectPath)
+        internal static ProjectMetadata LoadProjectMetadata(string normalizedProjectPath, string? canonicalRoot = null)
         {
             string projectDir = Path.GetDirectoryName(normalizedProjectPath) ?? string.Empty;
             string defaultIntermediateDir = Path.Combine(projectDir, "obj");
+
+            if (!string.IsNullOrEmpty(canonicalRoot))
+            {
+                if (!PathBoundary.HasExtension(normalizedProjectPath, ".csproj") ||
+                    !PathBoundary.TryResolveConfinedPath(normalizedProjectPath, canonicalRoot, out string confinedProjPath) ||
+                    !PathBoundary.HasExtension(confinedProjPath, ".csproj"))
+                {
+                    return new ProjectMetadata(
+                        normalizedProjectPath,
+                        projectDir,
+                        exists: false,
+                        parseSucceeded: false,
+                        hasUnresolvedTfmMacros: false,
+                        Array.Empty<string>(),
+                        Array.Empty<ProjectReferenceEdge>(),
+                        Array.Empty<string>(),
+                        defaultIntermediateDir,
+                        hasUnresolvedIntermediateMacros: false);
+                }
+
+                normalizedProjectPath = NormalizeProjectPath(confinedProjPath);
+                projectDir = Path.GetDirectoryName(normalizedProjectPath) ?? string.Empty;
+                defaultIntermediateDir = Path.Combine(projectDir, "obj");
+            }
 
             if (!File.Exists(normalizedProjectPath))
             {
@@ -1164,131 +1629,293 @@ namespace MSBuildDiagnosticPatcher.Patcher
 
             try
             {
-                XDocument doc = XDocument.Load(normalizedProjectPath);
-                var declaredTfms = new List<string>();
-                var seenTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                bool hasUnresolvedTfmMacros = false;
-                string? customBaseIntermediatePath = null;
-                bool hasUnresolvedIntermediateMacros = false;
+                XDocument csprojDoc = XDocument.Load(normalizedProjectPath);
+                string projectName = Path.GetFileNameWithoutExtension(normalizedProjectPath);
+                string msbuildProjectDir = TrimTrailingSeparatorPreservingRoot(projectDir);
+                string projectDirWithSlash = EnsureTrailingSeparator(projectDir);
+                string? solutionDirWithSlash = FindSolutionDirectory(projectDir, canonicalRoot);
 
-                foreach (var prop in doc.Descendants())
+                var evaluationDocs = new List<(string FilePath, XDocument Document)>();
+                if (!DisablesDirectoryBuildProps(csprojDoc, normalizedProjectPath, msbuildProjectDir, projectName, projectDirWithSlash, solutionDirWithSlash))
                 {
-                    string localName = prop.Name.LocalName;
-                    if (localName.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase) ||
-                        localName.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase))
-                    {
-                        // Ignore WPF temporary project fallback property (<TargetFramework Condition="'$(_WpfTempProject)' == 'true'...">)
-                        // when normal TargetFrameworks is evaluated, though deduplication handles overlap cleanly.
-                        string? cond = prop.Attribute("Condition")?.Value;
-                        if (!string.IsNullOrEmpty(cond) &&
-                            cond.Contains("'$(_WpfTempProject)' == 'true'", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        string rawVal = prop.Value.Trim();
-                        if (string.IsNullOrEmpty(rawVal))
-                        {
-                            continue;
-                        }
-
-                        if (rawVal.Contains("$("))
-                        {
-                            hasUnresolvedTfmMacros = true;
-                            continue;
-                        }
-
-                        foreach (string tfm in rawVal.Split(';', StringSplitOptions.RemoveEmptyEntries))
-                        {
-                            string cleanTfm = tfm.Trim();
-                            if (!string.IsNullOrEmpty(cleanTfm) && seenTfms.Add(cleanTfm))
-                            {
-                                declaredTfms.Add(cleanTfm);
-                            }
-                        }
-                    }
-                    else if (localName.Equals("BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string rawIntermediate = prop.Value.Trim();
-                        if (!string.IsNullOrEmpty(rawIntermediate))
-                        {
-                            if (rawIntermediate.Contains("$("))
-                            {
-                                hasUnresolvedIntermediateMacros = true;
-                            }
-                            else
-                            {
-                                customBaseIntermediatePath = rawIntermediate;
-                            }
-                        }
-                    }
+                    var ancestorProps = DiscoverAncestorDirectoryBuildProps(
+                        projectDir,
+                        canonicalRoot,
+                        msbuildProjectDir,
+                        projectName,
+                        projectDirWithSlash,
+                        solutionDirWithSlash);
+                    evaluationDocs.AddRange(ancestorProps);
                 }
+                evaluationDocs.Add((normalizedProjectPath, csprojDoc));
+
+                var unconditionalTfms = new List<string>();
+                var conditionalTfms = new List<string>();
+                bool unconditionalTfmHasUnresolvedMacros = false;
+                bool conditionalTfmHasUnresolvedMacros = false;
+                string currentTargetFrameworkProp = string.Empty;
+                string currentTargetFrameworksProp = string.Empty;
+
+                string? customBaseIntermediatePath = null;
+                bool unconditionalIntermediateHasUnresolvedMacros = false;
+                bool conditionalIntermediateHasUnresolvedMacros = false;
+                string currentBaseIntermediateProp = string.Empty;
 
                 var edges = new List<ProjectReferenceEdge>();
                 var conditionalPatterns = new List<string>();
 
-                foreach (var elem in doc.Descendants())
+                foreach (var (docFilePath, doc) in evaluationDocs)
                 {
-                    string localName = elem.Name.LocalName;
-                    if (localName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase))
+                    string docDir = Path.GetDirectoryName(docFilePath) ?? projectDir;
+                    string thisFileDirWithSlash = EnsureTrailingSeparator(docDir);
+
+                    string ExpandForElement(string raw, bool includeTrackedProps)
                     {
-                        string? include = elem.Attribute("Include")?.Value
-                            ?? elem.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("Include", StringComparison.OrdinalIgnoreCase))?.Value;
-
-                        if (string.IsNullOrWhiteSpace(include))
-                        {
-                            continue;
-                        }
-
-                        string normalizedInclude = include!
-                            .Trim()
-                            .Replace('\\', Path.DirectorySeparatorChar)
-                            .Replace('/', Path.DirectorySeparatorChar);
-
-                        string resolvedRefPath = Path.IsPathRooted(normalizedInclude)
-                            ? NormalizeProjectPath(normalizedInclude)
-                            : NormalizeProjectPath(Path.Combine(projectDir, normalizedInclude));
-
-                        bool buildRef = ReadBoolMetadata(elem, "BuildReference", defaultValue: true);
-                        bool refOutput = ReadBoolMetadata(elem, "ReferenceOutputAssembly", defaultValue: true);
-                        string? setTfm = ReadStringMetadata(elem, "SetTargetFramework");
-                        string? effectiveCondition = GetEffectiveCondition(elem);
-
-                        edges.Add(new ProjectReferenceEdge(
-                            resolvedRefPath,
-                            buildRef,
-                            refOutput,
-                            setTfm,
-                            effectiveCondition));
+                        return ExpandMsBuildMacros(
+                            raw,
+                            thisFileDirWithSlash,
+                            msbuildProjectDir,
+                            projectName,
+                            projectDirWithSlash,
+                            solutionDirWithSlash,
+                            includeTrackedProps ? currentTargetFrameworkProp : null,
+                            includeTrackedProps ? currentTargetFrameworksProp : null,
+                            includeTrackedProps ? currentBaseIntermediateProp : null);
                     }
-                    else if (localName.Equals("Compile", StringComparison.OrdinalIgnoreCase) ||
-                             localName.Equals("Page", StringComparison.OrdinalIgnoreCase) ||
-                             localName.Equals("ApplicationDefinition", StringComparison.OrdinalIgnoreCase))
+
+                    foreach (var elem in doc.Descendants())
                     {
-                        bool hasCondition = HasAnyAncestorOrSelfCondition(elem);
-                        string? removeAttr = elem.Attribute("Remove")?.Value;
-
-                        // Record all Remove patterns (conditional or unconditional) and conditional Include/Update patterns
-                        if (!string.IsNullOrWhiteSpace(removeAttr))
+                        string localName = elem.Name.LocalName;
+                        if (localName.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase) ||
+                            localName.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase))
                         {
-                            AddSplitPatterns(removeAttr!, conditionalPatterns);
-                        }
-
-                        if (hasCondition)
-                        {
-                            string? includeAttr = elem.Attribute("Include")?.Value;
-                            string? updateAttr = elem.Attribute("Update")?.Value;
-                            if (!string.IsNullOrWhiteSpace(includeAttr))
+                            // Ignore WPF temporary project fallback property (<TargetFramework Condition="'$(_WpfTempProject)' == 'true'...">)
+                            string? selfCond = elem.Attribute("Condition")?.Value;
+                            if (!string.IsNullOrEmpty(selfCond) &&
+                                selfCond.Contains("'$(_WpfTempProject)' == 'true'", StringComparison.OrdinalIgnoreCase))
                             {
-                                AddSplitPatterns(includeAttr!, conditionalPatterns);
+                                continue;
                             }
-                            if (!string.IsNullOrWhiteSpace(updateAttr))
+
+                            string expandedVal = ExpandForElement(elem.Value, includeTrackedProps: true).Trim();
+                            string? effCond = GetEffectiveCondition(elem);
+                            PropertyConditionKind condKind = ClassifyPropertyCondition(
+                                effCond,
+                                currentTargetFrameworkProp,
+                                currentTargetFrameworksProp,
+                                currentBaseIntermediateProp);
+
+                            if (condKind == PropertyConditionKind.AlwaysFalse)
                             {
-                                AddSplitPatterns(updateAttr!, conditionalPatterns);
+                                continue;
+                            }
+
+                            if (string.IsNullOrEmpty(expandedVal))
+                            {
+                                if (condKind == PropertyConditionKind.AlwaysTrue)
+                                {
+                                    if (localName.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        currentTargetFrameworksProp = string.Empty;
+                                    }
+                                    else
+                                    {
+                                        currentTargetFrameworkProp = string.Empty;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            if (condKind == PropertyConditionKind.AlwaysTrue)
+                            {
+                                if (localName.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    currentTargetFrameworksProp = expandedVal;
+                                }
+                                else
+                                {
+                                    currentTargetFrameworkProp = expandedVal;
+                                }
+
+                                unconditionalTfms.Clear();
+                                if (expandedVal.Contains("$("))
+                                {
+                                    unconditionalTfmHasUnresolvedMacros = true;
+                                }
+                                else
+                                {
+                                    unconditionalTfmHasUnresolvedMacros = false;
+                                    foreach (string tfm in expandedVal.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                                    {
+                                        string cleanTfm = tfm.Trim();
+                                        if (!string.IsNullOrEmpty(cleanTfm))
+                                        {
+                                            unconditionalTfms.Add(cleanTfm);
+                                        }
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                if (expandedVal.Contains("$("))
+                                {
+                                    conditionalTfmHasUnresolvedMacros = true;
+                                }
+                                else
+                                {
+                                    foreach (string tfm in expandedVal.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                                    {
+                                        string cleanTfm = tfm.Trim();
+                                        if (!string.IsNullOrEmpty(cleanTfm))
+                                        {
+                                            conditionalTfms.Add(cleanTfm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else if (localName.Equals("BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string expandedInter = ExpandForElement(elem.Value, includeTrackedProps: true).Trim();
+                            if (string.IsNullOrEmpty(expandedInter))
+                            {
+                                continue;
+                            }
+
+                            string? effCond = GetEffectiveCondition(elem);
+                            PropertyConditionKind condKind = ClassifyPropertyCondition(
+                                effCond,
+                                currentTargetFrameworkProp,
+                                currentTargetFrameworksProp,
+                                currentBaseIntermediateProp);
+
+                            if (condKind == PropertyConditionKind.AlwaysFalse)
+                            {
+                                continue;
+                            }
+
+                            if (condKind == PropertyConditionKind.AlwaysTrue)
+                            {
+                                currentBaseIntermediateProp = expandedInter;
+                                if (expandedInter.Contains("$("))
+                                {
+                                    unconditionalIntermediateHasUnresolvedMacros = true;
+                                    customBaseIntermediatePath = null;
+                                }
+                                else
+                                {
+                                    unconditionalIntermediateHasUnresolvedMacros = false;
+                                    customBaseIntermediatePath = expandedInter;
+                                }
+                            }
+                            else
+                            {
+                                if (expandedInter.Contains("$("))
+                                {
+                                    conditionalIntermediateHasUnresolvedMacros = true;
+                                }
+                                else
+                                {
+                                    customBaseIntermediatePath = expandedInter;
+                                }
+                            }
+                        }
+                        else if (localName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string? include = elem.Attribute("Include")?.Value
+                                ?? elem.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("Include", StringComparison.OrdinalIgnoreCase))?.Value;
+
+                            if (string.IsNullOrWhiteSpace(include))
+                            {
+                                continue;
+                            }
+
+                            string expandedInclude = ExpandForElement(include!, includeTrackedProps: false).Trim();
+                            bool buildRef = ReadBoolMetadata(elem, "BuildReference", defaultValue: true);
+                            bool refOutput = ReadBoolMetadata(elem, "ReferenceOutputAssembly", defaultValue: true);
+                            string? rawSetTfm = ReadStringMetadata(elem, "SetTargetFramework");
+                            string? setTfm = rawSetTfm != null
+                                ? ExpandForElement(rawSetTfm, includeTrackedProps: true)
+                                : null;
+                            string? effectiveCondition = GetEffectiveCondition(elem);
+
+                            if (expandedInclude.Contains("$("))
+                            {
+                                edges.Add(new ProjectReferenceEdge(
+                                    string.Empty,
+                                    buildRef,
+                                    refOutput,
+                                    setTfm,
+                                    effectiveCondition,
+                                    hasUnresolvedPathMacros: true));
+                                continue;
+                            }
+
+                            string normalizedInclude = expandedInclude
+                                .Replace('\\', Path.DirectorySeparatorChar)
+                                .Replace('/', Path.DirectorySeparatorChar);
+
+                            string resolvedRefPath = Path.IsPathRooted(normalizedInclude)
+                                ? NormalizeProjectPath(normalizedInclude)
+                                : NormalizeProjectPath(Path.Combine(projectDir, normalizedInclude));
+
+                            edges.Add(new ProjectReferenceEdge(
+                                resolvedRefPath,
+                                buildRef,
+                                refOutput,
+                                setTfm,
+                                effectiveCondition,
+                                hasUnresolvedPathMacros: false));
+                        }
+                        else if (localName.Equals("Compile", StringComparison.OrdinalIgnoreCase) ||
+                                 localName.Equals("Page", StringComparison.OrdinalIgnoreCase) ||
+                                 localName.Equals("ApplicationDefinition", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool hasCondition = HasAnyAncestorOrSelfCondition(elem);
+                            string? removeAttr = elem.Attribute("Remove")?.Value;
+
+                            // Record all Remove patterns (conditional or unconditional) and conditional Include/Update patterns
+                            if (!string.IsNullOrWhiteSpace(removeAttr))
+                            {
+                                AddSplitPatterns(ExpandForElement(removeAttr!, includeTrackedProps: false), conditionalPatterns);
+                            }
+
+                            if (hasCondition)
+                            {
+                                string? includeAttr = elem.Attribute("Include")?.Value;
+                                string? updateAttr = elem.Attribute("Update")?.Value;
+                                if (!string.IsNullOrWhiteSpace(includeAttr))
+                                {
+                                    AddSplitPatterns(ExpandForElement(includeAttr!, includeTrackedProps: false), conditionalPatterns);
+                                }
+                                if (!string.IsNullOrWhiteSpace(updateAttr))
+                                {
+                                    AddSplitPatterns(ExpandForElement(updateAttr!, includeTrackedProps: false), conditionalPatterns);
+                                }
                             }
                         }
                     }
                 }
+
+                var declaredTfms = new List<string>();
+                var seenTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string tfm in unconditionalTfms)
+                {
+                    if (seenTfms.Add(tfm))
+                    {
+                        declaredTfms.Add(tfm);
+                    }
+                }
+                foreach (string tfm in conditionalTfms)
+                {
+                    if (seenTfms.Add(tfm))
+                    {
+                        declaredTfms.Add(tfm);
+                    }
+                }
+
+                bool hasUnresolvedTfmMacros = unconditionalTfmHasUnresolvedMacros || conditionalTfmHasUnresolvedMacros;
+                bool hasUnresolvedIntermediateMacros = unconditionalIntermediateHasUnresolvedMacros || conditionalIntermediateHasUnresolvedMacros;
 
                 string intermediateDir = defaultIntermediateDir;
                 if (!string.IsNullOrEmpty(customBaseIntermediatePath))
@@ -1296,9 +1923,10 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     string normInter = customBaseIntermediatePath!
                         .Replace('\\', Path.DirectorySeparatorChar)
                         .Replace('/', Path.DirectorySeparatorChar);
-                    intermediateDir = Path.IsPathRooted(normInter)
+                    string fullInter = Path.IsPathRooted(normInter)
                         ? Path.GetFullPath(normInter)
                         : Path.GetFullPath(Path.Combine(projectDir, normInter));
+                    intermediateDir = TrimTrailingSeparatorPreservingRoot(fullInter);
                 }
 
                 return new ProjectMetadata(
@@ -1327,6 +1955,364 @@ namespace MSBuildDiagnosticPatcher.Patcher
                     defaultIntermediateDir,
                     hasUnresolvedIntermediateMacros: true);
             }
+        }
+
+        private enum PropertyConditionKind
+        {
+            AlwaysTrue,
+            AlwaysFalse,
+            Conditional
+        }
+
+        private static PropertyConditionKind ClassifyPropertyCondition(
+            string? effectiveCondition,
+            string currentTargetFramework,
+            string currentTargetFrameworks,
+            string currentBaseIntermediateOutputPath)
+        {
+            if (string.IsNullOrWhiteSpace(effectiveCondition))
+            {
+                return PropertyConditionKind.AlwaysTrue;
+            }
+
+            string trimmed = UnwrapBalancedParentheses(effectiveCondition!.Trim());
+            if (IsAlwaysTrueLiteral(trimmed))
+            {
+                return PropertyConditionKind.AlwaysTrue;
+            }
+
+            if (IsAlwaysFalseLiteral(trimmed))
+            {
+                return PropertyConditionKind.AlwaysFalse;
+            }
+
+            var emptyCheckMatch = Regex.Match(
+                trimmed,
+                @"^'\$\((?<prop>TargetFramework|TargetFrameworks|BaseIntermediateOutputPath)\)'\s*==\s*''$",
+                RegexOptions.IgnoreCase);
+            if (emptyCheckMatch.Success)
+            {
+                string propName = emptyCheckMatch.Groups["prop"].Value;
+                string currentVal = propName.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase)
+                    ? currentTargetFrameworks
+                    : propName.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase)
+                        ? currentTargetFramework
+                        : currentBaseIntermediateOutputPath;
+
+                if (currentVal.Contains("$("))
+                {
+                    return PropertyConditionKind.Conditional;
+                }
+
+                return string.IsNullOrEmpty(currentVal)
+                    ? PropertyConditionKind.AlwaysTrue
+                    : PropertyConditionKind.AlwaysFalse;
+            }
+
+            return PropertyConditionKind.Conditional;
+        }
+
+        private static bool DisablesDirectoryBuildProps(
+            XDocument doc,
+            string docFilePath,
+            string msbuildProjectDir,
+            string projectName,
+            string projectDirWithSlash,
+            string? solutionDirWithSlash)
+        {
+            string docDir = Path.GetDirectoryName(docFilePath) ?? projectDirWithSlash;
+            string thisFileDirWithSlash = EnsureTrailingSeparator(docDir);
+            bool disabled = false;
+
+            foreach (var elem in doc.Descendants())
+            {
+                if (!elem.Name.LocalName.Equals("ImportDirectoryBuildProps", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string? effCond = GetEffectiveCondition(elem);
+                if (!string.IsNullOrWhiteSpace(effCond) && !IsAlwaysTrueLiteral(effCond!))
+                {
+                    continue;
+                }
+
+                string expanded = ExpandMsBuildMacros(
+                    elem.Value,
+                    thisFileDirWithSlash,
+                    msbuildProjectDir,
+                    projectName,
+                    projectDirWithSlash,
+                    solutionDirWithSlash,
+                    null,
+                    null,
+                    null).Trim();
+
+                if (bool.TryParse(expanded, out bool parsedBool))
+                {
+                    disabled = !parsedBool;
+                }
+            }
+
+            return disabled;
+        }
+
+        private static List<(string FilePath, XDocument Document)> DiscoverAncestorDirectoryBuildProps(
+            string projectDir,
+            string? canonicalRoot,
+            string msbuildProjectDir,
+            string projectName,
+            string projectDirWithSlash,
+            string? solutionDirWithSlash)
+        {
+            var foundInnerToOuter = new List<(string FilePath, XDocument Document)>();
+            if (string.IsNullOrEmpty(projectDir))
+            {
+                return foundInnerToOuter;
+            }
+
+            string tempRoot = TrimTrailingSeparatorPreservingRoot(Path.GetFullPath(Path.GetTempPath()));
+            string startNorm = TrimTrailingSeparatorPreservingRoot(Path.GetFullPath(projectDir));
+
+            string? dir = projectDir;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                string currentDir;
+                if (!string.IsNullOrEmpty(canonicalRoot))
+                {
+                    if (!PathBoundary.TryResolveConfinedPath(dir, canonicalRoot, out currentDir))
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    currentDir = Path.GetFullPath(dir);
+                    string curNorm = TrimTrailingSeparatorPreservingRoot(currentDir);
+                    if (!string.Equals(curNorm, startNorm, PathBoundary.PathComparison) &&
+                        string.Equals(curNorm, tempRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                }
+
+                if (Directory.Exists(currentDir))
+                {
+                    string candidateProps = Path.Combine(currentDir, "Directory.Build.props");
+                    if (File.Exists(candidateProps))
+                    {
+                        bool allowed = true;
+                        if (!string.IsNullOrEmpty(canonicalRoot))
+                        {
+                            if (!PathBoundary.HasExtension(candidateProps, ".props") ||
+                                !PathBoundary.TryResolveConfinedPath(candidateProps, canonicalRoot, out string confinedProps) ||
+                                !PathBoundary.HasExtension(confinedProps, ".props"))
+                            {
+                                allowed = false;
+                            }
+                            else
+                            {
+                                candidateProps = confinedProps;
+                            }
+                        }
+
+                        if (allowed)
+                        {
+                            XDocument propsDoc = XDocument.Load(candidateProps);
+                            foundInnerToOuter.Add((candidateProps, propsDoc));
+
+                            if (DisablesDirectoryBuildProps(
+                                propsDoc,
+                                candidateProps,
+                                msbuildProjectDir,
+                                projectName,
+                                projectDirWithSlash,
+                                solutionDirWithSlash))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(canonicalRoot) && PathBoundary.PathsEqual(currentDir, canonicalRoot))
+                {
+                    break;
+                }
+
+                dir = Directory.GetParent(currentDir)?.FullName;
+            }
+
+            foundInnerToOuter.Reverse();
+            return foundInnerToOuter;
+        }
+
+        private static string? FindSolutionDirectory(string projectDir, string? canonicalRoot)
+        {
+            if (string.IsNullOrEmpty(projectDir))
+            {
+                return null;
+            }
+
+            string tempRoot = TrimTrailingSeparatorPreservingRoot(Path.GetFullPath(Path.GetTempPath()));
+            string startNorm = TrimTrailingSeparatorPreservingRoot(Path.GetFullPath(projectDir));
+
+            string? dir = projectDir;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                string currentDir;
+                if (!string.IsNullOrEmpty(canonicalRoot))
+                {
+                    if (!PathBoundary.TryResolveConfinedPath(dir, canonicalRoot, out currentDir))
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    currentDir = Path.GetFullPath(dir);
+                    string curNorm = TrimTrailingSeparatorPreservingRoot(currentDir);
+                    if (!string.Equals(curNorm, startNorm, PathBoundary.PathComparison) &&
+                        string.Equals(curNorm, tempRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                }
+
+                if (Directory.Exists(currentDir))
+                {
+                    string[] slnFiles;
+                    try
+                    {
+                        slnFiles = Directory.GetFiles(currentDir, "*.sln", SearchOption.TopDirectoryOnly);
+                    }
+                    catch
+                    {
+                        slnFiles = Array.Empty<string>();
+                    }
+
+                    if (slnFiles.Length > 0)
+                    {
+                        Array.Sort(slnFiles, StringComparer.OrdinalIgnoreCase);
+                        foreach (string sln in slnFiles)
+                        {
+                            if (!string.IsNullOrEmpty(canonicalRoot))
+                            {
+                                if (PathBoundary.HasExtension(sln, ".sln") &&
+                                    PathBoundary.TryResolveConfinedPath(sln, canonicalRoot, out string confinedSln) &&
+                                    PathBoundary.HasExtension(confinedSln, ".sln") &&
+                                    File.Exists(confinedSln))
+                                {
+                                    return EnsureTrailingSeparator(currentDir);
+                                }
+                            }
+                            else if (File.Exists(sln))
+                            {
+                                return EnsureTrailingSeparator(currentDir);
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(canonicalRoot) && PathBoundary.PathsEqual(currentDir, canonicalRoot))
+                {
+                    break;
+                }
+
+                dir = Directory.GetParent(currentDir)?.FullName;
+            }
+
+            return null;
+        }
+
+        private static string ExpandMsBuildMacros(
+            string rawValue,
+            string msbuildThisFileDirectory,
+            string msbuildProjectDirectory,
+            string msbuildProjectName,
+            string projectDir,
+            string? solutionDir,
+            string? currentTargetFramework,
+            string? currentTargetFrameworks,
+            string? currentBaseIntermediateOutputPath)
+        {
+            if (string.IsNullOrEmpty(rawValue) || !rawValue.Contains("$("))
+            {
+                return rawValue;
+            }
+
+            string expanded = rawValue;
+            expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(MSBuildThisFileDirectory)", msbuildThisFileDirectory);
+            expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(MSBuildProjectDirectory)", msbuildProjectDirectory);
+            expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(MSBuildProjectName)", msbuildProjectName);
+            expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(ProjectDir)", projectDir);
+
+            if (!string.IsNullOrEmpty(solutionDir))
+            {
+                expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(SolutionDir)", solutionDir!);
+            }
+
+            if (currentTargetFrameworks != null && !currentTargetFrameworks.Contains("$("))
+            {
+                expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(TargetFrameworks)", currentTargetFrameworks);
+            }
+
+            if (currentTargetFramework != null && !currentTargetFramework.Contains("$("))
+            {
+                expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(TargetFramework)", currentTargetFramework);
+            }
+
+            if (!string.IsNullOrEmpty(currentBaseIntermediateOutputPath) && !currentBaseIntermediateOutputPath!.Contains("$("))
+            {
+                expanded = ReplaceMacroOrdinalIgnoreCase(expanded, "$(BaseIntermediateOutputPath)", currentBaseIntermediateOutputPath!);
+            }
+
+            return expanded;
+        }
+
+        private static string ReplaceMacroOrdinalIgnoreCase(string input, string macro, string replacement)
+        {
+            if (!input.Contains(macro, StringComparison.OrdinalIgnoreCase))
+            {
+                return input;
+            }
+
+            return input.Replace(macro, replacement, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string EnsureTrailingSeparator(string dirPath)
+        {
+            if (string.IsNullOrEmpty(dirPath))
+            {
+                return string.Empty;
+            }
+
+            string normalized = dirPath
+                .Replace('\\', Path.DirectorySeparatorChar)
+                .Replace('/', Path.DirectorySeparatorChar);
+
+            return normalized.EndsWith(Path.DirectorySeparatorChar)
+                ? normalized
+                : normalized + Path.DirectorySeparatorChar;
+        }
+
+        private static string TrimTrailingSeparatorPreservingRoot(string dirPath)
+        {
+            if (string.IsNullOrEmpty(dirPath))
+            {
+                return string.Empty;
+            }
+
+            string normalized = dirPath
+                .Replace('\\', Path.DirectorySeparatorChar)
+                .Replace('/', Path.DirectorySeparatorChar);
+            string trimmed = normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(trimmed) && normalized.Length > 0)
+            {
+                return Path.GetPathRoot(normalized) ?? normalized;
+            }
+
+            return trimmed;
         }
 
         private static void AddSplitPatterns(string rawSpec, List<string> target)
@@ -1363,10 +2349,21 @@ namespace MSBuildDiagnosticPatcher.Patcher
             XElement? cur = element;
             while (cur != null)
             {
-                string? cond = cur.Attribute("Condition")?.Value;
-                if (!string.IsNullOrWhiteSpace(cond))
+                if (cur.Name.LocalName.Equals("Otherwise", StringComparison.OrdinalIgnoreCase))
                 {
-                    conditions.Add(cond!.Trim());
+                    conditions.Add("'$(__ChooseOtherwise__)' == 'true'");
+                }
+                else
+                {
+                    string? cond = cur.Attribute("Condition")?.Value;
+                    if (!string.IsNullOrWhiteSpace(cond))
+                    {
+                        conditions.Add(cond!.Trim());
+                    }
+                    else if (cur.Name.LocalName.Equals("When", StringComparison.OrdinalIgnoreCase))
+                    {
+                        conditions.Add("'$(__ChooseWhen__)' == 'true'");
+                    }
                 }
                 cur = cur.Parent;
             }

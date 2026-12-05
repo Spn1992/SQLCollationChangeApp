@@ -175,6 +175,23 @@ namespace MSBuildDiagnosticPatcher.Tests
             RunTest("PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap", Test_PatchGenerator_NormalizeTypeName_IterativeSuffixesAndDepthCap);
             RunTest("InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard", Test_InterfaceDefinitionResolver_TupleDepthCapAndOversizedCs0535Guard);
 
+            // 11. Project Root Path Confinement Tests
+            RunTest("PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot", Test_PathBoundary_SiblingPrefixCaseSensitivityAndDefaultRoot);
+            RunTest("PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal", Test_PathBoundary_RejectsUncAndDrivePaths_WhenProjectRootIsLocal);
+            RunTest("PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops", Test_PathBoundary_ResolvesSymlinksAlongSegments_BlocksEscapesDanglingAndLoops);
+            RunTest("PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure", Test_PatchGenerator_RejectsTraversalRootedUncSymlinkAndNonCs_ZeroReportDisclosure);
+            RunTest("PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot", Test_PatchGenerator_DefaultRootAndRepoRootWalk_ConfinedToProjectRoot);
+            RunTest("WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint", Test_WhitespaceAndInvalidClassNames_RejectedInParserAndInsertionPoint);
+            RunTest("InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot", Test_InterfaceDefinitionResolver_RejectsInvalidIdentifiersAndConfinesLookupsToProjectRoot);
+            RunTest("PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot", Test_PatchApplicator_ConfinesApplyFindEnclosingProjectAndVerifyBuildToProjectRoot);
+            RunTest("Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly", Test_Program_Main_ApplyMode_SkipsExternalDiagnosticsAndAppliesInRepoPatchesOnly);
+
+            // 12. ProjectBuildGraph TFM Coverage, Condition, Windows Platform Version & Metadata Hardening Tests
+            RunTest("ProjectBuildGraph_MultiTargetFullCoverageRequiredForPruning", Test_ProjectBuildGraph_MultiTargetFullCoverageRequiredForPruning);
+            RunTest("ProjectBuildGraph_ConditionalProjectReferences_RejectsUnverifiedConditions", Test_ProjectBuildGraph_ConditionalProjectReferences_RejectsUnverifiedConditions);
+            RunTest("ProjectBuildGraph_WindowsDefaultPlatformVersionAndFourPartPadding", Test_ProjectBuildGraph_WindowsDefaultPlatformVersionAndFourPartPadding);
+            RunTest("ProjectBuildGraph_DirectoryBuildPropsAndMacros_MetadataRestoreAndConfinement", Test_ProjectBuildGraph_DirectoryBuildPropsAndMacros_MetadataRestoreAndConfinement);
+
             Console.WriteLine("=================================================");
             Console.WriteLine($" Test Suite Summary: {_passed} Passed, {_failed} Failed");
             Console.WriteLine("=================================================");
@@ -3466,6 +3483,195 @@ public class SyncService : ISyncService
             }
         }
 
+        static void Test_PatchGenerator_DownstreamDiscovery_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"patch_downstream_lexer_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 1. Direct CSharpLexer quote-delimiter control verification
+                string sample = "string a = $\"x={Wrap(\"}\")}\";\r\nstring b = @\"verbatim \"\" } \"\"\"; /* } */ string raw = $$\"\"\"\n{{{Wrap(\"\"\"}\"\"\")}}}\n\"\"\"; char c = '}'; // 'x'";
+                string defaultMasked = CSharpLexer.MaskCommentsAndLiterals(sample);
+                string spaceMasked = CSharpLexer.MaskCommentsAndLiterals(sample, preserveQuoteDelimiters: false);
+
+                Assert(defaultMasked.Length == sample.Length && spaceMasked.Length == sample.Length,
+                    "MaskCommentsAndLiterals must preserve exact source length.");
+                Assert(defaultMasked.Contains('"') && defaultMasked.Contains('\''),
+                    "Default MaskCommentsAndLiterals should preserve outer quote delimiters.");
+                Assert(!spaceMasked.Contains('"') && !spaceMasked.Contains('\''),
+                    $"preserveQuoteDelimiters=false must mask all quote delimiters to spaces, got:\n{spaceMasked}");
+                for (int i = 0; i < sample.Length; i++)
+                {
+                    if (sample[i] == '\r' || sample[i] == '\n')
+                    {
+                        Assert(spaceMasked[i] == sample[i], $"Expected line break preserved at index {i}.");
+                    }
+                }
+
+                // 2. Downstream CS0535 discovery with interpolated holes, multi-dollar raw strings, and quoted defaults
+                string ifaceFile = Path.Combine(tempDir, "ITelemetrySink.cs");
+                File.WriteAllText(ifaceFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public interface ITelemetrySink
+{
+    string DefaultBanner() => $""banner: {string.Concat(""}"", "";"")}"";
+    Task RecordEventAsync(string name, string category = ""general,ops=default"", char delimiter = ',', CancellationToken cancellationToken = default);
+    Task FlushAsync(CancellationToken cancellationToken = default);
+}
+");
+
+                string primaryFile = Path.Combine(tempDir, "TelemetrySink.cs");
+                File.WriteAllText(primaryFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class TelemetrySink : ITelemetrySink
+{
+}
+");
+
+                string downstreamFakeFile = Path.Combine(tempDir, "FakeTelemetrySink.cs");
+                File.WriteAllText(downstreamFakeFile, @"
+using System.Threading;
+using System.Threading.Tasks;
+
+public class FakeTelemetrySink : ITelemetrySink
+{
+    private static string Wrap(string s) => s;
+
+    public string BuildPayload() => $""item: {Wrap(""}"")}; {$$""""""
+        { ""nested"": ""{{Wrap(""""""};"""""")}}"" }
+        """"""}"";
+
+    public Task RecordEventAsync(
+        string eventName,
+        string group = ""custom,a=b"",
+        char sep = ';',
+        CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+}
+");
+
+                var diagnostics = new List<CompilerDiagnostic>
+                {
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.RecordEventAsync(string, string, char, CancellationToken)'"
+                    },
+                    new CompilerDiagnostic
+                    {
+                        Code = "CS0535",
+                        Severity = DiagnosticSeverity.Error,
+                        FilePath = primaryFile,
+                        LineNumber = 5,
+                        ColumnNumber = 14,
+                        Message = "'TelemetrySink' does not implement interface member 'ITelemetrySink.FlushAsync(CancellationToken)'"
+                    }
+                };
+
+                var generator = new PatchGenerator(new InterfaceDefinitionResolver());
+                var patches = generator.GeneratePatches(diagnostics, tempDir);
+
+                var downstreamPatch = patches.FirstOrDefault(p => p.TargetTypeName == "FakeTelemetrySink");
+                Assert(downstreamPatch != null, "Expected downstream patch candidate for FakeTelemetrySink.");
+                Assert(downstreamPatch!.Members.Count == 1 && downstreamPatch.Members[0].MemberName == "FlushAsync",
+                    $"Expected FakeTelemetrySink downstream patch to contain ONLY missing FlushAsync (recognizing RecordEventAsync after interpolated hole & raw string), got: [{string.Join(", ", downstreamPatch.Members.Select(m => m.MemberName))}]");
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(downstreamPatch, requireConfirmation: false), "Expected downstream patch to apply cleanly.");
+                string updatedFake = File.ReadAllText(downstreamFakeFile);
+                Assert(Regex.Matches(updatedFake, @"\bRecordEventAsync\s*\(").Count == 1,
+                    $"Expected RecordEventAsync not to be duplicated in FakeTelemetrySink:\n{updatedFake}");
+                Assert(Regex.Matches(updatedFake, @"\bFlushAsync\s*\(").Count == 1,
+                    $"Expected missing FlushAsync to be inserted once in FakeTelemetrySink:\n{updatedFake}");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_PatchGenerator_StubParsingAndApplicator_HandlesInterpolatedHolesRawStringsAndQuotedDefaults()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"patch_stub_parse_{Guid.NewGuid():N}.cs");
+            try
+            {
+                string classSource = @"
+public class FormatterService : IFormatterService
+{
+    private static string Quote(string v) => v;
+
+    public virtual string FormatItem(string key, string prefix = ""a,b=c"", char quote = '""')
+    {
+        string msg = $""val: {Quote(""}"")}"";
+        string raw = $$""""""
+            unbalanced: } } }
+            hole: {{Quote(""""""};"""""")}}
+            """""";
+        return msg + raw + key + prefix + quote;
+    }
+}
+";
+                File.WriteAllText(tempFile, classSource);
+
+                string generatedStubs =
+                    "    public virtual string FormatItem(string key, string prefix = \"a,b=c\", char quote = '\"') => $\"stub: {Quote(\"};\")}\";\n\n" +
+                    "    public virtual string RenderTemplate(string template = \"x=1,y=2\")\n" +
+                    "    {\n" +
+                    "        string raw = $$\"\"\"\n" +
+                    "            closing braces: } } }\n" +
+                    "            hole: {{Quote(\"\"\"};\"\"\")}}\n" +
+                    "            \"\"\";\n" +
+                    "        return template + raw;\n" +
+                    "    }";
+
+                var parsedEntries = PatchGenerator.ParseMemberEntriesFromCode(generatedStubs, null);
+                Assert(parsedEntries.Count == 2, $"Expected 2 parsed stub entries, got {parsedEntries.Count}");
+
+                Assert(parsedEntries[0].MemberName == "FormatItem", $"Expected first entry FormatItem, got '{parsedEntries[0].MemberName}'");
+                Assert(!parsedEntries[0].MemberSignature.Contains('"') && !parsedEntries[0].MemberSignature.Contains('\''),
+                    $"Expected MemberSignature to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].MemberSignature}'");
+                Assert(!parsedEntries[0].ParameterList.Contains('"') && !parsedEntries[0].ParameterList.Contains('\''),
+                    $"Expected ParameterList to replace quoted defaults with spaces (no quote delimiters), got: '{parsedEntries[0].ParameterList}'");
+                Assert(string.Join(",", parsedEntries[0].ParameterTypes) == "string,string,char",
+                    $"Expected normalized parameter types 'string,string,char', got '{string.Join(",", parsedEntries[0].ParameterTypes)}'");
+
+                Assert(parsedEntries[1].MemberName == "RenderTemplate", $"Expected second entry RenderTemplate, got '{parsedEntries[1].MemberName}'");
+                Assert(string.Join(",", parsedEntries[1].ParameterTypes) == "string",
+                    $"Expected normalized parameter type 'string', got '{string.Join(",", parsedEntries[1].ParameterTypes)}'");
+
+                var manualCandidate = new PatchCandidate
+                {
+                    TargetFilePath = tempFile,
+                    TargetTypeName = "FormatterService",
+                    GeneratedCode = generatedStubs
+                };
+
+                var applicator = new PatchApplicator();
+                Assert(applicator.ApplyPatch(manualCandidate, requireConfirmation: false), "Expected manual multi-member patch to apply.");
+
+                string afterApply = File.ReadAllText(tempFile);
+                Assert(Regex.Matches(afterApply, @"\bFormatItem\s*\(").Count == 1,
+                    $"Expected existing FormatItem not to be duplicated:\n{afterApply}");
+                Assert(Regex.Matches(afterApply, @"\bRenderTemplate\s*\(").Count == 1,
+                    $"Expected missing RenderTemplate to be inserted once:\n{afterApply}");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
         private static readonly Type CSharpLexerReflectedType =
             typeof(PatchGenerator).Assembly.GetType("MSBuildDiagnosticPatcher.Patcher.CSharpLexer", throwOnError: true)!;
 
@@ -3479,7 +3685,7 @@ public class SyncService : ISyncService
             CSharpLexerReflectedType.GetMethod("ResetScanCount", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
 
         private static readonly MethodInfo LexerScanMethod =
-            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+            CSharpLexerReflectedType.GetMethod("Scan", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(string) }, null)!;
 
         private static readonly MethodInfo LexerTryFindTypeScopeFromMaskedMethod =
             CSharpLexerReflectedType.GetMethod("TryFindTypeScopeFromMasked", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
@@ -7625,7 +7831,8 @@ public class GoodService : IGoodService
             Assert(cmTestRefs.Contains(cmCsproj, ProjectBuildGraph.PathComparer),
                 "Expected CollationModifier.Tests.csproj to reference CollationModifier.csproj.");
 
-            // 2a. Shared file without #if guards or platform item exclusions (Services/DatabaseService.cs) -> pruned to 1 root build
+            // 2a. Shared file without #if guards (Services/DatabaseService.cs) -> CollationModifier.csproj remains in RootProjects
+            // before CollationModifier.Tests.csproj because CollationModifier.Tests (net10.0) only builds net8.0 and skips net8.0-windows
             var cmSharedPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
             {
                 [cmCsproj] = new List<PatchCandidate>
@@ -7646,11 +7853,12 @@ public class GoodService : IGoodService
                 }
             });
 
-            Assert(cmSharedPlan.RootProjects.Count == 1 &&
-                   ProjectBuildGraph.PathComparer.Equals(cmSharedPlan.RootProjects[0], cmTestsCsproj),
-                $"Expected single root build on CollationModifier.Tests for shared DatabaseService.cs patch, got [{string.Join(", ", cmSharedPlan.RootProjects)}]");
-            Assert(cmSharedPlan.PrunedProjects.Contains(cmCsproj),
-                "Expected CollationModifier.csproj to be pruned when only shared platform-agnostic files change.");
+            Assert(cmSharedPlan.RootProjects.Count == 2 &&
+                   ProjectBuildGraph.PathComparer.Equals(cmSharedPlan.RootProjects[0], cmCsproj) &&
+                   ProjectBuildGraph.PathComparer.Equals(cmSharedPlan.RootProjects[1], cmTestsCsproj),
+                $"Expected CollationModifier.csproj to remain in RootProjects before CollationModifier.Tests.csproj because net10.0 skips net8.0-windows, got [{string.Join(", ", cmSharedPlan.RootProjects)}]");
+            Assert(!cmSharedPlan.PrunedProjects.Contains(cmCsproj) && cmSharedPlan.PrunedProjects.Count == 0,
+                "Expected multi-target CollationModifier.csproj NOT to be pruned when CollationModifier.Tests only covers net8.0.");
 
             // 2b. File with #if NETFRAMEWORK || WINDOWS guards (ViewModels/MainViewModel.cs) -> retained in verification
             var cmIfGuardPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
@@ -8648,6 +8856,615 @@ public static class Program
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_ProjectBuildGraph_MultiTargetFullCoverageRequiredForPruning()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"pbg_multitfm_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // 1. Partial vs Full multi-target coverage and diamond propagation
+                string leafCoreDir = Path.Combine(tempDir, "LeafCore");
+                string multiLibDir = Path.Combine(tempDir, "MultiLib");
+                string singleTestsDir = Path.Combine(tempDir, "SingleTests");
+                string multiTestsDir = Path.Combine(tempDir, "MultiTests");
+                string diamondSharedDir = Path.Combine(tempDir, "DiamondShared");
+                string midCoreDir = Path.Combine(tempDir, "MidCore");
+                string midWinDir = Path.Combine(tempDir, "MidWin");
+                string diamondRootDir = Path.Combine(tempDir, "DiamondRoot");
+
+                foreach (string d in new[] { leafCoreDir, multiLibDir, singleTestsDir, multiTestsDir, diamondSharedDir, midCoreDir, midWinDir, diamondRootDir })
+                {
+                    Directory.CreateDirectory(d);
+                }
+
+                string leafCoreCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(leafCoreDir, "LeafCore.csproj"));
+                string multiLibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(multiLibDir, "MultiLib.csproj"));
+                string singleTestsCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(singleTestsDir, "SingleTests.csproj"));
+                string multiTestsCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(multiTestsDir, "MultiTests.csproj"));
+                string diamondSharedCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(diamondSharedDir, "DiamondShared.csproj"));
+                string midCoreCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(midCoreDir, "MidCore.csproj"));
+                string midWinCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(midWinDir, "MidWin.csproj"));
+                string diamondRootCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(diamondRootDir, "DiamondRoot.csproj"));
+
+                File.WriteAllText(leafCoreCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>");
+                File.WriteAllText(multiLibCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net8.0;net8.0-windows</TargetFrameworks></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\LeafCore\\LeafCore.csproj\" /></ItemGroup></Project>");
+                File.WriteAllText(singleTestsCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\MultiLib\\MultiLib.csproj\" /></ItemGroup></Project>");
+                File.WriteAllText(multiTestsCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\MultiLib\\MultiLib.csproj\" /></ItemGroup></Project>");
+
+                File.WriteAllText(diamondSharedCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net8.0;net8.0-windows</TargetFrameworks></PropertyGroup></Project>");
+                File.WriteAllText(midCoreCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\DiamondShared\\DiamondShared.csproj\" /></ItemGroup></Project>");
+                File.WriteAllText(midWinCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0-windows</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\DiamondShared\\DiamondShared.csproj\" /></ItemGroup></Project>");
+                File.WriteAllText(diamondRootCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\MidCore\\MidCore.csproj\" /><ProjectReference Include=\"..\\MidWin\\MidWin.csproj\" /></ItemGroup></Project>");
+
+                string leafFile = Path.Combine(leafCoreDir, "LeafSvc.cs");
+                string multiFile = Path.Combine(multiLibDir, "MultiSvc.cs");
+                string singleTestFile = Path.Combine(singleTestsDir, "SingleTest.cs");
+                string multiTestFile = Path.Combine(multiTestsDir, "MultiTest.cs");
+                string diamondSharedFile = Path.Combine(diamondSharedDir, "DiamondSvc.cs");
+                string diamondRootFile = Path.Combine(diamondRootDir, "DiamondRootApp.cs");
+
+                foreach (string f in new[] { leafFile, multiFile, singleTestFile, multiTestFile, diamondSharedFile, diamondRootFile })
+                {
+                    File.WriteAllText(f, "public class StubType {}\n");
+                }
+
+                // 1a. Partial coverage: SingleTests (net10.0) only covers net8.0 on MultiLib (net8.0;net8.0-windows).
+                // MultiLib MUST remain in RootProjects before SingleTests, while single-TFM LeafCore (net8.0) IS pruned.
+                var partialPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [leafCoreCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = leafFile, IsApplied = true } },
+                    [multiLibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = multiFile, IsApplied = true } },
+                    [singleTestsCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = singleTestFile, IsApplied = true } }
+                }, tempDir);
+
+                Assert(partialPlan.RootProjects.Count == 2 &&
+                       ProjectBuildGraph.PathComparer.Equals(partialPlan.RootProjects[0], multiLibCsproj) &&
+                       ProjectBuildGraph.PathComparer.Equals(partialPlan.RootProjects[1], singleTestsCsproj),
+                    $"Expected [MultiLib, SingleTests] in RootProjects on partial TFM coverage, got [{string.Join(", ", partialPlan.RootProjects)}]");
+                Assert(!partialPlan.PrunedProjects.Contains(multiLibCsproj),
+                    "Expected partially covered MultiLib NOT to be pruned.");
+                Assert(partialPlan.PrunedProjects.Contains(leafCoreCsproj),
+                    "Expected fully covered single-TFM LeafCore (net8.0) to be pruned.");
+
+                // 1b. Full coverage: MultiTests (net10.0;net10.0-windows) covers both net8.0 and net8.0-windows on MultiLib -> pruned!
+                var fullPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [multiLibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = multiFile, IsApplied = true } },
+                    [multiTestsCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = multiTestFile, IsApplied = true } }
+                }, tempDir);
+
+                Assert(fullPlan.RootProjects.Count == 1 &&
+                       ProjectBuildGraph.PathComparer.Equals(fullPlan.RootProjects[0], multiTestsCsproj),
+                    $"Expected single root [MultiTests] when all MultiLib TFMs are covered, got [{string.Join(", ", fullPlan.RootProjects)}]");
+                Assert(fullPlan.PrunedProjects.Contains(multiLibCsproj),
+                    "Expected MultiLib to be pruned when MultiTests covers both net8.0 and net8.0-windows.");
+
+                // 1c. Diamond coverage: DiamondRoot (net10.0-windows) builds MidCore (net8.0 -> DiamondShared:net8.0)
+                // AND MidWin (net8.0-windows -> DiamondShared:net8.0-windows), merging into existingChildTfms to cover all declared TFMs!
+                var diamondPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [diamondSharedCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = diamondSharedFile, IsApplied = true } },
+                    [diamondRootCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = diamondRootFile, IsApplied = true } }
+                }, tempDir);
+
+                Assert(diamondPlan.RootProjects.Count == 1 &&
+                       ProjectBuildGraph.PathComparer.Equals(diamondPlan.RootProjects[0], diamondRootCsproj) &&
+                       diamondPlan.PrunedProjects.Contains(diamondSharedCsproj),
+                    "Expected DiamondShared (net8.0;net8.0-windows) to be pruned when DiamondRoot covers both TFMs across MidCore + MidWin.");
+
+                // 2. End-to-end --apply rollback verification:
+                // Multi-target UpstreamMulti (net8.0;net8.0-windows) has a shared #if-free class SharedSvc implementing ISharedSvc.
+                // Another unpatched file WinCaller.cs (compiled ONLY in net8.0-windows) calls new SharedSvc().Dispatch(null).
+                // Adding ISharedSvc.Dispatch(string) alongside existing Dispatch(object?) compiles cleanly under net8.0
+                // (so a net8.0-only DownstreamTests build would miss it!), but fails under net8.0-windows with CS0121 ambiguous call!
+                string e2eRoot = Path.Combine(tempDir, "e2e_cs0121");
+                string upDir = Path.Combine(e2eRoot, "UpstreamMulti");
+                string downDir = Path.Combine(e2eRoot, "DownstreamNet8");
+                Directory.CreateDirectory(upDir);
+                Directory.CreateDirectory(downDir);
+
+                string upCsproj = Path.Combine(upDir, "UpstreamMulti.csproj");
+                File.WriteAllText(upCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net8.0-windows</TargetFrameworks>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove=""WinCaller.cs"" Condition=""'$(TargetFramework)' != 'net8.0-windows'"" />
+  </ItemGroup>
+</Project>");
+
+                string downCsproj = Path.Combine(downDir, "DownstreamNet8.csproj");
+                File.WriteAllText(downCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\UpstreamMulti\UpstreamMulti.csproj"" />
+  </ItemGroup>
+</Project>");
+
+                File.WriteAllText(Path.Combine(upDir, "ISharedSvc.cs"), @"namespace UpstreamMulti;
+public interface ISharedSvc
+{
+    void Dispatch(string payload);
+}
+");
+                string sharedSvcPath = Path.Combine(upDir, "SharedSvc.cs");
+                string originalSharedSvc = @"namespace UpstreamMulti;
+public class SharedSvc : ISharedSvc
+{
+    public void Dispatch(int[]? payload) { }
+}
+";
+                File.WriteAllText(sharedSvcPath, originalSharedSvc);
+
+                // WinCaller.cs is NOT patched; it is only compiled in net8.0-windows and triggers CS0121 once Dispatch(string) is added!
+                File.WriteAllText(Path.Combine(upDir, "WinCaller.cs"), @"namespace UpstreamMulti;
+public static class WinCaller
+{
+    public static void Invoke() => new SharedSvc().Dispatch(null);
+}
+");
+
+                string downFakePath = Path.Combine(downDir, "DownstreamFake.cs");
+                File.WriteAllText(downFakePath, @"using UpstreamMulti;
+namespace DownstreamNet8;
+public class DownstreamFake : ISharedSvc
+{
+}
+");
+
+                // Pre-restore both projects so obj/project.assets.json exists
+                var setupApp = new PatchApplicator(e2eRoot);
+                setupApp.VerifyProjectBuild(upCsproj, out _);
+                setupApp.VerifyProjectBuild(downCsproj, out _);
+
+                string logContent =
+                    $"{sharedSvcPath}(2,14): error CS0535: 'SharedSvc' does not implement interface member 'ISharedSvc.Dispatch(string)' [{upCsproj}]\n" +
+                    $"{downFakePath}(3,14): error CS0535: 'DownstreamFake' does not implement interface member 'ISharedSvc.Dispatch(string)' [{downCsproj}]\n";
+
+                string logFile = Path.Combine(e2eRoot, "build.log");
+                File.WriteAllText(logFile, logContent);
+                string outDir = Path.Combine(e2eRoot, "out");
+
+                var trackingApp = new PatchApplicator();
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
+                    new[] { logFile, "-o", outDir, "-p", e2eRoot, "-a", "-y" },
+                    trackingApp);
+
+                Assert(exitCode == 1, $"Expected exit code 1 when net8.0-windows fails CS0121 in multi-target upstream, got {exitCode}");
+                Assert(trackingApp.ExecutedBuilds.Count >= 1 &&
+                       ProjectBuildGraph.PathComparer.Equals(
+                           ProjectBuildGraph.NormalizeProjectPath(trackingApp.ExecutedBuilds[0].ProjectFilePath),
+                           ProjectBuildGraph.NormalizeProjectPath(upCsproj)) &&
+                       !trackingApp.ExecutedBuilds[0].Succeeded,
+                    "Expected UpstreamMulti.csproj to be verified first (not pruned by net8.0 DownstreamNet8) and fail on net8.0-windows CS0121.");
+                Assert(File.ReadAllText(sharedSvcPath) == originalSharedSvc,
+                    "Expected UpstreamMulti SharedSvc.cs to be rolled back byte-for-byte after net8.0-windows CS0121 failure.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_ProjectBuildGraph_ConditionalProjectReferences_RejectsUnverifiedConditions()
+        {
+            // 1. Direct unit tests for EdgeAppliesToAllTargetFrameworks
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks(null, new[] { "net8.0", "net8.0-windows" }),
+                "Null condition must apply to all TFMs.");
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("   ", new[] { "net8.0" }),
+                "Whitespace condition must apply to all TFMs.");
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("true", new[] { "net8.0", "net10.0" }),
+                "Unquoted true condition must apply to all TFMs.");
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'true'", new[] { "net8.0" }),
+                "Single-quoted 'true' condition must apply to all TFMs.");
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("(\"TRUE\")", new[] { "net8.0" }),
+                "Parenthesized double-quoted TRUE condition must apply to all TFMs.");
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(TargetFramework)' == 'net8.0'", new[] { "net8.0" }),
+                "Matching '$(TargetFramework)' == 'net8.0' must succeed when activeTfms == [net8.0].");
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'net8.0-windows' == '$(TargetFramework)'", new[] { "NET8.0-WINDOWS" }),
+                "Reversed case-insensitive 'net8.0-windows' == '$(TargetFramework)' must succeed.");
+            Assert(ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("true and ('$(TargetFramework)' == 'net8.0')", new[] { "net8.0" }),
+                "Conjunction of true and matching TargetFramework check must succeed.");
+
+            // Rejections: partial TFM match, false, OS, Configuration, custom properties, compound unverified, OR, !=
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(TargetFramework)' == 'net8.0'", new[] { "net8.0", "net8.0-windows" }),
+                "Single-TFM condition must return false for multi-TFM consumer.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(TargetFramework)' == 'net8.0'", Array.Empty<string>()),
+                "TargetFramework equality must return false when activeTfms is empty.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("false", new[] { "net8.0" }),
+                "Literal false condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'false'", new[] { "net8.0" }),
+                "Quoted 'false' condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(OS)' == 'Windows_NT'", new[] { "net8.0" }),
+                "OS condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(Configuration)' == 'Release'", new[] { "net8.0" }),
+                "Configuration condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(UseLocalProjectRefs)' == 'true'", new[] { "net8.0" }),
+                "Custom MSBuild property condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(TargetFramework)' != 'net48'", new[] { "net8.0" }),
+                "Inequality (!=) condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(TargetFramework)' == 'net8.0' and '$(OS)' == 'Windows_NT'", new[] { "net8.0" }),
+                "Compound TargetFramework + OS condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(TargetFramework)' == 'net8.0' or '$(TargetFramework)' == 'net10.0'", new[] { "net8.0" }),
+                "Disjunctive 'or' condition must return false.");
+            Assert(!ProjectBuildGraph.EdgeAppliesToAllTargetFrameworks("'$(TargetFramework)' == '$(CustomTfm)'", new[] { "net8.0" }),
+                "Unresolved macro in TargetFramework comparison value must return false.");
+
+            // 2. BuildVerificationPlan integration tests for conditional ProjectReferences and Choose/Otherwise
+            string tempDir = Path.Combine(Path.GetTempPath(), $"pbg_cond_edges_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string osLibDir = Path.Combine(tempDir, "OsLib");
+                string cfgLibDir = Path.Combine(tempDir, "CfgLib");
+                string customLibDir = Path.Combine(tempDir, "CustomLib");
+                string otherwiseLibDir = Path.Combine(tempDir, "OtherwiseLib");
+                string matchedTfmLibDir = Path.Combine(tempDir, "MatchedTfmLib");
+                string appDir = Path.Combine(tempDir, "ConsumerApp");
+
+                foreach (string d in new[] { osLibDir, cfgLibDir, customLibDir, otherwiseLibDir, matchedTfmLibDir, appDir })
+                {
+                    Directory.CreateDirectory(d);
+                }
+
+                string osLibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(osLibDir, "OsLib.csproj"));
+                string cfgLibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(cfgLibDir, "CfgLib.csproj"));
+                string customLibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(customLibDir, "CustomLib.csproj"));
+                string otherwiseLibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(otherwiseLibDir, "OtherwiseLib.csproj"));
+                string matchedTfmLibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(matchedTfmLibDir, "MatchedTfmLib.csproj"));
+                string appCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(appDir, "ConsumerApp.csproj"));
+
+                foreach (string lib in new[] { osLibCsproj, cfgLibCsproj, customLibCsproj, otherwiseLibCsproj, matchedTfmLibCsproj })
+                {
+                    File.WriteAllText(lib, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>");
+                    File.WriteAllText(Path.Combine(Path.GetDirectoryName(lib)!, "Svc.cs"), "public class Svc {}\n");
+                }
+
+                File.WriteAllText(appCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""..\OsLib\OsLib.csproj"" Condition=""'$(OS)' == 'Windows_NT'"" />
+    <ProjectReference Include=""..\CustomLib\CustomLib.csproj"" Condition=""'$(UseLocalCustom)' == 'true'"" />
+    <ProjectReference Include=""..\MatchedTfmLib\MatchedTfmLib.csproj"" Condition=""'$(TargetFramework)' == 'net8.0'"" />
+  </ItemGroup>
+  <ItemGroup Condition=""'$(Configuration)' == 'Release'"">
+    <ProjectReference Include=""..\CfgLib\CfgLib.csproj"" />
+  </ItemGroup>
+  <Choose>
+    <When Condition=""'$(UseBinary)' == 'true'"" />
+    <Otherwise>
+      <ItemGroup>
+        <ProjectReference Include=""..\OtherwiseLib\OtherwiseLib.csproj"" />
+      </ItemGroup>
+    </Otherwise>
+  </Choose>
+</Project>");
+                string appFile = Path.Combine(appDir, "App.cs");
+                File.WriteAllText(appFile, "public class App {}\n");
+
+                var plan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [osLibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(osLibDir, "Svc.cs"), IsApplied = true } },
+                    [cfgLibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(cfgLibDir, "Svc.cs"), IsApplied = true } },
+                    [customLibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(customLibDir, "Svc.cs"), IsApplied = true } },
+                    [otherwiseLibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(otherwiseLibDir, "Svc.cs"), IsApplied = true } },
+                    [matchedTfmLibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(matchedTfmLibDir, "Svc.cs"), IsApplied = true } },
+                    [appCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = appFile, IsApplied = true } }
+                }, tempDir);
+
+                Assert(plan.PrunedProjects.Contains(matchedTfmLibCsproj),
+                    "Expected MatchedTfmLib with verified '$(TargetFramework)' == 'net8.0' on net8.0 consumer to be pruned.");
+                Assert(!plan.PrunedProjects.Contains(osLibCsproj), "OS-conditioned ProjectReference must NOT be pruned.");
+                Assert(!plan.PrunedProjects.Contains(cfgLibCsproj), "Configuration-conditioned ItemGroup ProjectReference must NOT be pruned.");
+                Assert(!plan.PrunedProjects.Contains(customLibCsproj), "Custom-property ProjectReference must NOT be pruned.");
+                Assert(!plan.PrunedProjects.Contains(otherwiseLibCsproj), "Choose/Otherwise ProjectReference must NOT be pruned.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_ProjectBuildGraph_WindowsDefaultPlatformVersionAndFourPartPadding()
+        {
+            // 1. Bare netX.Y-windows normalizes to 7.0.0.0 and zero-pads 2-part and 3-part versions
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows", new[] { "net8.0-windows7.0" }) == "net8.0-windows7.0",
+                "Bare net8.0-windows (7.0.0.0) must match net8.0-windows7.0.");
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows7.0", new[] { "net8.0-windows" }) == "net8.0-windows",
+                "net8.0-windows7.0 padded to 7.0.0.0 must match bare net8.0-windows (7.0.0.0).");
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows7.0", new[] { "net8.0-windows7.0.0.0" }) == "net8.0-windows7.0.0.0",
+                "2-part 7.0 must equal 4-part 7.0.0.0.");
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows7.0.0", new[] { "net8.0-windows7.0.0.0" }) == "net8.0-windows7.0.0.0",
+                "3-part 7.0.0 must equal 4-part 7.0.0.0.");
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows10.0.19041", new[] { "net8.0-windows10.0.19041.0" }) == "net8.0-windows10.0.19041.0",
+                "3-part 10.0.19041 must equal 4-part 10.0.19041.0.");
+
+            // 2. Bare net8.0-windows (7.0.0.0) MUST REJECT higher Windows SDK versions (e.g. 10.0.17763.0 / 10.0.19041.0)
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows", new[] { "net8.0-windows10.0.19041.0" }) == null,
+                "Bare net8.0-windows (7.0.0.0) must NOT resolve higher net8.0-windows10.0.19041.0.");
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows", new[] { "net8.0-windows10.0.17763" }) == null,
+                "Bare net8.0-windows (7.0.0.0) must NOT resolve higher net8.0-windows10.0.17763.");
+
+            // 3. Versioned Windows consumer (10.0.19041.0) resolves lower 7.0 / bare windows, and selects nearest highest match
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows10.0.19041.0", new[] { "net8.0-windows", "net8.0-windows10.0.17763.0" }) == "net8.0-windows10.0.17763.0",
+                "net8.0-windows10.0.19041.0 should select nearest compatible net8.0-windows10.0.17763.0.");
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-windows", new[] { "net8.0-windows", "net8.0-windows10.0.19041.0" }) == "net8.0-windows",
+                "Bare net8.0-windows must select net8.0-windows and ignore higher 10.0.19041.0.");
+
+            // 4. Null consumer PlatformVersion on non-windows platforms rejects versioned dependencies
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-android", new[] { "net8.0-android34.0" }) == null,
+                "Unversioned net8.0-android consumer must reject versioned net8.0-android34.0 dependency.");
+            Assert(ProjectBuildGraph.TryResolveNearestCompatibleTfm("net8.0-android34.0", new[] { "net8.0-android", "net8.0-android34.0" }) == "net8.0-android34.0",
+                "Versioned net8.0-android34.0 consumer should prefer versioned net8.0-android34.0 candidate.");
+
+            // 5. BuildVerificationPlan: net8.0-windows consumer does NOT prune net8.0-windows10.0.19041.0 dependency,
+            // while net8.0-windows10.0.19041.0 consumer DOES prune net8.0-windows (7.0) dependency.
+            string tempDir = Path.Combine(Path.GetTempPath(), $"pbg_winver_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string win10LibDir = Path.Combine(tempDir, "Win10Lib");
+                string win7AppDir = Path.Combine(tempDir, "Win7App");
+                string win7LibDir = Path.Combine(tempDir, "Win7Lib");
+                string win10AppDir = Path.Combine(tempDir, "Win10App");
+
+                foreach (string d in new[] { win10LibDir, win7AppDir, win7LibDir, win10AppDir })
+                {
+                    Directory.CreateDirectory(d);
+                }
+
+                string win10LibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(win10LibDir, "Win10Lib.csproj"));
+                string win7AppCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(win7AppDir, "Win7App.csproj"));
+                string win7LibCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(win7LibDir, "Win7Lib.csproj"));
+                string win10AppCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(win10AppDir, "Win10App.csproj"));
+
+                File.WriteAllText(win10LibCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0-windows10.0.19041.0</TargetFramework></PropertyGroup></Project>");
+                File.WriteAllText(win7AppCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0-windows</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\Win10Lib\\Win10Lib.csproj\" /></ItemGroup></Project>");
+                File.WriteAllText(win7LibCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0-windows7.0</TargetFramework></PropertyGroup></Project>");
+                File.WriteAllText(win10AppCsproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0-windows10.0.19041.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"..\\Win7Lib\\Win7Lib.csproj\" /></ItemGroup></Project>");
+
+                foreach (string d in new[] { win10LibDir, win7AppDir, win7LibDir, win10AppDir })
+                {
+                    File.WriteAllText(Path.Combine(d, "Code.cs"), "public class Code {}\n");
+                }
+
+                var mismatchPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [win10LibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(win10LibDir, "Code.cs"), IsApplied = true } },
+                    [win7AppCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(win7AppDir, "Code.cs"), IsApplied = true } }
+                }, tempDir);
+
+                Assert(mismatchPlan.RootProjects.Count == 2 &&
+                       ProjectBuildGraph.PathComparer.Equals(mismatchPlan.RootProjects[0], win10LibCsproj) &&
+                       !mismatchPlan.PrunedProjects.Contains(win10LibCsproj),
+                    "Win7App (net8.0-windows == 7.0.0.0) must NOT prune Win10Lib (net8.0-windows10.0.19041.0).");
+
+                var compatiblePlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [win7LibCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(win7LibDir, "Code.cs"), IsApplied = true } },
+                    [win10AppCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = Path.Combine(win10AppDir, "Code.cs"), IsApplied = true } }
+                }, tempDir);
+
+                Assert(compatiblePlan.RootProjects.Count == 1 &&
+                       ProjectBuildGraph.PathComparer.Equals(compatiblePlan.RootProjects[0], win10AppCsproj) &&
+                       compatiblePlan.PrunedProjects.Contains(win7LibCsproj),
+                    "Win10App (10.0.19041.0) should prune compatible lower Win7Lib (7.0).");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        static void Test_ProjectBuildGraph_DirectoryBuildPropsAndMacros_MetadataRestoreAndConfinement()
+        {
+            string outerTemp = Path.Combine(Path.GetTempPath(), $"pbg_props_macros_{Guid.NewGuid():N}");
+            string repoRoot = Path.Combine(outerTemp, "workspace");
+            Directory.CreateDirectory(repoRoot);
+            try
+            {
+                // Place an untrusted parent Directory.Build.props and Outer.sln ABOVE canonicalRoot (repoRoot)
+                // to verify lookups strictly stop at canonicalRoot!
+                File.WriteAllText(Path.Combine(outerTemp, "Outer.sln"), "\n");
+                File.WriteAllText(Path.Combine(outerTemp, "Directory.Build.props"), @"<Project>
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)escaped-obj\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>");
+
+                // Inside repoRoot: Solution file + root Directory.Build.props using MSBuildThisFileDirectory and MSBuildProjectName
+                File.WriteAllText(Path.Combine(repoRoot, "Workspace.sln"), "\n");
+                File.WriteAllText(Path.Combine(repoRoot, "Directory.Build.props"), @"<Project>
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)artifacts\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>");
+
+                string srcDir = Path.Combine(repoRoot, "src");
+                string coreDir = Path.Combine(srcDir, "CorePkg");
+                string midDir = Path.Combine(srcDir, "MidPkg");
+                string appDir = Path.Combine(srcDir, "AppPkg");
+                string noImportDir = Path.Combine(srcDir, "NoImportPkg");
+                string unresolvedRefDir = Path.Combine(srcDir, "UnresolvedRefPkg");
+
+                foreach (string d in new[] { coreDir, midDir, appDir, noImportDir, unresolvedRefDir })
+                {
+                    Directory.CreateDirectory(d);
+                }
+
+                // CorePkg inherits TargetFramework=net8.0 and BaseIntermediateOutputPath=repoRoot/artifacts/obj/CorePkg/ from Directory.Build.props
+                string coreCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(coreDir, "CorePkg.csproj"));
+                File.WriteAllText(coreCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>");
+
+                // MidPkg uses $(SolutionDir) and $(MSBuildProjectDirectory) / $(ProjectDir) macros
+                string midCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(midDir, "MidPkg.csproj"));
+                File.WriteAllText(midCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""$(SolutionDir)src\CorePkg\CorePkg.csproj"" />
+  </ItemGroup>
+</Project>");
+
+                // AppPkg overrides TargetFramework in .csproj (net8.0) and references MidPkg via $(MSBuildProjectDirectory)
+                string appCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(appDir, "AppPkg.csproj"));
+                File.WriteAllText(appCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include=""$(MSBuildProjectDirectory)\..\MidPkg\MidPkg.csproj"" />
+  </ItemGroup>
+</Project>");
+
+                // NoImportPkg sets <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps> and overrides TFM to net8.0;net8.0-windows
+                string noImportCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(noImportDir, "NoImportPkg.csproj"));
+                File.WriteAllText(noImportCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>
+    <TargetFrameworks>net8.0;net8.0-windows</TargetFrameworks>
+    <BaseIntermediateOutputPath>$(ProjectDir)local-obj\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>");
+
+                // UnresolvedRefPkg keeps $(CustomExternalDir) in ProjectReference -> must block CanBuildWithoutRestore & edge pruning
+                string unresolvedRefCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(unresolvedRefDir, "UnresolvedRefPkg.csproj"));
+                File.WriteAllText(unresolvedRefCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <ItemGroup>
+    <ProjectReference Include=""$(CustomExternalDir)\CorePkg.csproj"" />
+  </ItemGroup>
+</Project>");
+
+                // 1. Metadata & macro expansion checks
+                var coreMeta = ProjectBuildGraph.LoadProjectMetadata(coreCsproj, repoRoot);
+                Assert(coreMeta.DeclaredTargetFrameworks.SequenceEqual(new[] { "net8.0" }),
+                    $"Expected CorePkg to inherit net8.0 from repoRoot Directory.Build.props (ignoring outer net48), got [{string.Join(", ", coreMeta.DeclaredTargetFrameworks)}]");
+                string expectedCoreObj = Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "obj", "CorePkg"));
+                Assert(ProjectBuildGraph.PathComparer.Equals(coreMeta.IntermediateOutputDirectory, expectedCoreObj),
+                    $"Expected CorePkg IntermediateOutputDirectory '{expectedCoreObj}', got '{coreMeta.IntermediateOutputDirectory}'");
+
+                var midRefs = ProjectBuildGraph.GetDirectProjectReferences(midCsproj, repoRoot);
+                Assert(midRefs.Count == 1 && ProjectBuildGraph.PathComparer.Equals(midRefs[0], coreCsproj),
+                    $"Expected $(SolutionDir) ProjectReference in MidPkg to resolve to '{coreCsproj}', got [{string.Join(", ", midRefs)}]");
+
+                var noImportMeta = ProjectBuildGraph.LoadProjectMetadata(noImportCsproj, repoRoot);
+                Assert(noImportMeta.DeclaredTargetFrameworks.SequenceEqual(new[] { "net8.0", "net8.0-windows" }),
+                    "Expected ImportDirectoryBuildProps=false to skip ancestor Directory.Build.props.");
+                Assert(ProjectBuildGraph.PathComparer.Equals(
+                        noImportMeta.IntermediateOutputDirectory,
+                        Path.GetFullPath(Path.Combine(noImportDir, "local-obj"))),
+                    $"Expected $(ProjectDir) macro to expand to '{Path.Combine(noImportDir, "local-obj")}', got '{noImportMeta.IntermediateOutputDirectory}'");
+
+                // 2. Confinement check when repo has NO .sln inside canonicalRoot: must NOT walk up to Outer.sln or outer Directory.Build.props!
+                string isolatedSubRepo = Path.Combine(outerTemp, "isolated_subrepo");
+                string isoProjDir = Path.Combine(isolatedSubRepo, "IsoLib");
+                Directory.CreateDirectory(isoProjDir);
+                string isoCsproj = ProjectBuildGraph.NormalizeProjectPath(Path.Combine(isoProjDir, "IsoLib.csproj"));
+                File.WriteAllText(isoCsproj, @"<Project Sdk=""Microsoft.NET.Sdk"">
+  <ItemGroup>
+    <ProjectReference Include=""$(SolutionDir)Evil.csproj"" />
+  </ItemGroup>
+</Project>");
+                var isoMeta = ProjectBuildGraph.LoadProjectMetadata(isoCsproj, isolatedSubRepo);
+                Assert(isoMeta.DeclaredTargetFrameworks.Count == 0,
+                    "Expected isolated_subrepo NOT to read outer Directory.Build.props above canonicalRoot.");
+                Assert(isoMeta.ProjectReferences.Count == 1 && isoMeta.ProjectReferences[0].HasUnresolvedPathMacros,
+                    "Expected $(SolutionDir) to remain unresolved when no .sln exists within canonicalRoot (ignoring Outer.sln above canonicalRoot).");
+
+                // 3. Unresolved $(...) macro in ProjectReference blocks CanBuildWithoutRestore and refuses pruning
+                Directory.CreateDirectory(Path.Combine(repoRoot, "artifacts", "obj", "UnresolvedRefPkg"));
+                File.WriteAllText(Path.Combine(repoRoot, "artifacts", "obj", "UnresolvedRefPkg", "project.assets.json"), "{}");
+                Assert(!ProjectBuildGraph.CanBuildWithoutRestore(unresolvedRefCsproj, repoRoot),
+                    "CanBuildWithoutRestore must return false when a ProjectReference path still contains unresolved '$(' macros.");
+
+                string coreFile = Path.Combine(coreDir, "ICoreClock.cs");
+                File.WriteAllText(coreFile, "namespace CorePkg;\npublic interface ICoreClock { long NowTicks(); }\n");
+                string coreImplFile = Path.Combine(coreDir, "CoreClock.cs");
+                File.WriteAllText(coreImplFile, "namespace CorePkg;\npublic class CoreClock : ICoreClock {\n}\n");
+                File.WriteAllText(Path.Combine(midDir, "MidBridge.cs"), "namespace MidPkg;\npublic class MidBridge {}\n");
+                string appImplFile = Path.Combine(appDir, "AppClock.cs");
+                File.WriteAllText(appImplFile, "using CorePkg;\nnamespace AppPkg;\npublic class AppClock : ICoreClock {\n}\n");
+                string unresolvedFile = Path.Combine(unresolvedRefDir, "Unres.cs");
+                File.WriteAllText(unresolvedFile, "public class Unres {}\n");
+
+                var unresolvedPlan = ProjectBuildGraph.BuildVerificationPlan(new Dictionary<string, List<PatchCandidate>>
+                {
+                    [coreCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = coreImplFile, IsApplied = true } },
+                    [unresolvedRefCsproj] = new List<PatchCandidate> { new PatchCandidate { TargetFilePath = unresolvedFile, IsApplied = true } }
+                }, repoRoot);
+                Assert(!unresolvedPlan.PrunedProjects.Contains(coreCsproj),
+                    "Unresolved $(CustomExternalDir) ProjectReference must NOT prune CorePkg.");
+
+                // 4. TopologicalSortUpstreamFirst & End-to-End --apply with Directory.Build.props custom BaseIntermediateOutputPath and macros
+                // Define standard MSBuild fallback SolutionDir in Directory.Build.props so standalone 'dotnet build AppPkg.csproj' resolves $(SolutionDir) inside MSBuild too
+                File.WriteAllText(Path.Combine(repoRoot, "Directory.Build.props"), @"<Project>
+  <PropertyGroup>
+    <SolutionDir Condition=""'$(SolutionDir)' == '' or '$(SolutionDir)' == '*Undefined*'"">$(MSBuildThisFileDirectory)</SolutionDir>
+    <TargetFramework>net8.0</TargetFramework>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)artifacts\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>");
+
+                // Note: pass reverse order (AppPkg before CorePkg) in log to prove TopologicalSortUpstreamFirst orders CorePkg before AppPkg
+                var setupApplicator = new PatchApplicator(repoRoot);
+                Assert(!ProjectBuildGraph.CanBuildWithoutRestore(appCsproj, repoRoot),
+                    "Expected CanBuildWithoutRestore == false before custom artifacts/obj/*/project.assets.json files exist.");
+
+                // Initial build populates repoRoot/artifacts/obj/{CorePkg,MidPkg,AppPkg}/project.assets.json
+                setupApplicator.VerifyProjectBuild(coreCsproj, out _);
+                setupApplicator.VerifyProjectBuild(appCsproj, out _);
+
+                Assert(File.Exists(Path.Combine(repoRoot, "artifacts", "obj", "CorePkg", "project.assets.json")),
+                    "Expected MSBuild to write project.assets.json under custom Directory.Build.props BaseIntermediateOutputPath.");
+                Assert(ProjectBuildGraph.CanBuildWithoutRestore(appCsproj, repoRoot),
+                    "Expected CanBuildWithoutRestore == true once custom BaseIntermediateOutputPath assets exist across macro ProjectReferences.");
+
+                string logText =
+                    $"{appImplFile}(3,14): error CS0535: 'AppClock' does not implement interface member 'ICoreClock.NowTicks()' [{appCsproj}]\n" +
+                    $"{coreImplFile}(2,14): error CS0535: 'CoreClock' does not implement interface member 'ICoreClock.NowTicks()' [{coreCsproj}]\n";
+                string logPath = Path.Combine(repoRoot, "diag.log");
+                File.WriteAllText(logPath, logText);
+                string outDir = Path.Combine(repoRoot, "diag-out");
+
+                var trackingApplicator = new PatchApplicator();
+                int exitCode = MSBuildDiagnosticPatcher.Program.RunWithApplicator(
+                    new[] { logPath, "-o", outDir, "-p", repoRoot, "-a", "-y" },
+                    trackingApplicator);
+
+                Assert(exitCode == 0, $"Expected exit code 0 for valid patches using Directory.Build.props & macro ProjectReferences, got {exitCode}");
+                Assert(trackingApplicator.ExecutedBuilds.Count == 1 &&
+                       ProjectBuildGraph.PathComparer.Equals(
+                           ProjectBuildGraph.NormalizeProjectPath(trackingApplicator.ExecutedBuilds[0].ProjectFilePath),
+                           appCsproj) &&
+                       trackingApplicator.ExecutedBuilds[0].UsedNoRestore,
+                    "Expected single --no-restore root build on AppPkg.csproj after resolving Directory.Build.props TFMs, custom BaseIntermediateOutputPath, and macro ProjectReferences.");
+            }
+            finally
+            {
+                if (Directory.Exists(outerTemp)) Directory.Delete(outerTemp, true);
             }
         }
     }
